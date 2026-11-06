@@ -26,6 +26,7 @@ from agency.harness.adapters.codex import CodexAdapter
 from agency.harness.adapters.openai_chat_completions import _forward_usage
 from agency.harness.adapters.streaming import upstream_error_body
 from agency.harness.clients.host_services_client import HostDispatchError
+from agency.harness.executable import prepare_harness_executable_local
 
 pytestmark = pytest.mark.timeout(300)
 
@@ -389,10 +390,14 @@ class _MockResponses:
 
 
 def _run_codex(tmp_path, name, context_limit, first_prompt) -> "tuple[list[dict], str]":
+    adapter = CodexAdapter(agconfig())
+    try:
+        binary = prepare_harness_executable_local("codex", adapter.agconfig)
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
     api = _MockResponses(first_prompt)
     home = tmp_path / name
     home.mkdir()
-    adapter = CodexAdapter(agconfig())
     adapter._write_codex_config(home, api.url, _CODEX_MODEL, context_limit=context_limit)
     # Agency's own MCP server isn't part of this test.
     config = (home / "config.toml").read_text()
@@ -404,7 +409,7 @@ def _run_codex(tmp_path, name, context_limit, first_prompt) -> "tuple[list[dict]
     try:
         subprocess.run(
             [
-                shutil.which("codex"),
+                binary,
                 "exec",
                 "--skip-git-repo-check",
                 "-C",
