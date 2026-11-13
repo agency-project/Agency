@@ -130,6 +130,10 @@ def _response_profile_metadata(message: dict, usage: "dict | None", stop_reason)
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
+        # Prompt-cache traffic. For Anthropic, prompt_tokens excludes both, so without these a cached session
+        # reports almost no input; for OpenAI-style usage cache_read is a subset of prompt_tokens.
+        "cache_read_tokens": usage.get("cache_read_tokens"),
+        "cache_write_tokens": usage.get("cache_write_tokens"),
         "stop_reason": stop_reason,
         **agprof.detail_metadata("llm.response", response),
     }

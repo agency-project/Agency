@@ -2885,6 +2885,8 @@ def _build_run_summary(
         ),
         "interrupted_attempts": len(interrupted_attempts),
         "total_wait_ms": round(sum(record[3] for record in attempt_records) / 1e6, 3),
+        "cache_read_tokens": sum(int(m.get("cache_read_tokens") or 0) for m in attempt_metadata),
+        "cache_write_tokens": sum(int(m.get("cache_write_tokens") or 0) for m in attempt_metadata),
         "reported_input_tokens": input_tokens,
         "reported_output_tokens": output_tokens,
         "usage_missing_attempts": sum(
