@@ -343,12 +343,23 @@ def ensure_harness_daemon(
         engine_name=engine_name,
         container_host_uds_path=handle.container_host_uds_path,
     )
+    # Chroot jails share the host network stack (no netns), so the daemon's harness-facing TCP API
+    # (bound on 127.0.0.1) must not collide across concurrently-launching daemons as it would inside
+    # per-container network namespaces. Derive a stable per-engine port; docker/podman keep 8766 behavior
+    # only when a unique port cannot be derived (engine names are unique per sandbox, so this is safe there too).
+    import hashlib as _hashlib
+
+    # sha1 into a 40000-wide port space (20000..59999): engine names carry the run timestamp and slot, so
+    # they are unique per launch; 18 concurrent daemons collide with probability ~18^2/2/40000 ~= 0.4%.
+    _digest = int(_hashlib.sha1(engine_name.encode()).hexdigest(), 16)
+    harness_api_port = 20000 + (_digest % 40000)
     daemon_cmd = (
         f"exec {shlex.quote(harness_python)} -m agency.harness.daemon "
         f"--sandbox-uds {shlex.quote(handle.container_sandbox_uds_path)} "
         f"--host-uds {shlex.quote(handle.container_host_uds_path)} "
         f"--engine-name {shlex.quote(engine_name)} "
         f"--harness {shlex.quote(harness)} "
+        f"--harness-api-port {harness_api_port} "
         f"--config-json {shlex.quote(config_json)}"
     )
     # `exec > log 2>&1` (redirecting the launch shell's own fds) rather than
