@@ -32,6 +32,17 @@ def materialize_config_home(ag: "agent | str", *, parent: "Path | None" = None) 
     return Path(tempfile.mkdtemp(prefix=f"agharness-{_runtime_name(ag)}-", dir=str(directory)))
 
 
+def config_home_parents() -> "list[Path]":
+    """Every parent directory a config home can be materialized under: the
+    default run-scoped one, plus the dialect-specific override a driver
+    passes (codex refuses executable helper aliases under the OS temp
+    directory, so pty/driver.py relocates its home into user data)."""
+    parents = [agency_config_homes_dir()]
+    parents.append(Path.home() / ".local/share/agency/codex-config-homes")
+    parents[1].mkdir(parents=True, exist_ok=True, mode=0o700)
+    return parents
+
+
 def cleanup_config_home(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
@@ -81,5 +92,6 @@ __all__ = [
     "cleanup_config_home",
     "materialize_config_home_in_container",
     "cleanup_config_home_in_container",
+    "config_home_parents",
     "mcp_config_for",
 ]

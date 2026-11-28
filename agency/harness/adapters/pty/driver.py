@@ -44,7 +44,9 @@ def run_pty_attempt(adapter, runtime, *, prompt, resume_session_id, prior_sessio
         if getattr(adapter, "_CONFIG_HOME_IN_USER_DATA", False):
             # Codex refuses executable helper aliases beneath the OS temp
             # directory. The isolated home still has ordinary session cleanup.
-            home_options["parent"] = Path.home() / ".local/share/agency/codex-config-homes"
+            from ...agharness import config_home_parents
+
+            home_options["parent"] = config_home_parents()[1]
         root = materialize_config_home(runtime.engine_name, **home_options)
         bridge = BridgeClient(
             runtime.harness_base_url, runtime.token, timeout_s=_PROFILER_BRIDGE_TIMEOUT_S
@@ -79,6 +81,9 @@ class PtyDriver:
     ATTEMPT_TIMEOUT = 300.0
     # Whether terminal output alone should extend the attempt deadline.
     activity_extends_deadline = False
+    # Whether idling out the attempt is a failure (the CLI promises a native
+    # completion signal) rather than evidence the CLI is done.
+    require_completion_signal = False
 
     def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
         self.root = root
