@@ -49,7 +49,19 @@ def _known_openai_max_input_tokens(model: "str | None") -> "int | None":
 
 def _serialize_sdk_object(obj):
     dump = getattr(obj, "model_dump", None)
-    return dump() if dump is not None else obj
+    if dump is not None:
+        return dump()
+    # Plain objects (test namespaces, older SDK shapes): read by name, with
+    # model_dump's own semantics for pydantic extras (merged, not nested).
+    if hasattr(obj, "__dict__") and not isinstance(obj, dict):
+        fields = {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+        extra = fields.pop("model_extra", None)
+        serialized = {k: _serialize_sdk_object(v) for k, v in fields.items()}
+        if isinstance(extra, dict):
+            for k, v in extra.items():
+                serialized[k] = _serialize_sdk_object(v)
+        return serialized
+    return obj
 
 
 def _chatcompletions_native_block_type(native_type: str) -> str:
@@ -346,7 +358,15 @@ def _serialize_openai_usage(usage) -> "dict | None":
     if usage is None:
         return None
     dump = _serialize_sdk_object(usage)
-    fields = dict(dump) if isinstance(dump, dict) else {}
+    if isinstance(dump, dict):
+        fields = dict(dump)
+    else:
+        # SDK objects without model_dump (and test namespaces): read by name.
+        fields = (
+            {name: value for name, value in vars(dump).items() if not name.startswith("_")}
+            if hasattr(dump, "__dict__")
+            else {}
+        )
     prompt_tokens = fields.pop("prompt_tokens", 0) or 0
     completion_tokens = fields.pop("completion_tokens", 0) or 0
     total = fields.pop("total_tokens", None)
@@ -355,8 +375,17 @@ def _serialize_openai_usage(usage) -> "dict | None":
         "completion_tokens": completion_tokens,
         "total_tokens": total if total is not None else prompt_tokens + completion_tokens,
     }
-    # Every remaining field rides along, nested details included: a provider
-    # that reports new usage detail (cached, reasoning, audio, ...) keeps it.
+    # Full copy: every remaining provider field rides along, nested details
+    # included, plus the flattened names consumers read.
     for key, value in fields.items():
-        serialized[key] = value
+        serialized[key] = _serialize_sdk_object(value)
+    for details, names in (
+        ("prompt_tokens_details", ("cached_tokens", "cache_write_tokens")),
+        ("completion_tokens_details", ("reasoning_tokens",)),
+    ):
+        detail = serialized.get(details)
+        if isinstance(detail, dict):
+            for name in names:
+                if name in detail:
+                    serialized[name] = detail[name]
     return serialized
