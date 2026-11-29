@@ -33,7 +33,7 @@ from ...llm.response_check import (
     inspect_response,
     mark_incomplete_tool_calls,
 )
-from ...llm.message_store import MessageStore, split_tool_schema
+from ...llm.message_store import MessageStore, split_request_envelope, split_tool_schema
 from ...llm.usage_tracker import LlmUsageTracker
 
 if TYPE_CHECKING:
@@ -631,7 +631,7 @@ class LlmHandlerServer:
     ) -> dict:
         from ...observability.profiler import agprof
 
-        internal_kind = split_tool_schema(request.get("messages") or [])[3].get(
+        internal_kind = split_request_envelope(request.get("messages") or [])[1]["consumed"].get(
             "agency_internal_kind"
         )
         call_label = uuid.uuid4().hex[:12]
@@ -860,7 +860,7 @@ class LlmHandlerServer:
         handle = _handle if _handle is not None else self._new_stream_handle(abort_event)
         if abort_event is not None and handle._cancel_event is not abort_event:
             raise ValueError("stream handle and abort event must use the same event")
-        internal_kind = split_tool_schema(request.get("messages") or [])[3].get(
+        internal_kind = split_request_envelope(request.get("messages") or [])[1]["consumed"].get(
             "agency_internal_kind"
         )
         call_label = handle.call_label

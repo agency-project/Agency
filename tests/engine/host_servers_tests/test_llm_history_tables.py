@@ -525,7 +525,8 @@ def test_latest_request_is_the_harness_s_own_not_an_internal_one():
     server.dispatch(
         {
             "messages": with_tool_schema(
-                [_text("user", "policy check")], extra={"agency_internal_kind": "check_tool_policy"}
+                [_text("user", "policy check")],
+                consumed={"agency_internal_kind": "check_tool_policy"},
             )
         }
     )

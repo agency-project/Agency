@@ -1394,8 +1394,9 @@ def test_tag_response_message_for_display_handles_none():
 
 def _kind_messages(internal_kind: str) -> "list[dict]":
     """A request's messages carrying `agency_internal_kind`, which a harness
-    adapter puts in the `tool_schema` message's extra fields."""
-    return with_tool_schema([], extra={"agency_internal_kind": internal_kind})
+    adapter puts in the tool_schema message's consumed fields (the host
+    server reads it back from the request envelope; no backend replays it)."""
+    return with_tool_schema([], consumed={"agency_internal_kind": internal_kind})
 
 
 def test_internal_kind_never_reaches_the_provider():

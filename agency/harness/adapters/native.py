@@ -417,20 +417,16 @@ class NativeAdapter(HarnessAdapter):
                 )
             messages.append({"role": role, "blocks": blocks})
 
-        internal_kind = raw_request.get("agency_internal_kind")
+        # agency_internal_kind rides in the consumed slot (it is in
+        # CONSUMED_REQUEST_FIELDS): the host server reads it back from the
+        # request envelope, and no backend ever replays it to the provider.
         from ...llm.message_store import request_envelope_parts
 
         extra, consumed, fwd_headers, query = request_envelope_parts(
-            {
-                k: v
-                for k, v in raw_request.items()
-                if k not in ("messages", "tools", "tool_choice", "agency_internal_kind")
-            },
+            {k: v for k, v in raw_request.items() if k not in ("messages", "tools", "tool_choice")},
             headers,
             query_params,
         )
-        if internal_kind is not None:
-            consumed = {**consumed, "agency_internal_kind": internal_kind}
         return {
             "messages": with_tool_schema(
                 messages,

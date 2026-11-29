@@ -264,7 +264,7 @@ def test_complete_outputs_do_not_allow_empty_internal_helper_responses(streaming
     # Harness adapters carry the internal kind in the ``tool_schema`` message.
     request = {
         "messages": with_tool_schema(
-            REQUEST["messages"], extra={"agency_internal_kind": "example_worker"}
+            REQUEST["messages"], consumed={"agency_internal_kind": "example_worker"}
         )
     }
     if streaming:
