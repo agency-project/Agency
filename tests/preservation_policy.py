@@ -153,6 +153,34 @@ POLICY: "dict[tuple[str, str], str]" = {
     ("provider error status/body", "egress"): {d: PRESERVED for d in DIALECTS},
     # --- native passthrough ---------------------------------------------------
     ("native request/response", "egress"): {"A": NATIVE, "R": NATIVE, "C": NATIVE, "B": DROPPED},
+    # --- request envelope (the whole harness body, not just messages) --------
+    # Total carry by denial: every body field either rides to the provider
+    # (request_extra) or is consumed-and-replaced by Agency with its original
+    # recorded (request_consumed -> data collector). Headers ride minus
+    # credentials; query params ride whole.
+    ("request body fields (unknown)", "harness_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("request body fields (unknown)", "backend_egress"): {d: PRESERVED for d in DIALECTS},
+    ("request body fields (consumed originals)", "harness_ingress"): {
+        d: PRESERVED for d in DIALECTS
+    },
+    ("request body fields (consumed originals)", "backend_egress"): {d: DROPPED for d in DIALECTS},
+    ("request headers (non-credential)", "harness_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("request headers (non-credential)", "backend_egress"): {
+        "A": PRESERVED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": DROPPED,
+    },
+    ("request query params", "harness_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("request query params", "backend_egress"): {
+        "A": PRESERVED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": DROPPED,
+    },
+    # --- response envelope (the whole provider result, not just the message) --
+    ("response envelope fields (unknown)", "backend_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("response envelope fields (unknown)", "harness_egress"): {d: PRESERVED for d in DIALECTS},
 }
 
 

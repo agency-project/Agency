@@ -17,6 +17,13 @@ def backend(request):
     return request.param(agconfig())
 
 
+def _chat_of(agency_context):
+    """The chat messages, without the tool_schema envelope message."""
+    from agency.llm.message_store import split_tool_schema
+
+    return split_tool_schema(agency_context["messages"])[0]
+
+
 def _parse_sse(text):
     events = []
     for frame in text.strip().split("\n\n"):
@@ -42,7 +49,7 @@ def test_harness_to_agency_plain_messages(backend):
         ],
     }
     agency = backend._format_context_harness_to_agency(body)
-    assert agency["messages"] == [
+    assert _chat_of(agency) == [
         {"role": "system", "blocks": [{"type": "text", "index": 0, "text": "be helpful"}]},
         {"role": "user", "blocks": [{"type": "text", "index": 0, "text": "hello"}]},
     ]
@@ -72,7 +79,7 @@ def test_harness_to_agency_assistant_with_tool_calls(backend):
         ],
     }
     agency = backend._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {"type": "text", "index": 0, "text": "checking"},
         {
             "type": "tool_use",
@@ -96,7 +103,7 @@ def test_harness_to_agency_tool_role_message(backend):
         "messages": [{"role": "tool", "tool_call_id": "call1", "content": "72F and sunny"}],
     }
     agency = backend._format_context_harness_to_agency(body)
-    assert agency["messages"] == [
+    assert _chat_of(agency) == [
         {
             "role": "tool",
             "blocks": [
@@ -131,7 +138,7 @@ def test_harness_to_agency_multimodal_content_array(backend):
         ],
     }
     agency = backend._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {"type": "text", "index": 0, "text": "what is this?"},
         {
             "type": "openai_chatcompletions_image_url",
@@ -159,7 +166,7 @@ def test_harness_to_agency_legacy_function_call_becomes_tool_use(backend):
         ],
     }
     agency = backend._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {"type": "tool_use", "index": 0, "id": "", "name": "get_weather", "arguments": "{}"}
     ]
 
@@ -176,7 +183,7 @@ def test_harness_to_agency_refusal_field_preserved(backend):
         "messages": [{"role": "assistant", "content": None, "refusal": "I can't help with that"}],
     }
     agency = backend._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {"type": "openai_chatcompletions_refusal", "index": 0, "data": "I can't help with that"}
     ]
 

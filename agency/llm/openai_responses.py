@@ -22,7 +22,6 @@ import copy
 from . import portable_content
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
 from .openai import _OpenAICompatibleBackend, _detail
-from .message_store import split_tool_schema
 from .responses_native import (
     NATIVE_REQUEST,
     NativeRequest,
@@ -516,10 +515,15 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
             )
 
     def _format_context_agency_to_backend(self, request: dict) -> dict:
+        from .message_store import split_request_envelope
+
         llm = self.agconfig.llm
-        messages, tools, tool_choice, _extra = split_tool_schema(request["messages"])
-        if NATIVE_REQUEST in _extra:
-            return request_from_agency(messages, tools, tool_choice, _extra[NATIVE_REQUEST], llm)
+        messages, envelope = split_request_envelope(request["messages"])
+        tools, tool_choice = envelope["tools"], envelope["tool_choice"]
+        if NATIVE_REQUEST in envelope["extra"]:
+            return request_from_agency(
+                messages, tools, tool_choice, envelope["extra"][NATIVE_REQUEST], llm
+            )
         kwargs: dict = dict(
             model=llm.model or "",
             input=_agency_messages_to_responses_input(messages),
@@ -550,6 +554,18 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
             tool_choice = _agency_tool_choice_to_responses(tool_choice)
             if tool_choice is not None:
                 kwargs["tool_choice"] = tool_choice
+        # The riding envelope: every harness request field Agency did not
+        # consume reaches the provider under its own name, plus the harness's
+        # non-credential headers and query params.
+        extra = envelope["extra"]
+        if extra:
+            kwargs.setdefault("extra_body", {}).update(copy.deepcopy(extra))
+        headers = envelope["headers"]
+        if headers:
+            kwargs.setdefault("extra_headers", {}).update(copy.deepcopy(headers))
+        query = envelope["query"]
+        if query:
+            kwargs.setdefault("extra_query", {}).update(copy.deepcopy(query))
         return kwargs
 
     def _call_backend(self, backend_request: dict):

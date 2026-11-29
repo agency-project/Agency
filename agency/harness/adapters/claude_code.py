@@ -820,6 +820,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
     def _format_context_harness_to_agency(
         self, raw_request: dict, headers=None, query_params=None
     ) -> dict:
+        from ...llm.message_store import request_envelope_parts
+
         if self.agconfig.llm.provider == "anthropic":
             from ...llm.anthropic_native import request_to_agency
 
@@ -926,11 +928,25 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 },
             )
 
+        # Whole-envelope carry: every body field the translation does not read
+        # rides as request_extra; consumed originals ride as request_consumed.
+        body_envelope = {
+            k: v
+            for k, v in raw_request.items()
+            if k not in ("system", "messages", "tools", "tool_choice")
+        }
+        extra, consumed, fwd_headers, query = request_envelope_parts(
+            body_envelope, headers, query_params
+        )
         return {
             "messages": with_tool_schema(
                 messages,
                 _anthropic_tools_to_agency(raw_request.get("tools")),
                 _anthropic_tool_choice_to_agency(raw_request.get("tool_choice")),
+                extra or None,
+                consumed or None,
+                fwd_headers or None,
+                query or None,
             )
         }
 
@@ -956,7 +972,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 )
             elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
                 content_blocks.append(_unknown_block_to_anthropic(b))
-        return {
+        response = {
             "id": f"msg_{uuid.uuid4().hex}",
             "type": "message",
             "role": "assistant",
@@ -967,6 +983,11 @@ class ClaudeCodeAdapter(HarnessAdapter):
             "stop_reason": _stop_reason_to_anthropic(agency_response.get("stop_reason")),
             "usage": native.get("usage", _forward_usage_to_anthropic(agency_response.get("usage"))),
         }
+        # Every other field of the agency response rides under its own name.
+        for key, value in agency_response.items():
+            if key not in ("message", "usage", "stop_reason"):
+                response[key] = value
+        return response
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str):
         request_id = f"msg_{uuid.uuid4().hex}"

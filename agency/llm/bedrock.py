@@ -19,6 +19,7 @@ non-Anthropic equivalent on that product).
 
 from __future__ import annotations
 import base64
+import copy
 import json
 import os
 import re
@@ -28,7 +29,6 @@ import openai
 from . import portable_content
 from .agllm import _warn_once, agllm
 from .openai_responses import ENCRYPTED_REASONING_TAG
-from .message_store import split_tool_schema
 from .openai import _OpenAICompatibleBackend
 from .anthropic import (
     _AnthropicBackend,
@@ -463,7 +463,10 @@ class _BedrockConverseBackend(agllm):
         return None
 
     def _format_context_agency_to_backend(self, request: dict) -> dict:
-        messages, tools, tool_choice, _extra = split_tool_schema(request["messages"])
+        from .message_store import split_request_envelope
+
+        messages, envelope = split_request_envelope(request["messages"])
+        tools, tool_choice = envelope["tools"], envelope["tool_choice"]
         system, converse_messages = _agency_messages_to_converse(messages)
         kwargs: dict = dict(modelId=self.agconfig.llm.model or "", messages=converse_messages)
         if system:
@@ -496,6 +499,13 @@ class _BedrockConverseBackend(agllm):
         extra_body = self.agconfig.llm.extra_body or {}
         if extra_body:
             kwargs["additionalModelRequestFields"] = extra_body
+        # The riding envelope: every harness request field Agency did not
+        # consume rides in additionalModelRequestFields (Bedrock's own slot
+        # for extra body fields); boto3 rejects unknown kwargs, so headers and
+        # query params cannot ride on this wire and stay recorded only.
+        extra = envelope["extra"]
+        if extra:
+            kwargs.setdefault("additionalModelRequestFields", {}).update(copy.deepcopy(extra))
         return kwargs
 
     def _call_backend(self, backend_request: dict):

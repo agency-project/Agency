@@ -11,6 +11,13 @@ from agency.configs.agconfig import agconfig
 from agency.harness.adapters.codex import CodexAdapter
 
 
+def _chat_of(agency_context):
+    """The chat messages, without the tool_schema envelope message."""
+    from agency.llm.message_store import split_tool_schema
+
+    return split_tool_schema(agency_context["messages"])[0]
+
+
 def _backend() -> CodexAdapter:
     return CodexAdapter(agconfig())
 
@@ -70,7 +77,7 @@ def test_stream_preserves_upstream_error_status(status, transient):
 def test_harness_to_agency_instructions_and_string_input():
     body = {"model": "m", "instructions": "be helpful", "input": "hello"}
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"] == [
+    assert _chat_of(agency) == [
         {"role": "system", "blocks": [_text_block("be helpful")]},
         {"role": "user", "blocks": [_text_block("hello")]},
     ]
@@ -82,7 +89,7 @@ def test_harness_to_agency_message_item_list_input():
         "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi there"}]}],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"] == [{"role": "user", "blocks": [_text_block("hi there")]}]
+    assert _chat_of(agency) == [{"role": "user", "blocks": [_text_block("hi there")]}]
 
 
 def test_harness_to_agency_function_call_item():
@@ -98,7 +105,7 @@ def test_harness_to_agency_function_call_item():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"] == [
+    assert _chat_of(agency) == [
         {
             "role": "assistant",
             "blocks": [
@@ -120,7 +127,7 @@ def test_harness_to_agency_function_call_output_item():
         "input": [{"type": "function_call_output", "call_id": "call1", "output": "72F and sunny"}],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"] == [
+    assert _chat_of(agency) == [
         {
             "role": "tool",
             "blocks": [
@@ -147,7 +154,7 @@ def test_harness_to_agency_function_call_output_with_block_list():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"][0]["text"] == "result text"
+    assert _chat_of(agency)[0]["blocks"][0]["text"] == "result text"
 
 
 def test_harness_to_agency_tools_and_tool_choice():
@@ -257,9 +264,9 @@ def test_namespaced_custom_tools_round_trip_without_shared_adapter_state():
     history = backend._format_context_harness_to_agency(
         {"input": [output, {"type": "custom_tool_call_output", "call_id": "c1", "output": "done"}]}
     )
-    assert history["messages"][0]["blocks"][0]["name"] == custom_name
-    assert json.loads(history["messages"][0]["blocks"][0]["arguments"]) == {"input": code}
-    assert history["messages"][1]["blocks"][0]["text"] == "done"
+    assert _chat_of(history)[0]["blocks"][0]["name"] == custom_name
+    assert json.loads(_chat_of(history)[0]["blocks"][0]["arguments"]) == {"input": code}
+    assert _chat_of(history)[1]["blocks"][0]["text"] == "done"
     frames = backend._format_agency_stream_to_harness(
         [{"type": "done", **response}], "m", tool_routes=routes
     )
@@ -300,7 +307,7 @@ def test_namespace_function_identity_survives_history_and_forced_choice():
     )["output"][0]
     assert item["name"] == "read" and item["namespace"] == "files"
     history = backend._format_context_harness_to_agency({"input": [item]})
-    assert history["messages"][0]["blocks"][0]["name"] == names[0]
+    assert _chat_of(history)[0]["blocks"][0]["name"] == names[0]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -377,7 +384,7 @@ def test_harness_to_agency_unrecognized_content_item_preserved():
         "input": [{"role": "user", "content": [{"type": "input_image", "image_url": "http://x"}]}],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {
             "type": "openai_responses_input_image",
             "index": 0,
@@ -399,7 +406,7 @@ def test_harness_to_agency_reasoning_as_input_item_becomes_thinking():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"] == [
+    assert _chat_of(agency) == [
         {
             "role": "assistant",
             "blocks": [
@@ -415,7 +422,7 @@ def test_harness_to_agency_local_shell_call_item_preserved():
         "input": [{"type": "local_shell_call", "call_id": "c1", "action": {"command": ["ls"]}}],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    block = agency["messages"][0]["blocks"][0]
+    block = _chat_of(agency)[0]["blocks"][0]
     assert block["type"] == "openai_responses_local_shell_call"
     assert block["data"]["call_id"] == "c1"
 
