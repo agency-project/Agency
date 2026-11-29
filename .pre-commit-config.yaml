@@ -35,3 +35,9 @@ repos:
         language: python
         pass_filenames: false
         files: ^(tests/(sandbox|harness)/.*\.py|tests/ci_shards\.py)$
+      - id: check-no-dropped-information
+        name: no information-dropping patterns in LLM message handling
+        entry: python tests/check_no_dropped_information.py
+        language: python
+        pass_filenames: false
+        files: ^(agency/llm/.*\.py|agency/engine/host_servers/llm_handler_server\.py|agency/harness/adapters/.*\.py)$

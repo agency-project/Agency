@@ -8,7 +8,8 @@ from dataclasses import dataclass
 
 import httpx
 
-from .agllm import _UNKNOWN_FIELD_PREFIXES, agllm
+from . import portable_content
+from .agllm import agllm
 from .message_store import split_tool_schema
 from .openai_responses import ENCRYPTED_REASONING_TAG
 
@@ -210,28 +211,57 @@ def _flatten_unknown_fragment(fragment) -> dict:
 
 
 def _unknown_block_to_anthropic(b: dict) -> dict:
+    """An anthropic-prefixed block back on the Anthropic wire.
+
+    A list of stream fragments is merged (concatenating string fields) into
+    the block the provider originally sent; every other payload rides
+    nested under ``data`` so it reconstructs byte-identically and no payload
+    key can collide with the wire's field names."""
     data = b.get("data")
-    fragments = data if isinstance(data, list) else [data]
-    merged: dict = {}
-    for fragment in fragments:
-        flat = _flatten_unknown_fragment(fragment)
-        for k, v in flat.items():
-            if isinstance(v, str) and isinstance(merged.get(k), str):
-                merged[k] += v
-            else:
-                merged[k] = v
-    merged["type"] = b["type"][len(_ANTHROPIC_TYPE_PREFIX) :]
-    return merged
+    if (
+        isinstance(data, list)
+        and data
+        and all(
+            isinstance(fragment, dict) and ("start" in fragment or "deltas" in fragment)
+            for fragment in data
+        )
+    ):
+        merged: dict = {}
+        for fragment in data:
+            flat = _flatten_unknown_fragment(fragment)
+            for k, v in flat.items():
+                if isinstance(v, str) and isinstance(merged.get(k), str):
+                    merged[k] += v
+                else:
+                    merged[k] = v
+        merged["type"] = b["type"][len(_ANTHROPIC_TYPE_PREFIX) :]
+        return merged
+    if isinstance(data, dict):
+        # Own-dialect ingress stored the whole native block; spreading it
+        # back reconstructs it byte-identically.
+        native = dict(data)
+        original_type = native.get("type")
+        native["type"] = b["type"][len(_ANTHROPIC_TYPE_PREFIX) :]
+        if original_type is not None and original_type != native["type"]:
+            native["original_type"] = original_type
+        return native
+    return {"type": b["type"][len(_ANTHROPIC_TYPE_PREFIX) :], "data": data}
 
 
-def _foreign_block_warning(block: dict) -> "str | None":
-    """Human text for a foreign-dialect block that has no Anthropic wire
-    shape, or None when the block is not a known foreign family."""
-    refusal_type = f"{_UNKNOWN_FIELD_PREFIXES[0]}refusal"
-    if block["type"] == refusal_type:
-        data = block.get("data")
-        return f"The assistant refused: {data}" if data else "The assistant refused."
-    return None
+def _foreign_block_to_anthropic(block: dict) -> dict:
+    """A foreign-dialect block on the Anthropic wire: its native form via the
+    catch-all. A provider that cannot accept it says so itself; agency never
+    silently decides what to drop."""
+
+    legacy = portable_content.portable_from_prefixed(block)
+    if legacy is not None:
+        converter = (
+            portable_content.image_to_anthropic
+            if legacy["type"] == "image"
+            else portable_content.document_to_anthropic
+        )
+        return converter(legacy)
+    return portable_content.native_replay(block)
 
 
 def _text_block_to_anthropic(b: dict) -> dict:
@@ -262,8 +292,42 @@ def _flush_deferred_text(out: list[dict], deferred: "list[str]") -> None:
     deferred.clear()
 
 
-def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, list[dict]]":
-    system_parts: list[str] = []
+def _anthropic_content_blocks(blocks: "list[dict]") -> "list[dict]":
+    """Anthropic content blocks for a user-role message.
+
+    Structural, not a type list: text, thinking, tool_use and portable
+    content get their wire shapes, every other block rides the catch-all
+    as its native form. Nothing is dropped for lack of a table entry."""
+
+    content_blocks: "list[dict]" = []
+    for b in blocks:
+        if b["type"] == "metadata":
+            # Host bookkeeping, not model-visible content.
+            continue
+        if b["type"] == "text":
+            content_blocks.append(_text_block_to_anthropic(b))
+        elif b["type"] == "image":
+            content_blocks.append(portable_content.image_to_anthropic(b))
+        elif b["type"] == "document":
+            content_blocks.append(portable_content.document_to_anthropic(b))
+        elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
+            content_blocks.append(_unknown_block_to_anthropic(b))
+        else:
+            legacy = portable_content.portable_from_prefixed(b)
+            if legacy is not None:
+                converter = (
+                    portable_content.image_to_anthropic
+                    if legacy["type"] == "image"
+                    else portable_content.document_to_anthropic
+                )
+                content_blocks.append(converter(legacy))
+            else:
+                content_blocks.append(portable_content.native_replay(b))
+    return content_blocks
+
+
+def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None, list[dict]]":
+    system_parts: "list" = []
     out: list[dict] = []
     conversation_started = False
     # tool_use ids of the latest assistant turn still waiting for a result,
@@ -281,11 +345,17 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
                 pending_tool_ids.clear()
                 _flush_deferred_text(out, deferred_text)
         if role in _SYSTEM_CLASS_ROLES:
-            text = "".join(b["text"] for b in blocks if b["type"] == "text")
-            if not text:
+            text = portable_content.text_of(blocks)
+            non_text = [b for b in blocks if b["type"] != "text"]
+            if not text and not non_text:
                 continue
             if not conversation_started:
-                system_parts.append(text)
+                if non_text:
+                    # System blocks, not just system text: the whole message
+                    # rides; the provider decides what a system block means.
+                    system_parts.append(_anthropic_content_blocks(blocks))
+                else:
+                    system_parts.append(text)
             else:
                 print(
                     f"[anthropic] WARNING: harness emitted a mid-conversation "
@@ -299,26 +369,21 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
                 else:
                     out.append({"role": "user", "content": text})
         elif role == "user":
-            has_non_text = any(b["type"] != "text" for b in blocks)
+            has_non_text = not all(
+                b.get("type") == "text" and set(b) <= {"type", "index", "text"} for b in blocks
+            )
             if not has_non_text:
-                text = "".join(b["text"] for b in blocks if b["type"] == "text")
+                text = portable_content.text_of(blocks)
                 out.append({"role": "user", "content": text})
             else:
-                content_blocks = []
-                for b in blocks:
-                    if b["type"] == "text":
-                        content_blocks.append(_text_block_to_anthropic(b))
-                    elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
-                        content_blocks.append(_unknown_block_to_anthropic(b))
-                    else:
-                        refusal = _foreign_block_warning(b)
-                        if refusal is not None:
-                            content_blocks.append({"type": "text", "text": refusal})
-                out.append({"role": "user", "content": content_blocks})
+                out.append({"role": "user", "content": _anthropic_content_blocks(blocks)})
         elif role == "assistant":
             anthropic_blocks: list[dict] = []
             dropped_thinking = 0
             for b in blocks:
+                if b["type"] == "metadata":
+                    # Host bookkeeping, not model-visible content.
+                    continue
                 if b["type"] == "text":
                     anthropic_blocks.append(_text_block_to_anthropic(b))
                 elif b["type"] == "thinking":
@@ -351,9 +416,7 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
                 elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
                     anthropic_blocks.append(_unknown_block_to_anthropic(b))
                 else:
-                    refusal = _foreign_block_warning(b)
-                    if refusal is not None:
-                        anthropic_blocks.append({"type": "text", "text": refusal})
+                    anthropic_blocks.append(_foreign_block_to_anthropic(b))
             if dropped_thinking:
                 _warn_once(
                     ("thinking", "unsigned"),
@@ -364,7 +427,7 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
                     # Nothing but foreign reasoning -- an empty assistant turn
                     # would itself be rejected.
                     continue
-            text_only = "".join(b["text"] for b in blocks if b["type"] == "text")
+            text_only = portable_content.text_of(blocks)
             out.append({"role": "assistant", "content": anthropic_blocks or text_only})
             pending_tool_ids = {b["id"] for b in anthropic_blocks if b["type"] == "tool_use"}
         elif role == "tool":
@@ -374,10 +437,22 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
             result = {
                 "type": "tool_result",
                 "tool_use_id": result_block.get("tool_call_id", "") if result_block else "",
-                "content": raw_content if raw_content is not None else content,
             }
-            if result_block and result_block.get("is_error"):
-                result["is_error"] = True
+            if raw_content is not None:
+                # Structured content rides in the content slot, with the
+                # block's own text as a leading text part so neither is lost.
+                parts = raw_content if isinstance(raw_content, list) else [raw_content]
+                result["content"] = ([{"type": "text", "text": content}] if content else []) + list(
+                    parts
+                )
+            else:
+                result["content"] = content
+            if result_block:
+                # Every other field of the result block rides on the wire
+                # block: error flags and future fields alike.
+                for key, value in result_block.items():
+                    if key not in ("type", "index", "text", "tool_call_id", "raw_content"):
+                        result[key] = value
             prev_content = out[-1]["content"] if out and out[-1]["role"] == "user" else None
             if isinstance(prev_content, list):
                 prev_content.append(result)
@@ -387,7 +462,15 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
             if not pending_tool_ids:
                 _flush_deferred_text(out, deferred_text)
     _flush_deferred_text(out, deferred_text)
-    return ("\n\n".join(system_parts) or None), out
+    text_parts = [part for part in system_parts if isinstance(part, str)]
+    if len(text_parts) == len(system_parts):
+        return ("\n\n".join(system_parts) or None), out
+    # Mixed text and block system parts: the wire system field is a content
+    # block list, so text parts become text blocks and block parts ride.
+    system_blocks = [
+        {"type": "text", "text": part} if isinstance(part, str) else part for part in system_parts
+    ]
+    return (system_blocks or None), out
 
 
 def _agency_tools_to_anthropic(tools: "list[dict] | None") -> "list[dict] | None":
@@ -627,7 +710,12 @@ class _AnthropicBackend(agllm):
             # part of every request (agent instructions), and tools render
             # before system in Anthropic's prefix order, so this one
             # breakpoint caches tools + system together.
-            kwargs["system"] = [{"type": "text", "text": system, "cache_control": _CACHE_CONTROL}]
+            if isinstance(system, str):
+                system_blocks = [{"type": "text", "text": system}]
+            else:
+                system_blocks = list(system)
+            system_blocks[-1] = {**system_blocks[-1], "cache_control": _CACHE_CONTROL}
+            kwargs["system"] = system_blocks
         sampling: dict = {}
         if self.agconfig.llm.temperature is not None:
             sampling["temperature"] = self.agconfig.llm.temperature

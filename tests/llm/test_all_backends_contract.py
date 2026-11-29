@@ -443,12 +443,13 @@ def test_request_families_follow_the_preservation_policy(backend, family):
         assert marker in rendered
         return
     if family == "foreign-dialect block":
-        # Every dialect's foreign marker must be absent, whichever it is.
+        # Zero dropped information: every dialect's foreign markers ride
+        # the wire through the catch-all; the provider decides.
         for other_dialect, (marker, messages) in OWN_UNKNOWN_BLOCKS.items():
             if other_dialect == dialect:
                 continue
             rendered = _wire_text(_egress_request(backend, messages))
-            assert marker not in rendered, f"{dialect} egress leaked {other_dialect} content"
+            assert marker in rendered, f"{dialect} egress dropped {other_dialect} content"
         return
     messages = EGRESS_RESPONSE_BLOCKS[family]
     rendered = _wire_text(_egress_request(backend, messages))
@@ -511,28 +512,22 @@ def test_unsigned_thinking_follows_the_dialect_policy(backend):
 def test_tool_result_families_follow_the_preservation_policy(backend):
     from tests.llm.corpus import TOOL_RESULT_RAW_CONTENT, assistant_tool_call, tool_result_message
 
-    dialect = dialect_of(type(backend))
     messages = [
         assistant_tool_call(),
         tool_result_message(text="sunny, 18C", raw_content=TOOL_RESULT_RAW_CONTENT),
     ]
     rendered = _wire_text(_egress_request(backend, messages))
-    # Raw content: A sends it verbatim, R as structured output, C/B degrade
-    # to text, and the image part never survives C/B.
-    if dialect in ("A", "R"):
-        assert "abc123" in rendered
-    else:
-        assert "abc123" not in rendered
-        assert "sunny, 18C" in rendered
+    # Raw content: A sends it in the tool_result content, R as structured
+    # output, C/B carry it as message/item fields beside the text slot
+    # (their content slots are text-only). Zero dropped information.
+    assert "abc123" in rendered
+    assert "sunny, 18C" in rendered
 
     messages = [assistant_tool_call(), tool_result_message(is_error=True)]
     rendered = _wire_text(_egress_request(backend, messages))
-    if dialect == "A":
-        assert "is_error" in rendered
-    elif dialect == "B":
-        assert "error" in rendered
-    else:
-        assert "is_error" not in rendered
+    # The error flag rides on every wire: as is_error (A), as status (B),
+    # as a message/item field (C/R). Zero dropped information.
+    assert "is_error" in rendered or "error" in rendered
 
 
 def test_system_messages_follow_the_preservation_policy(backend):

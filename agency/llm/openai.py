@@ -5,9 +5,11 @@ import re
 import httpx
 import openai
 
-from .agllm import _RESPONSE_ID_HEADERS, StreamInterruptedError, agllm
+from .agllm import _NON_METADATA_HEADERS, StreamInterruptedError, agllm
 from .message_store import split_tool_schema
 
+# Message fields this ingress turns into structured blocks; every other
+# non-empty field falls through to the catch-all as a prefixed block.
 _HANDLED_MESSAGE_FIELDS = {"role", "content", "tool_calls", "reasoning_content", "function_call"}
 _HANDLED_DELTA_FIELDS = {"role", "content", "reasoning_content", "tool_calls", "function_call"}
 _CHATCOMPLETIONS_TYPE_PREFIX = "openai_chatcompletions_"
@@ -52,6 +54,17 @@ def _serialize_sdk_object(obj):
 
 def _chatcompletions_native_block_type(native_type: str) -> str:
     return f"{_CHATCOMPLETIONS_TYPE_PREFIX}{native_type}"
+
+
+def _catch_all_block(native_type: str, value, index: int) -> dict:
+    """A prefixed block for any native field an agency block doesn't model.
+
+    Falsy values ride too: an empty string or zero is information, not noise."""
+    return {
+        "type": _chatcompletions_native_block_type(native_type),
+        "index": index,
+        "data": value,
+    }
 
 
 def _thinking_blocks_signature(thinking_blocks) -> str:
@@ -103,15 +116,11 @@ class _OpenAICompatibleBackend(agllm):
         get = getattr(headers, "get", None)
         if get is None:
             return {}
-        ids = {}
-        for name in _RESPONSE_ID_HEADERS:
-            try:
-                value = get(name)
-            except Exception:
-                value = None
-            if isinstance(value, str) and value:
-                ids[name] = value
-        return ids
+        return {
+            name: value
+            for name, value in headers.items()
+            if name.lower() not in _NON_METADATA_HEADERS
+        }
 
     def tokenize_url(self) -> "str | None":
         base_url: str = self.agconfig.llm.base_url or ""
@@ -197,15 +206,9 @@ class _OpenAICompatibleBackend(agllm):
         message_dump = _serialize_sdk_object(message)
         if isinstance(message_dump, dict):
             for field, value in message_dump.items():
-                if field in _HANDLED_MESSAGE_FIELDS or not value:
+                if field in _HANDLED_MESSAGE_FIELDS:
                     continue
-                blocks.append(
-                    {
-                        "type": _chatcompletions_native_block_type(field),
-                        "index": len(blocks),
-                        "data": value,
-                    }
-                )
+                blocks.append(_catch_all_block(field, value, len(blocks)))
         stop_reason = getattr(choice, "finish_reason", None)
         blocks.append(
             {
@@ -284,7 +287,7 @@ class _OpenAICompatibleBackend(agllm):
                 delta_dump = _serialize_sdk_object(delta)
                 if isinstance(delta_dump, dict):
                     for field, value in delta_dump.items():
-                        if field in _HANDLED_DELTA_FIELDS or not value:
+                        if field in _HANDLED_DELTA_FIELDS:
                             continue
                         if field not in unknown_field_index:
                             unknown_field_index[field] = next_unknown_index
@@ -342,23 +345,18 @@ def _serialize_openai_usage(usage) -> "dict | None":
     """Full copy of the SDK's usage object, not a hand-picked subset."""
     if usage is None:
         return None
-    prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
-    completion_tokens = getattr(usage, "completion_tokens", 0) or 0
+    dump = _serialize_sdk_object(usage)
+    fields = dict(dump) if isinstance(dump, dict) else {}
+    prompt_tokens = fields.pop("prompt_tokens", 0) or 0
+    completion_tokens = fields.pop("completion_tokens", 0) or 0
+    total = fields.pop("total_tokens", None)
     serialized = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
-        "total_tokens": getattr(usage, "total_tokens", None) or (prompt_tokens + completion_tokens),
+        "total_tokens": total if total is not None else prompt_tokens + completion_tokens,
     }
-    # Only when the provider reports them: cached prompt tokens are metered
-    # and billed differently, and reasoning tokens are output the harness
-    # never sees. Absent stays absent rather than becoming a false zero.
-    prompt_details = getattr(usage, "prompt_tokens_details", None)
-    completion_details = getattr(usage, "completion_tokens_details", None)
-    for key, value in (
-        ("cached_tokens", _detail(prompt_details, "cached_tokens")),
-        ("cache_write_tokens", _detail(prompt_details, "cache_write_tokens")),
-        ("reasoning_tokens", _detail(completion_details, "reasoning_tokens")),
-    ):
-        if isinstance(value, int) and not isinstance(value, bool):
-            serialized[key] = value
+    # Every remaining field rides along, nested details included: a provider
+    # that reports new usage detail (cached, reasoning, audio, ...) keeps it.
+    for key, value in fields.items():
+        serialized[key] = value
     return serialized

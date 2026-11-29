@@ -56,7 +56,10 @@ def _annotate(span, **metadata) -> None:
 
 
 def _blocks_to_message(blocks: "dict[int, dict]") -> dict:
-    return {"role": "assistant", "blocks": [blocks[i] for i in sorted(blocks)]}
+    return {
+        "role": "assistant",
+        "blocks": [{**blocks[i], "index": i} for i in sorted(blocks)],
+    }
 
 
 def _response_profile_metadata(message: dict, usage: "dict | None", stop_reason) -> dict:
@@ -213,6 +216,37 @@ def _response_ids_of(message: "dict | None") -> dict:
     return {}
 
 
+# Headers never forwarded with a provider error: credentials and
+# transport-internal hop headers. Everything else rides; a provider that
+# adds a diagnostic header keeps it.
+_CREDENTIAL_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "openai-organization",
+        "openai-project",
+        "anthropic-api-key",
+        "x-amz-security-token",
+        "x-amz-date",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+    }
+)
+
+
+def _forwardable_headers(headers) -> dict:
+    return {
+        key: value
+        for key, value in (headers or {}).items()
+        if key.lower() not in _CREDENTIAL_HEADERS
+    }
+
+
 def _provider_error_fields(error: BaseException) -> dict:
     body = getattr(error, "provider_error", None)
     if body is None:
@@ -228,19 +262,7 @@ def _provider_error_fields(error: BaseException) -> dict:
     headers = getattr(error, "provider_headers", None)
     if headers is None:
         headers = getattr(getattr(error, "response", None), "headers", {})
-    safe = {
-        key.lower(): value
-        for key, value in (headers or {}).items()
-        if key.lower()
-        in {
-            "content-type",
-            "retry-after",
-            "retry-after-ms",
-            "x-should-retry",
-            "request-id",
-            "x-request-id",
-        }
-    }
+    safe = _forwardable_headers(headers)
     if safe:
         fields["provider_headers"] = safe
     return fields
@@ -1465,41 +1487,37 @@ class LlmHandlerServer:
                                 idx,
                                 {
                                     "type": stream_item["block_type"],
-                                    "text": "",
-                                    "signature": "",
-                                    "id": "",
-                                    "name": "",
-                                    "arguments": "",
-                                    "data": None,
-                                    "citations": None,
                                     "ts_start": now,
                                 },
                             )
-                            text_piece = stream_item.get("text") or ""
-                            if text_piece:
-                                block["text"] += text_piece
-                            citations_piece = stream_item.get("citations")
-                            if citations_piece:
-                                if block["citations"] is None:
-                                    block["citations"] = []
-                                block["citations"].extend(citations_piece)
-                            sig_piece = stream_item.get("signature") or ""
-                            if sig_piece:
-                                block["signature"] += sig_piece
-                            if stream_item.get("id"):
-                                block["id"] = stream_item["id"]
-                            name_piece = stream_item.get("name") or ""
-                            if name_piece:
-                                block["name"] += name_piece
-                            args_piece = stream_item.get("arguments") or ""
-                            if args_piece:
-                                block["arguments"] += args_piece
-                            if stream_item.get("data") is not None:
-                                if block["data"] is None:
-                                    block["data"] = []
-                                block["data"].append(stream_item["data"])
-                            if stream_item.get("phase"):
-                                block["phase"] = stream_item["phase"]
+                            # Every field the stream item carries rides onto
+                            # the block: a backend that adds a field keeps it,
+                            # with no list here to rot. String fragments
+                            # concatenate; lists extend; every other whole
+                            # value (a metadata dict, a tool id) accumulates
+                            # as a fragment list so later fragments never
+                            # clobber earlier ones.
+                            for key, value in stream_item.items():
+                                if key in ("type", "index", "block_type"):
+                                    continue
+                                existing = block.get(key)
+                                if isinstance(value, str) and isinstance(existing, str):
+                                    block[key] = existing + value
+                                elif isinstance(value, list) and isinstance(existing, list):
+                                    block[key] = existing + value
+                                else:
+                                    # `data` is the stream protocol's fragment
+                                    # slot (backends emit whole dicts/strings
+                                    # per delta); every other whole value
+                                    # replaces, as the backends define.
+                                    if key == "data":
+                                        fragments = existing
+                                        if not isinstance(fragments, list):
+                                            fragments = [] if fragments is None else [fragments]
+                                        fragments.append(value)
+                                        block[key] = fragments
+                                    else:
+                                        block[key] = value
                             block["ts_end"] = now
                             message = _blocks_to_message(blocks)
                             handle.register_stream_exchange(response=message)

@@ -1122,7 +1122,8 @@ def test_start_stream_accumulates_tool_call_argument_fragments():
     blocks = [b for b in done["message"]["blocks"] if b["type"] != "metadata"]
     assert len(blocks) == 1
     assert blocks[0]["type"] == "tool_use"
-    assert "index" not in blocks[0]
+    # The assembled block carries the stream's own block index.
+    assert blocks[0]["index"] == 0
     assert blocks[0]["id"] == "call_1"
     assert blocks[0]["name"] == "bash"
     assert blocks[0]["arguments"] == '{"cmd":"ls"}'
@@ -1198,9 +1199,10 @@ def test_provider_retry_headers_are_preserved_without_secret_headers():
         }
     )
     fields = mod._provider_error_fields(error)
+    # Every header except credentials rides, in the provider's own casing.
     assert fields == {
         "provider_headers": {
-            "retry-after": "2",
+            "Retry-After": "2",
             "retry-after-ms": "2000",
             "x-should-retry": "true",
             "request-id": "req_fixture",

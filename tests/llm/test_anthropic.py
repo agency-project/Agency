@@ -618,11 +618,16 @@ class TestAgencyMessagesToAnthropic:
                 },
             ]
         )
+        # The structured content rides in the content slot; the block's own
+        # text rides as a leading text part so neither form is lost.
         assert msgs[1]["content"] == [
             {
                 "type": "tool_result",
                 "tool_use_id": "c1",
-                "content": [{"type": "image", "source": {"data": "abc"}}],
+                "content": [
+                    {"type": "text", "text": "a photo"},
+                    {"type": "image", "source": {"data": "abc"}},
+                ],
             }
         ]
 
@@ -665,7 +670,7 @@ class TestAgencyMessagesToAnthropic:
         )
         assert msgs[1]["content"] == [{"type": "redacted_thinking", "data": "encrypted-blob"}]
 
-    def test_foreign_origin_unknown_block_dropped_not_sent_to_anthropic(self):
+    def test_foreign_origin_unknown_block_rides_the_catch_all(self):
         _, msgs = _agency_messages_to_anthropic(
             [
                 _text_msg("user", "x"),
@@ -681,7 +686,9 @@ class TestAgencyMessagesToAnthropic:
                 },
             ]
         )
-        assert msgs[1]["content"] == ""
+        # Zero dropped information: the foreign block rides as its native
+        # form; the provider decides what it accepts.
+        assert msgs[1]["content"] == [{"call_id": "c1", "type": "local_shell_call"}]
 
     def test_streaming_origin_unknown_block_flattened_on_reconstruction(self):
         _, msgs = _agency_messages_to_anthropic(

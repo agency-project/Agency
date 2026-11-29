@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 
+from . import portable_content
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
 from .openai import _OpenAICompatibleBackend, _detail
 from .message_store import split_tool_schema
@@ -77,7 +78,7 @@ def _responses_native_block_type(native_type: str) -> str:
 
 
 def _text_of(blocks: "list[dict]") -> str:
-    return "".join(b["text"] for b in blocks if b["type"] == "text")
+    return portable_content.text_of(blocks)
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +104,10 @@ def _signature_from_encrypted_content(encrypted_content: "str | None") -> str:
 def _assistant_blocks_to_items(blocks: "list[dict]") -> "list[dict]":
     items = []
     for block in blocks:
+        if block["type"] == "metadata":
+            # Host bookkeeping (usage, response ids, raw envelopes), not
+            # model-visible content: never replayed into the request.
+            continue
         if block["type"] == "text" and block["text"]:
             if block.get("phase"):
                 # The model labels its own messages ("commentary" before a
@@ -144,13 +149,16 @@ def _assistant_blocks_to_items(blocks: "list[dict]") -> "list[dict]":
         elif block["type"].startswith(_RESPONSES_TYPE_PREFIX):
             # This backend's own native item, round-tripped verbatim.
             items.append(copy.deepcopy(block["data"]))
-        # Other providers' native blocks (anthropic_*, openai_chatcompletions_*)
-        # have no Responses meaning; the Chat Completions and Anthropic
-        # backends drop foreign blocks the same way.
+        else:
+            # Any other block rides as its native item via the catch-all;
+            # the provider decides what it accepts. Nothing is dropped.
+
+            items.append(portable_content.native_replay(block))
     return items
 
 
 def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
+
     items: "list[dict]" = []
     for message in messages:
         role = message["role"]
@@ -160,25 +168,73 @@ def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
         elif role == "tool":
             result = next((b for b in blocks if b["type"] == "tool_result"), None)
             if result is None:
+                # No tool_result block: the message's other blocks still ride.
+                items.append(
+                    {"role": "user", "content": _user_content_parts(blocks, portable_content)}
+                )
                 continue
             # Multipart results (image parts and other structured content)
             # ride as structured output parts; text-only stays a plain string.
             raw_content = result.get("raw_content")
-            output = raw_content if raw_content is not None else result.get("text", "")
-            items.append(
-                {
-                    "type": "function_call_output",
-                    "call_id": result.get("tool_call_id", ""),
-                    "output": output,
-                }
-            )
+            item = {
+                "type": "function_call_output",
+                "call_id": result.get("tool_call_id", ""),
+            }
+            if raw_content is not None:
+                item["output"] = raw_content
+                # The block's own text rides beside the structured output so
+                # neither form is lost.
+                if result.get("text"):
+                    item["agency_text"] = result["text"]
+            else:
+                item["output"] = result.get("text", "")
+            # Everything else on the result block rides as item fields.
+            for key, value in result.items():
+                if key not in ("type", "index", "text", "tool_call_id", "raw_content"):
+                    item[key] = value
+            items.append(item)
         else:
             # system, developer and user. /v1/responses accepts system and
             # developer messages anywhere in `input`, so unlike the Chat
             # Completions path (agllm.build_kwargs) nothing is hoisted into
             # `instructions` or rewritten as a user message.
-            items.append({"role": role, "content": _text_of(blocks)})
+            content = _user_content_parts(blocks, portable_content)
+            if len(content) == 1 and content[0].get("type") == "input_text":
+                items.append({"role": role, "content": content[0]["text"]})
+            else:
+                items.append({"role": role, "content": content})
     return items
+
+
+def _user_content_parts(blocks, portable_content) -> "list[dict]":
+    """Responses content parts for one user/system message.
+
+    Structural, not a type list: text, portable content and everything
+    else (any future or foreign type) each get a part. Nothing is dropped
+    for lack of a table entry."""
+    parts: "list[dict]" = []
+    for b in blocks:
+        if b["type"] == "metadata":
+            # Host bookkeeping, not model-visible content.
+            continue
+        if b["type"] == "text":
+            parts.append({"type": "input_text", "text": b["text"]})
+        elif b["type"] == "image":
+            parts.append(portable_content.image_to_responses(b))
+        elif b["type"] == "document":
+            parts.append(portable_content.document_to_responses(b))
+        else:
+            legacy = portable_content.portable_from_prefixed(b)
+            if legacy is not None:
+                converter = (
+                    portable_content.image_to_responses
+                    if legacy["type"] == "image"
+                    else portable_content.document_to_responses
+                )
+                parts.append(converter(legacy))
+            else:
+                parts.append(portable_content.native_replay(b))
+    return parts
 
 
 def _agency_tools_to_responses(tools: "list[dict] | None") -> "list[dict] | None":
@@ -304,28 +360,33 @@ def _stop_reason(response) -> "str | None":
 
 def _serialize_responses_usage(usage) -> "dict | None":
     # Same keys as the Chat Completions backend's usage, so the usage
-    # tracker and web UI read both paths identically.
+    # tracker and web UI read both paths identically. A full copy: every
+    # remaining provider field rides along, nested details included.
     if usage is None:
         return None
-    prompt_tokens = getattr(usage, "input_tokens", 0) or 0
-    completion_tokens = getattr(usage, "output_tokens", 0) or 0
+    dump = _serialize_sdk_object(usage)
+    fields = dict(dump) if isinstance(dump, dict) else {}
+    prompt_tokens = fields.pop("input_tokens", 0) or 0
+    completion_tokens = fields.pop("output_tokens", 0) or 0
+    total = fields.pop("total_tokens", None)
     serialized = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
-        "total_tokens": getattr(usage, "total_tokens", None) or (prompt_tokens + completion_tokens),
+        "total_tokens": total if total is not None else prompt_tokens + completion_tokens,
     }
-    # cached_tokens is a subset of prompt_tokens (the OpenAI convention the
-    # Bedrock surface follows); cache_write_tokens is the part of the
-    # uncached remainder that was written to the cache.
-    input_details = getattr(usage, "input_tokens_details", None)
-    output_details = getattr(usage, "output_tokens_details", None)
-    for key, value in (
-        ("cached_tokens", _detail(input_details, "cached_tokens")),
-        ("cache_write_tokens", _detail(input_details, "cache_write_tokens")),
-        ("reasoning_tokens", _detail(output_details, "reasoning_tokens")),
+    # Full copy: every remaining provider field rides along, nested details
+    # included, plus the flattened names consumers read.
+    for key, value in fields.items():
+        serialized[key] = value
+    for details, names in (
+        ("input_tokens_details", ("cached_tokens", "cache_write_tokens")),
+        ("output_tokens_details", ("reasoning_tokens",)),
     ):
-        if isinstance(value, int) and not isinstance(value, bool):
-            serialized[key] = value
+        detail = serialized.get(details)
+        if isinstance(detail, dict):
+            for name in names:
+                if name in detail:
+                    serialized[name] = detail[name]
     return serialized
 
 

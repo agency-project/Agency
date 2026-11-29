@@ -58,15 +58,11 @@ def _anthropic_error_frame(exc: BaseException) -> str:
 
 def _anthropic_error_response(exc: BaseException):
     from fastapi.responses import JSONResponse
+    from ...engine.host_servers.llm_handler_server import _forwardable_headers
 
     body = getattr(exc, "provider_error", None)
     if isinstance(body, dict):
-        headers = {
-            key.lower(): value
-            for key, value in (getattr(exc, "provider_headers", None) or {}).items()
-            if key.lower()
-            in {"retry-after", "retry-after-ms", "x-should-retry", "request-id", "x-request-id"}
-        }
+        headers = _forwardable_headers(getattr(exc, "provider_headers", None))
         return JSONResponse(body, status_code=upstream_error(exc)[1], headers=headers)
     return None
 

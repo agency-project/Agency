@@ -76,15 +76,14 @@ POLICY: "dict[tuple[str, str], str]" = {
     ("redacted thinking", "ingress"): {"A": PRESERVED, "R": DROPPED, "C": DROPPED, "B": DROPPED},
     ("redacted thinking", "egress"): {"A": PRESERVED, "R": DROPPED, "C": DROPPED, "B": DROPPED},
     # --- refusal ----------------------------------------------------------
-    # The C-dialect refusal block: kept on C's own wire, rendered as text on
-    # A, and dropped by R/B (foreign to them). R's own refusal parts round
-    # trip through its unknown-item path instead.
+    # Every dialect carries a foreign refusal through the catch-all now;
+    # the provider decides what it accepts.
     ("refusal", "ingress"): {"A": TRANSLATED, "R": PRESERVED, "C": PRESERVED, "B": DROPPED},
     ("refusal", "egress"): {
-        "A": TRANSLATED,
-        "R": DROPPED,
+        "A": PRESERVED,
+        "R": PRESERVED,
         "C": PRESERVED,
-        "B": DROPPED,
+        "B": PRESERVED,
     },  # --- tools ------------------------------------------------------------
     ("tool call identity", "egress"): {d: PRESERVED for d in DIALECTS},
     ("tool call identity", "ingress"): {d: PRESERVED for d in DIALECTS},
@@ -127,7 +126,9 @@ POLICY: "dict[tuple[str, str], str]" = {
         "C": PRESERVED,
         "B": PRESERVED,
     },
-    ("foreign-dialect block", "egress"): {d: DROPPED for d in DIALECTS},
+    # Foreign blocks ride every wire through the catch-all: the provider,
+    # not agency, decides what it accepts. Zero dropped information.
+    ("foreign-dialect block", "egress"): {d: PRESERVED for d in DIALECTS},
     # --- system -----------------------------------------------------------
     ("system (string)", "egress"): {d: TRANSLATED for d in DIALECTS},
     ("system (string)", "ingress"): {d: TRANSLATED for d in DIALECTS},
