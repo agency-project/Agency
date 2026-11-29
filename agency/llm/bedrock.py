@@ -19,6 +19,7 @@ non-Anthropic equivalent on that product).
 
 from __future__ import annotations
 import base64
+import copy
 import json
 import os
 import re
@@ -28,7 +29,6 @@ import openai
 from . import portable_content
 from .agllm import _warn_once, agllm
 from .openai_responses import ENCRYPTED_REASONING_TAG
-from .message_store import split_tool_schema
 from .openai import _OpenAICompatibleBackend
 from .anthropic import (
     _AnthropicBackend,
@@ -256,9 +256,24 @@ def _converse_content_blocks(blocks: "list[dict]") -> "list[dict]":
                 )
                 content.append(converter(legacy))
             else:
-                native = portable_content.native_replay(b)
-                native_type = native.pop("type")
-                content.append({native_type: native.get("data", native)})
+                # Any other block rides in Converse's own typed-envelope
+                # shape: {type_key: value}. A dialect-prefixed block's data
+                # is its native payload (minus the redundant type tag); an
+                # unprefixed block rides whole (minus index), so every field
+                # of either survives.
+                prefix = portable_content.dialect_prefix_of(b["type"])
+                if prefix is not None:
+                    native = portable_content.native_replay(b)
+                    native.pop("type", None)
+                    data = native.pop("data", None)
+                    payload = data if data is not None else native
+                    if isinstance(payload, dict):
+                        payload = {k: v for k, v in payload.items() if k != "type"}
+                    content.append({b["type"][len(prefix) :]: payload})
+                else:
+                    payload = {k: v for k, v in b.items() if k not in ("index",)}
+                    block_type = payload.pop("type")
+                    content.append({block_type: payload})
     return content
 
 
@@ -405,17 +420,25 @@ def _agency_tools_to_converse(tools: "list[dict] | None") -> "list[dict] | None"
     converted = []
     for t in tools:
         fn = t.get("function", t)
-        converted.append(
-            {
-                "toolSpec": {
-                    "name": fn.get("name", ""),
-                    "description": fn.get("description", ""),
-                    "inputSchema": {
-                        "json": fn.get("parameters") or {"type": "object", "properties": {}}
-                    },
-                }
-            }
-        )
+        spec = {
+            "name": fn.get("name", ""),
+            "description": fn.get("description", ""),
+            "inputSchema": {"json": fn.get("parameters") or {"type": "object", "properties": {}}},
+        }
+        # A harness's extra tool fields ride inside the toolSpec, each under
+        # its own name; a future tool field survives the round trip.
+        for fields_key in (
+            "anthropic_tool_fields",
+            "responses_tool_fields",
+            "chatcompletions_tool_fields",
+        ):
+            for k, v in (t.get(fields_key) or {}).items():
+                spec.setdefault(k, copy.deepcopy(v))
+        # A Chat Completions harness's extras ride inside the function dict.
+        for k, v in fn.items():
+            if k not in ("name", "description", "parameters", "strict"):
+                spec.setdefault(k, copy.deepcopy(v))
+        converted.append({"toolSpec": spec})
     return converted
 
 
@@ -463,7 +486,10 @@ class _BedrockConverseBackend(agllm):
         return None
 
     def _format_context_agency_to_backend(self, request: dict) -> dict:
-        messages, tools, tool_choice, _extra = split_tool_schema(request["messages"])
+        from .message_store import split_request_envelope
+
+        messages, envelope = split_request_envelope(request["messages"])
+        tools, tool_choice = envelope["tools"], envelope["tool_choice"]
         system, converse_messages = _agency_messages_to_converse(messages)
         kwargs: dict = dict(modelId=self.agconfig.llm.model or "", messages=converse_messages)
         if system:
@@ -496,6 +522,13 @@ class _BedrockConverseBackend(agllm):
         extra_body = self.agconfig.llm.extra_body or {}
         if extra_body:
             kwargs["additionalModelRequestFields"] = extra_body
+        # The riding envelope: every harness request field Agency did not
+        # consume rides in additionalModelRequestFields (Bedrock's own slot
+        # for extra body fields); boto3 rejects unknown kwargs, so headers and
+        # query params cannot ride on this wire and stay recorded only.
+        extra = envelope["extra"]
+        if extra:
+            kwargs.setdefault("additionalModelRequestFields", {}).update(copy.deepcopy(extra))
         return kwargs
 
     def _call_backend(self, backend_request: dict):

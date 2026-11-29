@@ -428,10 +428,21 @@ FOREIGN_MARKERS = ("search_result", "local_shell_call", "annotations")
         "own-dialect unknown block",
         "foreign-dialect block",
         "refusal",
+        "image (base64)",
+        "image (url)",
+        "document (base64)",
+        "document (url)",
     ],
 )
 def test_request_families_follow_the_preservation_policy(backend, family):
-    from tests.llm.corpus import EGRESS_RESPONSE_BLOCKS
+    from tests.llm.corpus import (
+        DOC_TITLE,
+        IMAGE_PNG_B64,
+        IMAGE_URL,
+        PDF_B64,
+        PDF_URL,
+        EGRESS_RESPONSE_BLOCKS,
+    )
 
     dialect = dialect_of(type(backend))
     expected = policy(family, "egress", dialect)
@@ -455,23 +466,32 @@ def test_request_families_follow_the_preservation_policy(backend, family):
     rendered = _wire_text(_egress_request(backend, messages))
     if family == "plain text":
         assert "hello world" in rendered
-        return
-    if family == "tool call identity":
+    elif family == "tool call identity":
         assert "call1" in rendered and "get_weather" in rendered
-        return
-    if family == "text citations":
+    elif family == "text citations":
         if expected == PRESERVED:
             assert "citations" in rendered
         else:
             assert "citations" not in rendered
-        return
-    if family == "refusal":
+    elif family == "refusal":
         if expected in (TRANSLATED, PRESERVED):
             assert "cannot help with that" in rendered
         else:
             assert "cannot help with that" not in rendered
-        return
-    raise AssertionError(f"unhandled family {family}")
+    elif family.startswith("image") or family.startswith("document"):
+        # TRANSLATED: the payload rides in the dialect's own wire shape --
+        # the content (marker bytes / URL) survives, the encoding changes.
+        marker = {
+            "image (base64)": IMAGE_PNG_B64,
+            "image (url)": IMAGE_URL,
+            "document (base64)": PDF_B64,
+            "document (url)": PDF_URL,
+        }[family]
+        assert marker in rendered, f"{dialect} egress lost {family} content"
+        if family.startswith("document") and expected in (PRESERVED, TRANSLATED):
+            assert DOC_TITLE in rendered, f"{dialect} egress lost the document title"
+    else:
+        raise AssertionError(f"unhandled family {family}")
 
 
 def test_signed_thinking_follows_the_dialect_policy(backend):
@@ -546,3 +566,88 @@ def test_system_messages_follow_the_preservation_policy(backend):
     if dialect == "R":
         # Responses keeps system/developer in place at any position.
         assert rendered.count('"developer"') + rendered.count('"system"') >= 2
+
+
+@pytest.mark.parametrize("source_dialect", ["A", "R", "C", "B"])
+@pytest.mark.parametrize(
+    "carrier", ["image_base64", "image_url", "document_base64", "document_url"]
+)
+def test_every_native_modality_shape_reaches_every_backend_wire(backend, source_dialect, carrier):
+    """A harness emission in any dialect's native image/document shape rides
+    into a first-class portable block and out to every backend's own wire
+    shape. The full source-dialect x backend-dialect x carrier matrix."""
+    from tests.llm.corpus import (
+        IMAGE_PNG_B64,
+        IMAGE_URL,
+        PDF_B64,
+        PDF_URL,
+        NATIVE_DOCUMENT_URL_WIRE,
+        NATIVE_DOCUMENT_WIRE,
+        NATIVE_IMAGE_URL_WIRE,
+        NATIVE_IMAGE_WIRE,
+    )
+
+    wire_shapes = {
+        "image_base64": NATIVE_IMAGE_WIRE,
+        "image_url": NATIVE_IMAGE_URL_WIRE,
+        "document_base64": NATIVE_DOCUMENT_WIRE,
+        "document_url": NATIVE_DOCUMENT_URL_WIRE,
+    }
+    markers = {
+        "image_base64": IMAGE_PNG_B64,
+        "image_url": IMAGE_URL,
+        "document_base64": PDF_B64,
+        "document_url": PDF_URL,
+    }
+    native = wire_shapes[carrier][source_dialect]
+    # The block type each dialect's prefixed ingress keys on: A/R/C carry a
+    # top-level "type"; B's converse blocks are typed envelopes whose key is
+    # the modality name itself.
+    if source_dialect == "B":
+        (envelope_key, envelope_value), _ = (next(iter(native.items())), None)
+        block_type = f"bedrock_converse_{envelope_key}"
+        data = envelope_value
+    else:
+        block_type = f"{ {'A': 'anthropic_', 'R': 'openai_responses_', 'C': 'openai_chatcompletions_'}[source_dialect] }{native['type']}"
+        data = native
+    messages = [{"role": "user", "blocks": [{"type": block_type, "index": 0, "data": data}]}]
+    rendered = _wire_text(_egress_request(backend, messages))
+    marker = markers[carrier]
+    assert marker in rendered, (
+        f"{dialect_of(type(backend))} backend lost {carrier} from {source_dialect} emission"
+    )
+
+
+@pytest.mark.parametrize(
+    "modality_block",
+    [
+        # Modalities no dialect models today: audio, video, and an invented one.
+        {"type": "audio", "index": 0, "media_type": "audio/wav", "data": "UklGRg=="},
+        {
+            "type": "video",
+            "index": 0,
+            "media_type": "video/mp4",
+            "url": "https://example.com/clip.mp4",
+        },
+        {"type": "hologram_projection", "index": 0, "depth_mm": 42},
+    ],
+)
+def test_unknown_modality_blocks_ride_every_wire(backend, modality_block):
+    """A modality block no dialect knows rides every wire through the
+    catch-all, verbatim: the provider decides what it accepts."""
+    messages = [{"role": "user", "blocks": [modality_block]}]
+    rendered = _wire_text(_egress_request(backend, messages))
+    markers = [
+        value
+        for key, value in modality_block.items()
+        if key not in ("type", "index") and isinstance(value, (str, int, float))
+    ]
+    assert markers, "fixture must carry a searchable marker"
+    for marker in markers:
+        assert str(marker) in rendered, (
+            f"{dialect_of(type(backend))} dropped {marker!r} of unknown modality "
+            f"{modality_block['type']!r}"
+        )
+    assert modality_block["type"] in rendered, (
+        f"{dialect_of(type(backend))} lost the type of unknown modality {modality_block['type']!r}"
+    )

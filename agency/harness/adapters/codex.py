@@ -169,16 +169,24 @@ def _responses_tools_to_agency(routes) -> "list[dict] | None":
                 "required": ["input"],
                 "additionalProperties": False,
             }
-        converted.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": description,
-                    "parameters": parameters,
-                },
-            }
-        )
+        extra_fields = {
+            k: v
+            for k, v in t.items()
+            if k not in ("name", "description", "parameters", "type", "format")
+        }
+        converted_tool = {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            },
+        }
+        # A non-empty side dict rides so a future Responses tool field
+        # survives; an empty one adds nothing.
+        if extra_fields:
+            converted_tool["responses_tool_fields"] = extra_fields
+        converted.append(converted_tool)
     return converted or None
 
 
@@ -700,6 +708,8 @@ class CodexAdapter(HarnessAdapter):
             from ...llm.responses_native import context_from_request
 
             return context_from_request(raw_request, headers, query_params)
+        from ...llm.message_store import request_envelope_parts
+
         messages: "list[dict]" = []
 
         instructions = raw_request.get("instructions")
@@ -806,11 +816,25 @@ class CodexAdapter(HarnessAdapter):
         for message in grouped:
             for index, block in enumerate(message["blocks"]):
                 block["index"] = index
+        # Whole-envelope carry: every body field the translation does not read
+        # rides as request_extra; consumed originals ride as request_consumed.
+        body_envelope = {
+            k: v
+            for k, v in raw_request.items()
+            if k not in ("instructions", "input", "tools", "tool_choice")
+        }
+        extra, consumed, fwd_headers, query = request_envelope_parts(
+            body_envelope, headers, query_params
+        )
         return {
             "messages": with_tool_schema(
                 grouped,
                 _responses_tools_to_agency(_responses_tool_routes(raw_request)),
                 _responses_tool_choice_to_agency(raw_request.get("tool_choice")),
+                extra or None,
+                consumed or None,
+                fwd_headers or None,
+                query or None,
             )
         }
 
@@ -828,6 +852,10 @@ class CodexAdapter(HarnessAdapter):
             "model": model,
             "usage": _responses_usage(agency_response.get("usage")),
         }
+        # Every other field of the agency response rides under its own name.
+        for key, value in agency_response.items():
+            if key not in ("message", "usage", "stop_reason", "structured_output_complete"):
+                response[key] = value
         reason = _incomplete_reason(agency_response.get("stop_reason"))
         if reason is not None:
             # A cut-off turn carries no output items: whatever was generated

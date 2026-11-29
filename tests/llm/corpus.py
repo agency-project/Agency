@@ -156,6 +156,104 @@ def mid_conversation_system(text: str = "switch to plan mode") -> dict:
     return {"role": "system", "blocks": [{"type": "text", "index": 0, "text": text}]}
 
 
+# --- portable modality content (images and documents) ---------------------
+# Each carrier form, in every dialect's native wire shape, so the cross-
+# dialect matrix asserts the same content through every translation.
+
+IMAGE_PNG_B64 = "aVBTTkcx"  # a stable marker that survives every encoding
+IMAGE_JPEG_B64 = "aGVsbG8="
+IMAGE_URL = "https://example.com/photo.png"
+PDF_B64 = "JVBERi0xLjQK"
+PDF_URL = "https://example.com/report.pdf"
+DOC_TITLE = "Q3 report"
+
+
+def user_image_b64(media_type: str = "image/png", data: str = IMAGE_PNG_B64) -> dict:
+    """A first-class portable image block (base64 payload)."""
+    return {
+        "role": "user",
+        "blocks": [{"type": "image", "index": 0, "media_type": media_type, "data": data}],
+    }
+
+
+def user_image_url(url: str = IMAGE_URL) -> dict:
+    """A first-class portable image block (URL payload)."""
+    return {"role": "user", "blocks": [{"type": "image", "index": 0, "url": url}]}
+
+
+def user_document_b64(
+    media_type: str = "application/pdf", data: str = PDF_B64, title: str = DOC_TITLE
+) -> dict:
+    """A first-class portable document block (base64 payload)."""
+    return {
+        "role": "user",
+        "blocks": [
+            {"type": "document", "index": 0, "media_type": media_type, "data": data, "title": title}
+        ],
+    }
+
+
+def user_document_url(url: str = PDF_URL, title: str = DOC_TITLE) -> dict:
+    """A first-class portable document block (URL payload)."""
+    return {
+        "role": "user",
+        "blocks": [{"type": "document", "index": 0, "url": url, "title": title}],
+    }
+
+
+# Each dialect's native image/document wire shape, as that dialect's harness
+# emits it, for harness-ingress tests. Keys are dialect letters.
+NATIVE_IMAGE_WIRE = {
+    "A": {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": IMAGE_PNG_B64},
+    },
+    "R": {"type": "input_image", "image_url": f"data:image/png;base64,{IMAGE_PNG_B64}"},
+    "C": {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{IMAGE_PNG_B64}"}},
+    "B": {"image": {"format": "png", "source": {"type": "bytes", "bytes": IMAGE_PNG_B64}}},
+}
+
+NATIVE_IMAGE_URL_WIRE = {
+    "A": {"type": "image", "source": {"type": "url", "url": IMAGE_URL}},
+    "R": {"type": "input_image", "image_url": IMAGE_URL},
+    "C": {"type": "image_url", "image_url": {"url": IMAGE_URL}},
+    "B": {"image": {"source": {"type": "url", "url": IMAGE_URL}}},
+}
+
+NATIVE_DOCUMENT_WIRE = {
+    "A": {
+        "type": "document",
+        "title": DOC_TITLE,
+        "source": {"type": "base64", "media_type": "application/pdf", "data": PDF_B64},
+    },
+    "R": {
+        "type": "input_file",
+        "file_data": f"data:application/pdf;base64,{PDF_B64}",
+        "filename": DOC_TITLE,
+    },
+    "C": {
+        "type": "file",
+        "file": {"file_data": f"data:application/pdf;base64,{PDF_B64}", "filename": DOC_TITLE},
+    },
+    "B": {
+        "document": {
+            "format": "pdf",
+            "name": DOC_TITLE,
+            "source": {"type": "bytes", "bytes": PDF_B64},
+        }
+    },
+}
+
+NATIVE_DOCUMENT_URL_WIRE = {
+    "A": {"type": "document", "title": DOC_TITLE, "source": {"type": "url", "url": PDF_URL}},
+    "R": {"type": "input_file", "file_data": PDF_URL, "filename": DOC_TITLE},
+    "C": {"type": "file", "file": {"file_data": PDF_URL, "filename": DOC_TITLE}},
+    "B": {
+        "document": {"format": "pdf", "name": DOC_TITLE, "source": {"type": "url", "url": PDF_URL}}
+    },
+}
+
+
 TOOL_SCHEMA = {
     "type": "function",
     "function": {
@@ -198,4 +296,8 @@ EGRESS_RESPONSE_BLOCKS = {
     "own-dialect unknown block": [responses_unknown_item()],
     "foreign-dialect block": [anthropic_unknown_user_block()],
     "refusal": [chatcompletions_refusal()],
+    "image (base64)": [user_image_b64()],
+    "image (url)": [user_image_url()],
+    "document (base64)": [user_document_b64()],
+    "document (url)": [user_document_url()],
 }

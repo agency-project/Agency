@@ -14,7 +14,7 @@ import uuid
 
 from fastapi import Request
 
-from ...llm.message_store import with_tool_schema
+from ...llm.message_store import request_envelope_parts, with_tool_schema
 from ..common import extract_bearer_token
 from .streaming import start_streaming_response, stream_response, upstream_error
 from ...native_harness.usage import prompt_tokens
@@ -105,7 +105,9 @@ class ChatCompletionsProtocol:
                 )
             body = await request.json()
             model = router.resolve_model(token)
-            agency_context = self._format_context_harness_to_agency(body)
+            agency_context = self._format_context_harness_to_agency(
+                body, request.headers, request.query_params
+            )
             if body.get("stream"):
                 frames = stream_response(
                     router,
@@ -153,14 +155,16 @@ class ChatCompletionsProtocol:
                 tool_result_block[key] = value
         return tool_result_block
 
-    def _format_context_harness_to_agency(self, raw_request: dict) -> dict:
+    def _format_context_harness_to_agency(
+        self, raw_request: dict, headers=None, query_params=None
+    ) -> dict:
+
         messages: "list[dict]" = []
         for m in raw_request.get("messages", []):
             role = m.get("role")
             if role == "tool":
                 messages.append({"role": "tool", "blocks": [self._tool_result_block_of(m)]})
                 continue
-
             blocks: "list[dict]" = []
             content = m.get("content")
             if isinstance(content, str):
@@ -216,9 +220,24 @@ class ChatCompletionsProtocol:
                 )
             messages.append({"role": role, "blocks": blocks})
 
+        extra, consumed, fwd_headers, query = request_envelope_parts(
+            {k: v for k, v in raw_request.items() if k != "messages"},
+            headers,
+            query_params,
+        )
+        # The message-list fields are translated above; everything else rides
+        # the envelope (tools/tool_choice consumed by the translation, the
+        # rest as request_extra / request_consumed).
+        extra = {k: v for k, v in extra.items() if k not in ("tools", "tool_choice", "messages")}
         return {
             "messages": with_tool_schema(
-                messages, raw_request.get("tools"), raw_request.get("tool_choice")
+                messages,
+                raw_request.get("tools"),
+                raw_request.get("tool_choice"),
+                extra or None,
+                consumed or None,
+                fwd_headers or None,
+                query or None,
             )
         }
 
@@ -251,7 +270,17 @@ class ChatCompletionsProtocol:
                 field = b["type"][len(_CHATCOMPLETIONS_TYPE_PREFIX) :]
                 response_message[field] = _flatten_unknown_data(b.get("data"))
 
-        return {
+        # The provider's own response envelope rides whole: every field of the
+        # raw result that this translation does not itself replace. The
+        # metadata block's data is the full serialized raw result.
+        envelope = {}
+        for b in message.get("blocks", []):
+            if b["type"] == "metadata":
+                data = b.get("data")
+                for fragment in data if isinstance(data, list) else [data]:
+                    if isinstance(fragment, dict):
+                        envelope.update(fragment)
+        response = {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
             "object": "chat.completion",
             "created": int(time.time()),
@@ -265,6 +294,15 @@ class ChatCompletionsProtocol:
             ],
             "usage": _forward_usage(agency_response.get("usage")),
         }
+        # Every provider envelope field this translation does not itself
+        # replace rides under its own name, so unknown fields survive.
+        for key, value in envelope.items():
+            if key not in response:
+                response[key] = value
+        for key, value in agency_response.items():
+            if key not in ("message", "usage", "stop_reason"):
+                response[key] = value
+        return response
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str):
         chunk_id = f"chatcmpl-{uuid.uuid4().hex}"

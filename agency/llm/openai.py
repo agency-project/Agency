@@ -1,12 +1,12 @@
 """OpenAI (and, via `.vllm`, any other OpenAI-compatible endpoint) backend."""
 
 from __future__ import annotations
+import copy
 import re
 import httpx
 import openai
 
 from .agllm import _NON_METADATA_HEADERS, StreamInterruptedError, agllm
-from .message_store import split_tool_schema
 
 # Message fields this ingress turns into structured blocks; every other
 # non-empty field falls through to the catch-all as a prefixed block.
@@ -66,6 +66,37 @@ def _serialize_sdk_object(obj):
 
 def _chatcompletions_native_block_type(native_type: str) -> str:
     return f"{_CHATCOMPLETIONS_TYPE_PREFIX}{native_type}"
+
+
+_TOOL_FIELD_SIDE_KEYS = (
+    "anthropic_tool_fields",
+    "responses_tool_fields",
+    "chatcompletions_tool_fields",
+)
+
+
+def _chatcompletions_tools_of(tools: "list | None") -> "list | None":
+    """Chat Completions tool dicts from any harness's tool form: the wire
+    shape as the harness sent it, with a foreign dialect's extra tool fields
+    merged in under their own names."""
+    if not tools:
+        return None
+    converted = []
+    for tool in tools:
+        fn = tool.get("function", tool)
+        if "function" in tool:
+            rendered = copy.deepcopy(tool)
+            for fields_key in _TOOL_FIELD_SIDE_KEYS:
+                for k, v in (tool.get(fields_key) or {}).items():
+                    rendered["function"].setdefault(k, copy.deepcopy(v))
+                rendered.pop(fields_key, None)
+        else:
+            rendered = copy.deepcopy(fn)
+            for fields_key in _TOOL_FIELD_SIDE_KEYS:
+                for k, v in (tool.get(fields_key) or {}).items():
+                    rendered.setdefault(k, copy.deepcopy(v))
+        converted.append(rendered)
+    return converted
 
 
 def _catch_all_block(native_type: str, value, index: int) -> dict:
@@ -142,7 +173,11 @@ class _OpenAICompatibleBackend(agllm):
         return root or None
 
     def _format_context_agency_to_backend(self, request: dict) -> dict:
-        messages, tools, tool_choice, _extra = split_tool_schema(request["messages"])
+        from .message_store import split_request_envelope
+
+        messages, envelope = split_request_envelope(request["messages"])
+        tools, tool_choice = envelope["tools"], envelope["tool_choice"]
+        tools = _chatcompletions_tools_of(tools)
         kwargs = self.build_kwargs(messages, tools)
         # Responses-style clients such as Codex may send tool_choice="auto"
         # even after their hosted tools were filtered from a Chat Completions
@@ -153,6 +188,18 @@ class _OpenAICompatibleBackend(agllm):
             and _is_chatcompletions_tool_choice(tool_choice)
         ):
             kwargs["tool_choice"] = tool_choice
+        # The riding envelope: every harness request field Agency did not
+        # consume reaches the provider under its own name, and the harness's
+        # non-credential headers and query params ride with it.
+        extra = envelope["extra"]
+        if extra:
+            kwargs.setdefault("extra_body", {}).update(copy.deepcopy(extra))
+        headers = envelope["headers"]
+        if headers:
+            kwargs.setdefault("extra_headers", {}).update(copy.deepcopy(headers))
+        query = envelope["query"]
+        if query:
+            kwargs.setdefault("extra_query", {}).update(copy.deepcopy(query))
         return kwargs
 
     def _call_backend(self, backend_request: dict):

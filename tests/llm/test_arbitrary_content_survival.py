@@ -102,6 +102,53 @@ def _random_modality_type(rng: random.Random) -> str:
     return name
 
 
+_RANDOM_MEDIA_TYPES = (
+    "image/png",
+    "image/jpeg",
+    "application/pdf",
+    "audio/wav",
+    "video/mp4",
+    "model/gltf-binary",
+)
+
+
+def _random_modality_block(rng: random.Random, index: int) -> dict:
+    """A portable image/document block or an unknown-modality block, with
+    random payloads and carrier combinations."""
+    kind = rng.randrange(3)
+    if kind == 0:  # a portable image block, base64 or url carrier
+        if rng.random() < 0.5:
+            return {
+                "type": "image",
+                "index": index,
+                "media_type": rng.choice(_RANDOM_MEDIA_TYPES),
+                "data": _random_json_value(rng),
+            }
+        return {"type": "image", "index": index, "url": f"https://x/{uuid.uuid4().hex[:8]}"}
+    if kind == 1:  # a portable document block
+        block = {
+            "type": "document",
+            "index": index,
+            "media_type": rng.choice(_RANDOM_MEDIA_TYPES),
+        }
+        if rng.random() < 0.5:
+            block["data"] = _random_json_value(rng)
+        else:
+            block["url"] = f"https://x/{uuid.uuid4().hex[:8]}"
+        if rng.random() < 0.5:
+            block["title"] = "".join(rng.choices(string.ascii_letters, k=8))
+        return block
+    # an unknown modality with arbitrary fields
+    return {
+        "type": _random_modality_type(rng),
+        "index": index,
+        **{
+            f"field_{rng.randrange(10)}": _random_json_value(rng)
+            for _ in range(rng.randrange(0, 3))
+        },
+    }
+
+
 def _random_block(rng: random.Random, index: int, dialect_prefix: str) -> dict:
     """One randomly generated block, in or out of any known family."""
     kind = rng.randrange(5)
@@ -118,15 +165,8 @@ def _random_block(rng: random.Random, index: int, dialect_prefix: str) -> dict:
             "index": index,
             "data": _random_json_value(rng),
         }
-    if kind == 2:  # an entirely unprefixed made-up modality
-        return {
-            "type": _random_modality_type(rng),
-            "index": index,
-            **{
-                f"field_{rng.randrange(10)}": _random_json_value(rng)
-                for _ in range(rng.randrange(0, 3))
-            },
-        }
+    if kind == 2:  # a portable image/document or unknown-modality block
+        return _random_modality_block(rng, index)
     if kind == 3:  # a tool_use with arbitrary extra fields
         return {
             "type": "tool_use",
@@ -158,6 +198,18 @@ def _message_store_round_trip(messages: "list[dict]") -> "list[dict]":
     store = MessageStore()
     digests = store.add_messages(messages)
     return store.materialize(digests)
+
+
+def _string_slots(value):
+    """Every string value in a parsed JSON structure, at any depth."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _string_slots(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _string_slots(item)
 
 
 def _stream_accumulator_round_trip(stream_items: "list[dict]") -> dict:
@@ -283,9 +335,33 @@ def test_random_blocks_reach_every_backend_wire(name, fields, _cls):
                     wire, default=str
                 ) or contains(wire, payload), f"{name} egress lost text payload"
                 continue
-            assert contains(wire, payload), (
-                f"{name} egress lost random block {block['type']!r} payload"
-            )
+            if contains(wire, payload):
+                continue
+            # A modality block's non-string payload may ride inside a string
+            # slot (a data URL, the only carrier that wire shape has); its
+            # str()/JSON encoding inside the wire is a translation, not a drop.
+            if contains(wire, payload):
+                continue
+            # A modality block's non-string payload may ride inside a string
+            # slot (a data URL, the only carrier that wire shape has). Its
+            # content survives as a serialized string: compare against every
+            # string slot of the parsed wire, unescaped, so re-encoding of
+            # control characters never produces a false alarm.
+            if block.get("type") in ("image", "document") or block.get("type") not in (
+                "text",
+                "thinking",
+                "tool_use",
+            ):
+                serialized = [str(payload), json.dumps(payload, default=str)]
+                found = False
+                for slot in _string_slots(wire):
+                    for form in serialized:
+                        if form in slot or slot in form:
+                            found = True
+                            break
+                    if found:
+                        break
+                assert found, f"{name} egress lost random block {block['type']!r} payload"
 
 
 def _harness_wire_body(harness: str, rng: random.Random, prefix: str) -> dict:

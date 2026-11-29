@@ -320,7 +320,9 @@ class NativeAdapter(HarnessAdapter):
                 )
             body = await request.json()
             model = router.resolve_model(token)
-            agency_context = self._format_context_harness_to_agency(body)
+            agency_context = self._format_context_harness_to_agency(
+                body, request.headers, request.query_params
+            )
             if body.get("stream"):
                 frames = stream_response(
                     router,
@@ -336,7 +338,9 @@ class NativeAdapter(HarnessAdapter):
             agency_response = await anyio.to_thread.run_sync(router.dispatch, token, agency_context)
             return JSONResponse(self._format_context_agency_to_harness(agency_response, model))
 
-    def _format_context_harness_to_agency(self, raw_request: dict) -> dict:
+    def _format_context_harness_to_agency(
+        self, raw_request: dict, headers=None, query_params=None
+    ) -> dict:
         messages: "list[dict]" = []
         for m in raw_request.get("messages", []):
             role = m.get("role")
@@ -414,12 +418,28 @@ class NativeAdapter(HarnessAdapter):
             messages.append({"role": role, "blocks": blocks})
 
         internal_kind = raw_request.get("agency_internal_kind")
+        from ...llm.message_store import request_envelope_parts
+
+        extra, consumed, fwd_headers, query = request_envelope_parts(
+            {
+                k: v
+                for k, v in raw_request.items()
+                if k not in ("messages", "tools", "tool_choice", "agency_internal_kind")
+            },
+            headers,
+            query_params,
+        )
+        if internal_kind is not None:
+            consumed = {**consumed, "agency_internal_kind": internal_kind}
         return {
             "messages": with_tool_schema(
                 messages,
                 raw_request.get("tools"),
                 raw_request.get("tool_choice"),
-                {"agency_internal_kind": internal_kind} if internal_kind is not None else None,
+                extra or None,
+                consumed or None,
+                fwd_headers or None,
+                query or None,
             )
         }
 
@@ -456,7 +476,7 @@ class NativeAdapter(HarnessAdapter):
                 field = b["type"][len(_CHATCOMPLETIONS_TYPE_PREFIX) :]
                 response_message[field] = _flatten_unknown_data(b.get("data"))
 
-        return {
+        response = {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
             "object": "chat.completion",
             "model": model,
@@ -469,6 +489,23 @@ class NativeAdapter(HarnessAdapter):
             ],
             "usage": _forward_usage(agency_response.get("usage")),
         }
+        # The provider's own response envelope rides whole: every field of
+        # the raw result that this translation does not itself replace.
+        envelope = {}
+        for b in message.get("blocks", []):
+            if b["type"] == "metadata":
+                data = b.get("data")
+                for fragment in data if isinstance(data, list) else [data]:
+                    if isinstance(fragment, dict):
+                        envelope.update(fragment)
+        for key, value in envelope.items():
+            if key not in response:
+                response[key] = value
+        # Every other field of the agency response rides under its own name.
+        for key, value in agency_response.items():
+            if key not in ("message", "usage", "stop_reason"):
+                response[key] = value
+        return response
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str):
         chunk_id = f"chatcmpl-{uuid.uuid4().hex}"

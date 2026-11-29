@@ -1,6 +1,7 @@
 """Claude backend, via the first-party Anthropic API (api.anthropic.com)."""
 
 from __future__ import annotations
+import copy
 import json
 import os
 import re
@@ -10,7 +11,6 @@ import httpx
 
 from . import portable_content
 from .agllm import agllm
-from .message_store import split_tool_schema
 from .openai_responses import ENCRYPTED_REASONING_TAG
 
 try:
@@ -490,6 +490,19 @@ def _agency_tools_to_anthropic(tools: "list[dict] | None") -> "list[dict] | None
         # explicit True is forwarded.
         if fn.get("strict") is True:
             tool["strict"] = True
+        # A harness's extra tool fields ride back out, each under its own
+        # name; a future tool field survives the round trip.
+        for fields_key in (
+            "anthropic_tool_fields",
+            "responses_tool_fields",
+            "chatcompletions_tool_fields",
+        ):
+            for k, v in (t.get(fields_key) or {}).items():
+                tool.setdefault(k, copy.deepcopy(v))
+        # A Chat Completions harness's extras ride inside the function dict.
+        for k, v in fn.items():
+            if k not in ("name", "description", "parameters", "strict"):
+                tool.setdefault(k, copy.deepcopy(v))
         converted.append(tool)
     return converted
 
@@ -686,15 +699,22 @@ class _AnthropicBackend(agllm):
             close()
 
     def _format_context_agency_to_backend(self, request: dict) -> dict:
+        from .message_store import split_request_envelope
+
         model = self.agconfig.llm.model or ""
         info = _anthropic_model_info(model)
-        messages, tools, tool_choice, _extra = split_tool_schema(request["messages"])
+        messages, envelope = split_request_envelope(request["messages"])
+        tools, tool_choice = envelope["tools"], envelope["tool_choice"]
         from .anthropic_native import NATIVE_REQUEST, request_from_agency
 
-        if NATIVE_REQUEST in _extra:
+        if NATIVE_REQUEST in envelope["extra"]:
             return _NativeBackendRequest(
                 request_from_agency(
-                    messages, tools, tool_choice, _extra[NATIVE_REQUEST], self.agconfig.llm
+                    messages,
+                    tools,
+                    tool_choice,
+                    envelope["extra"][NATIVE_REQUEST],
+                    self.agconfig.llm,
                 )
             )
         system, anthropic_messages = _agency_messages_to_anthropic(messages)
@@ -766,6 +786,18 @@ class _AnthropicBackend(agllm):
             anthropic_messages[-1]["content"] = _with_cache_control(
                 anthropic_messages[-1]["content"]
             )
+        # The riding envelope: every harness request field Agency did not
+        # consume reaches the provider under its own name, plus the harness's
+        # non-credential headers and query params.
+        extra = envelope["extra"]
+        if extra:
+            kwargs.setdefault("extra_body", {}).update(copy.deepcopy(extra))
+        headers = envelope["headers"]
+        if headers:
+            kwargs.setdefault("extra_headers", {}).update(copy.deepcopy(headers))
+        query = envelope["query"]
+        if query:
+            kwargs.setdefault("extra_query", {}).update(copy.deepcopy(query))
         return kwargs
 
     def _call_backend(self, backend_request: dict):

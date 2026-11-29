@@ -1,17 +1,33 @@
 """Forbid information-dropping patterns in the LLM message-handling code.
 
-Agency relays messages losslessly: any pattern that selects a subset of a
-block, message, or header mapping -- a keep-list of keys, a type allowlist
-in a translation branch, a falsy-skip on a field -- will silently drop
-whatever is added later. This check fails on those patterns so a change
-that reintroduces one cannot land unnoticed.
+Agency relays everything a harness or provider emits: messages, tool schemas,
+top-level request fields, headers, query params, response envelopes. Any code
+that selects a subset of a payload's fields -- a keep-list loop, a membership
+test with a falsy-skip, a literal key-set filter, or named-key reads with no
+remainder carry -- silently drops whatever is added later. This check fails on
+those patterns so a change that reintroduces one cannot land unnoticed.
+
+The total rule, enforced structurally:
+
+* a translation seam (harness wire -> Agency, Agency -> provider wire) may
+  enumerate only what it CONSUMES; everything unconsumed must be carried by a
+  total mechanism -- ``request_envelope_parts`` (denial-only body split),
+  ``forwardable_headers`` (credential denial), ``with_tool_schema``'s
+  extra/consumed/headers/query blocks, whole-object serialization, or
+  iteration over the payload itself;
+* named-key reads (``body.get("x")``, ``body["x"]``) inside a translation
+  function without such a carry in the same function are subset selection;
+* consumed fields are replaced, never silently dropped: their originals ride
+  in a ``request_consumed`` block, which the data collector records.
 
 Allowed shapes (the structural alternative):
   * classification loops that end in an unconditional else which carries
     the block/field forward (the catch-all);
   * denylists of credential/transport headers;
   * ``_HANDLED_*_FIELDS``-style sets that classify known keys while an
-    unconditional fallthrough stores every other key.
+    unconditional fallthrough stores every other key;
+  * reads on sub-objects that themselves ride whole (field dispatch on a
+    block whose remaining fields travel with it).
 """
 
 from __future__ import annotations
@@ -46,6 +62,30 @@ MESSAGE_FILES = (
 # Prefixes that exist so unknown blocks can ride; membership tests against
 # them are the catch-all, not a keep-list.
 CATCH_ALL_PREFIXES = {"DIALECT_PREFIXES"}
+
+# Calls that structurally carry a payload's remainder: after one of these,
+# named-key reads in the same function are field dispatch on consumed fields,
+# not subset selection.
+TOTAL_CARRY_CALLS = {
+    "request_envelope_parts",  # splits a body into (extra, consumed, headers, query) by denial
+    "forwardable_headers",  # every non-credential header
+    "split_request_envelope",  # reads back every envelope block
+    "with_tool_schema",  # writes every envelope block
+    "split_tool_schema",  # reads back tools/tool_choice/extra
+}
+
+# Function names on both sides of a translation seam. A named-key read on the
+# whole-payload parameter inside one of these requires a total carry.
+TRANSLATION_FUNCTIONS = {
+    "_format_context_harness_to_agency",
+    "_format_context_agency_to_backend",
+    "_format_context_backend_to_agency",
+    "_format_context_agency_to_harness",
+    "request_to_agency",
+    "request_from_agency",
+    "context_from_request",
+    "native_result",
+}
 
 VIOLATIONS: list[str] = []
 
@@ -173,6 +213,115 @@ def check_key_subscripts(tree: ast.Module, path: Path) -> None:
                         )
 
 
+def _called_name(call: ast.Call) -> "str | None":
+    """The plain name of a call's target, ``func`` or ``module.func``."""
+    target = call.func
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+        return f"{target.value.id}.{target.attr}"
+    return None
+
+
+def check_translation_seam_totality(tree: ast.Module, path: Path) -> None:
+    """The total rule for translation seams: a function that translates a
+    whole payload (harness body, provider result) may read named keys off it
+    only for fields it consumes, and the unconsumed remainder must be carried
+    by a total mechanism in the same function. A named-key read with no
+    carry is subset field selection -- the exact pattern that silently drops
+    future fields."""
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name not in TRANSLATION_FUNCTIONS:
+            continue
+        # The payload parameter: the first non-self argument.
+        params = [a for a in node.args.args if a.arg != "self"]
+        if not params:
+            continue
+        payload = params[0].arg
+        body = node.body
+        module = ast.Module(body=body, type_ignores=[])
+
+        # Total-carry evidence: a call to a carry helper, or the payload
+        # used whole anywhere -- as a call argument, inside a dict/list
+        # literal that is stored or yielded, or iterated.
+        whole_uses = []
+        for sub in ast.walk(module):
+            if isinstance(sub, ast.Name) and sub.id == payload:
+                whole_uses.append(sub)
+            elif (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr in ("get", "getlist", "items", "keys", "values", "pop")
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == payload
+            ):
+                # .items()/.keys()/.values() iterate the whole payload.
+                if sub.func.attr in ("items", "keys", "values"):
+                    whole_uses.append(sub)
+        # A subscript read body["x"] / body.get("x") consumes the payload
+        # object itself; those Name uses are not whole carries.
+        consumed_receiver_uses = set()
+        for sub in ast.walk(module):
+            if (
+                isinstance(sub, ast.Subscript)
+                and isinstance(sub.value, ast.Name)
+                and sub.value.id == payload
+            ):
+                consumed_receiver_uses.add(id(sub.value))
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == payload
+            ):
+                consumed_receiver_uses.add(id(sub.func.value))
+        has_carry_call = any(
+            isinstance(sub, ast.Call)
+            and (name := _called_name(sub)) is not None
+            and (name in TOTAL_CARRY_CALLS or name.split(".")[-1] in TOTAL_CARRY_CALLS)
+            for sub in ast.walk(module)
+        )
+        has_whole_use = any(id(use) not in consumed_receiver_uses for use in whole_uses) and bool(
+            whole_uses
+        )
+        if has_carry_call or has_whole_use:
+            continue
+        # No total carry: flag every named-key read on the payload.
+        for sub in ast.walk(module):
+            key = None
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                if (
+                    sub.func.attr == "get"
+                    and isinstance(sub.func.value, ast.Name)
+                    and sub.func.value.id == payload
+                ):
+                    if (
+                        sub.args
+                        and isinstance(sub.args[0], ast.Constant)
+                        and isinstance(sub.args[0].value, str)
+                    ):
+                        key = sub.args[0].value
+            elif (
+                isinstance(sub, ast.Subscript)
+                and isinstance(sub.value, ast.Name)
+                and sub.value.id == payload
+            ):
+                if isinstance(sub.slice, ast.Constant) and isinstance(sub.slice.value, str):
+                    key = sub.slice.value
+            if key is not None:
+                fail(
+                    path,
+                    sub,
+                    f"translation function {node.name!r} reads field {key!r} off the "
+                    f"whole payload {payload!r} with no total carry: named-key reads "
+                    "are subset selection unless the remainder rides (call "
+                    "request_envelope_parts / forwardable_headers, or pass the "
+                    "payload whole)",
+                )
+
+
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
     missing = False
@@ -186,6 +335,7 @@ def main() -> int:
         check_membership_keep_lists(tree, path)
         check_falsy_skips(tree, path)
         check_key_subscripts(tree, path)
+        check_translation_seam_totality(tree, path)
     for violation in VIOLATIONS:
         print(violation)
     if VIOLATIONS or missing:

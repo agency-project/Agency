@@ -268,7 +268,10 @@ def document_from_chatcompletions(part: dict) -> "dict | None":
 
 
 def document_to_chatcompletions(block: dict) -> dict:
-    return {"type": "file", "file": {"file_data": _file_data_url(block)}}
+    file = {"file_data": _file_data_url(block)}
+    if block.get("title"):
+        file["filename"] = block["title"]
+    return {"type": "file", "file": file}
 
 
 def document_from_responses(part: dict) -> "dict | None":
@@ -282,7 +285,10 @@ def document_from_responses(part: dict) -> "dict | None":
 
 
 def document_to_responses(block: dict) -> dict:
-    return {"type": "input_file", "file_data": _file_data_url(block)}
+    part = {"type": "input_file", "file_data": _file_data_url(block)}
+    if block.get("title"):
+        part["filename"] = block["title"]
+    return part
 
 
 def document_from_converse(content_block: dict) -> "dict | None":
