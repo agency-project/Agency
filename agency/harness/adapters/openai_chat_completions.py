@@ -121,24 +121,44 @@ class ChatCompletionsProtocol:
             agency_response = await anyio.to_thread.run_sync(router.dispatch, token, agency_context)
             return JSONResponse(self._format_context_agency_to_harness(agency_response, model))
 
+    @staticmethod
+    def _tool_result_block_of(message: dict) -> dict:
+        """One agency tool_result block from a Chat Completions tool message.
+
+        Multipart tool output (image parts and other structured content) is
+        kept as raw_content, rather than flattened to text alone."""
+        tool_result_block = {
+            "type": "tool_result",
+            "index": 0,
+            "tool_call_id": message.get("tool_call_id", ""),
+            "text": "",
+        }
+        content = message.get("content")
+        if isinstance(content, str):
+            tool_result_block["text"] = content
+        elif isinstance(content, list):
+            text_parts = [
+                p.get("text", "")
+                for p in content
+                if isinstance(p, dict) and p.get("type") == "text"
+            ]
+            tool_result_block["text"] = "".join(text_parts)
+            has_non_text = any(
+                not (isinstance(p, dict) and p.get("type") == "text") for p in content
+            )
+            if has_non_text:
+                tool_result_block["raw_content"] = content
+        for key, value in message.items():
+            if key not in ("role", "content", "tool_call_id"):
+                tool_result_block[key] = value
+        return tool_result_block
+
     def _format_context_harness_to_agency(self, raw_request: dict) -> dict:
         messages: "list[dict]" = []
         for m in raw_request.get("messages", []):
             role = m.get("role")
             if role == "tool":
-                messages.append(
-                    {
-                        "role": "tool",
-                        "blocks": [
-                            {
-                                "type": "tool_result",
-                                "index": 0,
-                                "tool_call_id": m.get("tool_call_id", ""),
-                                "text": m.get("content") or "",
-                            }
-                        ],
-                    }
-                )
+                messages.append({"role": "tool", "blocks": [self._tool_result_block_of(m)]})
                 continue
 
             blocks: "list[dict]" = []

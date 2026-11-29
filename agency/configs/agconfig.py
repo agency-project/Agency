@@ -211,7 +211,7 @@ class sandboxconfig(confignamespace):
     docker_rm_timeout_s: float = 120
     file_io_timeout_s: float = 120
     image_timeout_s: float = 120
-    commit_timeout_s: float = 120
+    commit_timeout_s: float = 600
     # One-time build of the shared prepared sandbox image (system packages
     # plus the harness daemon's Python packages installed on the base image).
     prepared_image_build_timeout_s: float = 900

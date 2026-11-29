@@ -25,7 +25,9 @@ import re
 import httpx
 import openai
 
-from .agllm import agllm
+from . import portable_content
+from .agllm import _warn_once, agllm
+from .openai_responses import ENCRYPTED_REASONING_TAG
 from .message_store import split_tool_schema
 from .openai import _OpenAICompatibleBackend
 from .anthropic import (
@@ -225,8 +227,43 @@ def _flush_deferred_converse_text(out: list[dict], deferred: "list[str]") -> Non
     deferred.clear()
 
 
-def _agency_messages_to_converse(messages: list[dict]) -> "tuple[str | None, list[dict]]":
-    system_parts: list[str] = []
+def _converse_content_blocks(blocks: "list[dict]") -> "list[dict]":
+    """Converse content blocks for a user-role message.
+
+    Structural, not a type list: text and portable content get their wire
+    shapes, every other block rides the catch-all as its native form."""
+
+    content: "list[dict]" = []
+    for b in blocks:
+        if b["type"] == "metadata":
+            # Host bookkeeping, not model-visible content.
+            continue
+        if b["type"] == "text":
+            content.append({"text": b["text"]})
+        elif b["type"] == "image":
+            content.append(portable_content.image_to_converse(b))
+        elif b["type"] == "document":
+            content.append(portable_content.document_to_converse(b))
+        elif b["type"].startswith(_CONVERSE_TYPE_PREFIX):
+            content.append(_unknown_block_to_converse(b))
+        else:
+            legacy = portable_content.portable_from_prefixed(b)
+            if legacy is not None:
+                converter = (
+                    portable_content.image_to_converse
+                    if legacy["type"] == "image"
+                    else portable_content.document_to_converse
+                )
+                content.append(converter(legacy))
+            else:
+                native = portable_content.native_replay(b)
+                native_type = native.pop("type")
+                content.append({native_type: native.get("data", native)})
+    return content
+
+
+def _agency_messages_to_converse(messages: list[dict]) -> "tuple[object | None, list[dict]]":
+    system_parts: "list" = []
     out: list[dict] = []
     conversation_started = False
     pending_tool_ids: "set[str]" = set()
@@ -241,11 +278,15 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[str | None, lis
                 pending_tool_ids.clear()
                 _flush_deferred_converse_text(out, deferred_text)
         if role in _SYSTEM_CLASS_ROLES:
-            text = "".join(b["text"] for b in blocks if b["type"] == "text")
-            if not text:
+            text = portable_content.text_of(blocks)
+            non_text = [b for b in blocks if b["type"] != "text"]
+            if not text and not non_text:
                 continue
             if not conversation_started:
-                system_parts.append(text)
+                if non_text:
+                    system_parts.append(_converse_content_blocks(blocks))
+                else:
+                    system_parts.append(text)
             else:
                 print(
                     f"[bedrock] WARNING: harness emitted a mid-conversation "
@@ -259,22 +300,32 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[str | None, lis
                 else:
                     out.append({"role": "user", "content": [{"text": text}]})
         elif role == "user":
-            content = []
-            for b in blocks:
-                if b["type"] == "text":
-                    content.append({"text": b["text"]})
-                elif b["type"].startswith(_CONVERSE_TYPE_PREFIX):
-                    content.append(_unknown_block_to_converse(b))
+            content = _converse_content_blocks(blocks)
             out.append({"role": "user", "content": content or [{"text": ""}]})
         elif role == "assistant":
             content = []
             for b in blocks:
+                if b["type"] == "metadata":
+                    # Host bookkeeping, not model-visible content.
+                    continue
                 if b["type"] == "text":
                     content.append({"text": b["text"]})
                 elif b["type"] == "thinking":
+                    signature = b.get("signature") or ""
+                    if signature.startswith(ENCRYPTED_REASONING_TAG):
+                        # Another provider's opaque reasoning state cannot be
+                        # replayed as Converse reasoningText; the turn's text
+                        # and tool calls are kept, like the Anthropic backend.
+                        _warn_once(
+                            ("converse_drops_foreign_reasoning",),
+                            "dropping a reasoning block that carries another provider's opaque "
+                            "state: it cannot be replayed on the Converse API, so the model will "
+                            "not see that turn's reasoning.",
+                        )
+                        continue
                     reasoning_text: dict = {"text": b["text"]}
-                    if b.get("signature"):
-                        reasoning_text["signature"] = b["signature"]
+                    if signature:
+                        reasoning_text["signature"] = signature
                     content.append({"reasoningContent": {"reasoningText": reasoning_text}})
                 elif b["type"] == "tool_use":
                     try:
@@ -284,8 +335,8 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[str | None, lis
                     content.append(
                         {"toolUse": {"toolUseId": b["id"], "name": b["name"], "input": tool_input}}
                     )
-                elif b["type"].startswith(_CONVERSE_TYPE_PREFIX):
-                    content.append(_unknown_block_to_converse(b))
+                else:
+                    content.extend(_converse_content_blocks([b]))
             # A turn can end with genuinely no text/tool_use/thinking (e.g.
             # gpt-5.6-terra ending a tool-loop with a bare stop, nothing else
             # in the message) -- Converse rejects an empty content array on
@@ -296,13 +347,41 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[str | None, lis
             pending_tool_ids = {c["toolUse"]["toolUseId"] for c in content if "toolUse" in c}
         elif role == "tool":
             result_block = next((b for b in blocks if b["type"] == "tool_result"), None)
-            result = {
-                "toolResult": {
-                    "toolUseId": result_block.get("tool_call_id", "") if result_block else "",
-                    "content": [{"text": result_block.get("text", "") if result_block else ""}],
-                    "status": "success",
-                }
+            raw_content = result_block.get("raw_content") if result_block else None
+            if raw_content is not None:
+                # Structured content rides as its parts: each raw part is
+                # already in the dialect's own wire shape (it came from an
+                # ingress), so text parts become text blocks and every other
+                # part rides verbatim.
+                parts = raw_content if isinstance(raw_content, list) else [raw_content]
+                content_blocks = []
+                for part in parts:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        content_blocks.append({"text": part.get("text", "")})
+                    elif isinstance(part, dict) and (
+                        "text" in part or "image" in part or "document" in part
+                    ):
+                        content_blocks.append(part)
+                    else:
+                        content_blocks.append({"text": _jsonable_to_bytes(part).__repr__()})
+            else:
+                content_blocks = [{"text": result_block.get("text", "") if result_block else ""}]
+            tool_result = {
+                "toolUseId": result_block.get("tool_call_id", "") if result_block else "",
+                "content": content_blocks or [{"text": ""}],
+                "status": "error" if result_block and result_block.get("is_error") else "success",
             }
+            if result_block and result_block.get("text") and raw_content is not None:
+                # The block's own text rides beside the structured content
+                # so neither form is lost.
+                tool_result["agency_text"] = result_block["text"]
+            if result_block:
+                # Every other field of the result block rides on the wire
+                # block: error flags and future fields alike.
+                for key, value in result_block.items():
+                    if key not in ("type", "index", "text", "tool_call_id", "raw_content"):
+                        tool_result[key] = value
+            result = {"toolResult": tool_result}
             prev = out[-1] if out and out[-1]["role"] == "user" else None
             if prev is not None:
                 prev["content"].append(result)
@@ -312,7 +391,12 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[str | None, lis
             if not pending_tool_ids:
                 _flush_deferred_converse_text(out, deferred_text)
     _flush_deferred_converse_text(out, deferred_text)
-    return ("\n\n".join(system_parts) or None), out
+    text_parts = [part for part in system_parts if isinstance(part, str)]
+    if len(text_parts) == len(system_parts):
+        return ("\n\n".join(system_parts) or None), out
+    # Mixed text and block system parts: text becomes text blocks, blocks ride.
+    system_blocks = [{"text": part} if isinstance(part, str) else part for part in system_parts]
+    return (system_blocks or None), out
 
 
 def _agency_tools_to_converse(tools: "list[dict] | None") -> "list[dict] | None":
@@ -383,7 +467,10 @@ class _BedrockConverseBackend(agllm):
         system, converse_messages = _agency_messages_to_converse(messages)
         kwargs: dict = dict(modelId=self.agconfig.llm.model or "", messages=converse_messages)
         if system:
-            kwargs["system"] = [{"text": system}]
+            if isinstance(system, str):
+                kwargs["system"] = [{"text": system}]
+            else:
+                kwargs["system"] = list(system)
         inference_config: dict = {
             "maxTokens": (
                 self.agconfig.llm.max_completion_tokens

@@ -32,12 +32,17 @@ class _SdkObj(SimpleNamespace):
 
 
 def _metadata_block(raw, *, index, stop_reason, usage=None):
+    # The metadata block's data is the fully serialized raw result: plain
+    # objects (test namespaces, older SDK shapes) convert to dicts too, so
+    # the payload always survives JSON transport.
+    from agency.llm.openai import _serialize_sdk_object
+
     return {
         "type": "metadata",
         "index": index,
         "usage": usage,
         "stop_reason": stop_reason,
-        "data": raw,
+        "data": _serialize_sdk_object(raw),
     }
 
 

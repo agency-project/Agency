@@ -4,6 +4,7 @@ from contextlib import contextmanager, suppress
 from typing import Generator
 import httpx
 import openai  # noqa: F401 — unused directly; tests patch agency.agllm.openai.OpenAI
+from . import portable_content
 from ..configs.agconfig import agconfig as agconfig_cls
 
 try:
@@ -54,14 +55,26 @@ _VLLM_EXTRA_GEN_FIELDS = frozenset(
 
 _METADATA_BLOCK_INDEX = 2**31 - 1  # reserved index, sorts after any real content-block index
 
-# Response headers that identify one upstream call, kept so an unusable
-# response can be looked up in the gateway's and the provider's own logs.
-# None of these is a credential.
-_RESPONSE_ID_HEADERS = (
-    "x-request-id",
-    "x-litellm-call-id",
-    "llm_provider-x-amzn-requestid",
-    "x-litellm-attempted-retries",
+# Headers never attached to response metadata: credentials and
+# transport-internal hop headers. Everything else rides, so a provider's
+# future diagnostic headers are traceable too.
+_NON_METADATA_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "anthropic-api-key",
+        "openai-organization",
+        "openai-project",
+        "x-amz-security-token",
+        "x-amz-date",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+    }
 )
 
 
@@ -320,6 +333,9 @@ class agllm:
         listed = self._listed_context_limit(model_id)
         known = self.known_context_limit(model_id)
         if listed is not None and known is not None:
+            # A proxy's listing can carry the model's total window where the
+            # known value is its input cap (LiteLLM lists gpt-6-luna at
+            # 1,050,000 for a 922,000-token input cap); it never raises it.
             return min(listed, known)
         if listed is not None:
             return listed
@@ -414,9 +430,17 @@ class agllm:
 
     def _response_ids(self, raw_result) -> dict:
         """Identifiers of the upstream call behind *raw_result* (an SDK
-        stream), for tracing an unusable response in the provider's logs.
-        {} for a backend that exposes none."""
-        return {}
+        result or stream), for tracing an unusable response in the
+        provider's logs. {} for a backend that exposes none."""
+        headers = getattr(getattr(raw_result, "response", None), "headers", None)
+        get = getattr(headers, "get", None)
+        if get is None:
+            return {}
+        return {
+            name: value
+            for name, value in headers.items()
+            if name.lower() not in _NON_METADATA_HEADERS
+        }
 
     def output_token_cap(self) -> int:
         """The output-token limit this backend sends with every request."""
@@ -437,7 +461,51 @@ class agllm:
     def _format_stream_to_agency(self, raw_stream) -> "Generator[dict, None, None]":
         raise NotImplementedError
 
+    def _chatcompletions_user_content(self, blocks: "list[dict]") -> "list[dict]":
+        """Chat Completions content parts for a message with non-text blocks.
+
+        Structural, not a type list: text blocks become text parts, portable
+        images/documents become their wire parts, and every other block --
+        any future or foreign type -- rides as its native form under the
+        catch-all. Nothing is dropped for lack of an entry in a table."""
+
+        parts: "list[dict]" = []
+        for b in blocks:
+            if b["type"] == "metadata":
+                # Host bookkeeping, not model-visible content.
+                continue
+            if b["type"] == "text":
+                part = {"type": "text", "text": b.get("text", "")}
+                # Every other field of the text block rides on the part.
+                for key, value in b.items():
+                    if key not in ("type", "index", "text"):
+                        part[key] = value
+                parts.append(part)
+            elif b["type"] == "image":
+                parts.append(portable_content.image_to_chatcompletions(b))
+            elif b["type"] == "document":
+                parts.append(portable_content.document_to_chatcompletions(b))
+            else:
+                legacy = portable_content.portable_from_prefixed(b)
+                if legacy is not None:
+                    converter = (
+                        portable_content.image_to_chatcompletions
+                        if legacy["type"] == "image"
+                        else portable_content.document_to_chatcompletions
+                    )
+                    parts.append(converter(legacy))
+                else:
+                    parts.append(portable_content.native_replay(b))
+        return parts
+
+    @staticmethod
+    def _blocks_flatten_to_text(blocks: "list[dict]") -> bool:
+        """Whether a message's blocks are all plain text blocks: the only
+        shape a single content string can carry without loss."""
+        return all(b.get("type") == "text" and set(b) <= {"type", "index", "text"} for b in blocks)
+
     def build_kwargs(self, messages: list[dict], openai_tools: "list | None" = None) -> dict:
+
         _OPENAI_GEN_PARAMS = {
             "temperature",
             "reasoning_effort",
@@ -497,7 +565,7 @@ class agllm:
                         "model will not see its previous reasoning. Use "
                         "provider='openai_responses' to preserve it.",
                     )
-                text = "".join(b["text"] for b in blocks if b["type"] == "text")
+                text = portable_content.text_of(blocks)
                 tool_calls = [
                     {
                         "id": b["id"],
@@ -525,12 +593,17 @@ class agllm:
                 )
                 if reasoning_text:
                     wire_msg["reasoning_content"] = reasoning_text
-                # Resend extended-thinking/other unknown blocks verbatim too.
+                # Catch-all replay: any prefixed native block rides the wire
+                # as its native form. No prefix list to maintain; the provider
+                # decides what it accepts. Metadata blocks are host
+                # bookkeeping, not model-visible content.
                 for b in blocks:
-                    for prefix in _UNKNOWN_FIELD_PREFIXES:
-                        if b["type"].startswith(prefix):
-                            wire_msg[b["type"][len(prefix) :]] = b.get("data")
-                            break
+                    if b["type"] == "metadata":
+                        continue
+                    prefix = portable_content.dialect_prefix_of(b["type"])
+                    if prefix is not None:
+                        native = portable_content.native_replay(b)
+                        wire_msg[native.pop("type")] = native.get("data", native)
                 # LiteLLM's replay shape for signed (Anthropic/Bedrock) thinking; overrides
                 # any raw streamed thinking_blocks fragments resent just above.
                 signed = [
@@ -547,11 +620,29 @@ class agllm:
                     ]
             elif role == "tool":
                 result_block = next((b for b in blocks if b["type"] == "tool_result"), None)
+                # Chat Completions tool messages accept text parts only, so
+                # multipart raw content degrades to its text.
+                content = ""
+                if result_block:
+                    content = result_block.get("text", "")
+                    if not content and result_block.get("raw_content"):
+                        content = "".join(
+                            part.get("text", "")
+                            for part in result_block["raw_content"]
+                            if isinstance(part, dict) and part.get("type") == "text"
+                        )
                 wire_msg = {
                     "role": "tool",
                     "tool_call_id": result_block.get("tool_call_id", "") if result_block else "",
-                    "content": result_block.get("text", "") if result_block else "",
+                    "content": content,
                 }
+                if result_block:
+                    # The whole result block rides as message fields for
+                    # everything the text slot cannot carry (raw content,
+                    # error flags): nothing about it is lost.
+                    for key, value in result_block.items():
+                        if key not in ("type", "index", "text", "tool_call_id"):
+                            wire_msg[key] = value
             elif is_system_class and (conversation_started or system_class_used):
                 # The wire schema itself allows this role anywhere in the
                 # array, but not every server's own chat template does --
@@ -561,8 +652,8 @@ class agllm:
                 # still ahead of the real conversation. Matches
                 # anthropic.py's/bedrock.py's own handling of a
                 # mid-conversation system message.
-                text = "".join(b["text"] for b in blocks if b["type"] == "text")
-                if not text:
+                text = portable_content.text_of(blocks)
+                if not text and self._blocks_flatten_to_text(blocks):
                     continue
                 _warn_once(
                     ("second_system_class", role),
@@ -572,12 +663,20 @@ class agllm:
                     "OpenAI-compatible server's chat template tolerates more "
                     "than one (this warning is printed once)",
                 )
-                wire_msg = {"role": "user", "content": text}
+                wire_msg = {"role": "user", "content": text or None}
+                if not self._blocks_flatten_to_text(blocks):
+                    wire_msg["content"] = self._chatcompletions_user_content(blocks)
             else:
                 if is_system_class:
                     system_class_used = True
-                text = "".join(b["text"] for b in blocks if b["type"] == "text")
-                wire_msg = {"role": role, "content": text}
+                text = portable_content.text_of(blocks)
+                if self._blocks_flatten_to_text(blocks):
+                    wire_msg = {"role": role, "content": text}
+                else:
+                    wire_msg = {
+                        "role": role,
+                        "content": self._chatcompletions_user_content(blocks),
+                    }
             wire_messages.append(wire_msg)
         kwargs: dict = dict(
             model=self.agconfig.llm.model or "",

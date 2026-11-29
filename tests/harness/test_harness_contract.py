@@ -13,6 +13,7 @@ free of harness-specific code.
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -20,7 +21,7 @@ import pytest
 from agency.configs.agconfig import agconfig, harnessadapterconfig
 from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
 from agency.harness.adapters.pty.driver import driver_for
-from agency.utils.agutil import agency_config_homes_dir
+from agency.harness.adapters.pty.execution import PtyExecution
 
 STAND_IN = "/stand-in/harness-cli"
 
@@ -100,6 +101,81 @@ def test_harness_reports_no_context_limit_when_the_host_has_none(harness, tmp_pa
     assert driver.configured_context_limit() is None
 
 
+@pytest.mark.parametrize("harness", PTY_HARNESSES)
+def test_a_submission_waits_until_the_driver_has_rendered_the_paste(harness, tmp_path):
+    """Every dialect's pasted() hook either returns at once (no native
+    composer acknowledgment) or blocks until the paste is on screen -- never
+    until after Enter is pressed, which would submit below the fold."""
+    driver = _driver(harness, _runtime(), tmp_path)
+    handle = _rendering_handle()
+    # The submission path pastes the fenced prompt before the hook runs.
+    generation = handle.terminal_screen()[3]
+    handle.write_terminal(
+        ("\x1b[200~" + driver.submission_marker("run") + "\nwork\x1b[201~").encode()
+    )
+
+    def wait_until(predicate, description, timeout=None):
+        if not predicate():
+            raise AssertionError(f"{harness} gave up before its paste rendered")
+
+    driver.pasted(handle, wait_until, previous_generation=generation)
+
+
+@pytest.mark.parametrize("harness", PTY_HARNESSES)
+def test_an_idle_attempt_without_a_completion_signal_follows_the_driver_contract(
+    harness, tmp_path, monkeypatch
+):
+    """A driver that requires a native completion signal must fail an idled
+    attempt; the rest treat the idle timeout as completion, since their
+    driver-level completion detection is advisory only."""
+    driver = _driver(harness, _runtime(), tmp_path)
+    driver.snapshot = lambda: "session-blob"
+    execution = PtyExecution(driver, _runtime())
+    execution.INPUT_TIMEOUT = execution.START_TIMEOUT = 0.01
+    execution.ATTEMPT_TIMEOUT = 0.01
+    execution.POLL_INTERVAL_S = 0.01
+    execution.handle = _rendering_handle()
+    execution._launched = True
+    monkeypatch.setattr(execution, "_wait_until", lambda *a, **k: None)
+    monkeypatch.setattr(
+        execution,
+        "_submit",
+        lambda *a: setattr(execution, "_deadline", 0.0),
+    )
+    monkeypatch.setattr(execution, "close", lambda: None)
+    if getattr(driver, "require_completion_signal", False):
+        with pytest.raises(TimeoutError, match="without a native completion signal"):
+            execution.run("work")
+    else:
+        result = execution.run("work")
+        assert result.ok and result.final_text == ""
+
+
+@pytest.mark.parametrize("harness", PTY_HARNESSES)
+def test_every_driver_speaks_the_base_completion_contract(harness, tmp_path):
+    """A completion without final text is a driver bug every dialect inherits:
+    completed() must raise, never hand the engine a textless stop event."""
+    driver = _driver(harness, _runtime(), tmp_path)
+    with pytest.raises(RuntimeError, match="no final text"):
+        driver.completed({"kind": "stop", "text": None})
+
+
+def _rendering_handle():
+    """A terminal handle that renders each write and never exits."""
+    state = {"generation": 0, "screen": [">"]}
+
+    def write_terminal(data):
+        state["generation"] += 1
+        state["screen"] = ["> " + data.decode(errors="replace")]
+
+    return SimpleNamespace(
+        terminal_screen=lambda: (state["screen"], 0, 0, state["generation"]),
+        is_paused=lambda: False,
+        write_terminal=write_terminal,
+        returncode=None,
+    )
+
+
 @pytest.mark.parametrize("harness", ALL_HARNESSES)
 @pytest.mark.parametrize("has_sandbox_tools", [False, True])
 def test_every_launch_carries_the_agency_mcp_servers(monkeypatch, harness, has_sandbox_tools):
@@ -115,10 +191,16 @@ def test_every_launch_carries_the_agency_mcp_servers(monkeypatch, harness, has_s
         captured["argv"] = argv
         captured["envp"] = envp
         # Snapshot the config home's files now: the attempt's cleanup
-        # deletes them before the test can scan for the MCP servers.
-        for path in agency_config_homes_dir().rglob("*"):
-            if path.is_file() and path.stat().st_size < 1_000_000:
-                captured.setdefault("files", []).append(path.read_text(errors="replace"))
+        # deletes them before the test can scan for the MCP servers. A
+        # dialect can locate its isolated home outside the default root
+        # (codex refuses executable helper aliases under /tmp), so scan
+        # every parent materialize_config_home may have used.
+        from agency.harness.agharness import config_home_parents
+
+        for parent in config_home_parents():
+            for path in parent.rglob("*"):
+                if path.is_file() and path.stat().st_size < 1_000_000:
+                    captured.setdefault("files", []).append(path.read_text(errors="replace"))
         handle = MagicMock()
         handle.wait.return_value = ('{"result": "done"}', "", 0)
         handle.terminal_screen.return_value = ([""] * 40, 0, 0, 1)

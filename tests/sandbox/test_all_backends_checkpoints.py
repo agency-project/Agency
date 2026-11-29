@@ -428,12 +428,12 @@ class TestResourceLimits:
         sb = box.sandbox(agconfig=box.config(idle_memory=memory))
         assert int(ok(sb, "cat /sys/fs/cgroup/memory.max")) == expected_bytes
 
-    def test_cpu_cap_above_the_host_cpu_count_is_clamped_to_it(self, box):
+    def test_cpu_cap_above_the_host_cpu_count_is_not_clamped(self, box):
         box.requires("cgroup_limits")
-        cap = (os.cpu_count() or 1) + 4  # the daemon refuses a larger quota
+        cap = (os.cpu_count() or 1) + 4  # above physical capacity: nonbinding
         sb = box.sandbox(agconfig=box.config(idle_cpus=cap))
         quota_microseconds, period_microseconds = ok(sb, "cat /sys/fs/cgroup/cpu.max").split()
-        assert int(quota_microseconds) / int(period_microseconds) == os.cpu_count()
+        assert int(quota_microseconds) / int(period_microseconds) == cap
 
     def test_cpu_and_memory_bookkeeping_through_the_pool(self, sb):
         pool = agResourcePool(gpus=[0], idle_cpus=1.0, idle_memory="1024m")

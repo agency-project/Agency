@@ -341,19 +341,13 @@ class NativeAdapter(HarnessAdapter):
         for m in raw_request.get("messages", []):
             role = m.get("role")
             if role == "tool":
-                messages.append(
-                    {
-                        "role": "tool",
-                        "blocks": [
-                            {
-                                "type": "tool_result",
-                                "index": 0,
-                                "tool_call_id": m.get("tool_call_id", ""),
-                                "text": m.get("content") or "",
-                            }
-                        ],
-                    }
-                )
+                # The same multipart handling the shared Chat Completions
+                # protocol applies, so native's tool results are never
+                # flattened or corrupted.
+                from .openai_chat_completions import ChatCompletionsProtocol
+
+                tool_result_block = ChatCompletionsProtocol._tool_result_block_of(m)
+                messages.append({"role": "tool", "blocks": [tool_result_block]})
                 continue
 
             blocks: "list[dict]" = []

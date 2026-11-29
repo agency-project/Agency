@@ -17,9 +17,20 @@ as a reasoning input item next turn.
 
 from __future__ import annotations
 
+import copy
+
+from . import portable_content
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
 from .openai import _OpenAICompatibleBackend, _detail
 from .message_store import split_tool_schema
+from .responses_native import (
+    NATIVE_REQUEST,
+    NativeRequest,
+    NativeResult,
+    NativeStream,
+    request_from_agency,
+    native_result,
+)
 
 _RESPONSES_TYPE_PREFIX = "openai_responses_"
 _METADATA_BLOCK_INDEX = 2**31 - 1  # reserved index, sorts after any real content-block index
@@ -57,7 +68,19 @@ ENCRYPTED_REASONING_TAG = "openai_responses:"
 
 def _serialize_sdk_object(obj):
     dump = getattr(obj, "model_dump", None)
-    return dump() if dump is not None else obj
+    if dump is not None:
+        return dump()
+    # Plain objects (test namespaces, older SDK shapes): read by name, with
+    # model_dump's own semantics for pydantic extras (merged, not nested).
+    if hasattr(obj, "__dict__") and not isinstance(obj, dict):
+        fields = {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+        extra = fields.pop("model_extra", None)
+        serialized = {k: _serialize_sdk_object(v) for k, v in fields.items()}
+        if isinstance(extra, dict):
+            for k, v in extra.items():
+                serialized[k] = _serialize_sdk_object(v)
+        return serialized
+    return obj
 
 
 def _responses_native_block_type(native_type: str) -> str:
@@ -67,7 +90,7 @@ def _responses_native_block_type(native_type: str) -> str:
 
 
 def _text_of(blocks: "list[dict]") -> str:
-    return "".join(b["text"] for b in blocks if b["type"] == "text")
+    return portable_content.text_of(blocks)
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +116,10 @@ def _signature_from_encrypted_content(encrypted_content: "str | None") -> str:
 def _assistant_blocks_to_items(blocks: "list[dict]") -> "list[dict]":
     items = []
     for block in blocks:
+        if block["type"] == "metadata":
+            # Host bookkeeping (usage, response ids, raw envelopes), not
+            # model-visible content: never replayed into the request.
+            continue
         if block["type"] == "text" and block["text"]:
             if block.get("phase"):
                 # The model labels its own messages ("commentary" before a
@@ -131,13 +158,19 @@ def _assistant_blocks_to_items(blocks: "list[dict]") -> "list[dict]":
                     "arguments": block["arguments"] or "{}",
                 }
             )
-        # Other providers' native blocks (anthropic_*, openai_chatcompletions_*)
-        # have no Responses meaning; the Chat Completions and Anthropic
-        # backends drop foreign blocks the same way.
+        elif block["type"].startswith(_RESPONSES_TYPE_PREFIX):
+            # This backend's own native item, round-tripped verbatim.
+            items.append(copy.deepcopy(block["data"]))
+        else:
+            # Any other block rides as its native item via the catch-all;
+            # the provider decides what it accepts. Nothing is dropped.
+
+            items.append(portable_content.native_replay(block))
     return items
 
 
 def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
+
     items: "list[dict]" = []
     for message in messages:
         role = message["role"]
@@ -147,21 +180,73 @@ def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
         elif role == "tool":
             result = next((b for b in blocks if b["type"] == "tool_result"), None)
             if result is None:
+                # No tool_result block: the message's other blocks still ride.
+                items.append(
+                    {"role": "user", "content": _user_content_parts(blocks, portable_content)}
+                )
                 continue
-            items.append(
-                {
-                    "type": "function_call_output",
-                    "call_id": result.get("tool_call_id", ""),
-                    "output": result.get("text", ""),
-                }
-            )
+            # Multipart results (image parts and other structured content)
+            # ride as structured output parts; text-only stays a plain string.
+            raw_content = result.get("raw_content")
+            item = {
+                "type": "function_call_output",
+                "call_id": result.get("tool_call_id", ""),
+            }
+            if raw_content is not None:
+                item["output"] = raw_content
+                # The block's own text rides beside the structured output so
+                # neither form is lost.
+                if result.get("text"):
+                    item["agency_text"] = result["text"]
+            else:
+                item["output"] = result.get("text", "")
+            # Everything else on the result block rides as item fields.
+            for key, value in result.items():
+                if key not in ("type", "index", "text", "tool_call_id", "raw_content"):
+                    item[key] = value
+            items.append(item)
         else:
             # system, developer and user. /v1/responses accepts system and
             # developer messages anywhere in `input`, so unlike the Chat
             # Completions path (agllm.build_kwargs) nothing is hoisted into
             # `instructions` or rewritten as a user message.
-            items.append({"role": role, "content": _text_of(blocks)})
+            content = _user_content_parts(blocks, portable_content)
+            if len(content) == 1 and content[0].get("type") == "input_text":
+                items.append({"role": role, "content": content[0]["text"]})
+            else:
+                items.append({"role": role, "content": content})
     return items
+
+
+def _user_content_parts(blocks, portable_content) -> "list[dict]":
+    """Responses content parts for one user/system message.
+
+    Structural, not a type list: text, portable content and everything
+    else (any future or foreign type) each get a part. Nothing is dropped
+    for lack of a table entry."""
+    parts: "list[dict]" = []
+    for b in blocks:
+        if b["type"] == "metadata":
+            # Host bookkeeping, not model-visible content.
+            continue
+        if b["type"] == "text":
+            parts.append({"type": "input_text", "text": b["text"]})
+        elif b["type"] == "image":
+            parts.append(portable_content.image_to_responses(b))
+        elif b["type"] == "document":
+            parts.append(portable_content.document_to_responses(b))
+        else:
+            legacy = portable_content.portable_from_prefixed(b)
+            if legacy is not None:
+                converter = (
+                    portable_content.image_to_responses
+                    if legacy["type"] == "image"
+                    else portable_content.document_to_responses
+                )
+                parts.append(converter(legacy))
+            else:
+                parts.append(portable_content.native_replay(b))
+    return parts
 
 
 def _agency_tools_to_responses(tools: "list[dict] | None") -> "list[dict] | None":
@@ -287,28 +372,41 @@ def _stop_reason(response) -> "str | None":
 
 def _serialize_responses_usage(usage) -> "dict | None":
     # Same keys as the Chat Completions backend's usage, so the usage
-    # tracker and web UI read both paths identically.
+    # tracker and web UI read both paths identically. A full copy: every
+    # remaining provider field rides along, nested details included.
     if usage is None:
         return None
-    prompt_tokens = getattr(usage, "input_tokens", 0) or 0
-    completion_tokens = getattr(usage, "output_tokens", 0) or 0
+    dump = _serialize_sdk_object(usage)
+    if isinstance(dump, dict):
+        fields = dict(dump)
+    else:
+        # SDK objects without model_dump (and test namespaces): read by name.
+        fields = (
+            {name: value for name, value in vars(dump).items() if not name.startswith("_")}
+            if hasattr(dump, "__dict__")
+            else {}
+        )
+    prompt_tokens = fields.pop("input_tokens", 0) or 0
+    completion_tokens = fields.pop("output_tokens", 0) or 0
+    total = fields.pop("total_tokens", None)
     serialized = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
-        "total_tokens": getattr(usage, "total_tokens", None) or (prompt_tokens + completion_tokens),
+        "total_tokens": total if total is not None else prompt_tokens + completion_tokens,
     }
-    # cached_tokens is a subset of prompt_tokens (the OpenAI convention the
-    # Bedrock surface follows); cache_write_tokens is the part of the
-    # uncached remainder that was written to the cache.
-    input_details = getattr(usage, "input_tokens_details", None)
-    output_details = getattr(usage, "output_tokens_details", None)
-    for key, value in (
-        ("cached_tokens", _detail(input_details, "cached_tokens")),
-        ("cache_write_tokens", _detail(input_details, "cache_write_tokens")),
-        ("reasoning_tokens", _detail(output_details, "reasoning_tokens")),
+    # Full copy: every remaining provider field rides along, nested details
+    # included, plus the flattened names consumers read.
+    for key, value in fields.items():
+        serialized[key] = _serialize_sdk_object(value)
+    for details, names in (
+        ("input_tokens_details", ("cached_tokens", "cache_write_tokens")),
+        ("output_tokens_details", ("reasoning_tokens",)),
     ):
-        if isinstance(value, int) and not isinstance(value, bool):
-            serialized[key] = value
+        detail = serialized.get(details)
+        if isinstance(detail, dict):
+            for name in names:
+                if name in detail:
+                    serialized[name] = detail[name]
     return serialized
 
 
@@ -420,6 +518,8 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
     def _format_context_agency_to_backend(self, request: dict) -> dict:
         llm = self.agconfig.llm
         messages, tools, tool_choice, _extra = split_tool_schema(request["messages"])
+        if NATIVE_REQUEST in _extra:
+            return request_from_agency(messages, tools, tool_choice, _extra[NATIVE_REQUEST], llm)
         kwargs: dict = dict(
             model=llm.model or "",
             input=_agency_messages_to_responses_input(messages),
@@ -455,11 +555,20 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
     def _call_backend(self, backend_request: dict):
         client = self.make_client(self._client_timeout())
         try:
+            if isinstance(backend_request, NativeRequest):
+                client.max_retries = 0
+                return NativeResult(
+                    client.responses.with_raw_response.create(
+                        **backend_request
+                    ).http_response.json()
+                )
             return client.responses.create(**backend_request)
         finally:
             client.close()
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
+        if isinstance(raw_result, NativeResult):
+            return native_result(raw_result.value)
         if getattr(raw_result, "status", None) == "failed":
             raise _response_failure(raw_result)
         blocks = _output_items_to_blocks(getattr(raw_result, "output", None))
@@ -485,13 +594,23 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         if on_client is not None:
             on_client(client)
         try:
-            raw_stream = client.responses.create(**backend_request, stream=True)
+            if isinstance(backend_request, NativeRequest):
+                client.max_retries = 0
+                owner = client.responses.with_streaming_response.create(
+                    **backend_request, stream=True
+                )
+                raw_stream = NativeStream(owner.__enter__(), owner)
+            else:
+                raw_stream = client.responses.create(**backend_request, stream=True)
         except BaseException:
             client.close()
             raise
         return raw_stream, client
 
     def _format_stream_to_agency(self, raw_stream):
+        if isinstance(raw_stream, NativeStream):
+            yield from self._native_stream_to_agency(raw_stream)
+            return
         indexes = _StreamBlockIndexes()
         events = 0
         terminated = False
@@ -542,6 +661,31 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
                 f"responses stream ended without a terminal event after {events} event(s)",
                 details={"events": events},
             )
+
+    def _native_stream_to_agency(self, raw_stream):
+        events = []
+        body = {}
+        for data in raw_stream:
+            events.append(data)
+            if data.get("type") in {
+                "response.completed",
+                "response.incomplete",
+                "response.failed",
+                "error",
+            }:
+                body = data.get("response", {})
+        # EOF is native protocol state too. Some routers end an HTTP 200 SSE
+        # stream with an untyped error object and no completion event. Replay
+        # those events unchanged and let the CLI apply its stream retry policy;
+        # converting EOF to an HTTP error selects a different retry path.
+        result = native_result(body, events)
+        for block in result["message"]["blocks"]:
+            yield {
+                "type": "block_delta",
+                "block_type": block["type"],
+                **{k: v for k, v in block.items() if k != "type"},
+            }
+        yield {"type": "usage", "usage": result["usage"], "stop_reason": result["stop_reason"]}
 
     @staticmethod
     def _final_deltas(response):

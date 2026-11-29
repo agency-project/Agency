@@ -334,6 +334,11 @@ class KimiDriver(PtyDriver):
         return snapshot_session(self.root, self.name, self.session_id)
 
 
+# DEFAULT_COMPACTION_CONFIG.reservedContextSize in Kimi Code 0.42.0.
+_KIMI_DEFAULT_RESERVE = 50_000
+_KIMI_TRIGGER_RATIO = 0.85
+
+
 class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
     _DEFAULT_BINARY = "kimi"
     _HARNESS = "kimi"

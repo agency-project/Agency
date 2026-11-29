@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import sys
 import uuid
 from pathlib import Path
 
@@ -39,7 +40,14 @@ def run_pty_attempt(adapter, runtime, *, prompt, resume_session_id, prior_sessio
     )
 
     def factory():
-        root = materialize_config_home(runtime.engine_name)
+        home_options = {}
+        if getattr(adapter, "_CONFIG_HOME_IN_USER_DATA", False):
+            # Codex refuses executable helper aliases beneath the OS temp
+            # directory. The isolated home still has ordinary session cleanup.
+            from ...agharness import config_home_parents
+
+            home_options["parent"] = config_home_parents()[1]
+        root = materialize_config_home(runtime.engine_name, **home_options)
         bridge = BridgeClient(
             runtime.harness_base_url, runtime.token, timeout_s=_PROFILER_BRIDGE_TIMEOUT_S
         )
@@ -73,6 +81,9 @@ class PtyDriver:
     ATTEMPT_TIMEOUT = 300.0
     # Whether terminal output alone should extend the attempt deadline.
     activity_extends_deadline = False
+    # Whether idling out the attempt is a failure (the CLI promises a native
+    # completion signal) rather than evidence the CLI is done.
+    require_completion_signal = False
 
     def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
         self.root = root
@@ -137,6 +148,9 @@ class PtyDriver:
         # Unique content also fences two submissions with identical user text,
         # which is what a CLI-assigned turn identity is matched against.
         return f"[Agency {label} {uuid.uuid4().hex}]"
+
+    def pasted(self, handle, wait_until, previous_generation):
+        """Optional native composer acknowledgment before pressing Enter."""
 
     def begin_turn(self, prompt):
         """Return a turn identity this driver commits itself, else None."""
@@ -220,7 +234,11 @@ class _HookPtyDriver(PtyDriver):
 
         def command(script):
             return [
-                {"hooks": [{"type": "command", "command": "python3 " + shlex.quote(str(script))}]}
+                {
+                    "hooks": [
+                        {"type": "command", "command": shlex.join([sys.executable, str(script)])}
+                    ]
+                }
             ]
 
         hooks = {event: command(lifecycle) for event in self._HOOK_EVENTS}

@@ -815,11 +815,17 @@ class TestDockerRunFlags:
         assert cmd[cmd.index("--annotation") + 1] == "org.criu.config=/zfs/criu.conf"
         assert not any(arg.startswith("--init-path") for arg in cmd)
 
+    def test_ptrace_cap_is_always_present(self):
+        # Native harness supervision needs SYS_PTRACE on every launch, not
+        # only CRIU fast-resume ones.
+        cmd = started_run_cmd(make_backend("docker"))
+        assert "--cap-add=SYS_PTRACE" in cmd
+
     def test_no_criu_flags_without_fast_resume(self):
         backend = make_backend("docker")
         backend._checkpoint_storage = SimpleNamespace(prepare=Mock(), criu_ready=True)
         cmd = started_run_cmd(backend)
-        assert "--cap-add=SYS_PTRACE" not in cmd and "--annotation" not in cmd
+        assert "--annotation" not in cmd and "--init-path" not in cmd
 
 
 class TestDockerNativeZfsStorage:
