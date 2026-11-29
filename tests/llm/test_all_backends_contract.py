@@ -6,10 +6,16 @@ behavior the base agllm class promises to every caller, with zero
 backend-specific code. Dialect details (wire formats, provider quirks) stay
 in each backend's own test file. _MockBackend is deliberately absent: it
 does not subclass agllm, so the contract does not apply to it.
+
+The translation tests at the bottom are driven by tests/preservation_policy.py
+(the per-family, per-dialect policy table) and tests/llm/corpus.py (the
+canonical fixtures), so every backend is checked against the same statements
+of what may be lost.
 """
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -26,6 +32,13 @@ from agency.llm.bedrock import (
 )
 from agency.llm.openai import _OpenAICompatibleBackend
 from agency.llm.openai_responses import _OpenAIResponsesBackend
+from tests.preservation_policy import (
+    DROPPED,
+    PRESERVED,
+    TRANSLATED,
+    dialect_of,
+    policy,
+)
 
 # (id, llmconfig fields, the backend class for_config must select). The class
 # column feeds only the selection test; everything else ignores it.
@@ -302,3 +315,239 @@ def test_change_config_and_get_config_copy_are_clones(backend):
     backend.change_config(caller_owned)
     caller_owned.llm.max_tokens = 99_999
     assert backend.agconfig.llm.max_tokens != 99_999
+
+
+# ---------------------------------------------------------------------------
+# Translation contracts, driven by the preservation policy table
+# ---------------------------------------------------------------------------
+
+
+def _wire_text(backend_request: dict) -> str:
+    """Every string a backend request carries, for presence/absence scans."""
+    return json.dumps(backend_request, default=str)
+
+
+def _egress_request(backend, messages) -> dict:
+    from tests.llm.corpus import TOOL_SCHEMA
+
+    request = {"messages": messages}
+    if messages and messages[0].get("role") == "assistant":
+        request = {
+            "messages": [
+                {"role": "user", "blocks": [{"type": "text", "index": 0, "text": "hi"}]},
+                *messages,
+            ]
+        }
+    # A tool schema keeps tool-shaped requests valid for every dialect.
+    request["messages"] = request["messages"]
+    from agency.llm.message_store import with_tool_schema
+
+    return backend._format_context_agency_to_backend(
+        {"messages": with_tool_schema(request["messages"], [TOOL_SCHEMA], None)}
+    )
+
+
+OWN_UNKNOWN_BLOCKS = {
+    # A message whose one block is the dialect's own prefixed unknown block.
+    "A": (
+        "search_result",
+        [
+            {
+                "role": "user",
+                "blocks": [
+                    {
+                        "type": "anthropic_search_result",
+                        "index": 0,
+                        "data": {
+                            "type": "search_result",
+                            "source": {"type": "text"},
+                            "title": "doc",
+                            "citations": [],
+                        },
+                    }
+                ],
+            }
+        ],
+    ),
+    "R": (
+        "local_shell_call",
+        [
+            {
+                "role": "assistant",
+                "blocks": [
+                    {
+                        "type": "openai_responses_local_shell_call",
+                        "index": 0,
+                        "data": {"type": "local_shell_call", "call_id": "c1"},
+                    }
+                ],
+            }
+        ],
+    ),
+    "C": (
+        "annotations",
+        [
+            {
+                "role": "assistant",
+                "blocks": [
+                    {
+                        "type": "openai_chatcompletions_annotations",
+                        "index": 0,
+                        "data": [{"type": "url_citation", "url": "https://x"}],
+                    }
+                ],
+            }
+        ],
+    ),
+    "B": (
+        "guardContent",
+        [
+            {
+                "role": "user",
+                "blocks": [
+                    {
+                        "type": "bedrock_converse_guardContent",
+                        "index": 0,
+                        "data": {"guardContent": {"text": {"text": "guarded"}}},
+                    }
+                ],
+            }
+        ],
+    ),
+}
+
+FOREIGN_MARKERS = ("search_result", "local_shell_call", "annotations")
+
+
+@pytest.mark.parametrize(
+    "family",
+    [
+        "plain text",
+        "tool call identity",
+        "text citations",
+        "own-dialect unknown block",
+        "foreign-dialect block",
+        "refusal",
+    ],
+)
+def test_request_families_follow_the_preservation_policy(backend, family):
+    from tests.llm.corpus import EGRESS_RESPONSE_BLOCKS
+
+    dialect = dialect_of(type(backend))
+    expected = policy(family, "egress", dialect)
+    if family == "own-dialect unknown block":
+        marker, messages = OWN_UNKNOWN_BLOCKS[dialect]
+        if expected == DROPPED:
+            pytest.skip(f"{dialect} has no unknown-block round trip")
+        rendered = _wire_text(_egress_request(backend, messages))
+        assert marker in rendered
+        return
+    if family == "foreign-dialect block":
+        # Every dialect's foreign marker must be absent, whichever it is.
+        for other_dialect, (marker, messages) in OWN_UNKNOWN_BLOCKS.items():
+            if other_dialect == dialect:
+                continue
+            rendered = _wire_text(_egress_request(backend, messages))
+            assert marker not in rendered, f"{dialect} egress leaked {other_dialect} content"
+        return
+    messages = EGRESS_RESPONSE_BLOCKS[family]
+    rendered = _wire_text(_egress_request(backend, messages))
+    if family == "plain text":
+        assert "hello world" in rendered
+        return
+    if family == "tool call identity":
+        assert "call1" in rendered and "get_weather" in rendered
+        return
+    if family == "text citations":
+        if expected == PRESERVED:
+            assert "citations" in rendered
+        else:
+            assert "citations" not in rendered
+        return
+    if family == "refusal":
+        if expected in (TRANSLATED, PRESERVED):
+            assert "cannot help with that" in rendered
+        else:
+            assert "cannot help with that" not in rendered
+        return
+    raise AssertionError(f"unhandled family {family}")
+
+
+def test_signed_thinking_follows_the_dialect_policy(backend):
+    from tests.llm.corpus import assistant_responses_reasoning, assistant_thinking
+
+    dialect = dialect_of(type(backend))
+    rendered = _wire_text(_egress_request(backend, [assistant_thinking()]))
+    carries_signature = "sig123" in rendered
+    if dialect == "A":
+        assert carries_signature
+    elif dialect == "R":
+        # An Anthropic signature cannot be replayed as Responses encrypted
+        # reasoning; the block is dropped with a warning.
+        assert not carries_signature
+    else:
+        # C replays signed thinking through thinking_blocks; B through
+        # reasoningContent.signature.
+        assert carries_signature
+
+    rendered = _wire_text(_egress_request(backend, [assistant_responses_reasoning()]))
+    carries_encrypted = "enc42" in rendered
+    if dialect == "R":
+        assert carries_encrypted
+    else:
+        assert not carries_encrypted
+
+
+def test_unsigned_thinking_follows_the_dialect_policy(backend):
+    from tests.llm.corpus import assistant_unsigned_thinking
+
+    dialect = dialect_of(type(backend))
+    expected = policy("unsigned thinking", "egress", dialect)
+    rendered = _wire_text(_egress_request(backend, [assistant_unsigned_thinking()]))
+    carries = "freeform trace" in rendered
+    assert carries == (expected in (PRESERVED, TRANSLATED))
+
+
+def test_tool_result_families_follow_the_preservation_policy(backend):
+    from tests.llm.corpus import TOOL_RESULT_RAW_CONTENT, assistant_tool_call, tool_result_message
+
+    dialect = dialect_of(type(backend))
+    messages = [
+        assistant_tool_call(),
+        tool_result_message(text="sunny, 18C", raw_content=TOOL_RESULT_RAW_CONTENT),
+    ]
+    rendered = _wire_text(_egress_request(backend, messages))
+    # Raw content: A sends it verbatim, R as structured output, C/B degrade
+    # to text, and the image part never survives C/B.
+    if dialect in ("A", "R"):
+        assert "abc123" in rendered
+    else:
+        assert "abc123" not in rendered
+        assert "sunny, 18C" in rendered
+
+    messages = [assistant_tool_call(), tool_result_message(is_error=True)]
+    rendered = _wire_text(_egress_request(backend, messages))
+    if dialect == "A":
+        assert "is_error" in rendered
+    elif dialect == "B":
+        assert "error" in rendered
+    else:
+        assert "is_error" not in rendered
+
+
+def test_system_messages_follow_the_preservation_policy(backend):
+    from tests.llm.corpus import mid_conversation_system, system_message
+
+    dialect = dialect_of(type(backend))
+    messages = [
+        system_message("be helpful"),
+        {"role": "user", "blocks": [{"type": "text", "index": 0, "text": "hi"}]},
+        mid_conversation_system("switch to plan mode"),
+        {"role": "user", "blocks": [{"type": "text", "index": 0, "text": "again"}]},
+    ]
+    rendered = _wire_text(_egress_request(backend, messages))
+    assert "be helpful" in rendered
+    assert "switch to plan mode" in rendered
+    if dialect == "R":
+        # Responses keeps system/developer in place at any position.
+        assert rendered.count('"developer"') + rendered.count('"system"') >= 2

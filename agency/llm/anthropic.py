@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from .agllm import agllm
+from .agllm import _UNKNOWN_FIELD_PREFIXES, agllm
 from .message_store import split_tool_schema
 from .openai_responses import ENCRYPTED_REASONING_TAG
 
@@ -224,6 +224,16 @@ def _unknown_block_to_anthropic(b: dict) -> dict:
     return merged
 
 
+def _foreign_block_warning(block: dict) -> "str | None":
+    """Human text for a foreign-dialect block that has no Anthropic wire
+    shape, or None when the block is not a known foreign family."""
+    refusal_type = f"{_UNKNOWN_FIELD_PREFIXES[0]}refusal"
+    if block["type"] == refusal_type:
+        data = block.get("data")
+        return f"The assistant refused: {data}" if data else "The assistant refused."
+    return None
+
+
 def _text_block_to_anthropic(b: dict) -> dict:
     block = {"type": "text", "text": b["text"]}
     if b.get("citations"):
@@ -300,6 +310,10 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
                         content_blocks.append(_text_block_to_anthropic(b))
                     elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
                         content_blocks.append(_unknown_block_to_anthropic(b))
+                    else:
+                        refusal = _foreign_block_warning(b)
+                        if refusal is not None:
+                            content_blocks.append({"type": "text", "text": refusal})
                 out.append({"role": "user", "content": content_blocks})
         elif role == "assistant":
             anthropic_blocks: list[dict] = []
@@ -336,6 +350,10 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
                     )
                 elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
                     anthropic_blocks.append(_unknown_block_to_anthropic(b))
+                else:
+                    refusal = _foreign_block_warning(b)
+                    if refusal is not None:
+                        anthropic_blocks.append({"type": "text", "text": refusal})
             if dropped_thinking:
                 _warn_once(
                     ("thinking", "unsigned"),
@@ -358,6 +376,8 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
                 "tool_use_id": result_block.get("tool_call_id", "") if result_block else "",
                 "content": raw_content if raw_content is not None else content,
             }
+            if result_block and result_block.get("is_error"):
+                result["is_error"] = True
             prev_content = out[-1]["content"] if out and out[-1]["role"] == "user" else None
             if isinstance(prev_content, list):
                 prev_content.append(result)

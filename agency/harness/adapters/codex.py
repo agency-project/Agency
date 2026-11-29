@@ -52,6 +52,28 @@ def _responses_content_to_blocks(content) -> "list[dict]":
     return blocks
 
 
+def _tool_result_block(call_id: str, content) -> dict:
+    """One agency tool_result block from a Responses function_call_output.
+
+    Multipart output (image parts and other structured content) is kept as
+    raw_content the same way the Claude adapter keeps it, rather than
+    flattened to text alone."""
+    block = {
+        "type": "tool_result",
+        "index": 0,
+        "tool_call_id": call_id,
+        "text": _responses_content_to_text(content),
+    }
+    if isinstance(content, list):
+        has_non_text = any(
+            not (isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text"))
+            for c in content
+        )
+        if has_non_text:
+            block["raw_content"] = content
+    return block
+
+
 def _flatten_unknown_fragment(fragment) -> dict:
     if not isinstance(fragment, dict):
         return {}
@@ -726,12 +748,7 @@ class CodexAdapter(HarnessAdapter):
                         {
                             "role": "tool",
                             "blocks": [
-                                {
-                                    "type": "tool_result",
-                                    "index": 0,
-                                    "tool_call_id": item.get("call_id", ""),
-                                    "text": _responses_content_to_text(item.get("output")),
-                                }
+                                _tool_result_block(item.get("call_id", ""), item.get("output"))
                             ],
                         }
                     )

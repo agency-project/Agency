@@ -25,7 +25,8 @@ import re
 import httpx
 import openai
 
-from .agllm import agllm
+from .agllm import _warn_once, agllm
+from .openai_responses import ENCRYPTED_REASONING_TAG
 from .message_store import split_tool_schema
 from .openai import _OpenAICompatibleBackend
 from .anthropic import (
@@ -272,9 +273,21 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[str | None, lis
                 if b["type"] == "text":
                     content.append({"text": b["text"]})
                 elif b["type"] == "thinking":
+                    signature = b.get("signature") or ""
+                    if signature.startswith(ENCRYPTED_REASONING_TAG):
+                        # Another provider's opaque reasoning state cannot be
+                        # replayed as Converse reasoningText; the turn's text
+                        # and tool calls are kept, like the Anthropic backend.
+                        _warn_once(
+                            ("converse_drops_foreign_reasoning",),
+                            "dropping a reasoning block that carries another provider's opaque "
+                            "state: it cannot be replayed on the Converse API, so the model will "
+                            "not see that turn's reasoning.",
+                        )
+                        continue
                     reasoning_text: dict = {"text": b["text"]}
-                    if b.get("signature"):
-                        reasoning_text["signature"] = b["signature"]
+                    if signature:
+                        reasoning_text["signature"] = signature
                     content.append({"reasoningContent": {"reasoningText": reasoning_text}})
                 elif b["type"] == "tool_use":
                     try:
@@ -300,7 +313,9 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[str | None, lis
                 "toolResult": {
                     "toolUseId": result_block.get("tool_call_id", "") if result_block else "",
                     "content": [{"text": result_block.get("text", "") if result_block else ""}],
-                    "status": "success",
+                    "status": "error"
+                    if result_block and result_block.get("is_error")
+                    else "success",
                 }
             }
             prev = out[-1] if out and out[-1]["role"] == "user" else None

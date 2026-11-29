@@ -17,6 +17,8 @@ as a reasoning input item next turn.
 
 from __future__ import annotations
 
+import copy
+
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
 from .openai import _OpenAICompatibleBackend, _detail
 from .message_store import split_tool_schema
@@ -139,6 +141,9 @@ def _assistant_blocks_to_items(blocks: "list[dict]") -> "list[dict]":
                     "arguments": block["arguments"] or "{}",
                 }
             )
+        elif block["type"].startswith(_RESPONSES_TYPE_PREFIX):
+            # This backend's own native item, round-tripped verbatim.
+            items.append(copy.deepcopy(block["data"]))
         # Other providers' native blocks (anthropic_*, openai_chatcompletions_*)
         # have no Responses meaning; the Chat Completions and Anthropic
         # backends drop foreign blocks the same way.
@@ -156,11 +161,15 @@ def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
             result = next((b for b in blocks if b["type"] == "tool_result"), None)
             if result is None:
                 continue
+            # Multipart results (image parts and other structured content)
+            # ride as structured output parts; text-only stays a plain string.
+            raw_content = result.get("raw_content")
+            output = raw_content if raw_content is not None else result.get("text", "")
             items.append(
                 {
                     "type": "function_call_output",
                     "call_id": result.get("tool_call_id", ""),
-                    "output": result.get("text", ""),
+                    "output": output,
                 }
             )
         else:

@@ -126,19 +126,31 @@ class ChatCompletionsProtocol:
         for m in raw_request.get("messages", []):
             role = m.get("role")
             if role == "tool":
-                messages.append(
-                    {
-                        "role": "tool",
-                        "blocks": [
-                            {
-                                "type": "tool_result",
-                                "index": 0,
-                                "tool_call_id": m.get("tool_call_id", ""),
-                                "text": m.get("content") or "",
-                            }
-                        ],
-                    }
-                )
+                tool_result_block = {
+                    "type": "tool_result",
+                    "index": 0,
+                    "tool_call_id": m.get("tool_call_id", ""),
+                    "text": "",
+                }
+                content = m.get("content")
+                if isinstance(content, str):
+                    tool_result_block["text"] = content
+                elif isinstance(content, list):
+                    # Multipart tool output (image parts and other structured
+                    # content) is kept as raw_content the same way the Claude
+                    # adapter keeps it, rather than flattened to text alone.
+                    text_parts = [
+                        p.get("text", "")
+                        for p in content
+                        if isinstance(p, dict) and p.get("type") == "text"
+                    ]
+                    tool_result_block["text"] = "".join(text_parts)
+                    has_non_text = any(
+                        not (isinstance(p, dict) and p.get("type") == "text") for p in content
+                    )
+                    if has_non_text:
+                        tool_result_block["raw_content"] = content
+                messages.append({"role": "tool", "blocks": [tool_result_block]})
                 continue
 
             blocks: "list[dict]" = []

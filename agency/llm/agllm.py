@@ -550,10 +550,21 @@ class agllm:
                     ]
             elif role == "tool":
                 result_block = next((b for b in blocks if b["type"] == "tool_result"), None)
+                # Chat Completions tool messages accept text parts only, so
+                # multipart raw content degrades to its text.
+                content = ""
+                if result_block:
+                    content = result_block.get("text", "")
+                    if not content and result_block.get("raw_content"):
+                        content = "".join(
+                            part.get("text", "")
+                            for part in result_block["raw_content"]
+                            if isinstance(part, dict) and part.get("type") == "text"
+                        )
                 wire_msg = {
                     "role": "tool",
                     "tool_call_id": result_block.get("tool_call_id", "") if result_block else "",
-                    "content": result_block.get("text", "") if result_block else "",
+                    "content": content,
                 }
             elif is_system_class and (conversation_started or system_class_used):
                 # The wire schema itself allows this role anywhere in the
