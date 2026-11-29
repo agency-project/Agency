@@ -265,6 +265,19 @@ def _agency_tools_to_responses(tools: "list[dict] | None") -> "list[dict] | None
         # arbitrary MCP/native tool schemas don't satisfy.
         if "strict" in fn:
             responses_tool["strict"] = fn["strict"]
+        # A harness's extra tool fields ride back out, each under its own
+        # name; a future tool field survives the round trip.
+        for fields_key in (
+            "anthropic_tool_fields",
+            "responses_tool_fields",
+            "chatcompletions_tool_fields",
+        ):
+            for k, v in (tool.get(fields_key) or {}).items():
+                responses_tool.setdefault(k, copy.deepcopy(v))
+        # A Chat Completions harness's extras ride inside the function dict.
+        for k, v in fn.items():
+            if k not in ("name", "description", "parameters", "strict"):
+                responses_tool.setdefault(k, copy.deepcopy(v))
         converted.append(responses_tool)
     return converted
 

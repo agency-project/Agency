@@ -490,6 +490,19 @@ def _agency_tools_to_anthropic(tools: "list[dict] | None") -> "list[dict] | None
         # explicit True is forwarded.
         if fn.get("strict") is True:
             tool["strict"] = True
+        # A harness's extra tool fields ride back out, each under its own
+        # name; a future tool field survives the round trip.
+        for fields_key in (
+            "anthropic_tool_fields",
+            "responses_tool_fields",
+            "chatcompletions_tool_fields",
+        ):
+            for k, v in (t.get(fields_key) or {}).items():
+                tool.setdefault(k, copy.deepcopy(v))
+        # A Chat Completions harness's extras ride inside the function dict.
+        for k, v in fn.items():
+            if k not in ("name", "description", "parameters", "strict"):
+                tool.setdefault(k, copy.deepcopy(v))
         converted.append(tool)
     return converted
 

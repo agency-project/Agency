@@ -169,16 +169,24 @@ def _responses_tools_to_agency(routes) -> "list[dict] | None":
                 "required": ["input"],
                 "additionalProperties": False,
             }
-        converted.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": description,
-                    "parameters": parameters,
-                },
-            }
-        )
+        extra_fields = {
+            k: v
+            for k, v in t.items()
+            if k not in ("name", "description", "parameters", "type", "format")
+        }
+        converted_tool = {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            },
+        }
+        # A non-empty side dict rides so a future Responses tool field
+        # survives; an empty one adds nothing.
+        if extra_fields:
+            converted_tool["responses_tool_fields"] = extra_fields
+        converted.append(converted_tool)
     return converted or None
 
 

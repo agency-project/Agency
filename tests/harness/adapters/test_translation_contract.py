@@ -246,3 +246,195 @@ def test_end_to_end_translation_round_trip(harness, backend_dialect):
     harness_response = adapter._format_context_agency_to_harness(_agency_assistant_response(), "m")
     assert "It is sunny and 18C in SF." in json.dumps(harness_response, default=str)
     assert "suggest_outfit" in json.dumps(harness_response, default=str)
+
+
+# ---------------------------------------------------------------------------
+# Modality and non-message content: images, documents, unknown modalities,
+# tool definitions and generation parameters, in both directions.
+# ---------------------------------------------------------------------------
+
+from tests.llm.corpus import (  # noqa: E402
+    DOC_TITLE,
+    IMAGE_PNG_B64,
+    IMAGE_URL,
+    PDF_B64,
+)
+
+# Each harness dialect's native emission, per carrier.
+_HARNESS_MODILITY_EMISSIONS = {
+    "claude_code": {
+        "image_base64": (
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": IMAGE_PNG_B64},
+            },
+            IMAGE_PNG_B64,
+        ),
+        "image_url": (
+            {"type": "image", "source": {"type": "url", "url": IMAGE_URL}},
+            IMAGE_URL,
+        ),
+        "document_base64": (
+            {
+                "type": "document",
+                "title": DOC_TITLE,
+                "source": {"type": "base64", "media_type": "application/pdf", "data": PDF_B64},
+            },
+            PDF_B64,
+        ),
+    },
+    "codex": {
+        "image_base64": (
+            {"type": "input_image", "image_url": f"data:image/png;base64,{IMAGE_PNG_B64}"},
+            IMAGE_PNG_B64,
+        ),
+        "image_url": ({"type": "input_image", "image_url": IMAGE_URL}, IMAGE_URL),
+        "document_base64": (
+            {
+                "type": "input_file",
+                "file_data": f"data:application/pdf;base64,{PDF_B64}",
+                "filename": DOC_TITLE,
+            },
+            PDF_B64,
+        ),
+    },
+    "opencode": {
+        "image_base64": (
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{IMAGE_PNG_B64}"}},
+            IMAGE_PNG_B64,
+        ),
+        "image_url": ({"type": "image_url", "image_url": {"url": IMAGE_URL}}, IMAGE_URL),
+        "document_base64": (
+            {
+                "type": "file",
+                "file": {
+                    "file_data": f"data:application/pdf;base64,{PDF_B64}",
+                    "filename": DOC_TITLE,
+                },
+            },
+            PDF_B64,
+        ),
+    },
+}
+
+
+@pytest.mark.parametrize("carrier", ["image_base64", "image_url", "document_base64"])
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_harness_modality_emission_reaches_agency(harness, carrier):
+    """A harness's native image/document emission becomes a first-class
+    portable block (or its dialect's catch-all), carrying the payload."""
+    emission, marker = _HARNESS_MODILITY_EMISSIONS[harness][carrier]
+    body = _harness_request(harness)
+    if harness == "codex":
+        body["input"].append(
+            {"type": "message", "role": "user", "content": [emission]}
+            if carrier.startswith("image")
+            else emission
+        )
+    else:
+        body["messages"].append({"role": "user", "content": [emission]})
+    agency_context = _adapter(harness)._format_context_harness_to_agency(body)
+    rendered = json.dumps(agency_context, default=str)
+    assert marker in rendered, f"{harness} ingress lost {carrier} content"
+    # The document's title survives with it.
+    if carrier.startswith("document"):
+        assert DOC_TITLE in rendered, f"{harness} ingress lost the document title"
+
+
+@pytest.mark.parametrize("carrier", ["image_base64", "image_url", "document_base64"])
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize("backend_dialect", ["A", "R", "C", "B"])
+def test_harness_modality_emission_reaches_every_backend_wire(harness, carrier, backend_dialect):
+    """The full harness x backend matrix for modality content: what the
+    harness emitted rides out on every backend's own wire shape."""
+    emission, marker = _HARNESS_MODILITY_EMISSIONS[harness][carrier]
+    body = _harness_request(harness)
+    if harness == "codex":
+        body["input"].append(
+            {"type": "message", "role": "user", "content": [emission]}
+            if carrier.startswith("image")
+            else emission
+        )
+    else:
+        body["messages"].append({"role": "user", "content": [emission]})
+    adapter = _adapter(harness)
+    backend = _backend(backend_dialect)
+    agency_context = adapter._format_context_harness_to_agency(body)
+    wire = backend._format_context_agency_to_backend(agency_context)
+    rendered = json.dumps(wire, default=str)
+    assert marker in rendered, f"{backend_dialect} wire lost {harness} {carrier}"
+
+
+@pytest.mark.parametrize(
+    "unknown_part",
+    [
+        # Modalities no harness dialect models: they must ride anyway.
+        {
+            "type": "input_audio",
+            "input_audio": {"data": "UklGRg==", "format": "wav"},
+            "transcript_hint": "hello",
+        },
+        {"type": "video_clip", "video_url": "https://example.com/clip.mp4"},
+        {"type": "hologram_projection", "depth_mm": 42},
+    ],
+)
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_unknown_modality_harness_emission_rides(harness, unknown_part):
+    """A harness emission of a modality no dialect knows rides into Agency
+    through the catch-all and out to the Chat Completions wire."""
+    body = _harness_request(harness)
+    if harness == "codex":
+        body["input"].append({"type": "message", "role": "user", "content": [unknown_part]})
+    else:
+        body["messages"].append({"role": "user", "content": [unknown_part]})
+    adapter = _adapter(harness)
+    agency_context = adapter._format_context_harness_to_agency(body)
+    rendered = json.dumps(agency_context, default=str)
+    marker = next(
+        (v for k, v in unknown_part.items() if isinstance(v, (str, int)) and k != "type"),
+        None,
+    )
+    assert marker is not None
+    assert str(marker) in rendered, (
+        f"{harness} ingress dropped unknown modality {unknown_part['type']!r}"
+    )
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_tool_definition_extra_fields_ride(harness):
+    """A tool definition's unknown fields survive ingress and reach the
+    backend wire: nothing selects a subset of a tool dict."""
+    body = _harness_request(harness)
+    # Each dialect's own tool shape: A tools are flat, C tools nest a
+    # function dict, R tools are flat with a type.
+    if harness == "opencode":
+        body["tools"][0]["function"]["future_tool_field"] = {"strictness": "ultra"}
+    else:
+        body["tools"][0]["future_tool_field"] = {"strictness": "ultra"}
+    adapter = _adapter(harness)
+    agency_context = adapter._format_context_harness_to_agency(body)
+    rendered = json.dumps(agency_context, default=str)
+    assert "future_tool_field" in rendered, f"{harness} ingress lost a tool field"
+    for backend_dialect in ("A", "R", "C", "B"):
+        wire = _backend(backend_dialect)._format_context_agency_to_backend(agency_context)
+        wire_text = json.dumps(wire, default=str)
+        assert "future_tool_field" in wire_text, (
+            f"{backend_dialect} backend dropped a tool definition field"
+        )
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_generation_parameter_from_harness_rides(harness):
+    """A generation parameter the harness sends (not Agency's config) rides
+    through the envelope to the backend wire."""
+    body = _harness_request(harness)
+    body["top_logprobs"] = 7
+    body["future_param"] = "keep-me"
+    adapter = _adapter(harness)
+    agency_context = adapter._format_context_harness_to_agency(body)
+    for backend_dialect in ("A", "R", "C", "B"):
+        wire = _backend(backend_dialect)._format_context_agency_to_backend(agency_context)
+        wire_text = json.dumps(wire, default=str)
+        assert "future_param" in wire_text, (
+            f"{backend_dialect} backend dropped a harness generation parameter"
+        )

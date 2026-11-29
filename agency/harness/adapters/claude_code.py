@@ -240,18 +240,24 @@ def _strip_unsupported_schema_keywords(schema):
 def _anthropic_tools_to_agency(tools) -> "list[dict] | None":
     if not tools:
         return None
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": t.get("name", ""),
-                "description": t.get("description", ""),
-                "parameters": _strip_unsupported_schema_keywords(t.get("input_schema"))
-                or {"type": "object", "properties": {}},
-            },
+    converted = []
+    for t in tools:
+        fn = {
+            "name": t.get("name", ""),
+            "description": t.get("description", ""),
+            "parameters": _strip_unsupported_schema_keywords(t.get("input_schema"))
+            or {"type": "object", "properties": {}},
         }
-        for t in tools
-    ]
+        # Every other field of the tool rides in a side dict when non-empty,
+        # merged back on egress: a future Anthropic tool field survives.
+        extra = {
+            k: v for k, v in t.items() if k not in ("name", "description", "input_schema", "type")
+        }
+        converted_tool = {"type": "function", "function": fn}
+        if extra:
+            converted_tool["anthropic_tool_fields"] = extra
+        converted.append(converted_tool)
+    return converted
 
 
 def _anthropic_tool_choice_to_agency(tool_choice):

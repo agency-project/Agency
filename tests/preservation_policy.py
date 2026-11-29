@@ -129,6 +129,33 @@ POLICY: "dict[tuple[str, str], str]" = {
     # Foreign blocks ride every wire through the catch-all: the provider,
     # not agency, decides what it accepts. Zero dropped information.
     ("foreign-dialect block", "egress"): {d: PRESERVED for d in DIALECTS},
+    # --- portable modality content ------------------------------------------
+    # First-class in the agency format: every dialect translates the payload
+    # into its own wire shape (lossy in the encoding, total in the content).
+    ("image (base64)", "egress"): {d: TRANSLATED for d in DIALECTS},
+    ("image (base64)", "ingress"): {d: TRANSLATED for d in DIALECTS},
+    ("image (url)", "egress"): {d: TRANSLATED for d in DIALECTS},
+    ("image (url)", "ingress"): {d: TRANSLATED for d in DIALECTS},
+    ("document (base64)", "egress"): {d: TRANSLATED for d in DIALECTS},
+    ("document (base64)", "ingress"): {d: TRANSLATED for d in DIALECTS},
+    ("document (url)", "egress"): {d: TRANSLATED for d in DIALECTS},
+    ("document (url)", "ingress"): {d: TRANSLATED for d in DIALECTS},
+    # A modality no dialect knows (audio, video, future) rides the same
+    # catch-all as any unknown block: native form, provider decides.
+    ("unknown modality block", "egress"): {d: PRESERVED for d in DIALECTS},
+    ("unknown modality block", "ingress"): {d: PRESERVED for d in DIALECTS},
+    # --- non-message request content -----------------------------------------
+    # Tool definitions ride whole: every field of every tool dict, including
+    # fields no dialect models and native tools without schemas.
+    ("tool definition fields (unknown)", "harness_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("tool definition fields (unknown)", "backend_egress"): {d: PRESERVED for d in DIALECTS},
+    ("tool choice", "harness_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("tool choice", "backend_egress"): {d: TRANSLATED for d in DIALECTS},
+    # Generation and routing parameters a harness sets ride unless the
+    # backend's own config replaces them (consumed-and-replaced originals
+    # recorded through the envelope).
+    ("generation parameters", "harness_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("generation parameters", "backend_egress"): {d: PRESERVED for d in DIALECTS},
     # --- system -----------------------------------------------------------
     ("system (string)", "egress"): {d: TRANSLATED for d in DIALECTS},
     ("system (string)", "ingress"): {d: TRANSLATED for d in DIALECTS},

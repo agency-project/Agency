@@ -256,9 +256,24 @@ def _converse_content_blocks(blocks: "list[dict]") -> "list[dict]":
                 )
                 content.append(converter(legacy))
             else:
-                native = portable_content.native_replay(b)
-                native_type = native.pop("type")
-                content.append({native_type: native.get("data", native)})
+                # Any other block rides in Converse's own typed-envelope
+                # shape: {type_key: value}. A dialect-prefixed block's data
+                # is its native payload (minus the redundant type tag); an
+                # unprefixed block rides whole (minus index), so every field
+                # of either survives.
+                prefix = portable_content.dialect_prefix_of(b["type"])
+                if prefix is not None:
+                    native = portable_content.native_replay(b)
+                    native.pop("type", None)
+                    data = native.pop("data", None)
+                    payload = data if data is not None else native
+                    if isinstance(payload, dict):
+                        payload = {k: v for k, v in payload.items() if k != "type"}
+                    content.append({b["type"][len(prefix) :]: payload})
+                else:
+                    payload = {k: v for k, v in b.items() if k not in ("index",)}
+                    block_type = payload.pop("type")
+                    content.append({block_type: payload})
     return content
 
 
@@ -405,17 +420,25 @@ def _agency_tools_to_converse(tools: "list[dict] | None") -> "list[dict] | None"
     converted = []
     for t in tools:
         fn = t.get("function", t)
-        converted.append(
-            {
-                "toolSpec": {
-                    "name": fn.get("name", ""),
-                    "description": fn.get("description", ""),
-                    "inputSchema": {
-                        "json": fn.get("parameters") or {"type": "object", "properties": {}}
-                    },
-                }
-            }
-        )
+        spec = {
+            "name": fn.get("name", ""),
+            "description": fn.get("description", ""),
+            "inputSchema": {"json": fn.get("parameters") or {"type": "object", "properties": {}}},
+        }
+        # A harness's extra tool fields ride inside the toolSpec, each under
+        # its own name; a future tool field survives the round trip.
+        for fields_key in (
+            "anthropic_tool_fields",
+            "responses_tool_fields",
+            "chatcompletions_tool_fields",
+        ):
+            for k, v in (t.get(fields_key) or {}).items():
+                spec.setdefault(k, copy.deepcopy(v))
+        # A Chat Completions harness's extras ride inside the function dict.
+        for k, v in fn.items():
+            if k not in ("name", "description", "parameters", "strict"):
+                spec.setdefault(k, copy.deepcopy(v))
+        converted.append({"toolSpec": spec})
     return converted
 
 
