@@ -49,7 +49,10 @@ class SyntheticBackend:
         text = json.dumps(request["messages"])
         if "SLOW_GENERATION" in text and "REDIRECT_EVIDENCE" not in text:
             if self.mode == "tool":
-                names = [tool.get("function", tool).get("name") for tool in request["tools"]]
+                from agency.llm.message_store import split_request_envelope
+
+                _messages, envelope = split_request_envelope(request["messages"])
+                names = [tool.get("function", tool).get("name") for tool in envelope["tools"] or []]
                 name = next(
                     (
                         name
@@ -177,6 +180,14 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
             host.llm_handler_server._backend = backend
             host.bind_attempt_token(token)
             host.start()
+            # The interaction server gates execve on GPU state; the synthetic
+            # sandbox must answer those queries like an unGPU'd real one.
+            host._interaction_server._sandbox = SimpleNamespace(
+                _virtual_gpu_count_requested=0,
+                current_real_gpu_ids=lambda: [],
+                acquire_real_gpus_for=lambda *a, **kw: [],
+                release_real_gpu_holder=lambda *a, **kw: None,
+            )
             request = HarnessAttemptRequest(
                 harness=harness,
                 prompt=PromptPayload("", prompt),
@@ -229,8 +240,16 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
             host.stop()
             host = None
         assert any("REDIRECT_EVIDENCE" in json.dumps(r) for r in backend.requests)
-        assert "FIRST_RUN" in json.dumps(backend.requests[-1])
-        assert "REDIRECT_EVIDENCE" in json.dumps(backend.requests[-1])
+        # Codex 0.172 generates a thread title after each turn -- a proxied
+        # model request of its own, sent after the turn's own request. The
+        # last recorded request is therefore not necessarily the last turn;
+        # assert on the last request that is not a title-generation call.
+        turn_requests = [
+            r for r in backend.requests if "single-line task title" not in json.dumps(r["messages"])
+        ]
+        last_turn = turn_requests[-1] if turn_requests else backend.requests[-1]
+        assert "FIRST_RUN" in json.dumps(last_turn)
+        assert "REDIRECT_EVIDENCE" in json.dumps(last_turn)
         if mode == "generation":
             assert backend.interrupted.is_set()
     finally:

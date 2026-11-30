@@ -255,7 +255,7 @@ def _claude_code_threshold(model, limit, tmp_path, monkeypatch):
 
 
 def _codex_threshold(model, limit, tmp_path, monkeypatch):
-    # Codex 0.147.0: 90% of model_context_window, capped at the model's
+    # Codex: 90% of model_context_window, capped at the model's
     # max_context_window: 272K for one it doesn't know, unless the adapter's
     # model_catalog_json gives it one.
     _write_config("codex", model, limit, tmp_path, monkeypatch)

@@ -26,16 +26,7 @@ from .pins import HarnessNotInstalled, harness_home, harness_pins, managed_binar
 HARNESS_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 # Why another version is refused, where it is known.
-_VERSION_NOTES = {
-    # 0.154.0 hangs waiting for native prompt acknowledgment on large
-    # (>1000 char) bracketed pastes -- the PTY driver's normal submission
-    # path -- because codex routes those through a placeholder/expand-on-
-    # submit pipeline that was heavily refactored between the two versions.
-    "codex": (
-        "Newer builds have hung waiting for native prompt acknowledgment on real "
-        "(large) task prompts. "
-    ),
-}
+_VERSION_NOTES: "dict[str, tuple]" = {}
 
 
 def external_binary(harness, config) -> str | None:
