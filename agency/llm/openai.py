@@ -91,7 +91,7 @@ def _chatcompletions_tools_of(tools: "list | None") -> "list | None":
                     rendered["function"].setdefault(k, copy.deepcopy(v))
                 rendered.pop(fields_key, None)
             # A cache marker has no slot on this wire (implicit prefix
-            # caching); it stays recorded in the tool_schema block.
+            # caching); it stays recorded in the request_envelope block.
             rendered.pop("cache_control", None)
         else:
             rendered = copy.deepcopy(fn)

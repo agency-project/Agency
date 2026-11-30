@@ -610,12 +610,12 @@ def test_signature_only_thinking_block_streams_without_error():
 def test_server_injects_minted_key_when_harness_emitted_none():
     server, backend = _server(context=agcontext())
     # An envelope the way every real harness ingress builds one; agency's
-    # injection never fabricates a tool_schema message a request lacked.
+    # injection never fabricates a request_envelope message a request lacked.
     server.dispatch({"messages": with_tool_schema([_text_msg("user", "hi")], extra={"top_p": 0.9})})
     headers_block = next(
         b
         for m in backend.requests[0]["messages"]
-        if m.get("role") == "tool_schema"
+        if m.get("role") == "request_envelope"
         for b in m["blocks"]
         if b.get("type") == "request_headers"
     )
@@ -626,7 +626,7 @@ def test_server_injects_minted_key_when_harness_emitted_none():
 def test_raw_dispatch_without_envelope_gets_nothing_fabricated():
     server, backend = _server(context=agcontext())
     server.dispatch({"messages": [_text_msg("user", "hi")]})
-    assert all(m.get("role") != "tool_schema" for m in backend.requests[0]["messages"])
+    assert all(m.get("role") != "request_envelope" for m in backend.requests[0]["messages"])
 
 
 def test_server_injected_key_is_stable_across_calls():
@@ -643,7 +643,7 @@ def test_server_injected_key_is_stable_across_calls():
         return next(
             b
             for m in request["messages"]
-            if m.get("role") == "tool_schema"
+            if m.get("role") == "request_envelope"
             for b in m["blocks"]
             if b.get("type") == "request_headers"
         )["value"]["x-session-affinity"]
@@ -660,8 +660,10 @@ def test_server_does_not_override_a_harness_key():
             )
         }
     )
-    tool_schema = next(m for m in backend.requests[0]["messages"] if m.get("role") == "tool_schema")
-    header_blocks = [b for b in tool_schema["blocks"] if b.get("type") == "request_headers"]
+    envelope_message = next(
+        m for m in backend.requests[0]["messages"] if m.get("role") == "request_envelope"
+    )
+    header_blocks = [b for b in envelope_message["blocks"] if b.get("type") == "request_headers"]
     # The harness's body field rides; no injected agency headers appear.
     assert not header_blocks
 
@@ -673,7 +675,7 @@ def test_server_config_key_wins_over_minted():
     headers_block = next(
         b
         for m in backend.requests[0]["messages"]
-        if m.get("role") == "tool_schema"
+        if m.get("role") == "request_envelope"
         for b in m["blocks"]
         if b.get("type") == "request_headers"
     )

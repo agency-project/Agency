@@ -141,7 +141,7 @@ def _flatten(value):
 def test_whole_harness_request_survives_to_every_backend(harness, backend_name, seed):
     """Every field the harness emitted rides to the provider wire: unknown
     body fields verbatim, read fields in their translated form, consumed
-    originals recorded in the tool_schema message."""
+    originals recorded in the request_envelope message."""
     rng = random.Random(
         f"{harness}:{backend_name}:{seed}".encode() if isinstance(seed, str) else seed
     )
@@ -153,7 +153,7 @@ def test_whole_harness_request_survives_to_every_backend(harness, backend_name, 
     adapter = _adapter(harness)
     agency_context = adapter._format_context_harness_to_agency(request, {}, {})
 
-    # The tool_schema message carries the whole envelope; the message store
+    # The request_envelope message carries the whole envelope; the message store
     # round-trips it.
     store = MessageStore()
     hashes = store.add_messages(agency_context["messages"])

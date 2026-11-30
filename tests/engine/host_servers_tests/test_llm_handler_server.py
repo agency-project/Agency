@@ -527,7 +527,7 @@ def test_content_hash_covers_metadata_blocks():
 
 
 # ---------------------------------------------------------------------------
-# What one exchange records: the request's messages (the tool_schema message
+# What one exchange records: the request's messages (the request_envelope message
 # included) and the response, by message hash
 # ---------------------------------------------------------------------------
 
@@ -549,18 +549,18 @@ def _ok_server() -> LlmHandlerServer:
     return server
 
 
-def test_exchange_records_tool_definitions_and_tool_choice_as_the_tool_schema_message():
+def test_exchange_records_tool_definitions_and_tool_choice_as_the_request_envelope_message():
     server = _ok_server()
     server.dispatch({"messages": with_tool_schema([], [_WEATHER_TOOL], "auto")})
 
     _call_label, _kind, prompt_chain, _response = server._data_logger.finalized[0]
     payloads = _chain_payloads(prompt_chain)
     assert {
-        "role": "tool_schema",
+        "role": "request_envelope",
         "type": "tool_definition",
         "tool": _WEATHER_TOOL,
     } in payloads
-    assert {"role": "tool_schema", "type": "tool_choice", "value": "auto"} in payloads
+    assert {"role": "request_envelope", "type": "tool_choice", "value": "auto"} in payloads
 
 
 def test_exchange_gives_each_tool_its_own_block_hash():
@@ -582,7 +582,7 @@ def test_exchange_gives_each_tool_its_own_block_hash():
     assert changed_payload["tool"]["function"]["description"] == "v2"
 
 
-def test_exchange_records_extra_request_fields_in_the_tool_schema_message():
+def test_exchange_records_extra_request_fields_in_the_request_envelope_message():
     """A field that is neither a message, a tool, nor `tool_choice` still can't
     fall through unseen -- the exact class of gap that made a live backend bug
     (a tool schema causing an empty completion) invisible in every recorded run."""
@@ -591,7 +591,7 @@ def test_exchange_records_extra_request_fields_in_the_tool_schema_message():
     server.dispatch({"messages": with_tool_schema([], extra=extra)})
 
     payloads = _chain_payloads(server._data_logger.finalized[0][2])
-    assert {"role": "tool_schema", "type": "request_extra", "value": extra} in payloads
+    assert {"role": "request_envelope", "type": "request_extra", "value": extra} in payloads
 
 
 def test_exchange_records_the_full_prompt_every_call_not_a_diff():
@@ -1024,7 +1024,7 @@ def test_llm_trace_captures_tools_tool_choice_and_unknown_request_fields(tmp_pat
     tool schema causing a live backend failure (empty completion) was
     invisible in every recorded run -- the request looked identical with
     or without it. Tools, `tool_choice` and every other field travel in the
-    `tool_schema` message, so `llm.messages` shows them all and a *future*
+    `request_envelope` message, so `llm.messages` shows them all and a *future*
     field can't fall into the same hole."""
 
     def create(**kwargs):
@@ -1394,7 +1394,7 @@ def test_tag_response_message_for_display_handles_none():
 
 def _kind_messages(internal_kind: str) -> "list[dict]":
     """A request's messages carrying `agency_internal_kind`, which a harness
-    adapter puts in the tool_schema message's consumed fields (the host
+    adapter puts in the request_envelope message's consumed fields (the host
     server reads it back from the request envelope; no backend replays it)."""
     return with_tool_schema([], consumed={"agency_internal_kind": internal_kind})
 

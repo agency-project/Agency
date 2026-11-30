@@ -1158,16 +1158,16 @@ class LlmHandlerServer:
         x-session-affinity header) already rides the envelope untouched and
         wins. Otherwise the resolved key -- llmconfig.session_affinity, else
         the conversation's minted key -- rides as agency affinity headers on
-        the tool_schema message's request_headers block, and each backend
+        the request_envelope message's request_headers block, and each backend
         lowers it to its wire's native form. Called on the patched copy the
         backend is dispatched with, after the harness's messages were hashed
-        for the record. A request with no tool_schema message gets none
+        for the record. A request with no request_envelope message gets none
         fabricated: agency's additions ride only the envelope the harness
         actually sent."""
         from ...llm import prompt_cache
-        from ...llm.message_store import TOOL_SCHEMA_ROLE
+        from ...llm.message_store import REQUEST_ENVELOPE_ROLE
 
-        if not any(message.get("role") == TOOL_SCHEMA_ROLE for message in messages):
+        if not any(message.get("role") == REQUEST_ENVELOPE_ROLE for message in messages):
             return
         envelope = split_request_envelope(messages)[1]
         if prompt_cache.harness_cache_key(envelope) or prompt_cache.header_affinity_key(envelope):
@@ -1251,7 +1251,7 @@ class LlmHandlerServer:
         """The messages the usage tracker should match branches by: what the
         harness sent, not what ``message_patch_lookup`` turned it into, or a patched
         prefix would break the match with the harness's next, unpatched request. The
-        ``tool_schema`` message is left out as well: the tools a harness sends can
+        ``request_envelope`` message is left out as well: the tools a harness sends can
         change between the calls of one conversation."""
         call = self._call_messages_of(call_label)
         messages = call["harness_messages"] if call is not None else request["messages"]
@@ -1316,7 +1316,7 @@ class LlmHandlerServer:
     @staticmethod
     def _prompt_payloads(request: dict) -> "list[dict]":
         """This exchange's prompt as ordered ``{role, **block}`` payloads; the
-        tool schema travels as its own ``tool_schema`` message."""
+        request envelope travels as its own ``request_envelope`` message."""
         return [
             {"role": message.get("role"), **block}
             for message in request.get("messages") or []

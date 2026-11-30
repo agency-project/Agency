@@ -83,10 +83,12 @@ def _block(value):
 
 
 def _texts(messages):
-    # tool_schema messages are envelope bookkeeping (tools, riding request
+    # request_envelope messages are bookkeeping (tools, riding request
     # fields, agency's injected affinity headers), not conversation content.
     return [
-        m["blocks"][0]["text"] for m in messages if m["blocks"] and m.get("role") != "tool_schema"
+        m["blocks"][0]["text"]
+        for m in messages
+        if m["blocks"] and m.get("role") != "request_envelope"
     ]
 
 
@@ -145,7 +147,7 @@ def test_without_patches_the_two_lists_are_one():
     server.dispatch({"messages": [_text("user", "task")]})
     call = _call(server)
     # The two lists share the conversation's messages. A request with no
-    # tool_schema message gets none fabricated: agency's affinity injection
+    # request_envelope message gets none fabricated: agency's affinity injection
     # rides only the envelope the harness actually sent (every real harness
     # ingress builds one; a raw dispatch has none, so nothing is added).
     assert call["harness_message_hashes"] == call["patched_message_hashes"]
@@ -402,7 +404,7 @@ def test_flat_exchange_readers_still_see_the_block_chains(tmp_path):
     connection.close()
     logger.stop()
     # The prompt chain carries exactly what the backend was sent: the user's
-    # message. No tool_schema message is fabricated for a raw dispatch (the
+    # message. No request_envelope message is fabricated for a raw dispatch (the
     # affinity injection rides only an envelope the harness actually sent).
     texts = [b["text"] for b in exchange["prompt"] if b.get("type") == "text"]
     assert texts == ["task"]
@@ -498,7 +500,7 @@ def test_a_patch_lands_although_the_harness_put_a_block_in_front_of_the_original
     sent = [
         b
         for m in backend.requests[0]["messages"]
-        if m.get("role") != "tool_schema"
+        if m.get("role") != "request_envelope"
         for b in m["blocks"]
     ]
     assert [b["text"] for b in sent] == [

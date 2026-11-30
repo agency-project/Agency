@@ -59,13 +59,13 @@ CACHE_KEY_BODY_FIELDS = ("prompt_cache_key",)
 # it from the riding envelope (never replayed raw -- strict providers 400 on
 # unknown body fields) and re-emits it in its own wire's native form (the
 # resolved key from prompt_cache.resolved_affinity_key). The consumed
-# original stays recorded in the tool_schema message's request_extra block.
+# original stays recorded in the request_envelope message's request_extra block.
 DIALECT_CACHE_KEY_FIELDS = frozenset(CACHE_KEY_BODY_FIELDS)
 
 # Request-body fields whose meaning is per wire dialect. Like the cache-key
 # fields, a backend consumes them from the riding envelope instead of
 # replaying them raw, and re-emits its own form from llmconfig where the
-# wire has one. The harness's originals stay recorded in the tool_schema
+# wire has one. The harness's originals stay recorded in the request_envelope
 # message's request_extra block. Two groups:
 #
 # Agency-owned parameters -- every backend emits these itself, so a replayed
@@ -115,7 +115,7 @@ DIALECT_REQUEST_FIELDS = (
 # query parameter"), and no other wire has the parameter. The Anthropic
 # backends replay it where the harness sent it (same dialect); every other
 # wire omits it. Like the body dialect fields, the original stays recorded
-# in the tool_schema message's request_query block.
+# in the request_envelope message's request_query block.
 DIALECT_QUERY_FIELDS = frozenset({"beta"})
 
 
