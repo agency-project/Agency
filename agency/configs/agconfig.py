@@ -149,6 +149,21 @@ class llmconfig(confignamespace):
     # reasoning summaries (extra output tokens); None requests none.
     reasoning_summary: "str | None" = None
 
+    # Prompt-cache marker placement (llm/prompt_cache.py): "auto" (default)
+    # places breakpoints the way opencode does -- last tool definition, the
+    # system prompt, the conversation tail, within each provider's budget;
+    # "none" disables agency's own placement (harness markers still ride);
+    # a dict pins each part explicitly: {"tools": bool, "system": bool,
+    # "messages_tail": int, "ttl": "5m" | "1h" | "24h"}.
+    cache_policy: "str | dict | None" = None
+
+    # Session/cache affinity key agency attaches when the harness itself
+    # emits none (llm/prompt_cache.py): the skill-run conversation key, sent
+    # as provider-native cache-key fields and affinity headers. A harness's
+    # own key (native's prompt_cache_key, opencode's headers, Claude Code's
+    # metadata.user_id) always wins and is never overridden.
+    session_affinity: "str | None" = None
+
     # Mock/replay LLM backend (agency/llm/mock.py)
     replay_db_path: "str | None" = None
     timing_mode: str = "exact"

@@ -261,10 +261,10 @@ def test_submitted_outputs_allow_an_empty_final_turn_through_to_codex(streaming)
 @pytest.mark.parametrize("streaming", [False, True])
 def test_complete_outputs_do_not_allow_empty_internal_helper_responses(streaming):
     server, backend = server_with([EMPTY_200], outputs_complete=lambda: True)
-    # Harness adapters carry the internal kind in the ``tool_schema`` message.
+    # Harness adapters carry the internal kind in the ``request_envelope`` message.
     request = {
         "messages": with_tool_schema(
-            REQUEST["messages"], extra={"agency_internal_kind": "example_worker"}
+            REQUEST["messages"], consumed={"agency_internal_kind": "example_worker"}
         )
     }
     if streaming:

@@ -77,7 +77,7 @@ def _lineage(refs, initial=""):
     states = []
     state = initial
     for ref in refs:
-        if ref.get("role") != "tool_schema":
+        if ref.get("role") != "request_envelope":
             state = hashlib.sha256((state + str(ref.get("hash"))).encode()).hexdigest()[:24]
         states.append(state)
     return states

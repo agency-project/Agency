@@ -90,11 +90,15 @@ def _chatcompletions_tools_of(tools: "list | None") -> "list | None":
                 for k, v in (tool.get(fields_key) or {}).items():
                     rendered["function"].setdefault(k, copy.deepcopy(v))
                 rendered.pop(fields_key, None)
+            # A cache marker has no slot on this wire (implicit prefix
+            # caching); it stays recorded in the request_envelope block.
+            rendered.pop("cache_control", None)
         else:
             rendered = copy.deepcopy(fn)
             for fields_key in _TOOL_FIELD_SIDE_KEYS:
                 for k, v in (tool.get(fields_key) or {}).items():
                     rendered.setdefault(k, copy.deepcopy(v))
+            rendered.pop("cache_control", None)
         converted.append(rendered)
     return converted
 
@@ -179,6 +183,22 @@ class _OpenAICompatibleBackend(agllm):
         tools, tool_choice = envelope["tools"], envelope["tool_choice"]
         tools = _chatcompletions_tools_of(tools)
         kwargs = self.build_kwargs(messages, tools)
+        # Agency's fallback session-affinity key, when the harness emitted
+        # none of its own (prompt_cache.py): OpenAI-family providers route
+        # their prompt cache by this body field, capped at 64 characters.
+        # A backend whose provider rejects unknown body fields (Gemini)
+        # opts out; the key still rides as affinity headers.
+        from . import prompt_cache
+
+        affinity = prompt_cache.resolved_affinity_key(envelope, self._session_affinity_key())
+        if affinity:
+            if getattr(self, "accepts_prompt_cache_key", True):
+                kwargs.setdefault("extra_body", {})["prompt_cache_key"] = (
+                    prompt_cache.clamp_cache_key(affinity)
+                )
+            # opencode's rule: header-based affinity flows regardless of the
+            # provider's body-field capability.
+            kwargs.setdefault("extra_headers", {}).setdefault("x-session-affinity", affinity)
         # Responses-style clients such as Codex may send tool_choice="auto"
         # even after their hosted tools were filtered from a Chat Completions
         # request. OpenAI rejects tool_choice when no tools are present.
@@ -190,14 +210,24 @@ class _OpenAICompatibleBackend(agllm):
             kwargs["tool_choice"] = tool_choice
         # The riding envelope: every harness request field Agency did not
         # consume reaches the provider under its own name, and the harness's
-        # non-credential headers and query params ride with it.
-        extra = envelope["extra"]
+        # non-credential headers and query params ride with it. Dialect
+        # request fields (cache key, output cap, stream/toolcall/reasoning
+        # spellings) are translated, not replayed -- this backend emits its
+        # own form of each; the originals stay recorded in the store.
+        extra = prompt_cache.strip_dialect_request_fields(envelope["extra"])
         if extra:
             kwargs.setdefault("extra_body", {}).update(copy.deepcopy(extra))
         headers = envelope["headers"]
         if headers:
             kwargs.setdefault("extra_headers", {}).update(copy.deepcopy(headers))
-        query = envelope["query"]
+        # A dialect query param (Anthropic's ?beta=...) rides unless this
+        # backend's provider rejects unknown query params (Gemini: "Cannot
+        # bind query parameter", live-verified); the original stays recorded
+        # either way.
+        if getattr(self, "accepts_dialect_query_params", True):
+            query = envelope["query"]
+        else:
+            query = prompt_cache.strip_dialect_query_fields(envelope["query"])
         if query:
             kwargs.setdefault("extra_query", {}).update(copy.deepcopy(query))
         return kwargs
@@ -266,6 +296,12 @@ class _OpenAICompatibleBackend(agllm):
         if isinstance(message_dump, dict):
             for field, value in message_dump.items():
                 if field in _HANDLED_MESSAGE_FIELDS:
+                    continue
+                if value is None:
+                    # An optional SDK field at null is "absent", not
+                    # information (refusal=None on every ordinary answer).
+                    # Riding it re-emits a null delta field downstream that
+                    # strict clients reject.
                     continue
                 blocks.append(_catch_all_block(field, value, len(blocks)))
         stop_reason = getattr(choice, "finish_reason", None)
@@ -347,6 +383,12 @@ class _OpenAICompatibleBackend(agllm):
                 if isinstance(delta_dump, dict):
                     for field, value in delta_dump.items():
                         if field in _HANDLED_DELTA_FIELDS:
+                            continue
+                        if value is None:
+                            # An optional SDK field at null is "absent", not
+                            # information (refusal=None on every ordinary
+                            # delta). Riding it re-emits a null delta field
+                            # downstream that strict clients reject.
                             continue
                         if field not in unknown_field_index:
                             unknown_field_index[field] = next_unknown_index

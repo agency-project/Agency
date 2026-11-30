@@ -33,7 +33,12 @@ from ...llm.response_check import (
     inspect_response,
     mark_incomplete_tool_calls,
 )
-from ...llm.message_store import MessageStore, split_tool_schema
+from ...llm.message_store import (
+    MessageStore,
+    replace_envelope_headers,
+    split_request_envelope,
+    split_tool_schema,
+)
 from ...llm.usage_tracker import LlmUsageTracker
 
 if TYPE_CHECKING:
@@ -631,7 +636,7 @@ class LlmHandlerServer:
     ) -> dict:
         from ...observability.profiler import agprof
 
-        internal_kind = split_tool_schema(request.get("messages") or [])[3].get(
+        internal_kind = split_request_envelope(request.get("messages") or [])[1]["consumed"].get(
             "agency_internal_kind"
         )
         call_label = uuid.uuid4().hex[:12]
@@ -860,7 +865,7 @@ class LlmHandlerServer:
         handle = _handle if _handle is not None else self._new_stream_handle(abort_event)
         if abort_event is not None and handle._cancel_event is not abort_event:
             raise ValueError("stream handle and abort event must use the same event")
-        internal_kind = split_tool_schema(request.get("messages") or [])[3].get(
+        internal_kind = split_request_envelope(request.get("messages") or [])[1]["consumed"].get(
             "agency_internal_kind"
         )
         call_label = handle.call_label
@@ -1146,6 +1151,42 @@ class LlmHandlerServer:
             self._stage_request(prepared, call_label, internal_kind=internal_kind)
         return prepared
 
+    def _inject_session_affinity_messages(self, messages: "list[dict]") -> None:
+        """Attach the resolved cache-affinity key when the harness emitted none.
+
+        The harness's own key (a prompt_cache_key body field or an
+        x-session-affinity header) already rides the envelope untouched and
+        wins. Otherwise the resolved key -- llmconfig.session_affinity, else
+        the conversation's minted key -- rides as agency affinity headers on
+        the request_envelope message's request_headers block, and each backend
+        lowers it to its wire's native form. Called on the patched copy the
+        backend is dispatched with, after the harness's messages were hashed
+        for the record. A request with no request_envelope message gets none
+        fabricated: agency's additions ride only the envelope the harness
+        actually sent."""
+        from ...llm import prompt_cache
+        from ...llm.message_store import REQUEST_ENVELOPE_ROLE
+
+        if not any(message.get("role") == REQUEST_ENVELOPE_ROLE for message in messages):
+            return
+        envelope = split_request_envelope(messages)[1]
+        if prompt_cache.harness_cache_key(envelope) or prompt_cache.header_affinity_key(envelope):
+            # The harness owns this request's affinity; agency adds nothing.
+            return
+        key = self._agconfig.llm.session_affinity
+        if key is None and self._context is not None:
+            key = self._context.resolved_session_affinity_key()
+        if not key:
+            return
+        headers = {
+            name: key
+            for name in prompt_cache.AGENCY_AFFINITY_HEADER_NAMES
+            if envelope["headers"].get(name) is None
+        }
+        if not headers:
+            return
+        replace_envelope_headers(messages, {**envelope["headers"], **headers})
+
     # ------------------------------------------------------------------
     # Message hashing and the persistent message_patch_lookup (llm/message_store.py)
     # ------------------------------------------------------------------
@@ -1164,6 +1205,11 @@ class LlmHandlerServer:
             patched_messages = self._message_store.materialize(
                 harness_message_hashes, applied_patch_keys
             )
+            # Affinity injection on the patched copy, after the harness-side
+            # hashing: the headers are agency's addition, not the harness's
+            # emission, so the harness's recorded messages stay exactly what
+            # it sent and the patched hashes match what the backend sees.
+            self._inject_session_affinity_messages(patched_messages)
             patched_message_hashes = self._message_store.add_messages(patched_messages)
         prepared["messages"] = patched_messages
         with self._call_messages_lock:
@@ -1205,7 +1251,7 @@ class LlmHandlerServer:
         """The messages the usage tracker should match branches by: what the
         harness sent, not what ``message_patch_lookup`` turned it into, or a patched
         prefix would break the match with the harness's next, unpatched request. The
-        ``tool_schema`` message is left out as well: the tools a harness sends can
+        ``request_envelope`` message is left out as well: the tools a harness sends can
         change between the calls of one conversation."""
         call = self._call_messages_of(call_label)
         messages = call["harness_messages"] if call is not None else request["messages"]
@@ -1270,7 +1316,7 @@ class LlmHandlerServer:
     @staticmethod
     def _prompt_payloads(request: dict) -> "list[dict]":
         """This exchange's prompt as ordered ``{role, **block}`` payloads; the
-        tool schema travels as its own ``tool_schema`` message."""
+        request envelope travels as its own ``request_envelope`` message."""
         return [
             {"role": message.get("role"), **block}
             for message in request.get("messages") or []

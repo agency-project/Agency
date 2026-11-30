@@ -106,7 +106,8 @@ def _openai_responses_usage():
 
 # Backend class -> the usage it reports for the prompt above. Anthropic-on-AWS
 # and Claude-on-Bedrock inherit the Anthropic serializer; Bedrock's
-# OpenAI-compatible (Mantle) route inherits OpenAI's.
+# OpenAI-compatible (Mantle) route inherits OpenAI's, and Bedrock's
+# Responses route the Responses serializer.
 BACKEND_USAGE = {
     "_AnthropicBackend": _anthropic_usage,
     "_AnthropicBedrockBackend": _anthropic_usage,
@@ -115,6 +116,7 @@ BACKEND_USAGE = {
     "_OpenAICompatibleBackend": _openai_usage,
     "_OpenAICompatibleBedrockBackend": _openai_usage,
     "_OpenAIResponsesBackend": _openai_responses_usage,
+    "_BedrockResponsesBackend": _openai_responses_usage,
 }
 
 

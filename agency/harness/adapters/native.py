@@ -373,9 +373,17 @@ class NativeAdapter(HarnessAdapter):
                         continue
                     ptype = part.get("type")
                     if ptype == "text":
-                        blocks.append(
-                            {"type": "text", "index": len(blocks), "text": part.get("text", "")}
-                        )
+                        text_block = {
+                            "type": "text",
+                            "index": len(blocks),
+                            "text": part.get("text", ""),
+                        }
+                        # Every other field of the part rides on the block
+                        # (cache_control and future fields alike).
+                        for key, value in part.items():
+                            if key not in ("type", "text"):
+                                text_block[key] = value
+                        blocks.append(text_block)
                     else:
                         blocks.append(
                             {
@@ -417,20 +425,16 @@ class NativeAdapter(HarnessAdapter):
                 )
             messages.append({"role": role, "blocks": blocks})
 
-        internal_kind = raw_request.get("agency_internal_kind")
+        # agency_internal_kind rides in the consumed slot (it is in
+        # CONSUMED_REQUEST_FIELDS): the host server reads it back from the
+        # request envelope, and no backend ever replays it to the provider.
         from ...llm.message_store import request_envelope_parts
 
         extra, consumed, fwd_headers, query = request_envelope_parts(
-            {
-                k: v
-                for k, v in raw_request.items()
-                if k not in ("messages", "tools", "tool_choice", "agency_internal_kind")
-            },
+            {k: v for k, v in raw_request.items() if k not in ("messages", "tools", "tool_choice")},
             headers,
             query_params,
         )
-        if internal_kind is not None:
-            consumed = {**consumed, "agency_internal_kind": internal_kind}
         return {
             "messages": with_tool_schema(
                 messages,
@@ -453,7 +457,8 @@ class NativeAdapter(HarnessAdapter):
             if b["type"] == "text":
                 text_parts.append(b["text"])
             elif b["type"] == "thinking":
-                reasoning_parts.append(b["text"])
+                # .get: a signature-only thinking block has no text key.
+                reasoning_parts.append(b.get("text", ""))
                 signature_parts.append(b.get("signature") or "")
             elif b["type"] == "tool_use":
                 tool_calls.append(
@@ -546,7 +551,8 @@ class NativeAdapter(HarnessAdapter):
                     )
                     tool_call_index += 1
                 elif b["type"] == "thinking":
-                    yield _chunk({"reasoning_content": b["text"]})
+                    # .get: a signature-only thinking block has no text key.
+                    yield _chunk({"reasoning_content": b.get("text", "")})
                     if b.get("signature"):
                         yield _chunk({"reasoning_signature": b["signature"]})
                 elif b["type"].startswith(_CHATCOMPLETIONS_TYPE_PREFIX):

@@ -71,15 +71,29 @@ def _flatten_unknown_data(data):
     return merged
 
 
+def _drop_null_values(value):
+    """Recursively drop null-valued fields. A null is the SDK's placeholder
+    for "absent", not information: the OpenAI SDK's CompletionUsage carries
+    accepted_prediction_tokens/audio_tokens/rejected_prediction_tokens as
+    null, and strict clients (Grok's Rust serde types them u32) reject the
+    whole frame on one null."""
+    if isinstance(value, dict):
+        return {k: _drop_null_values(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_drop_null_values(v) for v in value]
+    return value
+
+
 def _forward_usage(usage: "dict | None") -> dict:
     """Full copy of the usage dict, not a hand-picked subset, with the
     Chat Completions fields in OpenAI's convention: `prompt_tokens` is the
     whole prompt and `cached_tokens` a part of it. Grok compacts on
     `total_tokens`, OpenCode on prompt + completion, Kimi on prompt_tokens with
     top-level `cached_tokens` split out; an Anthropic-style `prompt_tokens`
-    (cache reads left out) would hide most of a cached prompt from all three."""
+    (cache reads left out) would hide most of a cached prompt from all three.
+    Null-valued fields are dropped (see _drop_null_values)."""
     prompt = prompt_tokens(usage)
-    usage = dict(usage or {})
+    usage = _drop_null_values(dict(usage or {}))
     completion = usage.get("completion_tokens", 0) or 0
     usage["prompt_tokens"] = prompt.total
     usage["completion_tokens"] = completion
@@ -176,9 +190,17 @@ class ChatCompletionsProtocol:
                         continue
                     ptype = part.get("type")
                     if ptype == "text":
-                        blocks.append(
-                            {"type": "text", "index": len(blocks), "text": part.get("text", "")}
-                        )
+                        text_block = {
+                            "type": "text",
+                            "index": len(blocks),
+                            "text": part.get("text", ""),
+                        }
+                        # Every other field of the part rides on the block
+                        # (cache_control and future fields alike).
+                        for key, value in part.items():
+                            if key not in ("type", "text"):
+                                text_block[key] = value
+                        blocks.append(text_block)
                     else:
                         blocks.append(
                             {
@@ -250,7 +272,10 @@ class ChatCompletionsProtocol:
             if b["type"] == "text":
                 text_parts.append(b["text"])
             elif b["type"] == "thinking":
-                reasoning_parts.append(b["text"])
+                # .get: a thinking block can be signature-only (a reasoning
+                # item whose encrypted content arrived but whose summary is
+                # empty) -- no text key at all.
+                reasoning_parts.append(b.get("text", ""))
             elif b["type"] == "tool_use":
                 tool_calls.append(
                     {
@@ -346,7 +371,8 @@ class ChatCompletionsProtocol:
                     )
                     tool_call_index += 1
                 elif b["type"] == "thinking":
-                    yield _chunk({"reasoning_content": b["text"]})
+                    # .get: a signature-only thinking block has no text key.
+                    yield _chunk({"reasoning_content": b.get("text", "")})
                 elif b["type"].startswith(_CHATCOMPLETIONS_TYPE_PREFIX):
                     field = b["type"][len(_CHATCOMPLETIONS_TYPE_PREFIX) :]
                     yield _chunk({field: _flatten_unknown_data(b.get("data"))})

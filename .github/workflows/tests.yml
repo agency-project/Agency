@@ -31,17 +31,24 @@ jobs:
   # Sandbox + harness tests. These are sensitive to CPU contention
   # (cgroup throughput assertions, wall-clock budgets, ptrace timing), so
   # every shard runs serially on its own runner -- never with xdist.
-  # Three shards: the x3-backend parametrized contract file was split into
+  # Four shards: the x3-backend parametrized contract file was split into
   # two (~11 minutes of pytest each in CI); its two halves get one runner
-  # each, and everything else shares the third. The chroot filesystem
-  # template is cached per runner, so no shard rebuilds it after the
-  # first run.
+  # each, and the remainder splits by domain -- container-backend behavior
+  # vs harness PTY/ptrace/daemon/adapter behavior -- one runner each. The
+  # chroot filesystem template is cached per runner, so no shard rebuilds
+  # it after the first run.
   sandbox:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [all_backends_contract, all_backends_checkpoints, everything_else]
+        shard:
+          [
+            all_backends_contract,
+            all_backends_checkpoints,
+            sandbox_backends,
+            harness_everything_else,
+          ]
     steps:
       - uses: actions/checkout@v4
 

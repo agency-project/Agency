@@ -141,6 +141,10 @@ def request_to_agency(body: dict, headers=None, query_params=None) -> dict:
             "content-length",
             "transfer-encoding",
             "connection",
+            # Hop framing, not payload: the SDK sets its own (an inbound
+            # copy merges into "application/json, application/json").
+            "content-type",
+            "content-encoding",
         }
     }
     query = {"beta": query_params["beta"]} if query_params and "beta" in query_params else {}

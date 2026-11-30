@@ -208,6 +208,48 @@ POLICY: "dict[tuple[str, str], str]" = {
     # --- response envelope (the whole provider result, not just the message) --
     ("response envelope fields (unknown)", "backend_ingress"): {d: PRESERVED for d in DIALECTS},
     ("response envelope fields (unknown)", "harness_egress"): {d: PRESERVED for d in DIALECTS},
+    # --- prompt-cache markers and session affinity ------------------------------
+    # A harness-placed cache_control marker rides the agency block and lowers
+    # to each wire's native form: cache_control on the Anthropic Messages
+    # family, a positional cachePoint on Converse. The OpenAI family has no
+    # inline-marker slot (implicit prefix caching); the marker stays recorded
+    # in the message store, like citations on wires without a slot.
+    ("cache marker (text block)", "egress"): {
+        "A": PRESERVED,
+        "R": DROPPED,
+        "C": DROPPED,
+        "B": TRANSLATED,
+    },
+    ("cache marker (tool definition)", "egress"): {
+        "A": PRESERVED,
+        "R": DROPPED,
+        "C": DROPPED,
+        "B": TRANSLATED,
+    },
+    ("cache marker (tool result)", "egress"): {
+        "A": PRESERVED,
+        "R": DROPPED,
+        "C": DROPPED,
+        "B": TRANSLATED,
+    },
+    # The session-affinity key a harness emits rides the envelope: body
+    # fields are translated to each wire's native form (prompt_cache_key on
+    # the OpenAI family, metadata.user_id on the Anthropic Messages wire);
+    # Converse's client takes no extra fields, so the key stays recorded
+    # only there. Headers ride minus credentials on every wire that has a
+    # header slot.
+    ("session affinity key (body field)", "egress"): {
+        "A": TRANSLATED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": DROPPED,
+    },
+    ("session affinity key (header)", "egress"): {
+        "A": PRESERVED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": DROPPED,
+    },
 }
 
 
@@ -226,17 +268,25 @@ def dialect_of(backend_class) -> str:
         _AnthropicAWSBackend,
         _AnthropicBedrockBackend,
         _BedrockConverseBackend,
+        _BedrockResponsesBackend,
         _OpenAICompatibleBedrockBackend,
     )
+    from agency.llm.gemini import _GeminiBackend
     from agency.llm.openai import _OpenAICompatibleBackend
     from agency.llm.openai_responses import _OpenAIResponsesBackend
+    from agency.llm.zai import _ZaiBackend
 
     if backend_class in (_AnthropicBackend, _AnthropicBedrockBackend, _AnthropicAWSBackend):
         return "A"
-    if backend_class is _OpenAIResponsesBackend:
+    if backend_class is _OpenAIResponsesBackend or backend_class is _BedrockResponsesBackend:
         return "R"
     if backend_class is _BedrockConverseBackend:
         return "B"
-    if backend_class in (_OpenAICompatibleBackend, _OpenAICompatibleBedrockBackend):
+    if backend_class in (
+        _OpenAICompatibleBackend,
+        _OpenAICompatibleBedrockBackend,
+        _GeminiBackend,
+        _ZaiBackend,
+    ):
         return "C"
     raise ValueError(f"unknown backend class {backend_class!r}")

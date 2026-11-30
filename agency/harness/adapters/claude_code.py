@@ -157,6 +157,10 @@ def _text_block_from_anthropic(block: dict, index: int) -> dict:
     agency_block = {"type": "text", "index": index, "text": block.get("text", "")}
     if block.get("citations"):
         agency_block["citations"] = block["citations"]
+    if block.get("cache_control") is not None:
+        # A harness-placed cache marker rides the agency block; each
+        # backend lowers it to its own wire's marker form.
+        agency_block["cache_control"] = block["cache_control"]
     return agency_block
 
 
@@ -879,6 +883,11 @@ class ClaudeCodeAdapter(HarnessAdapter):
                             for c in result_content
                         ):
                             tool_result_block["raw_content"] = result_content
+                        # Every other field of the native block rides on the
+                        # agency block (cache_control and future fields).
+                        for key, value in block.items():
+                            if key not in ("type", "content", "tool_use_id"):
+                                tool_result_block[key] = value
                         messages.append({"role": "tool", "blocks": [tool_result_block]})
                     else:
                         blocks.append(
@@ -964,7 +973,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
             if b["type"] == "text":
                 content_blocks.append(_text_block_to_anthropic(b))
             elif b["type"] == "thinking":
-                block = {"type": "thinking", "thinking": b["text"]}
+                # .get: a signature-only thinking block has no text key.
+                block = {"type": "thinking", "thinking": b.get("text", "")}
                 if b.get("signature"):
                     block["signature"] = b["signature"]
                 content_blocks.append(block)
@@ -1082,7 +1092,9 @@ class ClaudeCodeAdapter(HarnessAdapter):
                             {
                                 "type": "content_block_delta",
                                 "index": idx,
-                                "delta": {"type": "thinking_delta", "thinking": b["text"]},
+                                # .get: a signature-only thinking block has
+                                # no text key.
+                                "delta": {"type": "thinking_delta", "thinking": b.get("text", "")},
                             },
                         )
                     if b.get("signature"):

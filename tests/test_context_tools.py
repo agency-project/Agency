@@ -127,7 +127,7 @@ def _sent(backend, n=-1):
     return [
         [b.get("text") for b in m["blocks"]]
         for m in backend.requests[n]["messages"]
-        if m["role"] != "tool_schema"
+        if m["role"] != "request_envelope"
     ]
 
 
@@ -148,7 +148,7 @@ def test_list_shows_every_block_of_the_latest_request_but_not_the_tool_schema(ru
     run.server.dispatch({"messages": with_tool_schema(_history(), tools)})
     listing = run.tools.list_context()["context"]
     lines = listing.splitlines()
-    assert len(lines) == 7  # 6 messages, the last with two blocks; no tool_schema line
+    assert len(lines) == 7  # 6 messages, the last with two blocks; no request_envelope line
     assert "user/text" in lines[1] and FACTS in lines[1]
     assert "(protected: the system prompt)" in lines[0]
     assert "tool_use bash" in lines[3] and "protected: a tool call" in lines[3]

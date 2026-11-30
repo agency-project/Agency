@@ -176,7 +176,20 @@ def test_baseline_prompt_and_schemas_are_unchanged(tmp_path):
     messages = [{"role": "system", "content": "original"}]
     run_react_loop(messages, "fake", llm, mcp=FakeMCP(), offload_dir=str(tmp_path))
     assert llm.requests[0][0] == messages
-    assert llm.requests[0][1] == list(tools.BUILTIN_TOOL_SCHEMAS.values()) + FakeMCP().discover()
+
+    # The baseline arm annotates nothing. The one difference from the raw
+    # schema list is the auto cache marker (#71): the native harness marks
+    # the last tool definition (opencode's auto policy) on its per-request
+    # copy -- a cache concern, not an annotation.
+    def without_marker(schemas):
+        return [{k: v for k, v in schema.items() if k != "cache_control"} for schema in schemas]
+
+    assert (
+        without_marker(llm.requests[0][1])
+        == list(tools.BUILTIN_TOOL_SCHEMAS.values()) + FakeMCP().discover()
+    )
+    marked = [s for s in llm.requests[0][1] if "cache_control" in s]
+    assert [s["function"]["name"] for s in marked] == ["custom"]
 
 
 def test_schema_only_may_spontaneously_annotate():

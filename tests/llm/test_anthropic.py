@@ -870,6 +870,9 @@ class TestFormatContextAgencyToBackend:
                     "name": "f",
                     "description": "",
                     "input_schema": {"type": "object", "properties": {}},
+                    # The auto cache policy's tools breakpoint: the last
+                    # tool definition (opencode's auto shape).
+                    "cache_control": {"type": "ephemeral"},
                 }
             ],
         }

@@ -199,9 +199,18 @@ def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
                     item["agency_text"] = result["text"]
             else:
                 item["output"] = result.get("text", "")
-            # Everything else on the result block rides as item fields.
+            # Everything else on the result block rides as item fields,
+            # except a cache marker: this wire has no slot (implicit prefix
+            # caching), so it stays recorded in the store.
             for key, value in result.items():
-                if key not in ("type", "index", "text", "tool_call_id", "raw_content"):
+                if key not in (
+                    "type",
+                    "index",
+                    "text",
+                    "tool_call_id",
+                    "raw_content",
+                    "cache_control",
+                ):
                     item[key] = value
             items.append(item)
         else:
@@ -229,7 +238,14 @@ def _user_content_parts(blocks, portable_content) -> "list[dict]":
             # Host bookkeeping, not model-visible content.
             continue
         if b["type"] == "text":
-            parts.append({"type": "input_text", "text": b["text"]})
+            part = {"type": "input_text", "text": b["text"]}
+            # Every other field of the text block rides on the part, except
+            # a cache marker: this wire has no slot (implicit prefix
+            # caching), so it stays recorded in the store.
+            for key, value in b.items():
+                if key not in ("type", "index", "text", "cache_control"):
+                    part[key] = value
+            parts.append(part)
         elif b["type"] == "image":
             parts.append(portable_content.image_to_responses(b))
         elif b["type"] == "document":
@@ -546,6 +562,16 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
             # encrypted_content and can't be replayed under store=False.
             include=["reasoning.encrypted_content"],
         )
+        # Agency's fallback session-affinity key, when the harness emitted
+        # none of its own (prompt_cache.py): the Responses API routes its
+        # prompt cache by this body field, capped at 64 characters.
+        from . import prompt_cache
+
+        affinity = prompt_cache.resolved_affinity_key(envelope, self._session_affinity_key())
+        if affinity:
+            kwargs.setdefault("extra_body", {})["prompt_cache_key"] = prompt_cache.clamp_cache_key(
+                affinity
+            )
         reasoning = {}
         if llm.reasoning_effort is not None:
             reasoning["effort"] = llm.reasoning_effort
@@ -569,8 +595,11 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
                 kwargs["tool_choice"] = tool_choice
         # The riding envelope: every harness request field Agency did not
         # consume reaches the provider under its own name, plus the harness's
-        # non-credential headers and query params.
-        extra = envelope["extra"]
+        # non-credential headers and query params. Dialect request fields
+        # (cache key, output cap, stream/toolcall/reasoning spellings) are
+        # translated, not replayed -- this backend emits its own form of
+        # each; the originals stay recorded in the store.
+        extra = prompt_cache.strip_dialect_request_fields(envelope["extra"])
         if extra:
             kwargs.setdefault("extra_body", {}).update(copy.deepcopy(extra))
         headers = envelope["headers"]

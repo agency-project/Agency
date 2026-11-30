@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from . import portable_content
+from . import portable_content, prompt_cache
 from .agllm import agllm
 from .openai_responses import ENCRYPTED_REASONING_TAG
 
@@ -128,8 +128,6 @@ def _known_anthropic_context_window(model: str) -> "int | None":
     info = _anthropic_model_info(model)
     return info.context_window if info is not None else None
 
-
-_CACHE_CONTROL = {"type": "ephemeral"}  # prompt-caching breakpoint, default 5-minute TTL
 
 # Asks the API to drop a replayed thinking block whose conversation changed
 # since it was produced (and every thinking block after it), instead of
@@ -268,6 +266,9 @@ def _text_block_to_anthropic(b: dict) -> dict:
     block = {"type": "text", "text": b["text"]}
     if b.get("citations"):
         block["citations"] = b["citations"]
+    marker = prompt_cache.anthropic_marker(b)
+    if marker is not None:
+        block["cache_control"] = marker
     return block
 
 
@@ -503,6 +504,9 @@ def _agency_tools_to_anthropic(tools: "list[dict] | None") -> "list[dict] | None
         for k, v in fn.items():
             if k not in ("name", "description", "parameters", "strict"):
                 tool.setdefault(k, copy.deepcopy(v))
+        # A harness's own tool-level cache marker rides the wire tool.
+        if t.get("cache_control") is not None:
+            tool.setdefault("cache_control", copy.deepcopy(t["cache_control"]))
         converted.append(tool)
     return converted
 
@@ -616,21 +620,6 @@ def _effort_for_model(effort: "str | None", model: str, info: "_AnthropicModelIn
     return None
 
 
-def _with_cache_control(content):
-    """Return `content` with cache_control on its last block, normalizing a
-    bare string into a single text block first (cache_control attaches to a
-    content block, not to a string). Caller must pass content it's safe to
-    mutate — _agency_messages_to_anthropic() always builds fresh lists/dicts,
-    never a reference into the caller's original messages."""
-    if isinstance(content, str):
-        content = [{"type": "text", "text": content}]
-    else:
-        content = list(content)
-    if content:
-        content[-1] = {**content[-1], "cache_control": _CACHE_CONTROL}
-    return content
-
-
 class _NativeBackendRequest(dict):
     """Transport marker, kept out of the provider's JSON/keyword arguments."""
 
@@ -725,17 +714,10 @@ class _AnthropicBackend(agllm):
             or self.agconfig.llm.max_tokens
             or self.agconfig.llm.default_max_tokens,
         )
-        if system:
-            # Breakpoint on the system prompt: it's the largest, most static
-            # part of every request (agent instructions), and tools render
-            # before system in Anthropic's prefix order, so this one
-            # breakpoint caches tools + system together.
-            if isinstance(system, str):
-                system_blocks = [{"type": "text", "text": system}]
-            else:
-                system_blocks = list(system)
-            system_blocks[-1] = {**system_blocks[-1], "cache_control": _CACHE_CONTROL}
-            kwargs["system"] = system_blocks
+        if isinstance(system, str):
+            system_blocks = [{"type": "text", "text": system}]
+        else:
+            system_blocks = list(system or [])
         sampling: dict = {}
         if self.agconfig.llm.temperature is not None:
             sampling["temperature"] = self.agconfig.llm.temperature
@@ -776,20 +758,31 @@ class _AnthropicBackend(agllm):
             # the header into the body's anthropic_beta.
             kwargs["extra_headers"] = {"anthropic-beta": _THINKING_BINDING_BETA}
             kwargs["extra_body"] = {"thinking": _DROP_MISMATCHED_THINKING}
-        if anthropic_messages:
-            # Second breakpoint on the latest turn. messages grows across
-            # calls in an agent loop, so this lets the *next* call read
-            # everything up to (not including) this turn from cache — the
-            # standard multi-turn caching pattern. Earlier breakpoints don't
-            # need to be resent; they remain valid read points.
-            anthropic_messages[-1] = dict(anthropic_messages[-1])
-            anthropic_messages[-1]["content"] = _with_cache_control(
-                anthropic_messages[-1]["content"]
+        # Agency's own cache markers (llmconfig.cache_policy, default auto):
+        # last tool definition, system prompt, conversation tail, within the
+        # 4-breakpoint budget. Harness-placed markers already lowered onto
+        # the wire above count against the budget and are never duplicated.
+        prompt_cache.mark_anthropic_request(
+            system_blocks, anthropic_messages, anthropic_tools, self._cache_placement()
+        )
+        if system_blocks:
+            kwargs["system"] = system_blocks
+        # Agency's fallback session-affinity key, when the harness emitted
+        # none of its own (prompt_cache.py): the Anthropic Messages wire has
+        # no cache-key body field, so the key rides metadata.user_id (the
+        # same slot Claude Code uses for its session identity).
+        affinity = prompt_cache.resolved_affinity_key(envelope, self._session_affinity_key())
+        if affinity:
+            kwargs.setdefault("extra_body", {}).setdefault("metadata", {})["user_id"] = (
+                prompt_cache.clamp_cache_key(affinity)
             )
         # The riding envelope: every harness request field Agency did not
         # consume reaches the provider under its own name, plus the harness's
-        # non-credential headers and query params.
-        extra = envelope["extra"]
+        # non-credential headers and query params. Dialect request fields
+        # (cache key, output cap, stream/toolcall/reasoning spellings) are
+        # translated, not replayed -- this backend emits its own form of
+        # each; the originals stay recorded in the store.
+        extra = prompt_cache.strip_dialect_request_fields(envelope["extra"])
         if extra:
             kwargs.setdefault("extra_body", {}).update(copy.deepcopy(extra))
         headers = envelope["headers"]

@@ -14,7 +14,7 @@ from agency.harness.adapters.claude_code import ClaudeCodeAdapter
 
 
 def _chat_of(agency_context):
-    """The chat messages, without the tool_schema envelope message."""
+    """The chat messages, without the request_envelope message."""
     from agency.llm.message_store import split_tool_schema
 
     return split_tool_schema(agency_context["messages"])[0]
