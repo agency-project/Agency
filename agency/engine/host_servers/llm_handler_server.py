@@ -1161,9 +1161,14 @@ class LlmHandlerServer:
         the tool_schema message's request_headers block, and each backend
         lowers it to its wire's native form. Called on the patched copy the
         backend is dispatched with, after the harness's messages were hashed
-        for the record."""
+        for the record. A request with no tool_schema message gets none
+        fabricated: agency's additions ride only the envelope the harness
+        actually sent."""
         from ...llm import prompt_cache
+        from ...llm.message_store import TOOL_SCHEMA_ROLE
 
+        if not any(message.get("role") == TOOL_SCHEMA_ROLE for message in messages):
+            return
         envelope = split_request_envelope(messages)[1]
         if prompt_cache.harness_cache_key(envelope) or prompt_cache.header_affinity_key(envelope):
             # The harness owns this request's affinity; agency adds nothing.

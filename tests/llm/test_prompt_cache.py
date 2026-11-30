@@ -609,7 +609,9 @@ def test_signature_only_thinking_block_streams_without_error():
 
 def test_server_injects_minted_key_when_harness_emitted_none():
     server, backend = _server(context=agcontext())
-    server.dispatch({"messages": [_text_msg("user", "hi")]})
+    # An envelope the way every real harness ingress builds one; agency's
+    # injection never fabricates a tool_schema message a request lacked.
+    server.dispatch({"messages": with_tool_schema([_text_msg("user", "hi")], extra={"top_p": 0.9})})
     headers_block = next(
         b
         for m in backend.requests[0]["messages"]
@@ -621,11 +623,21 @@ def test_server_injects_minted_key_when_harness_emitted_none():
     assert key.startswith("agency_")
 
 
+def test_raw_dispatch_without_envelope_gets_nothing_fabricated():
+    server, backend = _server(context=agcontext())
+    server.dispatch({"messages": [_text_msg("user", "hi")]})
+    assert all(m.get("role") != "tool_schema" for m in backend.requests[0]["messages"])
+
+
 def test_server_injected_key_is_stable_across_calls():
     context = agcontext()
     server, backend = _server(context=context)
-    server.dispatch({"messages": [_text_msg("user", "one")]})
-    server.dispatch({"messages": [_text_msg("user", "two")]})
+    server.dispatch(
+        {"messages": with_tool_schema([_text_msg("user", "one")], extra={"top_p": 0.9})}
+    )
+    server.dispatch(
+        {"messages": with_tool_schema([_text_msg("user", "two")], extra={"top_p": 0.9})}
+    )
 
     def key_of(request):
         return next(
@@ -657,7 +669,7 @@ def test_server_does_not_override_a_harness_key():
 def test_server_config_key_wins_over_minted():
     context = agcontext()
     server, backend = _server(context=context, llm_fields={"session_affinity": "operator-key"})
-    server.dispatch({"messages": [_text_msg("user", "hi")]})
+    server.dispatch({"messages": with_tool_schema([_text_msg("user", "hi")], extra={"top_p": 0.9})})
     headers_block = next(
         b
         for m in backend.requests[0]["messages"]

@@ -144,13 +144,14 @@ def test_without_patches_the_two_lists_are_one():
     server, backend = _server(agcontext())
     server.dispatch({"messages": [_text("user", "task")]})
     call = _call(server)
-    # The two lists share the conversation's messages; the patched copy
-    # alone carries the tool_schema message the session-affinity injection
-    # added (the harness emitted no identity of its own to win instead).
-    assert call["harness_message_hashes"] == call["patched_message_hashes"][-1:]
+    # The two lists share the conversation's messages. A request with no
+    # tool_schema message gets none fabricated: agency's affinity injection
+    # rides only the envelope the harness actually sent (every real harness
+    # ingress builds one; a raw dispatch has none, so nothing is added).
+    assert call["harness_message_hashes"] == call["patched_message_hashes"]
     texts = _texts(backend.requests[0]["messages"])
     assert texts == ["task"]
-    assert backend.requests[0]["messages"][0]["role"] == "tool_schema"
+    assert backend.requests[0]["messages"][0]["role"] == "user"
 
 
 def test_a_server_without_a_context_still_hashes_and_never_patches():
@@ -400,13 +401,13 @@ def test_flat_exchange_readers_still_see_the_block_chains(tmp_path):
     (exchange,) = reconstruct_llm_exchanges(connection, "llm_block")
     connection.close()
     logger.stop()
-    # The prompt chain carries what the backend was sent: the user's
-    # message plus the tool_schema message agency's session-affinity
-    # injection added (no harness identity was present to win instead).
+    # The prompt chain carries exactly what the backend was sent: the user's
+    # message. No tool_schema message is fabricated for a raw dispatch (the
+    # affinity injection rides only an envelope the harness actually sent).
     texts = [b["text"] for b in exchange["prompt"] if b.get("type") == "text"]
     assert texts == ["task"]
     roles = [b["role"] for b in exchange["prompt"]]
-    assert "user" in roles and "tool_schema" in roles
+    assert roles == ["user"]
     assert exchange["response"][0]["text"] == "reply 1"
 
 
