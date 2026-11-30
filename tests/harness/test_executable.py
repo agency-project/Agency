@@ -158,19 +158,20 @@ def test_prepare_local_validates_the_resolved_binary_runs(monkeypatch, tmp_path)
     assert executable.prepare_harness_executable_local("codex", config) == str(binary)
 
 
-def test_prepare_local_rejects_codex_versions_other_than_the_pinned_one(monkeypatch, tmp_path):
-    """0.154.0 hangs waiting for native prompt acknowledgment on large
-    bracketed pastes (see executable.py); fail closed instead of a
-    confusing mid-run submit timeout."""
+@pytest.mark.parametrize("version", ["0.154.0", "0.162.1", "0.172.0"])
+def test_prepare_local_accepts_codex_versions_other_than_the_pinned_one(
+    monkeypatch, tmp_path, version
+):
+    """Codex is not held to its pin: the issue #56 timeout that led to the pin
+    was a readiness bug in the driver (see executable.py), fixed since."""
     binary = install(tmp_path / "app" / "bin" / "cli")
     config = config_for("codex", str(binary))
     monkeypatch.setattr(
         executable.subprocess,
         "run",
-        lambda *a, **kw: SimpleNamespace(returncode=0, stdout="codex-cli 0.154.0", stderr=""),
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=f"codex-cli {version}", stderr=""),
     )
-    with pytest.raises(RuntimeError, match="expected"):
-        executable.prepare_harness_executable_local("codex", config)
+    assert executable.prepare_harness_executable_local("codex", config) == str(binary)
 
 
 def test_missing_mount_fails_before_launch(tmp_path):

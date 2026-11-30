@@ -4,7 +4,8 @@
 external harness. ``agency install-harnesses`` (``harness/install.py``) puts
 exactly those versions under ``harness_home()``, and Agency runs the binaries
 from there unless ``harness_adapter.binary_path`` names another one. Whichever
-binary is used must report the pinned version (``executable.py``).
+binary is used must report the pinned version, except for the harnesses
+``executable.py`` lists as unpinned.
 """
 
 from __future__ import annotations

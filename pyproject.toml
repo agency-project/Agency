@@ -51,7 +51,8 @@ packages = ["agency"]
 # The external harness CLIs Agency is verified with. `agency install-harnesses`
 # installs exactly these into ~/.agency/harnesses (or $AGENCY_HARNESS_HOME),
 # Agency runs them from there, and a binary reporting another version is
-# refused.
+# refused -- except Codex, which may run at another version through
+# harness_adapter.binary_path (agency/harness/executable.py).
 [tool.agency.harnesses]
 claude_code = "2.1.311"
 codex = "0.147.0"

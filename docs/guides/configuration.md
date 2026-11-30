@@ -110,14 +110,17 @@ worker = Agent(agconfig=cfg, harness="native")
 | --- | --- |
 | `native` | Included with Agency; no separate CLI. |
 | `claude_code` | `claude` **2.1.311** |
-| `codex` | `codex` **0.147.0** |
+| `codex` | `codex` **0.147.0** (other versions accepted) |
 | `grok` | `grok` **1.0.77** |
 | `kimi` | `kimi` **2.5.2** |
 | `opencode` | `opencode` **1.19.5** |
 
 Agency is verified with exactly these versions
 (`[tool.agency.harnesses]` in `pyproject.toml`) and refuses a CLI that reports
-another one. Install them with:
+another one. Codex is the exception: `agency install-harnesses` installs the
+version above, but a `harness_adapter.binary_path` naming another Codex is
+accepted. Managed runs have been checked with 0.147.0, 0.154.0, 0.162.1 and
+0.172.0. Install the pinned versions with:
 
 ```sh
 agency install-harnesses            # all five, or name some: agency install-harnesses codex grok

@@ -111,8 +111,8 @@ def test_install_rejects_an_unknown_harness(tmp_path):
         install.install_harnesses(["nope"], tmp_path)
 
 
-@pytest.mark.parametrize("harness", HARNESSES)
-def test_a_binary_reporting_another_version_is_refused_for_every_harness(
+@pytest.mark.parametrize("harness", [h for h in HARNESSES if h not in executable._UNPINNED])
+def test_a_binary_reporting_another_version_is_refused_for_every_pinned_harness(
     harness, monkeypatch, tmp_path
 ):
     binary = tmp_path / "cli"

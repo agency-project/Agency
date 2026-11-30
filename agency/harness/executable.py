@@ -25,17 +25,16 @@ from .pins import HarnessNotInstalled, harness_home, harness_pins, managed_binar
 
 HARNESS_PATH = "/usr/local/bin:/usr/bin:/bin"
 
-# Why another version is refused, where it is known.
-_VERSION_NOTES = {
-    # 0.154.0 hangs waiting for native prompt acknowledgment on large
-    # (>1000 char) bracketed pastes -- the PTY driver's normal submission
-    # path -- because codex routes those through a placeholder/expand-on-
-    # submit pipeline that was heavily refactored between the two versions.
-    "codex": (
-        "Newer builds have hung waiting for native prompt acknowledgment on real "
-        "(large) task prompts. "
-    ),
-}
+# Harnesses that may run at a version other than the pinned one. The pin is
+# still what `agency install-harnesses` installs and what the test suite runs.
+#
+# Codex was pinned after 0.154.0 timed out "waiting for native prompt
+# acknowledgment" (issue #56). The cause was readiness, not the version: from
+# 0.154 on, Codex paints its composer before it has finished starting, and an
+# Enter sent then is dropped, leaving the prompt unsubmitted. The driver now
+# waits for the settings footer, which appears once Codex can accept a turn
+# (adapters/codex.py, CodexDriver.ready).
+_UNPINNED = frozenset({"codex"})
 
 
 def external_binary(harness, config) -> str | None:
@@ -170,11 +169,10 @@ def prepare_harness_executable_local(harness: str, config) -> "str | None":
             f"libraries. Output: {out[-2000:]}"
         )
     pin = harness_pins().get(harness)
-    if pin is not None and not reports_version(out, pin):
-        note = _VERSION_NOTES.get(harness, "")
+    if pin is not None and harness not in _UNPINNED and not reports_version(out, pin):
         raise RuntimeError(
             f"{harness} executable {resolved!r} reports version {out.strip()!r}, expected "
-            f"{pin}, the only version Agency is verified with. {note}Install it with "
+            f"{pin}, the only version Agency is verified with. Install it with "
             "`agency install-harnesses`."
         )
     return resolved
