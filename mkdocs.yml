@@ -15,8 +15,14 @@ nav:
       - Configuration and providers: guides/configuration.md
       - Interactive CLI runtime: guides/interactive-runtime.md
       - Interactive context capture: guides/interactive-capture.md
+      - Claude Code capture with native login: guides/claude-native-capture.md
+      - Codex capture with native login: guides/codex-native-capture.md
+      - "Validation: inherited terminal (Codex)": guides/inherited-terminal-validation.md
+      - "Validation: Claude Code interactive": guides/claude-interactive-validation.md
+      - "Validation: interactive capture": guides/interactive-capture-validation.md
       - Context windows: Context_Window.md
       - Message patches: Message_Patches.md
+      - Context tools: Context_Tools.md
       - Profiling and viewing runs: guides/profiling.md
       - Live metrics: live-metrics.md
       - Host setup: guides/host-setup.md

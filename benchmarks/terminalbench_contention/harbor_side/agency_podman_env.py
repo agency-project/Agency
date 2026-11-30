@@ -128,10 +128,9 @@ class AgencyPodmanEnvironment(BaseEnvironment):
         self._container = name
 
     async def stop(self, delete: bool):
-        if self._attach is not None or self._container is None:
-            return
-        await self._run([ENGINE, "rm", "--force", "--time", "0", self._container], timeout=120)
-        self._container = None
+        if self._attach is None and self._container is not None:
+            await self._run([ENGINE, "rm", "--force", "--time", "0", self._container], timeout=120)
+            self._container = None
 
     # ------------------------------------------------------------- operations
 

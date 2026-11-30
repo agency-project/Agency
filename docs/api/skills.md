@@ -80,6 +80,10 @@ policy = agpolicy(tool_hooks={"double": lambda args: (args["value"] >= 0, "nonne
     options:
       members: ["__init__", "__call__", "log", "to_openai_tool"]
 
+[Source: context_tools.py](../../agency/tools/context_tools.py)
+
+::: agency.tools.context_tools.context_tools
+
 [Source: agpolicy.py](../../agency/agpolicy.py)
 
 ::: agency.agpolicy.agpolicy

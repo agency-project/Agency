@@ -725,16 +725,15 @@ class CliSession:
         )
         if not self._process_running():
             self.ended.set()
-            return
-        if force:
+        elif force:
             self._kill_tree()
-            return
-        # A frozen process cannot handle SIGTERM until it is thawed.
-        self.resume()
-        self.terminal.signal_group(signal.SIGTERM)
-        timer = threading.Timer(_STOP_GRACE_S, self._kill_tree)
-        timer.daemon = True
-        timer.start()
+        else:
+            # A frozen process cannot handle SIGTERM until it is thawed.
+            self.resume()
+            self.terminal.signal_group(signal.SIGTERM)
+            timer = threading.Timer(_STOP_GRACE_S, self._kill_tree)
+            timer.daemon = True
+            timer.start()
 
     def interrupt(self) -> None:
         """What pressing Escape in the CLI's own terminal does."""
@@ -749,9 +748,7 @@ class CliSession:
         return self.terminal is not None and not self.terminal.exited.is_set()
 
     def _kill_tree(self) -> None:
-        if self._write_scope("cgroup.kill", "1"):
-            return
-        if self.terminal is not None:
+        if not self._write_scope("cgroup.kill", "1") and self.terminal is not None:
             self.terminal.signal_group(signal.SIGKILL)
 
     def _write_scope(self, name: str, value: str) -> bool:

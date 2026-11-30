@@ -36,7 +36,7 @@ ARCHIVE_NAME = "campaign-all-epochs.tar.gz"
 PRIMARY_EPOCH = "epoch-20260915T004153-87e87b9c"
 
 
-def action_label(tool: str, arguments: dict) -> str:
+def action_label(tool: str, arguments: dict) -> str:  # noqa: PLR0911
     """Map one recorded tool call to one coarse action, in fixed priority order."""
     if tool == "apply_patch":
         return "edit"

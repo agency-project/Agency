@@ -67,7 +67,7 @@ Static `backend_for_image_kind(kind)` returns the implementation class. `tag_ima
 
 ::: agency.sandbox.agsandbox.agSandbox
     options:
-      members: ["__init__", "exec", "exec_detached", "read_file", "read_file_bytes", "write_file", "write_file_bytes", "update_limits", "commit", "checkpoint", "delete_checkpoint", "stop", "rm_container", "restore", "release_daemon", "get_live_pids", "pid_status_summary", "release_real_gpu_when_idle", "release_virtual_and_real_resources", "remove_files", "destroy", "fork", "image_kind", "change_config", "get_config_copy", "current_real_gpu_ids", "ensure_real_gpu_acquired", "backend_for_image_kind", "tag_image", "delete_image", "export_image", "import_image", "wait_for_processes"]
+      members: ["__init__", "exec", "exec_detached", "read_file", "read_file_bytes", "write_file", "write_file_bytes", "update_limits", "commit", "checkpoint", "delete_checkpoint", "stop", "rm_container", "restore", "release_daemon", "get_live_pids", "pid_status_summary", "remove_files", "destroy", "fork", "image_kind", "change_config", "get_config_copy", "backend_for_image_kind", "tag_image", "delete_image", "export_image", "import_image", "wait_for_processes", "current_real_gpu_ids", "acquire_real_gpus_for", "release_real_gpu_when_idle", "release_real_gpu_holder", "release_virtual_and_real_resources"]
 
 [Source: container.py](../../agency/sandbox/container.py)
 

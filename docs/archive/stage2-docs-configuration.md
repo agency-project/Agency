@@ -89,7 +89,7 @@ An npm installation also needs Node in the image; system interpreters and
 shared libraries are not copied from the host. The default Python image does
 not include Node or these external CLIs.
 
-The [harness image recipe](../../tests/host/fixtures/Dockerfile.harnesses) shows
+The harness image recipe (`tests/host/fixtures/Dockerfile.harnesses`, since replaced by the pins in [pyproject.toml](../../pyproject.toml)) shows
 pinned CLI installations used in validation. These integrations are sensitive
 to CLI versions; start with native for the shortest setup.
 

@@ -31,7 +31,8 @@
     "get_container_runtime": "agency.sandbox.container.get_container_runtime",
     "sigterm_as_exit": "agency.utils.agutil.sigterm_as_exit",
     "agprof": "agency.observability.profiler.agprof",
-    "MessageBlock": "agency.llm.message_store.MessageBlock"
+    "MessageBlock": "agency.llm.message_store.MessageBlock",
+    "context_tools": "agency.tools.context_tools.context_tools"
   },
   "objects": [
     {
@@ -370,21 +371,23 @@
         "release_daemon",
         "get_live_pids",
         "pid_status_summary",
-        "release_resources",
         "remove_files",
         "destroy",
         "fork",
         "image_kind",
         "change_config",
         "get_config_copy",
-        "current_gpu_ids",
-        "ensure_gpu_acquired",
         "backend_for_image_kind",
         "tag_image",
         "delete_image",
         "export_image",
         "import_image",
-        "wait_for_processes"
+        "wait_for_processes",
+        "current_real_gpu_ids",
+        "acquire_real_gpus_for",
+        "release_real_gpu_when_idle",
+        "release_real_gpu_holder",
+        "release_virtual_and_real_resources"
       ]
     },
     {
@@ -416,7 +419,8 @@
         "copy",
         "from_messages",
         "message_state",
-        "message_state_fields"
+        "message_state_fields",
+        "resolved_session_affinity_key"
       ]
     },
     {
@@ -470,10 +474,10 @@
         "__init__",
         "change_config",
         "get_config_copy",
-        "acquire_gpus",
-        "release_gpus",
         "acquire_cpu_mem",
-        "release_cpu_mem"
+        "release_cpu_mem",
+        "acquire_real_gpus",
+        "release_real_gpus"
       ]
     },
     {
@@ -576,6 +580,10 @@
         "payload",
         "to_dict"
       ]
+    },
+    {
+      "object": "agency.tools.context_tools.context_tools",
+      "page": "skills.md"
     }
   ],
   "excluded_example_imports": {

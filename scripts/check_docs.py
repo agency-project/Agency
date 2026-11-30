@@ -115,6 +115,11 @@ def check_inventory():
         if name == "Agent":
             continue
         obj = loader.modules_collection[imported[name]]
+        if obj.is_module and canonical == f"{obj.path}.{name}":
+            # A function re-exported under its own module's name: static
+            # resolution finds the module, so check the function inside it.
+            obj = loader.modules_collection[canonical]
+            assert obj.is_function, f"Root export is not a function: {name}"
         actual = obj.final_target.path if obj.is_alias else obj.path
         assert actual == canonical, f"Root import target changed: {name}: {actual} != {canonical}"
     known = set(destinations) | {"agency." + name for name in exports}

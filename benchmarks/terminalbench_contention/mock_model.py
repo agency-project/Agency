@@ -40,7 +40,7 @@ def _find_tool(tools, predicate):
     return None
 
 
-def _fill_schema(schema, text):
+def _fill_schema(schema, text):  # noqa: PLR0911
     """Smallest value satisfying a JSON schema, using ``text`` for strings."""
     if not isinstance(schema, dict):
         return text

@@ -226,29 +226,28 @@ class ApiTelemetry:
 
     def _close_attempt(self, record, attempt, *, reason, status_code, usage=None) -> None:
         """Settle one HTTP attempt's reservation exactly once."""
-        if attempt.get("closed"):
-            return
-        attempt["closed"] = True
-        attempt["outcome"] = "completed" if usage is not None else reason
-        settlement = None
-        if self.budget is not None and attempt.get("admission") is not None:
-            if usage is not None:
-                settlement = self.budget.reconcile(
-                    attempt["attempt_id"],
-                    prompt_tokens=usage["prompt_tokens"],
-                    completion_tokens=usage["completion_tokens"],
-                    cached_tokens=usage["cached_tokens"],
-                    total_tokens=usage["total_tokens"],
-                    agent_id=self.agent_id,
-                )
-            else:
-                settlement = self.budget.fail(
-                    attempt["attempt_id"],
-                    reason=reason,
-                    status_code=status_code,
-                    agent_id=self.agent_id,
-                )
-        attempt["settlement"] = settlement
+        if not attempt.get("closed"):
+            attempt["closed"] = True
+            attempt["outcome"] = "completed" if usage is not None else reason
+            settlement = None
+            if self.budget is not None and attempt.get("admission") is not None:
+                if usage is not None:
+                    settlement = self.budget.reconcile(
+                        attempt["attempt_id"],
+                        prompt_tokens=usage["prompt_tokens"],
+                        completion_tokens=usage["completion_tokens"],
+                        cached_tokens=usage["cached_tokens"],
+                        total_tokens=usage["total_tokens"],
+                        agent_id=self.agent_id,
+                    )
+                else:
+                    settlement = self.budget.fail(
+                        attempt["attempt_id"],
+                        reason=reason,
+                        status_code=status_code,
+                        agent_id=self.agent_id,
+                    )
+            attempt["settlement"] = settlement
 
     # ------------------------------------------------------- stream observation
 

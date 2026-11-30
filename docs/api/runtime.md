@@ -131,7 +131,7 @@ def workload():
 
 ::: agency.agcontext.agcontext
     options:
-      members: ["__init__", "is_pending", "resolve_prev_dependencies", "get_resolved_transcript", "set_transcript", "append_retained_message", "pending_retained_messages", "advance_retained_cursor", "copy", "from_messages", "message_state", "message_state_fields"]
+      members: ["__init__", "is_pending", "resolve_prev_dependencies", "get_resolved_transcript", "set_transcript", "append_retained_message", "pending_retained_messages", "advance_retained_cursor", "copy", "from_messages", "message_state", "message_state_fields", "resolved_session_affinity_key"]
 
 [Source: orchestrator.py](../../agency/orchestrator/orchestrator.py)
 
@@ -163,7 +163,7 @@ def workload():
 
 ::: agency.orchestrator.agresources.agResourcePool
     options:
-      members: ["__init__", "change_config", "get_config_copy", "acquire_real_gpus", "release_real_gpus", "acquire_cpu_mem", "release_cpu_mem"]
+      members: ["__init__", "change_config", "get_config_copy", "acquire_cpu_mem", "release_cpu_mem", "acquire_real_gpus", "release_real_gpus"]
 
 [Source: agresources.py](../../agency/orchestrator/agresources.py)
 

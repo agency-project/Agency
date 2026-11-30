@@ -145,7 +145,7 @@ def _content_text(content) -> str:
 _TS_PRIMITIVES = {"string": "string", "number": "number", "integer": "number", "boolean": "boolean"}
 
 
-def _ts_type(schema, indent: int) -> str:
+def _ts_type(schema, indent: int) -> str:  # noqa: PLR0911
     if not isinstance(schema, dict):
         return "any"
     if "enum" in schema and isinstance(schema["enum"], list):

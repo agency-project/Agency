@@ -56,10 +56,9 @@ class InheritedTerminal:
     def release(self) -> None:
         """Return the terminal to the wrapper without forgetting CLI settings."""
         with self._lock:
-            if self._fd is None or os.tcgetpgrp(self._fd) != self._child_group:
-                return
-            self._job_attributes = termios.tcgetattr(self._fd)
-            self._update(self._foreground, self._attributes)
+            if self._fd is not None and os.tcgetpgrp(self._fd) == self._child_group:
+                self._job_attributes = termios.tcgetattr(self._fd)
+                self._update(self._foreground, self._attributes)
 
     def suspend(self, pid: int) -> None:
         """Forward a real CLI job stop to the shell, then honor fg or bg.
