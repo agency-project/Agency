@@ -342,7 +342,7 @@ def test_agprof_print_flushes(monkeypatch):
     assert calls == [(("[agprof] message",), {"flush": True})]
 
 
-def test_perfetto_trace_emits_harness_spans_counters_and_gpu_leases():
+def test_trace_emits_harness_spans_counters_and_gpu_leases():
     second = 1_000_000_000
     process_info = {
         "42-10": {
@@ -526,7 +526,7 @@ def test_trace_links_python_and_legacy_nesting_without_linking_unrelated_tracks(
     assert all(e["relationship"] == "same_track_nesting" for e in links)
 
 
-def test_perfetto_trace_keeps_interrupted_spans():
+def test_trace_keeps_interrupted_spans():
     trace = agprof_trace.build_trace(
         [],
         [],

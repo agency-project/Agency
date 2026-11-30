@@ -1561,7 +1561,7 @@ def _command_role(comm: str, argv: list[str]) -> str:
 
 
 def _process_display_name(pid: int, comm: str, argv: list[str], sandbox: "str | None") -> str:
-    """Semantic Perfetto process label with the PID retained for uniqueness."""
+    """Semantic process label with the PID retained for uniqueness."""
     command = _command_role(comm, argv)
     if sandbox is not None:
         role = f"sandbox:{sandbox} — {command}"
@@ -2291,7 +2291,7 @@ def stop():
                 thread_labels=dict(_thread_labels),
                 profile_root_pid=_profile_root_pid,
             )
-            _agprof_print(f"[agprof] Perfetto trace: {trace_path}")
+            _agprof_print(f"[agprof] trace: {trace_path}")
         except BaseException as _e:  # signals/SystemExit must be visible too
             _agprof_print(f"[agprof] WARNING: trace output failed: {_e}")
             if not isinstance(_e, Exception):
