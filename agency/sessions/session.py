@@ -812,7 +812,7 @@ class CliSession:
         ]
         return candidates[0] if len(candidates) == 1 else None
 
-    def handle_hook(self, payload: dict) -> "dict | None":
+    def handle_hook(self, payload: dict) -> "dict | None":  # noqa: RET503
         """Claude Code and Codex share these hook names and field names; an
         event one CLI never sends is simply never matched."""
         event = payload.get("hook_event_name")
@@ -1233,7 +1233,7 @@ def number(value):
         return None
 
 
-def _otlp_value(value: dict):
+def _otlp_value(value: dict):  # noqa: PLR0911
     """One OTLP/JSON AnyValue. int64 values arrive as strings by spec."""
     if "stringValue" in value:
         return value["stringValue"]

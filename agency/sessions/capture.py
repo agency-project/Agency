@@ -740,7 +740,7 @@ class CaptureGateway:
             {"trust_env": True, "verify": self._tls} if self.config.native else {"trust_env": False}
         )
 
-    async def forward(self, request: Request, path: str):
+    async def forward(self, request: Request, path: str):  # noqa: PLR0911
         if not self._authorized(request.headers):
             return JSONResponse({"error": {"message": "invalid capture token"}}, status_code=401)
         native_paths = (

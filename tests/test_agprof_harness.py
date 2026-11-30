@@ -102,6 +102,16 @@ _BARE_POPEN_ALLOWLIST = {
         "agency/observability/agwebui/__init__.py",
         "agwebui.run",
     ): (1, "webui server process"),
+    # `agency claude` / `agency codex`: the user's own CLI, launched once per
+    # attended session and observed by the session's collectors.
+    ("agency/sessions/process.py", "NativeProcess.__init__"): (
+        1,
+        "interactive session CLI on the inherited terminal",
+    ),
+    ("agency/sessions/terminal.py", "Terminal.__init__"): (
+        1,
+        "interactive session CLI on the browser terminal",
+    ),
 }
 
 
