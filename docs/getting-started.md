@@ -90,6 +90,16 @@ For project mounts and other providers, see [configuration](guides/configuration
 | Image pull or daemon dependency setup fails | Verify registry and PyPI access from the host/container. Inspect the run's `logs/` directory, including per-agent daemon logs. |
 | Execution fails after startup | Preserve the run directory and read the logged error. Check the provider response and model settings before retrying. |
 
+## Your own Claude Code or Codex
+
+To observe the CLI you already use, in your own terminal and with your own
+login, skip the sandbox setup above and follow the
+[interactive CLI tutorial](guides/interactive-quickstart.md):
+
+```bash
+uv run agency claude --cwd /path/to/project
+```
+
 ## External CLI harnesses
 
 After native works, a separate script can select `Agent(agconfig=cfg,

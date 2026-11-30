@@ -119,11 +119,30 @@ Open [localhost:7860](http://localhost:7860/) for live execution and [localhost:
 
 The dashboard binds to `0.0.0.0` by default; don't expose it to untrusted networks without appropriate access controls.
 
+### Use your own Claude Code or Codex
+
+Agency can also sit underneath the CLI you already use. `agency claude` and
+`agency codex` start the real CLI in your terminal, with your own login,
+settings and permissions, and record its tool calls, model requests and
+resource use. No Docker, API key or harness install is needed.
+
+```bash
+uv run agency claude --cwd /path/to/project
+uv run agency codex  --cwd /path/to/project
+
+# The CLI's own options follow --; --capture-native also archives model traffic.
+uv run agency claude --capture-native --cwd /path/to/project -- --resume
+```
+
+Each session prints a dashboard address on 127.0.0.1 (7860, or the next free
+port). See the [interactive CLI tutorial](docs/guides/interactive-quickstart.md).
+
 For Python integration, see [`examples/quickstart.py`](examples/quickstart.py). You can configure the harness and model independently, define tasks with typed inputs and outputs, and collect execution records for later analysis.
 
 ## Documentation
 
 - [Getting Started](docs/getting-started.md) — Installation and first run
+- [Interactive CLI](docs/guides/interactive-quickstart.md) — Claude Code and Codex in your own terminal
 - [Configuration](docs/guides/configuration.md) — Harnesses, models, and environments
 - [Profiling](docs/guides/profiling.md) — Recording and interpreting execution
 - [Examples](examples/README.md) — Agent workflows and integrations
