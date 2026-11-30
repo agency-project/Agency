@@ -27,11 +27,14 @@ from agency.llm.anthropic import _AnthropicBackend
 from agency.llm.bedrock import (
     _AnthropicAWSBackend,
     _AnthropicBedrockBackend,
+    _BedrockConverseBackend,
     _BedrockResponsesBackend,
     _OpenAICompatibleBedrockBackend,
 )
+from agency.llm.gemini import _GeminiBackend
 from agency.llm.openai import _OpenAICompatibleBackend
 from agency.llm.openai_responses import _OpenAIResponsesBackend
+from agency.llm.zai import _ZaiBackend
 from tests.preservation_policy import (
     DROPPED,
     PRESERVED,
@@ -81,18 +84,81 @@ BACKENDS = [
         dict(provider="bedrock", api_key="k", model="some-other-model"),
         _OpenAICompatibleBedrockBackend,
     ),
+    (
+        # No model routes here by default (gpt-5+ moved to the gateway's
+        # Responses API), but the class is buildable for explicit routing,
+        # so it still owes the uniform contract.
+        "bedrock_converse",
+        dict(provider="bedrock", api_key="k", model="us.openai.gpt-5.6-terra"),
+        _BedrockConverseBackend,
+    ),
+    (
+        "gemini",
+        dict(provider="gemini", api_key="k", model="gemini-3.1-flash-lite"),
+        _GeminiBackend,
+    ),
+    (
+        "zai",
+        dict(
+            provider="zai",
+            api_key="k",
+            base_url="https://api.z.ai/api/coding/paas/v4",
+            model="glm-5.3-flash",
+        ),
+        _ZaiBackend,
+    ),
 ]
 
 
 @pytest.fixture(params=BACKENDS, ids=[b[0] for b in BACKENDS])
 def backend(request):
-    return agllm.for_config(agconfig(llmconfig(**request.param[1])))
+    name, fields, expected_class = request.param
+    if name == "bedrock_converse":
+        # Unrouted by default (gpt-5+ rides the gateway's Responses API);
+        # built directly so it still owes the uniform contract.
+        return expected_class(agconfig(llmconfig(**fields)))
+    return agllm.for_config(agconfig(llmconfig(**fields)))
 
 
 @pytest.mark.parametrize("name,fields,expected_class", BACKENDS, ids=[b[0] for b in BACKENDS])
 def test_for_config_selects_the_expected_backend(name, fields, expected_class):
+    if name == "bedrock_converse":
+        # No default route lands here; the routing table's
+        # test_converse_backend_is_buildable_but_unrouted pins that.
+        return
     built = agllm.for_config(agconfig(llmconfig(**fields)))
     assert type(built) is expected_class
+
+
+def test_every_backend_class_is_in_the_contract_fixture():
+    """The contract matrix runs only over this file's BACKENDS fixture; a
+    backend class that for_config can build but the fixture omits silently
+    escapes every uniform test here (the modality/preservation matrix -- the
+    gemini/zai backends shipped that way and image/document handling was
+    never checked on them). Enumerate the backend classes the factory can
+    produce and require each to have a fixture row."""
+    import inspect
+
+    backend_classes = set()
+    for module_name in ("anthropic", "bedrock", "gemini", "zai", "openai", "openai_responses"):
+        module = __import__(f"agency.llm.{module_name}", fromlist=[module_name])
+        for attr_name, attr in inspect.getmembers(module, inspect.isclass):
+            from agency.llm.agllm import agllm as _agllm_base
+
+            if (
+                issubclass(attr, _agllm_base)
+                and attr.__module__ == f"agency.llm.{module_name}"
+                and not attr.__name__.startswith("Mock")
+            ):
+                backend_classes.add(attr.__name__)
+    fixture_classes = {cls.__name__ for _name, _fields, cls in BACKENDS}
+    missing = sorted(backend_classes - fixture_classes)
+    assert not missing, (
+        f"backend class(es) {missing} can be built by agllm.for_config but have "
+        f"no row in this file's BACKENDS fixture, so they escape the whole "
+        f"uniform contract matrix (images, documents, markers, preservation). "
+        f"Add a row per class."
+    )
 
 
 def test_backend_reports_its_configured_model(backend):
