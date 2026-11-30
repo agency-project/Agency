@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import anyio
-import shutil
+import os
 
 from fastapi import Request
 
 from .base import AdapterRuntime, AttemptResult, HarnessAdapter, fetch_context_limit
+from .. import agharness
+from ..pins import managed_binary
 from ..common import extract_bearer_token
 from .pty.driver import _HookPtyDriver, run_pty_attempt
 from .openai_chat_completions import CHAT_KEEPALIVE_FRAME, ChatCompletionsProtocol, chat_error_frame
@@ -15,7 +17,7 @@ from .streaming import start_streaming_response, stream_response
 
 
 def grok_available() -> bool:
-    return shutil.which("grok") is not None
+    return managed_binary("grok") is not None
 
 
 def _toml_string(value: str) -> str:
@@ -31,13 +33,21 @@ class GrokDriver(_HookPtyDriver):
     _HOOK_PATH = ("hooks", "agency.json")
 
     def _configure(self, adapter, runtime, max_steps):
+        self._trusted_directory = False
+        self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
         adapter._write_grok_config(
             self.root,
             runtime.harness_base_url,
             runtime.token,
             runtime.model or "default",
-            context_limit=fetch_context_limit(runtime.harness_base_url, runtime.token),
+            has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
+            context_limit=self.context_limit,
         )
+        self._installed_mcp_servers = agharness.mcp_config_for(
+            runtime.harness_base_url,
+            runtime.token,
+            has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
+        )["mcpServers"]
         self.env["GROK_HOME"] = str(self.root)
         self.argv += ["--no-alt-screen", "--always-approve", "--no-memory", "--no-plan"]
         if not adapter.agconfig.harness_adapter.allow_subagents:
@@ -48,9 +58,36 @@ class GrokDriver(_HookPtyDriver):
             self.argv += ["--resume", self.session_id]
         self._write_hooks()
 
-    def ready(self, handle):
+    def _composer_line(self, handle):
         lines, _x, y, _generation = handle.terminal_screen()
         current = lines[y].strip()
+        if current.startswith("│ ❯"):
+            return current
+        # Some Grok releases leave the cursor on the login footer. Only
+        # accept an off-cursor prompt inside the composer's input border.
+        for i in range(len(lines) - 2, 0, -1):
+            if (
+                lines[i].strip().startswith("│ ❯")
+                and lines[i - 1].strip().startswith("╭")
+                and lines[i + 1].strip().startswith("╰")
+            ):
+                return lines[i].strip()
+        return ""
+
+    def ready(self, handle):
+        lines, _x, _y, _generation = handle.terminal_screen()
+        if any("Do you trust the contents of this directory?" in line for line in lines):
+            # Confirm only the sandbox workspace Agency launched, once.
+            cwd_variants = {self.cwd, os.path.realpath(self.cwd)}
+            if (
+                not self._trusted_directory
+                and any(line.strip() in cwd_variants for line in lines)
+                and any("Yes, proceed" in line for line in lines)
+            ):
+                self._trusted_directory = True
+                handle.write_terminal(b"y")
+            return False
+        current = self._composer_line(handle)
         return current.startswith("│ ❯") and not current.removeprefix("│ ❯").rstrip("│ ").strip()
 
     def _submitted_prompt(self, prompt):
@@ -67,27 +104,41 @@ class GrokDriver(_HookPtyDriver):
             return None
         return super()._stop_event(event, payload)
 
+    def begin_interrupt(self, handle):
+        self._interrupt_generation = handle.terminal_screen()[3]
+
     def interrupted(self, handle):
-        """Recognize Grok's restored composer draft as interrupt evidence."""
-        if self._last_prompt is None:
+        # Cancellation before the first response can restore the prompt
+        # without a turn-end hook. Evidence is either the restored draft in
+        # the composer or an idle footer over an empty composer -- the empty
+        # composer alone also exists during generation, so the cancel footer
+        # must be gone either way.
+        lines, _x, _y, generation = handle.terminal_screen()
+        if self._last_prompt is None or generation <= getattr(self, "_interrupt_generation", -1):
             return False
+        if "Ctrl+c:cancel" in lines:
+            return False
+        current = self._composer_line(handle)
         marker = self._last_prompt.split("\n", 1)[0]
         pasted = f"│ ❯ [Pasted: {len(self._last_prompt.splitlines())} lines]"
-        lines, _x, y, _generation = handle.terminal_screen()
         # Grok collapses a restored multiline paste into a token. The prompt
-        # marker then appears only in the old transcript.
-        return (
-            self.ready(handle)
-            or any("│ ❯ " + marker in line for line in lines)
-            or pasted in lines[y]
+        # marker then appears only in the old transcript. An empty composer
+        # over an idle footer is also interrupt evidence: the same empty
+        # composer exists during generation, so the cancel footer check
+        # above is what rules that out.
+        draft = current.removeprefix("│ ❯").removesuffix("│").strip()
+        return any("Enter:send" in line for line in lines) and (
+            current.startswith("│ ❯ " + marker) or pasted in current or draft == ""
         )
 
     def clear_input(self, handle, wait_until):
+        # PtyExecution has observed a native cancellation event or the
+        # restored idle draft before calling this.
         # Grok restores a pre-response cancellation as a draft. Its idle
         # Ctrl+C clears that draft; Ctrl+U would trigger self-update.
         if self._last_prompt is None:
             return
-        wait_until(lambda: self.interrupted(handle), "restored Grok input")
+        wait_until(lambda: bool(self._composer_line(handle)), "restored Grok input")
         if not self.ready(handle):
             handle.write_terminal(b"\x03")
 
@@ -139,6 +190,7 @@ class GrokDriver(_HookPtyDriver):
 
 class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
     _DEFAULT_BINARY = "grok"
+    _HARNESS = "grok"
     _PTY_DRIVER = GrokDriver
     _MODEL_NAME = "agency-proxy"
 
@@ -167,6 +219,7 @@ class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
         token: str,
         model: str,
         *,
+        has_sandbox_mcp_tools: bool = False,
         context_limit: "int | None" = None,
     ) -> None:
         # config.toml, per docs.x.ai/build's configuration guide: a
@@ -192,6 +245,16 @@ class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
         # Next-prompt ghost text costs a model call after every turn, and Grok
         # exits without awaiting it, leaving an orphaned request behind.
         config_toml += "\n[ui]\nprompt_suggestions = false\n"
+        # The Agency MCP servers, in Grok's own [mcp_servers.<name>] dialect
+        # (docs.x.ai/build's MCP guide): url + headers per HTTP server.
+        for name, server in agharness.mcp_config_for(
+            base_url, token, has_sandbox_mcp_tools=has_sandbox_mcp_tools
+        )["mcpServers"].items():
+            config_toml += (
+                f"\n[mcp_servers.{name}]\n"
+                f"url = {_toml_string(server['url'])}\n"
+                f"headers = {{ Authorization = {_toml_string(server['headers']['Authorization'])} }}\n"
+            )
         (config_home / "config.toml").write_text(config_toml)
 
     def register(self, app, router) -> None:

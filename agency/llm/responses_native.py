@@ -141,12 +141,32 @@ def context_from_request(body, headers=None, query_params=None):
             and (k not in {"instructions", "input"} or isinstance(body[k], (str, list)))
         ],
         "strings": [k for k in ("instructions", "input") if isinstance(body.get(k), str)],
-        # No credentials, transport/session identifiers or SDK telemetry.
+        # Everything except credentials and transport-internal hop headers;
+        # no session identifiers or SDK telemetry beyond what the CLI sent.
         "headers": {
             k.lower(): v
             for k, v in (headers or {}).items()
-            if k.lower() in {"openai-beta", "x-openai-api-version", "originator", "user-agent"}
-            or k.lower().startswith("x-codex-")
+            if k.lower()
+            not in {
+                "authorization",
+                "proxy-authorization",
+                "cookie",
+                "set-cookie",
+                "x-api-key",
+                "anthropic-api-key",
+                "openai-organization",
+                "openai-project",
+                "x-amz-security-token",
+                "x-amz-date",
+                "host",
+                "content-length",
+                "transfer-encoding",
+                "connection",
+                # Hop framing, not payload: the SDK sets its own (an inbound
+                # copy merges into "application/json, application/json").
+                "content-type",
+                "content-encoding",
+            }
         },
         "query": dict(query_params or {}),
     }

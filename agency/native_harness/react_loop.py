@@ -35,6 +35,52 @@ if TYPE_CHECKING:
 
 _DEFAULT_MAX_STEPS = 4096
 
+# Prompt-cache markers, opencode's auto placement: the last tool definition
+# and the conversation tail mark the cacheable prefix for providers with
+# explicit breakpoints (Anthropic family; lowered by the backend). The
+# system prompt is the first message, covered by the tools+system prefix.
+_AUTO_CACHE_MARKER = {"type": "ephemeral"}
+
+
+def _with_cache_markers(messages: list, tool_schemas: "list | None") -> "tuple[list, list | None]":
+    """Fresh cache breakpoints on copies, never on the history itself.
+
+    Markers are per-request wire concerns (opencode applies them at request
+    build and stores nothing): persisting them in the session would
+    accumulate one per turn and blow past the per-request breakpoint cap.
+    The tail message and the last tool definition are shallow-copied with
+    the marker; everything else is shared unchanged."""
+    if tool_schemas:
+        last = tool_schemas[-1]
+        if isinstance(last, dict) and "cache_control" not in last:
+            tool_schemas = list(tool_schemas)
+            tool_schemas[-1] = {**last, "cache_control": dict(_AUTO_CACHE_MARKER)}
+    for i in range(len(messages) - 1, -1, -1):
+        message = messages[i]
+        if message.get("role") == "system":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            marked = dict(message)
+            marked["content"] = [
+                {"type": "text", "text": content, "cache_control": dict(_AUTO_CACHE_MARKER)}
+            ]
+        elif isinstance(content, list) and content:
+            last_block = content[-1]
+            if not isinstance(last_block, dict) or "cache_control" in last_block:
+                break
+            marked = dict(message)
+            marked["content"] = [
+                *content[:-1],
+                {**last_block, "cache_control": dict(_AUTO_CACHE_MARKER)},
+            ]
+        else:
+            break
+        messages = list(messages)
+        messages[i] = marked
+        break
+    return messages, tool_schemas
+
 
 def _write_progress(
     progress_path: "str | None",
@@ -145,7 +191,8 @@ def run_react_loop(
                 observer("compaction", {"exchange": step, "messages": messages})
 
             dispatch_started = time.perf_counter_ns()
-            resp = llm.dispatch(model, messages, tool_schemas or None)
+            dispatch_messages, dispatch_tools = _with_cache_markers(messages, tool_schemas or None)
+            resp = llm.dispatch(model, dispatch_messages, dispatch_tools)
             if observer is not None:
                 observer(
                     "model_exchange",

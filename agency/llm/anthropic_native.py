@@ -125,7 +125,27 @@ def request_to_agency(body: dict, headers=None, query_params=None) -> dict:
     safe_headers = {
         k.lower(): v
         for k, v in (headers or {}).items()
-        if k.lower() in {"anthropic-beta", "anthropic-version"}
+        if k.lower()
+        not in {
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "set-cookie",
+            "x-api-key",
+            "anthropic-api-key",
+            "openai-organization",
+            "openai-project",
+            "x-amz-security-token",
+            "x-amz-date",
+            "host",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            # Hop framing, not payload: the SDK sets its own (an inbound
+            # copy merges into "application/json, application/json").
+            "content-type",
+            "content-encoding",
+        }
     }
     query = {"beta": query_params["beta"]} if query_params and "beta" in query_params else {}
     native = {

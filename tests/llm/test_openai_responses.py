@@ -222,7 +222,7 @@ def test_reasoning_summary_text_is_replayed_as_summary():
     ]
 
 
-def test_thinking_without_encrypted_content_and_foreign_blocks_are_dropped():
+def test_thinking_without_encrypted_content_and_foreign_blocks_follow_policy():
     messages = [
         {
             "role": "assistant",
@@ -235,7 +235,14 @@ def test_thinking_without_encrypted_content_and_foreign_blocks_are_dropped():
         }
     ]
     kwargs = _backend()._format_context_agency_to_backend({"messages": messages})
-    assert kwargs["input"] == [{"role": "assistant", "content": "done"}]
+    # Unsigned thinking is still not replayed (nothing to verify under
+    # store=False). Foreign blocks ride through the catch-all: zero dropped
+    # information, the provider decides.
+    assert kwargs["input"] == [
+        {"id": "x", "type": "server_tool_use"},
+        {"type": "refusal", "data": "no"},
+        {"role": "assistant", "content": "done"},
+    ]
 
 
 def test_chat_completions_tools_are_flattened_and_strict_only_when_given():
@@ -723,10 +730,14 @@ def test_usage_reports_cached_cache_write_and_reasoning_tokens():
         output_tokens_details=_SdkObj(reasoning_tokens=45),
     )
     result = _backend()._format_context_backend_to_agency(_response([], usage=usage))
+    # A full copy: the provider's own field names ride alongside the
+    # flattened ones, so no usage detail is ever dropped.
     assert result["usage"] == {
         "prompt_tokens": 2344,
         "completion_tokens": 50,
         "total_tokens": 2394,
+        "input_tokens_details": {"cached_tokens": 2342, "cache_write_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 45},
         "cached_tokens": 2342,
         "cache_write_tokens": 0,
         "reasoning_tokens": 45,
@@ -893,7 +904,13 @@ def test_stream_carries_upstream_call_ids_and_attaches_them_to_a_failure():
     client = SimpleNamespace(close=lambda: None)
     backend._call_backend_stream = lambda request, on_client=None: (Stream(good), client)
     items = list(backend.dispatch_stream({"messages": []}))
-    ids = {"x-litellm-call-id": "call-7", "llm_provider-x-amzn-requestid": "amzn-1"}
+    # Every non-credential header rides: the spend header is provider
+    # information, not a secret, so it survives alongside the call ids.
+    ids = {
+        "x-litellm-call-id": "call-7",
+        "llm_provider-x-amzn-requestid": "amzn-1",
+        "x-litellm-key-spend": "17.0",
+    }
     # First item, so the last metadata fragment is still the one with usage.
     assert items[0]["block_type"] == "metadata" and items[0]["data"] == {"response_ids": ids}
     assert "secret" not in repr(items)

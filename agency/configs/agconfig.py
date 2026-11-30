@@ -125,9 +125,6 @@ class llmconfig(confignamespace):
     rate_limit_max_backoff_s: float = 80.0
     rate_limit_retry_after_jitter_s: float = 5.0
     default_context_limit: int = 200_000
-    # Clear the oldest tool output from a request that would exceed the
-    # context limit instead of sending it to be rejected (llm/context_fit.py).
-    fit_to_context_limit: bool = True
 
     # What the host does with a provider response it cannot hand to a harness
     # as a finished turn (see agency/llm/response_check.py).
@@ -151,6 +148,21 @@ class llmconfig(confignamespace):
     # OpenAI Responses API only: "auto" | "concise" | "detailed" asks for
     # reasoning summaries (extra output tokens); None requests none.
     reasoning_summary: "str | None" = None
+
+    # Prompt-cache marker placement (llm/prompt_cache.py): "auto" (default)
+    # places breakpoints the way opencode does -- last tool definition, the
+    # system prompt, the conversation tail, within each provider's budget;
+    # "none" disables agency's own placement (harness markers still ride);
+    # a dict pins each part explicitly: {"tools": bool, "system": bool,
+    # "messages_tail": int, "ttl": "5m" | "1h" | "24h"}.
+    cache_policy: "str | dict | None" = None
+
+    # Session/cache affinity key agency attaches when the harness itself
+    # emits none (llm/prompt_cache.py): the skill-run conversation key, sent
+    # as provider-native cache-key fields and affinity headers. A harness's
+    # own key (native's prompt_cache_key, opencode's headers, Claude Code's
+    # metadata.user_id) always wins and is never overridden.
+    session_affinity: "str | None" = None
 
     # Mock/replay LLM backend (agency/llm/mock.py)
     replay_db_path: "str | None" = None
@@ -214,9 +226,10 @@ class sandboxconfig(confignamespace):
     docker_rm_timeout_s: float = 120
     file_io_timeout_s: float = 120
     image_timeout_s: float = 120
-    # Model weights and installed toolchains can make filesystem snapshots
-    # exceed the short command budget even after the harness has finished.
     commit_timeout_s: float = 600
+    # One-time build of the shared prepared sandbox image (system packages
+    # plus the harness daemon's Python packages installed on the base image).
+    prepared_image_build_timeout_s: float = 900
     keyring_wait_timeout_s: float = 120
     unkillable_child_grace_s: float = 10
     container_limit_floor: int = 4
@@ -332,6 +345,11 @@ class ptraceconfig(confignamespace):
     file_access: bool = False
     profiler: "str | None" = None  # reserved for a future heavyweight profiler (e.g. perf)
     disable_harness_native_sandbox: bool = True
+    # Freeze the harness clock and timers whenever the tree is paused (user pause or GPU wait).
+    # Clock reads trap, costing roughly 16-25 us each in the traced tree.
+    time_control: bool = True
+    # Also freeze real-time clocks (Date.now(), time()); the sandbox's wall clock then lags the host's.
+    time_realtime: bool = False
 
 
 @dataclass(slots=True)

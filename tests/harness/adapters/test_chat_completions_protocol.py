@@ -6,6 +6,7 @@ import pytest
 
 from agency.configs.agconfig import agconfig
 from agency.harness.adapters.grok import GrokAdapter
+from agency.harness.adapters.kimi import KimiAdapter
 from agency.harness.adapters.native import NativeAdapter
 from agency.harness.adapters.opencode import OpenCodeAdapter
 from agency.llm.message_store import split_tool_schema
@@ -14,6 +15,13 @@ from agency.llm.message_store import split_tool_schema
 @pytest.fixture
 def backend(request):
     return request.param(agconfig())
+
+
+def _chat_of(agency_context):
+    """The chat messages, without the request_envelope message."""
+    from agency.llm.message_store import split_tool_schema
+
+    return split_tool_schema(agency_context["messages"])[0]
 
 
 def _parse_sse(text):
@@ -28,7 +36,7 @@ def _parse_sse(text):
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -41,7 +49,7 @@ def test_harness_to_agency_plain_messages(backend):
         ],
     }
     agency = backend._format_context_harness_to_agency(body)
-    assert agency["messages"] == [
+    assert _chat_of(agency) == [
         {"role": "system", "blocks": [{"type": "text", "index": 0, "text": "be helpful"}]},
         {"role": "user", "blocks": [{"type": "text", "index": 0, "text": "hello"}]},
     ]
@@ -49,7 +57,7 @@ def test_harness_to_agency_plain_messages(backend):
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -71,7 +79,7 @@ def test_harness_to_agency_assistant_with_tool_calls(backend):
         ],
     }
     agency = backend._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {"type": "text", "index": 0, "text": "checking"},
         {
             "type": "tool_use",
@@ -85,7 +93,7 @@ def test_harness_to_agency_assistant_with_tool_calls(backend):
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -95,7 +103,7 @@ def test_harness_to_agency_tool_role_message(backend):
         "messages": [{"role": "tool", "tool_call_id": "call1", "content": "72F and sunny"}],
     }
     agency = backend._format_context_harness_to_agency(body)
-    assert agency["messages"] == [
+    assert _chat_of(agency) == [
         {
             "role": "tool",
             "blocks": [
@@ -112,7 +120,7 @@ def test_harness_to_agency_tool_role_message(backend):
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -130,7 +138,7 @@ def test_harness_to_agency_multimodal_content_array(backend):
         ],
     }
     agency = backend._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {"type": "text", "index": 0, "text": "what is this?"},
         {
             "type": "openai_chatcompletions_image_url",
@@ -142,7 +150,7 @@ def test_harness_to_agency_multimodal_content_array(backend):
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -158,14 +166,14 @@ def test_harness_to_agency_legacy_function_call_becomes_tool_use(backend):
         ],
     }
     agency = backend._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {"type": "tool_use", "index": 0, "id": "", "name": "get_weather", "arguments": "{}"}
     ]
 
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -175,14 +183,14 @@ def test_harness_to_agency_refusal_field_preserved(backend):
         "messages": [{"role": "assistant", "content": None, "refusal": "I can't help with that"}],
     }
     agency = backend._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {"type": "openai_chatcompletions_refusal", "index": 0, "data": "I can't help with that"}
     ]
 
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -202,7 +210,7 @@ def test_harness_to_agency_tools_and_tool_choice_pass_through_unchanged(backend)
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -225,7 +233,7 @@ def test_agency_to_harness_text_only(backend):
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -261,7 +269,7 @@ def test_agency_to_harness_tool_use_and_anthropic_stop_reason_normalized(backend
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -281,7 +289,7 @@ def test_agency_to_harness_thinking_becomes_reasoning_content(backend):
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -306,7 +314,7 @@ def test_agency_to_harness_unknown_block_reconstructed_as_message_field(backend)
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -328,7 +336,7 @@ def test_agency_to_harness_foreign_origin_unknown_block_dropped(backend):
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -352,7 +360,10 @@ def test_agency_to_harness_unknown_block_flattens_streaming_origin_fragments(bac
 
 
 @pytest.mark.parametrize(
-    "backend", [GrokAdapter, OpenCodeAdapter], indirect=True, ids=lambda cls: cls.__name__
+    "backend",
+    [GrokAdapter, KimiAdapter, OpenCodeAdapter],
+    indirect=True,
+    ids=lambda cls: cls.__name__,
 )
 def test_agency_stream_to_harness_text_stream_ends_with_done(backend):
     stream = [
@@ -393,7 +404,7 @@ def test_agency_stream_to_harness_text_stream_ends_with_done(backend):
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -441,7 +452,7 @@ def test_agency_stream_to_harness_tool_use_emits_full_arguments_at_done(backend)
 
 @pytest.mark.parametrize(
     "backend",
-    [GrokAdapter, NativeAdapter, OpenCodeAdapter],
+    [GrokAdapter, KimiAdapter, NativeAdapter, OpenCodeAdapter],
     indirect=True,
     ids=lambda cls: cls.__name__,
 )
@@ -468,7 +479,10 @@ def test_agency_stream_to_harness_unknown_block_reconstructed(backend):
 
 
 @pytest.mark.parametrize(
-    "backend", [GrokAdapter, OpenCodeAdapter], indirect=True, ids=lambda cls: cls.__name__
+    "backend",
+    [GrokAdapter, KimiAdapter, OpenCodeAdapter],
+    indirect=True,
+    ids=lambda cls: cls.__name__,
 )
 def test_stream_upstream_400_before_first_event_surfaces_provider_error(backend):
     from fastapi import FastAPI

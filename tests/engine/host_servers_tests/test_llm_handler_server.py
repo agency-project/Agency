@@ -25,7 +25,6 @@ from agency.llm.message_store import (
     split_tool_schema,
     with_tool_schema,
 )
-from agency.llm.context_fit import CLEARED
 from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.profiler import agprof
 
@@ -528,7 +527,7 @@ def test_content_hash_covers_metadata_blocks():
 
 
 # ---------------------------------------------------------------------------
-# What one exchange records: the request's messages (the tool_schema message
+# What one exchange records: the request's messages (the request_envelope message
 # included) and the response, by message hash
 # ---------------------------------------------------------------------------
 
@@ -550,19 +549,18 @@ def _ok_server() -> LlmHandlerServer:
     return server
 
 
-def test_exchange_records_tool_definitions_and_tool_choice_as_the_tool_schema_message():
+def test_exchange_records_tool_definitions_and_tool_choice_as_the_request_envelope_message():
     server = _ok_server()
     server.dispatch({"messages": with_tool_schema([], [_WEATHER_TOOL], "auto")})
 
     _call_label, _kind, prompt_chain, _response = server._data_logger.finalized[0]
     payloads = _chain_payloads(prompt_chain)
     assert {
-        "role": "tool_schema",
+        "role": "request_envelope",
         "type": "tool_definition",
-        "index": 0,
         "tool": _WEATHER_TOOL,
     } in payloads
-    assert {"role": "tool_schema", "type": "tool_choice", "index": 1, "value": "auto"} in payloads
+    assert {"role": "request_envelope", "type": "tool_choice", "value": "auto"} in payloads
 
 
 def test_exchange_gives_each_tool_its_own_block_hash():
@@ -584,7 +582,7 @@ def test_exchange_gives_each_tool_its_own_block_hash():
     assert changed_payload["tool"]["function"]["description"] == "v2"
 
 
-def test_exchange_records_extra_request_fields_in_the_tool_schema_message():
+def test_exchange_records_extra_request_fields_in_the_request_envelope_message():
     """A field that is neither a message, a tool, nor `tool_choice` still can't
     fall through unseen -- the exact class of gap that made a live backend bug
     (a tool schema causing an empty completion) invisible in every recorded run."""
@@ -593,7 +591,7 @@ def test_exchange_records_extra_request_fields_in_the_tool_schema_message():
     server.dispatch({"messages": with_tool_schema([], extra=extra)})
 
     payloads = _chain_payloads(server._data_logger.finalized[0][2])
-    assert {"role": "tool_schema", "type": "request_extra", "index": 0, "value": extra} in payloads
+    assert {"role": "request_envelope", "type": "request_extra", "value": extra} in payloads
 
 
 def test_exchange_records_the_full_prompt_every_call_not_a_diff():
@@ -620,7 +618,8 @@ def test_exchange_response_blocks_carry_the_response_role():
     server = _ok_server()
     server.dispatch({"messages": []})
     payloads = _chain_payloads(server._data_logger.finalized[0][3])
-    assert payloads[0] == {"role": "assistant", "type": "text", "index": 0, "text": "ok"}
+    # Stored blocks have no ``index``: the message records keep it.
+    assert payloads[0] == {"role": "assistant", "type": "text", "text": "ok"}
 
 
 def test_resent_history_is_confined_to_the_prompt_never_the_response():
@@ -674,11 +673,11 @@ def test_resent_history_is_confined_to_the_prompt_never_the_response():
 
     # The resent text lives in the prompt...
     assert any(
-        p["role"] == "assistant" and p.get("index") == 0 and p["type"] == "text"
+        p["role"] == "assistant" and p["type"] == "text" and p["text"] == "Let me look."
         for p in prompt_payloads
     )
     # ...and never in the response: exactly turn 2's own blocks, with an
-    # uncorrupted tool_use at index 0.
+    # uncorrupted tool_use.
     assert [p["type"] for p in response_payloads] == ["text", "tool_use"]
     assert response_payloads[0]["text"] == "Found it."
     assert response_payloads[1]["id"] == "call_2"
@@ -1025,7 +1024,7 @@ def test_llm_trace_captures_tools_tool_choice_and_unknown_request_fields(tmp_pat
     tool schema causing a live backend failure (empty completion) was
     invisible in every recorded run -- the request looked identical with
     or without it. Tools, `tool_choice` and every other field travel in the
-    `tool_schema` message, so `llm.messages` shows them all and a *future*
+    `request_envelope` message, so `llm.messages` shows them all and a *future*
     field can't fall into the same hole."""
 
     def create(**kwargs):
@@ -1123,6 +1122,7 @@ def test_start_stream_accumulates_tool_call_argument_fragments():
     blocks = [b for b in done["message"]["blocks"] if b["type"] != "metadata"]
     assert len(blocks) == 1
     assert blocks[0]["type"] == "tool_use"
+    # The assembled block carries the stream's own block index.
     assert blocks[0]["index"] == 0
     assert blocks[0]["id"] == "call_1"
     assert blocks[0]["name"] == "bash"
@@ -1199,9 +1199,10 @@ def test_provider_retry_headers_are_preserved_without_secret_headers():
         }
     )
     fields = mod._provider_error_fields(error)
+    # Every header except credentials rides, in the provider's own casing.
     assert fields == {
         "provider_headers": {
-            "retry-after": "2",
+            "Retry-After": "2",
             "retry-after-ms": "2000",
             "x-should-retry": "true",
             "request-id": "req_fixture",
@@ -1393,8 +1394,9 @@ def test_tag_response_message_for_display_handles_none():
 
 def _kind_messages(internal_kind: str) -> "list[dict]":
     """A request's messages carrying `agency_internal_kind`, which a harness
-    adapter puts in the `tool_schema` message's extra fields."""
-    return with_tool_schema([], extra={"agency_internal_kind": internal_kind})
+    adapter puts in the request_envelope message's consumed fields (the host
+    server reads it back from the request envelope; no backend replays it)."""
+    return with_tool_schema([], consumed={"agency_internal_kind": internal_kind})
 
 
 def test_internal_kind_never_reaches_the_provider():
@@ -1420,7 +1422,7 @@ def test_dispatch_tags_recorded_text_response_from_internal_kind():
 
     response_chain = server._data_logger.finalized[-1][3]
     payloads = _chain_payloads(response_chain)
-    assert payloads == [{"role": "assistant", "type": "text", "index": 0, "text": "[Worker] done"}]
+    assert payloads == [{"role": "assistant", "type": "text", "text": "[Worker] done"}]
 
 
 def test_dispatch_tags_recorded_tool_use_name_from_internal_kind():
@@ -1442,7 +1444,7 @@ def test_dispatch_without_internal_kind_leaves_response_untagged():
 
     response_chain = server._data_logger.finalized[-1][3]
     payloads = _chain_payloads(response_chain)
-    assert payloads == [{"role": "assistant", "type": "text", "index": 0, "text": "done"}]
+    assert payloads == [{"role": "assistant", "type": "text", "text": "done"}]
 
 
 def test_start_stream_tags_recorded_response_from_internal_kind():
@@ -2163,186 +2165,6 @@ def test_cached_routes_do_not_retain_server_after_app_is_released():
     gc.collect()
     assert reference() is None, "cached endpoints must not retain completed requests"
     assert cached_endpoints
-
-
-def test_a_request_over_the_context_limit_reaches_the_backend_fitted():
-    """agency/llm/context_fit.py: the backend would reject it; the oldest tool
-    output is cleared instead, and the event is recorded."""
-    sent = []
-
-    def create(**kwargs):
-        sent.append(kwargs["messages"])
-        return _FakeResult(
-            [_FakeChoice(message=_FakeMessage(content="ok"), finish_reason="stop")],
-            usage=_FakeUsage(5, 1),
-        )
-
-    server, _client = _make_server(create_fn=create, context_limit=2_000)
-    messages = [{"role": "user", "blocks": [{"type": "text", "index": 0, "text": "task"}]}]
-    for i in range(4):
-        messages.append(
-            {
-                "role": "assistant",
-                "blocks": [
-                    {
-                        "type": "tool_use",
-                        "index": 0,
-                        "id": f"c{i}",
-                        "name": "bash",
-                        "arguments": "{}",
-                    }
-                ],
-            }
-        )
-        messages.append(
-            {
-                "role": "tool",
-                "blocks": [
-                    {
-                        "type": "tool_result",
-                        "index": 0,
-                        "tool_call_id": f"c{i}",
-                        "text": "x" * 2_000,
-                    }
-                ],
-            }
-        )
-    server.dispatch({"messages": messages})
-    tool_texts = [m["content"] for m in sent[0] if m["role"] == "tool"]
-    assert tool_texts[0] == CLEARED and tool_texts[-1] == "x" * 2_000
-    assert any(event[0] == "context_fit" for event in server._data_logger.events)
-
-    server2, _ = _make_server(create_fn=create, context_limit=2_000, fit_to_context_limit=False)
-    sent.clear()
-    server2.dispatch({"messages": messages})
-    assert all(m["content"] == "x" * 2_000 for m in sent[0] if m["role"] == "tool")
-
-
-def test_the_next_request_after_a_fitted_one_is_fitted_too():
-    """The harness never learns what was cleared: its next request carries the
-    full history again plus a little more. The estimate must be calibrated on
-    what was sent, not on what the harness sent."""
-    sent = []
-
-    def create(**kwargs):
-        sent.append(kwargs["messages"])
-        size = sum(len(m.get("content") or "") for m in kwargs["messages"])
-        return _FakeResult(
-            [_FakeChoice(message=_FakeMessage(content="ok"), finish_reason="stop")],
-            usage=_FakeUsage(size, 1),  # one token per character
-        )
-
-    server, _client = _make_server(create_fn=create, context_limit=5_000)
-
-    def history(rounds):
-        messages = [{"role": "user", "blocks": [{"type": "text", "index": 0, "text": "task"}]}]
-        for i in range(rounds):
-            messages.append(
-                {
-                    "role": "assistant",
-                    "blocks": [
-                        {
-                            "type": "tool_use",
-                            "index": 0,
-                            "id": f"c{i}",
-                            "name": "b",
-                            "arguments": "{}",
-                        }
-                    ],
-                }
-            )
-            messages.append(
-                {
-                    "role": "tool",
-                    "blocks": [
-                        {
-                            "type": "tool_result",
-                            "index": 0,
-                            "tool_call_id": f"c{i}",
-                            "text": "x" * 1_800,
-                        }
-                    ],
-                }
-            )
-        return messages
-
-    for rounds in (2, 3, 4, 5):
-        server.dispatch({"messages": history(rounds)})
-    for request in sent:
-        assert sum(len(m.get("content") or "") for m in request) <= 5_000
-
-
-class _WindowBackend(_RecordingBackend):
-    """Rejects any request whose tool output exceeds `window` characters, the
-    way a provider rejects a prompt over its context window."""
-
-    def __init__(self, window: int) -> None:
-        super().__init__(final=True)
-        self.window = window
-
-    def _check(self, request: dict) -> None:
-        size = sum(
-            len(b.get("text") or "")
-            for m in request.get("messages", [])
-            for b in m.get("blocks") or []
-            if b.get("type") == "tool_result"
-        )
-        if size > self.window:
-            raise RuntimeError(
-                f"Error code: 400 - This model's maximum context length is {self.window} "
-                f"tokens. However, your messages resulted in {size} tokens."
-            )
-
-    def dispatch(self, request: dict) -> dict:
-        self._check(request)
-        return super().dispatch(request)
-
-    def dispatch_stream(self, request: dict, *, on_client=None):
-        self._check(request)
-        yield from super().dispatch_stream(request, on_client=on_client)
-
-
-def _history_of(results: int, size: int) -> "list[dict]":
-    messages = [{"role": "user", "blocks": [{"type": "text", "index": 0, "text": "task"}]}]
-    for i in range(results):
-        messages.append(
-            {
-                "role": "assistant",
-                "blocks": [
-                    {"type": "tool_use", "index": 0, "id": f"c{i}", "name": "b", "arguments": "{}"}
-                ],
-            }
-        )
-        messages.append(
-            {
-                "role": "tool",
-                "blocks": [
-                    {"type": "tool_result", "index": 0, "tool_call_id": f"c{i}", "text": "x" * size}
-                ],
-            }
-        )
-    return messages
-
-
-@pytest.mark.parametrize("streaming", [False, True])
-def test_a_request_the_backend_rejects_for_size_is_cut_and_sent_again(streaming):
-    """The estimate let it through (here: no limit known at all), the backend
-    said it is too long: the harness gets an answer, not that error."""
-    backend = _WindowBackend(window=3_000)
-    server = _controlled_server(backend)
-    request = {"messages": _history_of(5, 1_000)}
-    if streaming:
-        items = _drain(server.start_stream(request))
-        assert items[-1]["type"] == "done"
-    else:
-        result = server.dispatch(request)
-        assert result["stop_reason"] == "stop"
-    sizes = [
-        sum(len(b.get("text") or "") for m in r["messages"] for b in m.get("blocks") or [])
-        for _kind, r in backend.requests
-    ]
-    assert len(sizes) >= 1 and sizes[-1] <= 3_000 + 100
-    assert any(event[0] == "context_fit" for event in server._data_logger.events)
 
 
 @pytest.mark.parametrize(

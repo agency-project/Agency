@@ -1,13 +1,15 @@
 """OpenAI (and, via `.vllm`, any other OpenAI-compatible endpoint) backend."""
 
 from __future__ import annotations
+import copy
 import re
 import httpx
 import openai
 
-from .agllm import _RESPONSE_ID_HEADERS, StreamInterruptedError, agllm
-from .message_store import split_tool_schema
+from .agllm import _NON_METADATA_HEADERS, StreamInterruptedError, agllm
 
+# Message fields this ingress turns into structured blocks; every other
+# non-empty field falls through to the catch-all as a prefixed block.
 _HANDLED_MESSAGE_FIELDS = {"role", "content", "tool_calls", "reasoning_content", "function_call"}
 _HANDLED_DELTA_FIELDS = {"role", "content", "reasoning_content", "tool_calls", "function_call"}
 _CHATCOMPLETIONS_TYPE_PREFIX = "openai_chatcompletions_"
@@ -47,11 +49,69 @@ def _known_openai_max_input_tokens(model: "str | None") -> "int | None":
 
 def _serialize_sdk_object(obj):
     dump = getattr(obj, "model_dump", None)
-    return dump() if dump is not None else obj
+    if dump is not None:
+        return dump()
+    # Plain objects (test namespaces, older SDK shapes): read by name, with
+    # model_dump's own semantics for pydantic extras (merged, not nested).
+    if hasattr(obj, "__dict__") and not isinstance(obj, dict):
+        fields = {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+        extra = fields.pop("model_extra", None)
+        serialized = {k: _serialize_sdk_object(v) for k, v in fields.items()}
+        if isinstance(extra, dict):
+            for k, v in extra.items():
+                serialized[k] = _serialize_sdk_object(v)
+        return serialized
+    return obj
 
 
 def _chatcompletions_native_block_type(native_type: str) -> str:
     return f"{_CHATCOMPLETIONS_TYPE_PREFIX}{native_type}"
+
+
+_TOOL_FIELD_SIDE_KEYS = (
+    "anthropic_tool_fields",
+    "responses_tool_fields",
+    "chatcompletions_tool_fields",
+)
+
+
+def _chatcompletions_tools_of(tools: "list | None") -> "list | None":
+    """Chat Completions tool dicts from any harness's tool form: the wire
+    shape as the harness sent it, with a foreign dialect's extra tool fields
+    merged in under their own names."""
+    if not tools:
+        return None
+    converted = []
+    for tool in tools:
+        fn = tool.get("function", tool)
+        if "function" in tool:
+            rendered = copy.deepcopy(tool)
+            for fields_key in _TOOL_FIELD_SIDE_KEYS:
+                for k, v in (tool.get(fields_key) or {}).items():
+                    rendered["function"].setdefault(k, copy.deepcopy(v))
+                rendered.pop(fields_key, None)
+            # A cache marker has no slot on this wire (implicit prefix
+            # caching); it stays recorded in the request_envelope block.
+            rendered.pop("cache_control", None)
+        else:
+            rendered = copy.deepcopy(fn)
+            for fields_key in _TOOL_FIELD_SIDE_KEYS:
+                for k, v in (tool.get(fields_key) or {}).items():
+                    rendered.setdefault(k, copy.deepcopy(v))
+            rendered.pop("cache_control", None)
+        converted.append(rendered)
+    return converted
+
+
+def _catch_all_block(native_type: str, value, index: int) -> dict:
+    """A prefixed block for any native field an agency block doesn't model.
+
+    Falsy values ride too: an empty string or zero is information, not noise."""
+    return {
+        "type": _chatcompletions_native_block_type(native_type),
+        "index": index,
+        "data": value,
+    }
 
 
 def _thinking_blocks_signature(thinking_blocks) -> str:
@@ -103,15 +163,11 @@ class _OpenAICompatibleBackend(agllm):
         get = getattr(headers, "get", None)
         if get is None:
             return {}
-        ids = {}
-        for name in _RESPONSE_ID_HEADERS:
-            try:
-                value = get(name)
-            except Exception:
-                value = None
-            if isinstance(value, str) and value:
-                ids[name] = value
-        return ids
+        return {
+            name: value
+            for name, value in headers.items()
+            if name.lower() not in _NON_METADATA_HEADERS
+        }
 
     def tokenize_url(self) -> "str | None":
         base_url: str = self.agconfig.llm.base_url or ""
@@ -121,8 +177,28 @@ class _OpenAICompatibleBackend(agllm):
         return root or None
 
     def _format_context_agency_to_backend(self, request: dict) -> dict:
-        messages, tools, tool_choice, _extra = split_tool_schema(request["messages"])
+        from .message_store import split_request_envelope
+
+        messages, envelope = split_request_envelope(request["messages"])
+        tools, tool_choice = envelope["tools"], envelope["tool_choice"]
+        tools = _chatcompletions_tools_of(tools)
         kwargs = self.build_kwargs(messages, tools)
+        # Agency's fallback session-affinity key, when the harness emitted
+        # none of its own (prompt_cache.py): OpenAI-family providers route
+        # their prompt cache by this body field, capped at 64 characters.
+        # A backend whose provider rejects unknown body fields (Gemini)
+        # opts out; the key still rides as affinity headers.
+        from . import prompt_cache
+
+        affinity = prompt_cache.resolved_affinity_key(envelope, self._session_affinity_key())
+        if affinity:
+            if getattr(self, "accepts_prompt_cache_key", True):
+                kwargs.setdefault("extra_body", {})["prompt_cache_key"] = (
+                    prompt_cache.clamp_cache_key(affinity)
+                )
+            # opencode's rule: header-based affinity flows regardless of the
+            # provider's body-field capability.
+            kwargs.setdefault("extra_headers", {}).setdefault("x-session-affinity", affinity)
         # Responses-style clients such as Codex may send tool_choice="auto"
         # even after their hosted tools were filtered from a Chat Completions
         # request. OpenAI rejects tool_choice when no tools are present.
@@ -132,6 +208,28 @@ class _OpenAICompatibleBackend(agllm):
             and _is_chatcompletions_tool_choice(tool_choice)
         ):
             kwargs["tool_choice"] = tool_choice
+        # The riding envelope: every harness request field Agency did not
+        # consume reaches the provider under its own name, and the harness's
+        # non-credential headers and query params ride with it. Dialect
+        # request fields (cache key, output cap, stream/toolcall/reasoning
+        # spellings) are translated, not replayed -- this backend emits its
+        # own form of each; the originals stay recorded in the store.
+        extra = prompt_cache.strip_dialect_request_fields(envelope["extra"])
+        if extra:
+            kwargs.setdefault("extra_body", {}).update(copy.deepcopy(extra))
+        headers = envelope["headers"]
+        if headers:
+            kwargs.setdefault("extra_headers", {}).update(copy.deepcopy(headers))
+        # A dialect query param (Anthropic's ?beta=...) rides unless this
+        # backend's provider rejects unknown query params (Gemini: "Cannot
+        # bind query parameter", live-verified); the original stays recorded
+        # either way.
+        if getattr(self, "accepts_dialect_query_params", True):
+            query = envelope["query"]
+        else:
+            query = prompt_cache.strip_dialect_query_fields(envelope["query"])
+        if query:
+            kwargs.setdefault("extra_query", {}).update(copy.deepcopy(query))
         return kwargs
 
     def _call_backend(self, backend_request: dict):
@@ -197,15 +295,15 @@ class _OpenAICompatibleBackend(agllm):
         message_dump = _serialize_sdk_object(message)
         if isinstance(message_dump, dict):
             for field, value in message_dump.items():
-                if field in _HANDLED_MESSAGE_FIELDS or not value:
+                if field in _HANDLED_MESSAGE_FIELDS:
                     continue
-                blocks.append(
-                    {
-                        "type": _chatcompletions_native_block_type(field),
-                        "index": len(blocks),
-                        "data": value,
-                    }
-                )
+                if value is None:
+                    # An optional SDK field at null is "absent", not
+                    # information (refusal=None on every ordinary answer).
+                    # Riding it re-emits a null delta field downstream that
+                    # strict clients reject.
+                    continue
+                blocks.append(_catch_all_block(field, value, len(blocks)))
         stop_reason = getattr(choice, "finish_reason", None)
         blocks.append(
             {
@@ -284,7 +382,13 @@ class _OpenAICompatibleBackend(agllm):
                 delta_dump = _serialize_sdk_object(delta)
                 if isinstance(delta_dump, dict):
                     for field, value in delta_dump.items():
-                        if field in _HANDLED_DELTA_FIELDS or not value:
+                        if field in _HANDLED_DELTA_FIELDS:
+                            continue
+                        if value is None:
+                            # An optional SDK field at null is "absent", not
+                            # information (refusal=None on every ordinary
+                            # delta). Riding it re-emits a null delta field
+                            # downstream that strict clients reject.
                             continue
                         if field not in unknown_field_index:
                             unknown_field_index[field] = next_unknown_index
@@ -342,23 +446,35 @@ def _serialize_openai_usage(usage) -> "dict | None":
     """Full copy of the SDK's usage object, not a hand-picked subset."""
     if usage is None:
         return None
-    prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
-    completion_tokens = getattr(usage, "completion_tokens", 0) or 0
+    dump = _serialize_sdk_object(usage)
+    if isinstance(dump, dict):
+        fields = dict(dump)
+    else:
+        # SDK objects without model_dump (and test namespaces): read by name.
+        fields = (
+            {name: value for name, value in vars(dump).items() if not name.startswith("_")}
+            if hasattr(dump, "__dict__")
+            else {}
+        )
+    prompt_tokens = fields.pop("prompt_tokens", 0) or 0
+    completion_tokens = fields.pop("completion_tokens", 0) or 0
+    total = fields.pop("total_tokens", None)
     serialized = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
-        "total_tokens": getattr(usage, "total_tokens", None) or (prompt_tokens + completion_tokens),
+        "total_tokens": total if total is not None else prompt_tokens + completion_tokens,
     }
-    # Only when the provider reports them: cached prompt tokens are metered
-    # and billed differently, and reasoning tokens are output the harness
-    # never sees. Absent stays absent rather than becoming a false zero.
-    prompt_details = getattr(usage, "prompt_tokens_details", None)
-    completion_details = getattr(usage, "completion_tokens_details", None)
-    for key, value in (
-        ("cached_tokens", _detail(prompt_details, "cached_tokens")),
-        ("cache_write_tokens", _detail(prompt_details, "cache_write_tokens")),
-        ("reasoning_tokens", _detail(completion_details, "reasoning_tokens")),
+    # Full copy: every remaining provider field rides along, nested details
+    # included, plus the flattened names consumers read.
+    for key, value in fields.items():
+        serialized[key] = _serialize_sdk_object(value)
+    for details, names in (
+        ("prompt_tokens_details", ("cached_tokens", "cache_write_tokens")),
+        ("completion_tokens_details", ("reasoning_tokens",)),
     ):
-        if isinstance(value, int) and not isinstance(value, bool):
-            serialized[key] = value
+        detail = serialized.get(details)
+        if isinstance(detail, dict):
+            for name in names:
+                if name in detail:
+                    serialized[name] = detail[name]
     return serialized

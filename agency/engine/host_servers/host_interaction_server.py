@@ -32,6 +32,12 @@ if TYPE_CHECKING:
 _GPU_GATED_SYSCALLS = frozenset({"execve", "execveat"})
 
 
+def _gpu_environment(gpu_ids: "list[int]") -> "dict[str, str]":
+    """Environment that scopes a process to *gpu_ids* (none visible when empty)."""
+    visible_devices = ",".join(str(gpu_id) for gpu_id in gpu_ids) if gpu_ids else "NoDevFiles"
+    return {"CUDA_VISIBLE_DEVICES": visible_devices, "HIP_VISIBLE_DEVICES": visible_devices}
+
+
 class HostInteractionServer:
     def __init__(
         self,
@@ -69,6 +75,8 @@ class HostInteractionServer:
         # daemon's own /health to come up before the host can tell bootstrap
         # is still making progress (vs. genuinely hung).
         self.last_bootstrap_ping_ts: "float | None" = None
+        # The step text of a bootstrap ping reporting ok=False; the launcher's wait raises on it at once.
+        self.bootstrap_failure: "str | None" = None
         # Spans a caller opened via record_span(span_id=..., end_ts=None) and
         # has not yet closed. Generic -- any reporter (this class's own
         # admission/completion boundaries, or a harness reporting its own
@@ -91,7 +99,8 @@ class HostInteractionServer:
 
     def check_syscall(
         self, syscall: "agsyscallevent"
-    ) -> "tuple[bool, str | None, dict[str, str] | None]":
+    ) -> "tuple[bool, str | None, dict[str, str] | None, str | None]":
+        """Returns (allowed, reason, env_overrides, gpu_state); gpu_state is "granted" or "pending"."""
         if self._is_cancelled():
             return False, "agent invocation stopped", None
         hook = (self._policy.syscall_hooks or {}).get(syscall.syscall)
@@ -104,19 +113,48 @@ class HostInteractionServer:
                 result = (False, f"hook raised: {exc}")
             allowed, reason = result if isinstance(result, tuple) else (result, None)
         env_overrides = None
+        gpu_state = None
         sandbox = self._sandbox
-        gpu_ids = sandbox.current_gpu_ids() if sandbox is not None else None
-        if allowed and syscall.syscall in _GPU_GATED_SYSCALLS and gpu_ids is not None:
-            gpu_id_str = ",".join(str(g) for g in gpu_ids) if gpu_ids else "NoDevFiles"
-            env_overrides = {"CUDA_VISIBLE_DEVICES": gpu_id_str, "HIP_VISIBLE_DEVICES": gpu_id_str}
-        return allowed, reason, env_overrides
+        if allowed and syscall.syscall in _GPU_GATED_SYSCALLS and sandbox is not None:
+            reserved = sandbox._virtual_gpu_count_requested > 0
+            gpu_ids = (
+                sandbox.acquire_real_gpus_for(str(syscall.pid), block=False)
+                if reserved
+                else sandbox.current_real_gpu_ids()
+            )
+            if reserved and gpu_ids is None:
+                gpu_state = "pending"
+            elif gpu_ids is not None:
+                gpu_state = "granted" if reserved else None
+                env_overrides = _gpu_environment(gpu_ids)
+        return allowed, reason, env_overrides, gpu_state
+
+    def wait_for_gpus(self, pid: int) -> "dict[str, str] | None":
+        """Block until the sandbox holds a GPU lease for *pid*; None if the agent was cancelled."""
+        try:
+            gpu_ids = self._sandbox.acquire_real_gpus_for(
+                str(pid), block=True, is_cancelled=self._is_cancelled
+            )
+        except GpuWaitCancelled:
+            return None
+        return _gpu_environment(gpu_ids)
+
+    def gpu_holder_exit(self, pid: int) -> None:
+        if self._sandbox is not None:
+            self._sandbox.release_real_gpu_holder(str(pid))
 
     _ADMISSION_LABEL = {"tool": "TOOL   ", "syscall": "SYSCALL"}
 
     def _record_admission(
-        self, kind: str, name: str, attributes: dict, allowed: bool, reason: "str | None" = None
+        self,
+        kind: str,
+        name: str,
+        attributes: dict,
+        allowed: bool,
+        reason: "str | None" = None,
+        call_id: "str | None" = None,
     ) -> str:
-        call_id = uuid.uuid4().hex
+        call_id = call_id or uuid.uuid4().hex
         self.record_event(
             f"{kind}_call",
             {
@@ -353,12 +391,8 @@ class HostInteractionServer:
         """Admission + telemetry entry point for a tool call."""
         allowed, reason = self.check_tool(tool_name, tool_input)
         sandbox = self._sandbox
-        if allowed and sandbox is not None:
-            try:
-                sandbox.ensure_gpu_acquired(self._agname, is_cancelled=self._is_cancelled)
-            except GpuWaitCancelled:
-                allowed, reason = False, "agent invocation cancelled"
-        gpu_ids = sandbox.current_gpu_ids() if sandbox is not None else None
+        call_id = uuid.uuid4().hex
+        gpu_ids = sandbox.current_real_gpu_ids() if sandbox is not None else None
         identity = model_tool_call_id or (
             annotation.get("model_tool_call_id") if isinstance(annotation, dict) else None
         )
@@ -383,6 +417,7 @@ class HostInteractionServer:
             },
             allowed,
             reason,
+            call_id=call_id,
         )
         return {"allowed": allowed, "reason": reason, "call_id": call_id}
 
@@ -407,7 +442,7 @@ class HostInteractionServer:
 
     def admit_syscall(self, syscall: "agsyscallevent") -> dict:
         """Admission + telemetry entry point for a syscall"""
-        allowed, reason, env_overrides = self.check_syscall(syscall)
+        allowed, reason, env_overrides, gpu_state = self.check_syscall(syscall)
         call_id = self._record_admission(
             "syscall",
             syscall.syscall,
@@ -429,6 +464,7 @@ class HostInteractionServer:
             "reason": reason,
             "call_id": call_id,
             "env_overrides": env_overrides,
+            "gpu_state": gpu_state,
         }
 
     def complete_syscall(
@@ -448,6 +484,8 @@ class HostInteractionServer:
     ) -> None:
         if type == "harness_bootstrap_progress":
             self.last_bootstrap_ping_ts = time.monotonic()
+            if payload.get("ok") is False:
+                self.bootstrap_failure = str(payload.get("step"))
         self._data_logger.record_event(
             type,
             {
@@ -565,6 +603,16 @@ class HostInteractionServer:
                 http_request.app.state.interaction_server.admit_syscall(agsyscallevent(**request))
             )
 
+        @app.post("/gpu_wait")
+        def _gpu_wait(request: dict, http_request: Request) -> JSONResponse:
+            env_overrides = http_request.app.state.interaction_server.wait_for_gpus(request["pid"])
+            return JSONResponse({"env_overrides": env_overrides})
+
+        @app.post("/gpu_holder_exit")
+        def _gpu_holder_exit(request: dict, http_request: Request) -> JSONResponse:
+            http_request.app.state.interaction_server.gpu_holder_exit(request["pid"])
+            return JSONResponse({"ok": True})
+
         @app.post("/complete_syscall")
         def _complete_syscall(request: dict, http_request: Request) -> JSONResponse:
             http_request.app.state.interaction_server.complete_syscall(
@@ -581,6 +629,20 @@ class HostInteractionServer:
                 update_latest_snapshot=request.get("update_latest_snapshot", False),
                 term_message=request.get("term_message"),
                 flush=request.get("flush", False),
+            )
+            return JSONResponse({"ok": True})
+
+        @app.post("/daemon_ping")
+        def _daemon_ping(request: dict, http_request: Request) -> JSONResponse:
+            # Tokenless (see _AttemptFenceMiddleware): the daemon pings before any attempt token exists.
+            if not str(request.get("type", "")).startswith(
+                ("harness_bootstrap_progress", "harness_daemon_")
+            ):
+                return JSONResponse({"error": "not a daemon ping type"}, status_code=400)
+            http_request.app.state.interaction_server.record_event(
+                request["type"],
+                request["payload"],
+                term_message=request.get("term_message"),
             )
             return JSONResponse({"ok": True})
 

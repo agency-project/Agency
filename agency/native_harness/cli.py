@@ -110,7 +110,9 @@ def main(argv: "list[str] | None" = None) -> int:
     args = _build_arg_parser().parse_args(argv)
 
     llm_base_url, llm_api_key = _resolve_llm_endpoint(args)
-    llm = LLMClient(llm_base_url, llm_api_key)
+    session_id, messages = _resolve_session(args)
+    messages = messages + [{"role": "user", "content": args.prompt}]
+    llm = LLMClient(llm_base_url, llm_api_key, session_id=session_id)
 
     bridge = (
         BridgeClient(args.bridge_base_url, args.bridge_token)
@@ -122,8 +124,6 @@ def main(argv: "list[str] | None" = None) -> int:
     mcp_config = json.loads(args.mcp_config) if args.mcp_config else None
     mcp = McpToolset(mcp_config) if mcp_config else None
 
-    session_id, messages = _resolve_session(args)
-    messages = messages + [{"role": "user", "content": args.prompt}]
     observer = (
         TraceWriter(
             args.trace_file,

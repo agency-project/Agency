@@ -14,7 +14,7 @@ import uuid
 
 from fastapi import Request
 
-from ...llm.message_store import with_tool_schema
+from ...llm.message_store import request_envelope_parts, with_tool_schema
 from ..common import extract_bearer_token
 from .streaming import start_streaming_response, stream_response, upstream_error
 from ...native_harness.usage import prompt_tokens
@@ -71,15 +71,29 @@ def _flatten_unknown_data(data):
     return merged
 
 
+def _drop_null_values(value):
+    """Recursively drop null-valued fields. A null is the SDK's placeholder
+    for "absent", not information: the OpenAI SDK's CompletionUsage carries
+    accepted_prediction_tokens/audio_tokens/rejected_prediction_tokens as
+    null, and strict clients (Grok's Rust serde types them u32) reject the
+    whole frame on one null."""
+    if isinstance(value, dict):
+        return {k: _drop_null_values(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_drop_null_values(v) for v in value]
+    return value
+
+
 def _forward_usage(usage: "dict | None") -> dict:
     """Full copy of the usage dict, not a hand-picked subset, with the
     Chat Completions fields in OpenAI's convention: `prompt_tokens` is the
     whole prompt and `cached_tokens` a part of it. Grok compacts on
     `total_tokens`, OpenCode on prompt + completion, Kimi on prompt_tokens with
     top-level `cached_tokens` split out; an Anthropic-style `prompt_tokens`
-    (cache reads left out) would hide most of a cached prompt from all three."""
+    (cache reads left out) would hide most of a cached prompt from all three.
+    Null-valued fields are dropped (see _drop_null_values)."""
     prompt = prompt_tokens(usage)
-    usage = dict(usage or {})
+    usage = _drop_null_values(dict(usage or {}))
     completion = usage.get("completion_tokens", 0) or 0
     usage["prompt_tokens"] = prompt.total
     usage["completion_tokens"] = completion
@@ -105,7 +119,9 @@ class ChatCompletionsProtocol:
                 )
             body = await request.json()
             model = router.resolve_model(token)
-            agency_context = self._format_context_harness_to_agency(body)
+            agency_context = self._format_context_harness_to_agency(
+                body, request.headers, request.query_params
+            )
             if body.get("stream"):
                 frames = stream_response(
                     router,
@@ -121,26 +137,48 @@ class ChatCompletionsProtocol:
             agency_response = await anyio.to_thread.run_sync(router.dispatch, token, agency_context)
             return JSONResponse(self._format_context_agency_to_harness(agency_response, model))
 
-    def _format_context_harness_to_agency(self, raw_request: dict) -> dict:
+    @staticmethod
+    def _tool_result_block_of(message: dict) -> dict:
+        """One agency tool_result block from a Chat Completions tool message.
+
+        Multipart tool output (image parts and other structured content) is
+        kept as raw_content, rather than flattened to text alone."""
+        tool_result_block = {
+            "type": "tool_result",
+            "index": 0,
+            "tool_call_id": message.get("tool_call_id", ""),
+            "text": "",
+        }
+        content = message.get("content")
+        if isinstance(content, str):
+            tool_result_block["text"] = content
+        elif isinstance(content, list):
+            text_parts = [
+                p.get("text", "")
+                for p in content
+                if isinstance(p, dict) and p.get("type") == "text"
+            ]
+            tool_result_block["text"] = "".join(text_parts)
+            has_non_text = any(
+                not (isinstance(p, dict) and p.get("type") == "text") for p in content
+            )
+            if has_non_text:
+                tool_result_block["raw_content"] = content
+        for key, value in message.items():
+            if key not in ("role", "content", "tool_call_id"):
+                tool_result_block[key] = value
+        return tool_result_block
+
+    def _format_context_harness_to_agency(
+        self, raw_request: dict, headers=None, query_params=None
+    ) -> dict:
+
         messages: "list[dict]" = []
         for m in raw_request.get("messages", []):
             role = m.get("role")
             if role == "tool":
-                messages.append(
-                    {
-                        "role": "tool",
-                        "blocks": [
-                            {
-                                "type": "tool_result",
-                                "index": 0,
-                                "tool_call_id": m.get("tool_call_id", ""),
-                                "text": m.get("content") or "",
-                            }
-                        ],
-                    }
-                )
+                messages.append({"role": "tool", "blocks": [self._tool_result_block_of(m)]})
                 continue
-
             blocks: "list[dict]" = []
             content = m.get("content")
             if isinstance(content, str):
@@ -152,9 +190,17 @@ class ChatCompletionsProtocol:
                         continue
                     ptype = part.get("type")
                     if ptype == "text":
-                        blocks.append(
-                            {"type": "text", "index": len(blocks), "text": part.get("text", "")}
-                        )
+                        text_block = {
+                            "type": "text",
+                            "index": len(blocks),
+                            "text": part.get("text", ""),
+                        }
+                        # Every other field of the part rides on the block
+                        # (cache_control and future fields alike).
+                        for key, value in part.items():
+                            if key not in ("type", "text"):
+                                text_block[key] = value
+                        blocks.append(text_block)
                     else:
                         blocks.append(
                             {
@@ -196,9 +242,24 @@ class ChatCompletionsProtocol:
                 )
             messages.append({"role": role, "blocks": blocks})
 
+        extra, consumed, fwd_headers, query = request_envelope_parts(
+            {k: v for k, v in raw_request.items() if k != "messages"},
+            headers,
+            query_params,
+        )
+        # The message-list fields are translated above; everything else rides
+        # the envelope (tools/tool_choice consumed by the translation, the
+        # rest as request_extra / request_consumed).
+        extra = {k: v for k, v in extra.items() if k not in ("tools", "tool_choice", "messages")}
         return {
             "messages": with_tool_schema(
-                messages, raw_request.get("tools"), raw_request.get("tool_choice")
+                messages,
+                raw_request.get("tools"),
+                raw_request.get("tool_choice"),
+                extra or None,
+                consumed or None,
+                fwd_headers or None,
+                query or None,
             )
         }
 
@@ -211,7 +272,10 @@ class ChatCompletionsProtocol:
             if b["type"] == "text":
                 text_parts.append(b["text"])
             elif b["type"] == "thinking":
-                reasoning_parts.append(b["text"])
+                # .get: a thinking block can be signature-only (a reasoning
+                # item whose encrypted content arrived but whose summary is
+                # empty) -- no text key at all.
+                reasoning_parts.append(b.get("text", ""))
             elif b["type"] == "tool_use":
                 tool_calls.append(
                     {
@@ -231,7 +295,17 @@ class ChatCompletionsProtocol:
                 field = b["type"][len(_CHATCOMPLETIONS_TYPE_PREFIX) :]
                 response_message[field] = _flatten_unknown_data(b.get("data"))
 
-        return {
+        # The provider's own response envelope rides whole: every field of the
+        # raw result that this translation does not itself replace. The
+        # metadata block's data is the full serialized raw result.
+        envelope = {}
+        for b in message.get("blocks", []):
+            if b["type"] == "metadata":
+                data = b.get("data")
+                for fragment in data if isinstance(data, list) else [data]:
+                    if isinstance(fragment, dict):
+                        envelope.update(fragment)
+        response = {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
             "object": "chat.completion",
             "created": int(time.time()),
@@ -245,6 +319,15 @@ class ChatCompletionsProtocol:
             ],
             "usage": _forward_usage(agency_response.get("usage")),
         }
+        # Every provider envelope field this translation does not itself
+        # replace rides under its own name, so unknown fields survive.
+        for key, value in envelope.items():
+            if key not in response:
+                response[key] = value
+        for key, value in agency_response.items():
+            if key not in ("message", "usage", "stop_reason"):
+                response[key] = value
+        return response
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str):
         chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
@@ -288,7 +371,8 @@ class ChatCompletionsProtocol:
                     )
                     tool_call_index += 1
                 elif b["type"] == "thinking":
-                    yield _chunk({"reasoning_content": b["text"]})
+                    # .get: a signature-only thinking block has no text key.
+                    yield _chunk({"reasoning_content": b.get("text", "")})
                 elif b["type"].startswith(_CHATCOMPLETIONS_TYPE_PREFIX):
                     field = b["type"][len(_CHATCOMPLETIONS_TYPE_PREFIX) :]
                     yield _chunk({field: _flatten_unknown_data(b.get("data"))})

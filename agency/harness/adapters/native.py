@@ -320,7 +320,9 @@ class NativeAdapter(HarnessAdapter):
                 )
             body = await request.json()
             model = router.resolve_model(token)
-            agency_context = self._format_context_harness_to_agency(body)
+            agency_context = self._format_context_harness_to_agency(
+                body, request.headers, request.query_params
+            )
             if body.get("stream"):
                 frames = stream_response(
                     router,
@@ -336,24 +338,20 @@ class NativeAdapter(HarnessAdapter):
             agency_response = await anyio.to_thread.run_sync(router.dispatch, token, agency_context)
             return JSONResponse(self._format_context_agency_to_harness(agency_response, model))
 
-    def _format_context_harness_to_agency(self, raw_request: dict) -> dict:
+    def _format_context_harness_to_agency(
+        self, raw_request: dict, headers=None, query_params=None
+    ) -> dict:
         messages: "list[dict]" = []
         for m in raw_request.get("messages", []):
             role = m.get("role")
             if role == "tool":
-                messages.append(
-                    {
-                        "role": "tool",
-                        "blocks": [
-                            {
-                                "type": "tool_result",
-                                "index": 0,
-                                "tool_call_id": m.get("tool_call_id", ""),
-                                "text": m.get("content") or "",
-                            }
-                        ],
-                    }
-                )
+                # The same multipart handling the shared Chat Completions
+                # protocol applies, so native's tool results are never
+                # flattened or corrupted.
+                from .openai_chat_completions import ChatCompletionsProtocol
+
+                tool_result_block = ChatCompletionsProtocol._tool_result_block_of(m)
+                messages.append({"role": "tool", "blocks": [tool_result_block]})
                 continue
 
             blocks: "list[dict]" = []
@@ -375,9 +373,17 @@ class NativeAdapter(HarnessAdapter):
                         continue
                     ptype = part.get("type")
                     if ptype == "text":
-                        blocks.append(
-                            {"type": "text", "index": len(blocks), "text": part.get("text", "")}
-                        )
+                        text_block = {
+                            "type": "text",
+                            "index": len(blocks),
+                            "text": part.get("text", ""),
+                        }
+                        # Every other field of the part rides on the block
+                        # (cache_control and future fields alike).
+                        for key, value in part.items():
+                            if key not in ("type", "text"):
+                                text_block[key] = value
+                        blocks.append(text_block)
                     else:
                         blocks.append(
                             {
@@ -419,13 +425,25 @@ class NativeAdapter(HarnessAdapter):
                 )
             messages.append({"role": role, "blocks": blocks})
 
-        internal_kind = raw_request.get("agency_internal_kind")
+        # agency_internal_kind rides in the consumed slot (it is in
+        # CONSUMED_REQUEST_FIELDS): the host server reads it back from the
+        # request envelope, and no backend ever replays it to the provider.
+        from ...llm.message_store import request_envelope_parts
+
+        extra, consumed, fwd_headers, query = request_envelope_parts(
+            {k: v for k, v in raw_request.items() if k not in ("messages", "tools", "tool_choice")},
+            headers,
+            query_params,
+        )
         return {
             "messages": with_tool_schema(
                 messages,
                 raw_request.get("tools"),
                 raw_request.get("tool_choice"),
-                {"agency_internal_kind": internal_kind} if internal_kind is not None else None,
+                extra or None,
+                consumed or None,
+                fwd_headers or None,
+                query or None,
             )
         }
 
@@ -439,7 +457,8 @@ class NativeAdapter(HarnessAdapter):
             if b["type"] == "text":
                 text_parts.append(b["text"])
             elif b["type"] == "thinking":
-                reasoning_parts.append(b["text"])
+                # .get: a signature-only thinking block has no text key.
+                reasoning_parts.append(b.get("text", ""))
                 signature_parts.append(b.get("signature") or "")
             elif b["type"] == "tool_use":
                 tool_calls.append(
@@ -462,7 +481,7 @@ class NativeAdapter(HarnessAdapter):
                 field = b["type"][len(_CHATCOMPLETIONS_TYPE_PREFIX) :]
                 response_message[field] = _flatten_unknown_data(b.get("data"))
 
-        return {
+        response = {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
             "object": "chat.completion",
             "model": model,
@@ -475,6 +494,23 @@ class NativeAdapter(HarnessAdapter):
             ],
             "usage": _forward_usage(agency_response.get("usage")),
         }
+        # The provider's own response envelope rides whole: every field of
+        # the raw result that this translation does not itself replace.
+        envelope = {}
+        for b in message.get("blocks", []):
+            if b["type"] == "metadata":
+                data = b.get("data")
+                for fragment in data if isinstance(data, list) else [data]:
+                    if isinstance(fragment, dict):
+                        envelope.update(fragment)
+        for key, value in envelope.items():
+            if key not in response:
+                response[key] = value
+        # Every other field of the agency response rides under its own name.
+        for key, value in agency_response.items():
+            if key not in ("message", "usage", "stop_reason"):
+                response[key] = value
+        return response
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str):
         chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
@@ -515,7 +551,8 @@ class NativeAdapter(HarnessAdapter):
                     )
                     tool_call_index += 1
                 elif b["type"] == "thinking":
-                    yield _chunk({"reasoning_content": b["text"]})
+                    # .get: a signature-only thinking block has no text key.
+                    yield _chunk({"reasoning_content": b.get("text", "")})
                     if b.get("signature"):
                         yield _chunk({"reasoning_signature": b["signature"]})
                 elif b["type"].startswith(_CHATCOMPLETIONS_TYPE_PREFIX):

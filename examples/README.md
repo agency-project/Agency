@@ -10,7 +10,7 @@ uv run python examples/run_all.py
 ```
 
 Each example demonstrates a small workflow and prints the results. The runner
-executes lessons 01–11 and 13 in separate processes, continues after failures, and
+executes lessons 01–11, 13 and 14 in separate processes, continues after failures, and
 returns a nonzero exit code if any lesson fails. The SWE-bench example requires
 its own prepared inputs and runs separately.
 
@@ -30,6 +30,7 @@ its own prepared inputs and runs separately.
 | [11_live_trajectory.py](11_live_trajectory.py) | Record real local file edits and subprocess telemetry without a model. |
 | [12_swebench_live.py](12_swebench_live.py) | Run one prepared SWE-bench issue and export its patch. |
 | [13_context_manipulation.py](13_context_manipulation.py) | Rewrite message blocks sent to the model with `patch_history`, between skill runs and at an exact LLM call with `pause`/`resume`. |
+| [14_self_context_editing.py](14_self_context_editing.py) | Let the model list and edit its own context with `context_tools`, for one skill run or with `persist=True`. |
 
 Lessons 01–10 share `_common.py`. They default to the included **native harness**,
 OpenAI Chat Completions with `gpt-6-luna`, `reasoning_effort="none"`, and a
@@ -39,11 +40,11 @@ are printed under `runs/tutorials/`, and sandboxes are cleaned up on exit.
 Lesson 03 uses a Python image matching the host interpreter because sandbox
 tools serialize Python functions.
 
-Lessons 03 and 10 also use Codex. Set `AGENCY_CODEX_BINARY` to a compatible
-executable if the one on your PATH differs from the version required by Agency:
+Lessons 03 and 10 also use Codex. Run `agency install-harnesses codex` once;
+Agency uses that pinned install and does not look at your PATH:
 
 ```bash
-export AGENCY_CODEX_BINARY="/absolute/path/to/compatible/codex"
+agency install-harnesses codex
 uv run python examples/run_all.py --only 01 03 07 10
 ```
 

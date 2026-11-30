@@ -44,7 +44,9 @@ def run_pty_attempt(adapter, runtime, *, prompt, resume_session_id, prior_sessio
         if getattr(adapter, "_CONFIG_HOME_IN_USER_DATA", False):
             # Codex refuses executable helper aliases beneath the OS temp
             # directory. The isolated home still has ordinary session cleanup.
-            home_options["parent"] = Path.home() / ".local/share/agency/codex-config-homes"
+            from ...agharness import config_home_parents
+
+            home_options["parent"] = config_home_parents()[1]
         root = materialize_config_home(runtime.engine_name, **home_options)
         bridge = BridgeClient(
             runtime.harness_base_url, runtime.token, timeout_s=_PROFILER_BRIDGE_TIMEOUT_S
@@ -75,16 +77,26 @@ class PtyDriver:
     interrupt_key = b"\x1b"
     confirm_interrupt = False
     INPUT_TIMEOUT = 60.0
-    START_TIMEOUT = 45.0
+    START_TIMEOUT = 60.0
     ATTEMPT_TIMEOUT = 300.0
     # Whether terminal output alone should extend the attempt deadline.
     activity_extends_deadline = False
+    # Whether idling out the attempt is a failure (the CLI promises a native
+    # completion signal) rather than evidence the CLI is done.
+    require_completion_signal = False
 
     def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
         self.root = root
         self.session_id = session_id
         self.cwd = "/workspace"
         self.transcript_path = None
+        # The context limit this launch was configured with (None when the
+        # host could not supply one) -- set by _configure, read by the
+        # uniform harness-contract tests and any introspecting caller.
+        self.context_limit = None
+        # The neutral Agency MCP server dict this launch installed, set by
+        # _configure; see installed_mcp_servers().
+        self._installed_mcp_servers = None
         self._restore(session_id, blob)
         self.env = {
             "PATH": HARNESS_PATH,
@@ -100,7 +112,7 @@ class PtyDriver:
             "XDG_CACHE_HOME": str(root / "cache"),
             "XDG_STATE_HOME": str(root / "state"),
         }
-        self.argv = [adapter.agconfig.harness_adapter.binary_path or self.name]
+        self.argv = [adapter.binary()]
         self._configure(adapter, runtime, max_steps)
 
     def _restore(self, session_id, blob):
@@ -109,6 +121,19 @@ class PtyDriver:
 
     def _configure(self, adapter, runtime, max_steps):
         raise NotImplementedError
+
+    def installed_mcp_servers(self) -> "dict[str, dict] | None":
+        """The Agency MCP servers this launch installed, in the neutral
+        {name: {"type", "url", "headers"}} form -- or None when none were.
+        Dialect translation is this driver's private concern; this is the
+        uniform surface shared harness-contract tests introspect."""
+        return self._installed_mcp_servers
+
+    def configured_context_limit(self) -> "int | None":
+        """The context limit this launch was configured with, or None when
+        the host could not supply one. How the dialect consumes it (model
+        catalog, compaction window, provider limits) stays per-harness."""
+        return self.context_limit
 
     def prepare_launch(self):
         """Materialize any driver state that depends on the final working directory."""
@@ -129,7 +154,7 @@ class PtyDriver:
 
     def begin_turn(self, prompt):
         """Return a turn identity this driver commits itself, else None."""
-        return None
+        return
 
     def clear_input(self, handle, wait_until):
         # These CLIs clear the interrupted prompt. Ctrl+U clears any restored
@@ -223,55 +248,54 @@ class _HookPtyDriver(PtyDriver):
         path.write_text(json.dumps({"hooks": hooks}))
 
     def _event_from_payload(self, payload):
-        if payload.get("agent_id") or payload.get("subagentType"):
-            return None
-        sid = payload.get("session_id", payload.get("sessionId"))
-        if self.session_id is None:
-            self.session_id = sid
-            if self.name == "grok" and sid:
-                # Grok's hooks omit transcript_path, but its ACP session log
-                # has a deterministic location beneath GROK_HOME.
-                self.transcript_path = (
-                    self.root / "sessions" / "%2Fworkspace" / sid / "updates.jsonl"
-                )
-        if sid != self.session_id:
-            return None
-        transcript = payload.get("transcript_path", payload.get("transcriptPath"))
-        if transcript:
-            path = Path(transcript)
-            if not path.resolve().is_relative_to(self.root.resolve()):
-                raise RuntimeError("native transcript escaped isolated state")
-            self.transcript_path = path
-        kind = payload.get("hook_event_name") or {
-            "session_start": "SessionStart",
-            "user_prompt_submit": "UserPromptSubmit",
-            "stop": "Stop",
-            "stop_cancelled": "StopCancelled",
-            "stop_failure": "StopFailure",
-        }.get(payload.get("hookEventName"))
-        turn = payload.get("turn_id", payload.get("promptId"))
-        event = {"turn_id": turn}
-        if kind == "UserPromptSubmit":
-            prompt = self._submitted_prompt(payload.get("prompt"))
-            event.update(kind="submit", prompt=prompt)
-            self._last_prompt = prompt
-            self._last_turn_id = turn
-            return event
-        if kind == "Stop":
-            return self._stop_event(event, payload)
-        if kind == "StopCancelled":
-            if payload.get("reason") == "user_interrupt":
-                event["kind"] = "interrupt"
-            else:
-                event.update(kind="error", error=f"Grok stopped: {payload.get('reason')}")
-            return event
-        if kind == "StopFailure":
-            event.update(
-                kind="error",
-                error=f"Grok failed: {payload.get('errorDetails', payload.get('error'))}",
-            )
-            return event
-        return None
+        output = None
+        if not (payload.get("agent_id") or payload.get("subagentType")):
+            sid = payload.get("session_id", payload.get("sessionId"))
+            if self.session_id is None:
+                self.session_id = sid
+                if self.name == "grok" and sid:
+                    # Grok's hooks omit transcript_path, but its ACP session log
+                    # has a deterministic location beneath GROK_HOME.
+                    self.transcript_path = (
+                        self.root / "sessions" / "%2Fworkspace" / sid / "updates.jsonl"
+                    )
+            if sid == self.session_id:
+                transcript = payload.get("transcript_path", payload.get("transcriptPath"))
+                if transcript:
+                    path = Path(transcript)
+                    if not path.resolve().is_relative_to(self.root.resolve()):
+                        raise RuntimeError("native transcript escaped isolated state")
+                    self.transcript_path = path
+                kind = payload.get("hook_event_name") or {
+                    "session_start": "SessionStart",
+                    "user_prompt_submit": "UserPromptSubmit",
+                    "stop": "Stop",
+                    "stop_cancelled": "StopCancelled",
+                    "stop_failure": "StopFailure",
+                }.get(payload.get("hookEventName"))
+                turn = payload.get("turn_id", payload.get("promptId"))
+                event = {"turn_id": turn}
+                if kind == "UserPromptSubmit":
+                    prompt = self._submitted_prompt(payload.get("prompt"))
+                    event.update(kind="submit", prompt=prompt)
+                    self._last_prompt = prompt
+                    self._last_turn_id = turn
+                    output = event
+                elif kind == "Stop":
+                    output = self._stop_event(event, payload)
+                elif kind == "StopCancelled":
+                    if payload.get("reason") == "user_interrupt":
+                        event["kind"] = "interrupt"
+                    else:
+                        event.update(kind="error", error=f"Grok stopped: {payload.get('reason')}")
+                    output = event
+                elif kind == "StopFailure":
+                    event.update(
+                        kind="error",
+                        error=f"Grok failed: {payload.get('errorDetails', payload.get('error'))}",
+                    )
+                    output = event
+        return output
 
     def _submitted_prompt(self, prompt):
         return prompt

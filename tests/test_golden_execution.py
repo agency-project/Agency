@@ -11,8 +11,7 @@ directly.
 Alternatively, install the external CLIs on the host and supply an image with
 their system runtimes through AGENCY_TEST_HARNESS_IMAGE.
 A harness whose CLI is missing from the host, or can't start inside the
-image, is skipped locally; AGENCY_TEST_EXTERNAL_HARNESSES=1 (or CI) makes any
-missing prerequisite fail instead.
+image, is skipped locally; in CI any missing prerequisite fails instead.
 Profiler artifacts: artifacts/golden-execution/<harness>/agprof.trace.json,
 summary.json, summary.md, profile_data.sqlite3, requests.json, and logs/.
 Only model responses are synthetic; containers, daemons, PTYs, and controls are real.
@@ -28,7 +27,6 @@ import re
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -46,9 +44,14 @@ from agency.configs.agconfig import (
 from agency.engine.host_servers import llm_handler_server
 from agency.engine.host_servers.host_interaction_server import HostInteractionServer
 from agency.harness.executable import harness_installation_mounts, resolve_harness_binary
+from agency.harness.pins import HarnessNotInstalled
 from agency.llm.mock import _MockBackend
 from tests.exchange_helpers import record_exchange
+from tests.harness_installs import skip_or_fail
 
+# golden_image is a conftest.py fixture (shared with tests/integration/); CONTAINER_BACKEND
+# is a plain constant, so it still needs a normal import.
+from .conftest import CONTAINER_BACKEND
 
 # for_config() currently uses these strings; there is no harness enum/registry.
 HARNESSES = ("native", "claude_code", "codex", "opencode", "grok")
@@ -62,39 +65,6 @@ WAIT_SECONDS = 90
 ARTIFACT_ROOT = Path(__file__).resolve().parents[1] / "artifacts" / "golden-execution"
 
 
-CONTAINER_BACKEND = os.environ.get("AGENCY_TEST_CONTAINER_BACKEND", "docker")
-
-
-@pytest.fixture(scope="module")
-def golden_image():
-    image = os.environ.get("AGENCY_TEST_HARNESS_IMAGE", "docker.io/library/python:3.12-slim")
-    problem = None
-    if not sys.platform.startswith("linux"):
-        problem = "golden profiling and real external harnesses require Linux"
-    else:
-        try:
-            subprocess.run([CONTAINER_BACKEND, "info"], capture_output=True, check=True, timeout=15)
-            subprocess.run(
-                [CONTAINER_BACKEND, "image", "inspect", image],
-                capture_output=True,
-                check=True,
-                timeout=15,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            problem = (
-                f"golden execution requires {CONTAINER_BACKEND} and the local image {image}: {exc}"
-            )
-    if problem:
-        _skip_or_fail(problem)
-    return image
-
-
-def _skip_or_fail(problem: str) -> None:
-    if os.environ.get("CI") or os.environ.get("AGENCY_TEST_EXTERNAL_HARNESSES") == "1":
-        pytest.fail(problem)
-    pytest.skip(problem)
-
-
 def _harness_problem(harness: str, image: str) -> "str | None":
     """Why this harness can't run in `image` on this host, or None. Mirrors a
     real launch: the host-resolved binary, its installation mounts, and the
@@ -102,12 +72,10 @@ def _harness_problem(harness: str, image: str) -> "str | None":
     if harness == "native":
         return None
     config = agconfig(agentconfig(harness=harness))
-    binary = resolve_harness_binary(harness, config)
-    if binary is None:
-        return f"the {harness} CLI is not installed on this host"
     try:
+        binary = resolve_harness_binary(harness, config)
         mounts = harness_installation_mounts(config)
-    except ValueError as exc:
+    except (HarnessNotInstalled, ValueError) as exc:
         return str(exc)
     volumes = [arg for src, dst, mode in mounts.values() for arg in ("-v", f"{src}:{dst}:{mode}")]
     try:
@@ -137,7 +105,7 @@ def _harness_problem(harness: str, image: str) -> "str | None":
 def harness_ready(harness, golden_image):
     problem = _harness_problem(harness, golden_image)
     if problem:
-        _skip_or_fail(problem)
+        skip_or_fail(problem)
 
 
 @pytest.fixture
@@ -258,8 +226,8 @@ def _exercise_golden_lifecycle(harness, golden_image, directory, monkeypatch):
     _write_replay(replay)
     config = agconfig(
         agentconfig(harness=harness, log_dir=str(directory / "logs")),
-        sandboxconfig(backend=CONTAINER_BACKEND, base_image=golden_image, gpu_passthrough=False),
-        resourcesconfig(idle_cpus=1, idle_memory="2g"),
+        sandboxconfig(backend=CONTAINER_BACKEND, base_image=golden_image),
+        resourcesconfig(idle_cpus=None, idle_memory="2g"),
         llmconfig(
             provider="mock",
             model="claude-sonnet-4-6",
@@ -295,7 +263,7 @@ def _exercise_golden_lifecycle(harness, golden_image, directory, monkeypatch):
         with agprof.span("ag.run(): first"):
             result = ag.run(skill, agdata(instruction=INPUT), max_steps=4)
         assert backend.entered.wait(WAIT_SECONDS), "first model request never arrived"
-        if harness in {"codex", "opencode", "grok"}:
+        if harness != "native":
             # The model request can precede native prompt acknowledgment. The
             # await span starts only after that acknowledgment enables controls.
             assert ready.wait(WAIT_SECONDS), "native prompt was not acknowledged"
@@ -313,12 +281,6 @@ def _exercise_golden_lifecycle(harness, golden_image, directory, monkeypatch):
             ag.resume()
             assert not ag.is_paused()
 
-        # Claude's filesystem acknowledgment of native prompt submission is
-        # collected asynchronously after the model request reaches the gateway.
-        # If this grace period is insufficient, the interrupted assertion below
-        # fails instead of mistaking queue fallback for live redirect delivery.
-        if harness == "claude_code":
-            time.sleep(0.25)
         with agprof.span("ag.redirect(): active execution"):
             ag.redirect(result, REDIRECT)
         if harness != "native":

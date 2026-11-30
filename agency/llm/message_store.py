@@ -3,13 +3,16 @@
 One scheme serves both the SQLite data collector and ``agcontext``:
 
 * a **block** is one ``{"role": role, **block}`` payload, keyed by the SHA-256
-  of its *complete* canonical JSON. Nothing is left out of the key (tool-call
-  arguments, tool-result content, ``citations``, ``index``, ...), so two
-  blocks that differ in any field are two entries, and a stored payload is
-  always exactly what was seen;
+  of its canonical JSON. The key covers the block's content (tool-call arguments,
+  tool-result content, ``citations``, ...), so two blocks that differ in any of
+  it are two entries, and the same block has one key wherever it sits in its
+  message: a harness that inserts a block in front of another (Claude Code's
+  ``<system-reminder>`` blocks, say) does not change it, and a patch still
+  applies. Two identical blocks are one entry, and a patch replaces both;
 * a **message** is a record ``{"role", "blocks": [block hashes], "extra"?}``
-  keyed the same way, which keeps message boundaries and any message-level
-  fields (a flat chain of blocks cannot tell two messages from one);
+  keyed the same way. It keeps message boundaries, the order of the blocks and
+  any message-level fields (a flat chain of blocks cannot tell two messages
+  from one);
 * a **history** is just an ordered list of message hashes.
 
 The patch lookup sits on top: it maps the hash of an original block to the
@@ -34,9 +37,22 @@ from typing import Any, Iterable, Mapping
 # message role without one overwriting the other, so it is nested instead.
 _NESTED = "agency_nested_block"
 
-# The role of the one message that carries a request's tool definitions, its
-# tool_choice and its other non-message fields (see with_tool_schema).
-TOOL_SCHEMA_ROLE = "tool_schema"
+# The role of the one message that carries a request's whole envelope (see
+# with_request_envelope): tool definitions, tool_choice, and the request's
+# non-message fields (extra body fields, consumed originals, headers, query
+# params) as one block per item.
+REQUEST_ENVELOPE_ROLE = "request_envelope"
+
+# Agency's own message roles, beyond the conversation roles a harness's wire
+# dialect already carries (system, developer, user, assistant, tool). A role
+# is a claim about what the message IS, not how to render it: translation
+# seams dispatch on block types, never on roles, so a role nobody recognizes
+# rides as an ordinary conversation message.
+#
+# * "request_envelope" -- the request's transport/identity layer as one
+#   message: tool_definition, tool_choice, request_extra, request_consumed,
+#   request_headers, request_query blocks (with_request_envelope).
+AGENCY_MESSAGE_ROLES = (REQUEST_ENVELOPE_ROLE,)
 
 
 def content_hash(payload) -> str:
@@ -45,10 +61,11 @@ def content_hash(payload) -> str:
 
 
 def block_payload(role, block: dict) -> dict:
-    """The stored form of one block: the message role plus the whole block."""
-    if "role" in block:
-        return {"role": role, _NESTED: block}
-    return {"role": role, **block}
+    """The stored form of one block: the message role plus the block."""
+    fields = {key: value for key, value in block.items() if key != "index"}
+    if "role" in fields:
+        return {"role": role, _NESTED: fields}
+    return {"role": role, **fields}
 
 
 def block_of(payload: dict) -> dict:
@@ -58,36 +75,57 @@ def block_of(payload: dict) -> dict:
     return {key: value for key, value in payload.items() if key != "role"}
 
 
+# Who made a patch (``MessageStore.message_patch_origin``). A patch with no entry
+# was made by the operator, through ``agent.patch_history``.
+OPERATOR_ORIGIN = "operator"
+MODEL_ORIGIN = "model"
+
+
 def with_tool_schema(
     messages: "list[dict]",
     tools: "list | None" = None,
     tool_choice: Any = None,
     extra: "dict | None" = None,
+    consumed: "dict | None" = None,
+    headers: "dict | None" = None,
+    query: "dict | None" = None,
 ) -> "list[dict]":
-    """*messages* with the ``tool_schema`` message in front: the harness's *tools*,
-    its *tool_choice* and its *extra* fields. Nothing to carry adds no message.
+    """*messages* with the ``request_envelope`` message in front: the harness's
+    *tools*, its *tool_choice* and the whole request envelope. Nothing to
+    carry adds no message.
 
     A message is any data exchanged between a harness and an LLM backend, so a
     request's tools, ``tool_choice`` and other fields are messages too. A harness
     adapter writes them into the request's ``messages`` with this function and an
     LLM backend reads them back with ``split_tool_schema`` just before building its
     own wire format; hashing, patching and recording see only the message list.
-    The message has ``role: "tool_schema"`` and one block per item, holding every
-    key it was given:
+
+    The message has ``role: "request_envelope"`` and one block per item, holding
+    every key it was given:
 
     * ``{"type": "tool_definition", "tool": <the whole tool dict>}`` per tool;
     * ``{"type": "tool_choice", "value": <tool_choice>}``;
-    * ``{"type": "request_extra", "value": {<every other field>}}``."""
+    * ``{"type": "request_extra", "value": {<every non-consumed field>}}`` --
+      these ride onto the backend wire;
+    * ``{"type": "request_consumed", "value": {<every consumed field, with its
+      original value>}}`` -- Agency replaces these (model, stream, ...); the
+      original is kept for the record and never replayed;
+    * ``{"type": "request_headers", "value": {<non-credential headers>}}``;
+    * ``{"type": "request_query", "value": {<query parameters>}}``."""
     blocks: "list[dict]" = [{"type": "tool_definition", "tool": tool} for tool in tools or ()]
     if tool_choice is not None:
         blocks.append({"type": "tool_choice", "value": tool_choice})
     if extra:
         blocks.append({"type": "request_extra", "value": dict(extra)})
+    if consumed:
+        blocks.append({"type": "request_consumed", "value": dict(consumed)})
+    if headers:
+        blocks.append({"type": "request_headers", "value": dict(headers)})
+    if query:
+        blocks.append({"type": "request_query", "value": dict(query)})
     if not blocks:
         return list(messages)
-    for index, block in enumerate(blocks):
-        block["index"] = index
-    return [{"role": TOOL_SCHEMA_ROLE, "blocks": blocks}, *messages]
+    return [{"role": REQUEST_ENVELOPE_ROLE, "blocks": blocks}, *messages]
 
 
 def split_tool_schema(messages: "list[dict]") -> "tuple[list[dict], list | None, Any, dict]":
@@ -98,7 +136,7 @@ def split_tool_schema(messages: "list[dict]") -> "tuple[list[dict], list | None,
     tool_choice = None
     extra: dict = {}
     for message in messages:
-        if message.get("role") != TOOL_SCHEMA_ROLE:
+        if message.get("role") != REQUEST_ENVELOPE_ROLE:
             chat.append(message)
             continue
         for block in message.get("blocks") or ():
@@ -112,13 +150,139 @@ def split_tool_schema(messages: "list[dict]") -> "tuple[list[dict], list | None,
     return chat, tools or None, tool_choice, extra
 
 
+def split_request_envelope(messages: "list[dict]") -> "tuple[list[dict], dict]":
+    """``(chat messages, envelope)`` where *envelope* holds every block of the
+    ``request_envelope`` message: ``tools``, ``tool_choice``, ``extra`` (rides the
+    wire), ``consumed`` (replaced by Agency, kept for the record), ``headers``
+    and ``query``. The chat messages are returned unchanged."""
+    chat: "list[dict]" = []
+    envelope: dict = {
+        "tools": None,
+        "tool_choice": None,
+        "extra": {},
+        "consumed": {},
+        "headers": {},
+        "query": {},
+    }
+    for message in messages:
+        if message.get("role") != REQUEST_ENVELOPE_ROLE:
+            chat.append(message)
+            continue
+        for block in message.get("blocks") or ():
+            kind = block.get("type")
+            if kind == "tool_definition":
+                if envelope["tools"] is None:
+                    envelope["tools"] = []
+                envelope["tools"].append(block["tool"])
+            elif kind == "tool_choice":
+                envelope["tool_choice"] = block["value"]
+            elif kind == "request_extra":
+                envelope["extra"].update(block["value"])
+            elif kind == "request_consumed":
+                envelope["consumed"].update(block["value"])
+            elif kind == "request_headers":
+                envelope["headers"].update(block["value"])
+            elif kind == "request_query":
+                envelope["query"].update(block["value"])
+    return chat, envelope
+
+
+# Request fields Agency itself consumes and replaces: routing, transport and
+# bookkeeping. Their original values ride in a request_consumed block (kept
+# for the record in the data collector) and never replay to the provider.
+CONSUMED_REQUEST_FIELDS = frozenset(
+    {
+        "model",  # Agency resolves the real model behind the harness's alias
+        "stream",  # transport property of the proxy connection, not content
+        "agency_internal_kind",  # host bookkeeping
+    }
+)
+
+# Credential and transport-internal hop headers: never stored, never replayed.
+_CREDENTIAL_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "anthropic-api-key",
+        "openai-organization",
+        "openai-project",
+        "x-amz-security-token",
+        "x-amz-date",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        # Content framing describes the hop, not the payload: the backend's
+        # own client sets it for its connection. Replaying an inbound
+        # content-type alongside the client's merges into e.g.
+        # "application/json, application/json" and the provider 400s.
+        "content-type",
+        "content-encoding",
+    }
+)
+
+
+def forwardable_headers(headers) -> "dict":
+    """Every non-credential, non-transport header, keyed lowercase."""
+    if not headers:
+        return {}
+    if not isinstance(headers, dict):
+        headers = dict(headers.items())
+    return {
+        key.lower(): value
+        for key, value in headers.items()
+        if key.lower() not in _CREDENTIAL_HEADER_NAMES
+    }
+
+
+def request_envelope_parts(
+    body: dict, headers=None, query_params=None
+) -> "tuple[dict, dict, dict, dict]":
+    """``(extra, consumed, headers, query)`` for a raw harness request body.
+
+    Total carry by denial: every body field that Agency does not itself consume
+    rides in *extra*; the consumed originals ride in *consumed* (recorded, then
+    replaced); non-credential headers and query params ride whole."""
+    consumed = {key: body[key] for key in CONSUMED_REQUEST_FIELDS if key in body}
+    extra = {key: value for key, value in body.items() if key not in CONSUMED_REQUEST_FIELDS}
+    return extra, consumed, forwardable_headers(headers), dict(query_params or {})
+
+
+def replace_envelope_headers(messages: "list[dict]", headers: dict) -> None:
+    """Replace the request_headers block's value in the request_envelope
+    message, in place. A message list with no request_envelope message gains
+    one when *headers* is non-empty (the LLM handler server's affinity
+    injection is the caller)."""
+    if not headers:
+        return
+    for message in messages:
+        if message.get("role") != REQUEST_ENVELOPE_ROLE:
+            continue
+        for block in message.get("blocks") or ():
+            if block.get("type") == "request_headers":
+                block["value"] = dict(headers)
+                return
+        message.setdefault("blocks", []).append({"type": "request_headers", "value": dict(headers)})
+        return
+    messages.insert(
+        0,
+        {
+            "role": REQUEST_ENVELOPE_ROLE,
+            "blocks": [{"type": "request_headers", "value": dict(headers)}],
+        },
+    )
+
+
 class MessageBlock:
     """One content block of a message in the agency block format, together with
     the role of the message that carries it. Immutable.
 
     ``hash`` is the key of the block's row in ``message_block_lookup``: the SHA-256
-    of the whole payload ``{"role", **fields}``, so blocks that differ in any field,
-    or in role, are different blocks. ``MessageBlock("user", {...})`` copies its
+    of the block's payload ``{"role", **fields}``, so blocks that differ in content
+    or in role are different blocks. ``MessageBlock("user", {...})`` copies its
     fields, so later changes to the dict passed in do not reach the block."""
 
     __slots__ = ("_role", "_fields", "_hash")
@@ -173,13 +337,6 @@ class MessageBlock:
         return f"MessageBlock({self._role!r}, {self._fields!r})"
 
 
-def _renumber(blocks: "list[dict]") -> None:
-    """Keep ``index`` consistent with position after blocks were swapped."""
-    for position, block in enumerate(blocks):
-        if "index" in block:
-            block["index"] = position
-
-
 def _exclusive(method):
     """Run a ``MessageStore`` method holding the store's lock."""
 
@@ -200,6 +357,9 @@ class MessageStore:
     * ``message_patch_lookup``: original block hash -> ordered list of the
       hashes of the blocks that replace it (an empty list removes the block).
 
+    ``message_patch_origin`` says who made a patch (patch key -> ``"model"``);
+    a key it does not name was made by the operator.
+
     The dicts are shared, not copied, when passed in. Stored payloads are never
     mutated; every read hands out a copy.
 
@@ -213,6 +373,7 @@ class MessageStore:
         message_block_lookup: "dict | None" = None,
         message_structure_lookup: "dict | None" = None,
         message_patch_lookup: "dict | None" = None,
+        message_patch_origin: "dict | None" = None,
     ) -> None:
         self.message_block_lookup: "dict[str, dict]" = (
             message_block_lookup if message_block_lookup is not None else {}
@@ -222,6 +383,9 @@ class MessageStore:
         )
         self.message_patch_lookup: "dict[str, list[str]]" = (
             message_patch_lookup if message_patch_lookup is not None else {}
+        )
+        self.message_patch_origin: "dict[str, str]" = (
+            message_patch_origin if message_patch_origin is not None else {}
         )
         self._lock = threading.RLock()
 
@@ -278,26 +442,45 @@ class MessageStore:
     # -- patches -----------------------------------------------------------
 
     @_exclusive
-    def add_patch(self, old_hash: str, new_hashes: "list[str]") -> str:
+    def add_patch(
+        self, old_hash: str, new_hashes: "list[str]", *, origin: str = OPERATOR_ORIGIN
+    ) -> str:
         """Replace every block whose hash is *old_hash* with the blocks *new_hashes*,
         in order (none removes it). Both sides are rows of ``message_block_lookup``;
         *old_hash* need not be there yet, but every hash in *new_hashes* must be
-        (``add_block`` stores a new one). Returns *old_hash*, the key."""
+        (``add_block`` stores a new one). *origin* records who made the patch.
+        Returns *old_hash*, the key."""
         if not isinstance(old_hash, str) or not all(isinstance(h, str) for h in new_hashes):
             raise TypeError("a patch links a block hash to a list of block hashes")
         missing = [h for h in new_hashes if h not in self.message_block_lookup]
         if missing:
             raise KeyError(f"not in message_block_lookup (add_block them first): {missing}")
         self.message_patch_lookup[old_hash] = list(new_hashes)
+        if origin == OPERATOR_ORIGIN:
+            self.message_patch_origin.pop(old_hash, None)
+        else:
+            self.message_patch_origin[old_hash] = origin
         return old_hash
 
     @_exclusive
     def remove_patch(self, key: str) -> bool:
+        self.message_patch_origin.pop(key, None)
         return self.message_patch_lookup.pop(key, None) is not None
 
     @_exclusive
     def clear_patches(self) -> None:
         self.message_patch_lookup.clear()
+        self.message_patch_origin.clear()
+
+    @_exclusive
+    def patch_origin(self, key: str) -> str:
+        return self.message_patch_origin.get(key, OPERATOR_ORIGIN)
+
+    @_exclusive
+    def patch_keys_for(self, block_hashes: "Iterable[str]") -> "dict[str, str]":
+        """block hash -> the key of the patch that replaces it, for each of
+        *block_hashes* that some patch matches."""
+        return {h: h for h in block_hashes if h in self.message_patch_lookup}
 
     # -- reading -----------------------------------------------------------
 
@@ -319,7 +502,7 @@ class MessageStore:
         return [(h, self.message_block_lookup[h]) for h in self._block_hashes(digest)]
 
     @_exclusive
-    def _message(self, digest: str) -> "dict | None":
+    def _message(self, digest: str, applied: "set[str] | None" = None) -> "dict | None":
         """The message as a dict, with the patch lookup applied. ``None`` if the
         patches removed every block it had."""
         record = self.message_structure_lookup[digest]
@@ -333,20 +516,21 @@ class MessageStore:
                 blocks.append(block_of(self.message_block_lookup[block_hash]))
             else:
                 patched = True
+                if applied is not None:
+                    applied.add(block_hash)
                 blocks.extend(block_of(self.message_block_lookup[h]) for h in replacement)
-        if patched:
-            if not blocks and record["blocks"]:
-                return None
-            _renumber(blocks)
+        if patched and not blocks and record["blocks"]:
+            return None
         message = {"role": record["role"], **record.get("extra", {}), "blocks": blocks}
         return copy.deepcopy(message)
 
     @_exclusive
-    def materialize(self, digests: "Iterable[str]") -> list:
-        """Rebuild the message list, patched blocks superseding the originals."""
+    def materialize(self, digests: "Iterable[str]", applied: "set[str] | None" = None) -> list:
+        """Rebuild the message list, patched blocks superseding the originals. The
+        key of every patch that replaced a block is added to *applied*, if given."""
         out = []
         for digest in digests:
-            message = self._message(digest)
+            message = self._message(digest, applied)
             if message is not None:
                 out.append(message)
         return out
@@ -358,4 +542,5 @@ class MessageStore:
             dict(self.message_block_lookup),
             dict(self.message_structure_lookup),
             {key: list(value) for key, value in self.message_patch_lookup.items()},
+            dict(self.message_patch_origin),
         )

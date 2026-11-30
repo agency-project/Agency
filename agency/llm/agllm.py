@@ -4,6 +4,7 @@ from contextlib import contextmanager, suppress
 from typing import Generator
 import httpx
 import openai  # noqa: F401 — unused directly; tests patch agency.agllm.openai.OpenAI
+from . import portable_content
 from ..configs.agconfig import agconfig as agconfig_cls
 
 try:
@@ -54,14 +55,26 @@ _VLLM_EXTRA_GEN_FIELDS = frozenset(
 
 _METADATA_BLOCK_INDEX = 2**31 - 1  # reserved index, sorts after any real content-block index
 
-# Response headers that identify one upstream call, kept so an unusable
-# response can be looked up in the gateway's and the provider's own logs.
-# None of these is a credential.
-_RESPONSE_ID_HEADERS = (
-    "x-request-id",
-    "x-litellm-call-id",
-    "llm_provider-x-amzn-requestid",
-    "x-litellm-attempted-retries",
+# Headers never attached to response metadata: credentials and
+# transport-internal hop headers. Everything else rides, so a provider's
+# future diagnostic headers are traceable too.
+_NON_METADATA_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "anthropic-api-key",
+        "openai-organization",
+        "openai-project",
+        "x-amz-security-token",
+        "x-amz-date",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+    }
 )
 
 
@@ -224,8 +237,10 @@ class agllm:
         from .bedrock import (
             _is_anthropic_bedrock_model,
             _needs_bedrock_converse,
+            _needs_bedrock_responses,
             _AnthropicBedrockBackend,
             _BedrockConverseBackend,
+            _BedrockResponsesBackend,
             _OpenAICompatibleBedrockBackend,
             _AnthropicAWSBackend,
         )
@@ -237,25 +252,49 @@ class agllm:
         if provider == "mock":
             from .mock import _MockBackend
 
-            return _MockBackend(agconfig)
-        if provider == "bedrock":
+            output = _MockBackend(agconfig)
+        elif provider == "bedrock":
             if _is_anthropic_bedrock_model(model):
-                return _AnthropicBedrockBackend(agconfig)
-            if _needs_bedrock_converse(model):
-                return _BedrockConverseBackend(agconfig)
-            return _OpenAICompatibleBedrockBackend(agconfig)
-        if provider in ("anthropicAWS", "anthropic_aws"):
-            return _AnthropicAWSBackend(agconfig)
-        if provider == "anthropic":
-            return _AnthropicBackend(agconfig)
-        if provider == "openai_responses":
+                output = _AnthropicBedrockBackend(agconfig)
+            elif _needs_bedrock_responses(model):
+                output = _BedrockResponsesBackend(agconfig)
+            elif _needs_bedrock_converse(model):
+                output = _BedrockConverseBackend(agconfig)
+            else:
+                output = _OpenAICompatibleBedrockBackend(agconfig)
+        elif provider in ("anthropicAWS", "anthropic_aws"):
+            output = _AnthropicAWSBackend(agconfig)
+        elif provider == "anthropic":
+            output = _AnthropicBackend(agconfig)
+        elif provider == "openai_responses":
             from .openai_responses import _OpenAIResponsesBackend
 
-            return _OpenAIResponsesBackend(agconfig)
-        # _OpenAICompatibleBackend.__init__ -> change_config() validates the
-        # required base_url -- no need to duplicate that check here just to
-        # fail one call frame earlier.
-        return _OpenAICompatibleBackend(agconfig)
+            output = _OpenAIResponsesBackend(agconfig)
+        elif provider in ("gemini", "google"):
+            from .gemini import _GeminiBackend
+
+            output = _GeminiBackend(agconfig)
+        elif provider == "zai":
+            from .zai import _ZaiBackend
+
+            output = _ZaiBackend(agconfig)
+        else:
+            # _OpenAICompatibleBackend.__init__ -> change_config() validates the
+            # required base_url -- no need to duplicate that check here just to
+            # fail one call frame earlier.
+            output = _OpenAICompatibleBackend(agconfig)
+        return output
+
+    def _cache_placement(self) -> dict:
+        """The effective cache-marker placement policy (llm/prompt_cache.py)
+        from this backend's llmconfig.cache_policy."""
+        from . import prompt_cache
+
+        return prompt_cache.resolve_policy(self.agconfig.llm.cache_policy)
+
+    def _session_affinity_key(self) -> "str | None":
+        """The operator's explicit session affinity key from llmconfig."""
+        return self.agconfig.llm.session_affinity
 
     def make_client(self, timeout: httpx.Timeout):
         """Build and return a client exposing `.chat.completions.create()` and `.close()`."""
@@ -281,13 +320,20 @@ class agllm:
         """Single-model lookup for an ID the listing didn't contain verbatim
         (e.g. an alias the provider resolves server-side). None when this
         backend has no such lookup or the model is unknown to the provider."""
-        return None
+        return
 
     @staticmethod
     def _context_limit_of(info) -> "int | None":
         extra = getattr(info, "model_extra", None) or {}
         if "max_model_len" in extra:
             return int(extra["max_model_len"])
+        # OpenRouter's listing spells the window "context_length" (a plain
+        # attribute on older SDKs, a model_extra field on newer ones).
+        context_length = getattr(info, "context_length", None)
+        if context_length is None:
+            context_length = extra.get("context_length")
+        if context_length is not None:
+            return int(context_length)
         max_input_tokens = getattr(info, "max_input_tokens", None)
         if max_input_tokens is not None:
             return int(max_input_tokens)
@@ -414,9 +460,17 @@ class agllm:
 
     def _response_ids(self, raw_result) -> dict:
         """Identifiers of the upstream call behind *raw_result* (an SDK
-        stream), for tracing an unusable response in the provider's logs.
-        {} for a backend that exposes none."""
-        return {}
+        result or stream), for tracing an unusable response in the
+        provider's logs. {} for a backend that exposes none."""
+        headers = getattr(getattr(raw_result, "response", None), "headers", None)
+        get = getattr(headers, "get", None)
+        if get is None:
+            return {}
+        return {
+            name: value
+            for name, value in headers.items()
+            if name.lower() not in _NON_METADATA_HEADERS
+        }
 
     def output_token_cap(self) -> int:
         """The output-token limit this backend sends with every request."""
@@ -437,7 +491,53 @@ class agllm:
     def _format_stream_to_agency(self, raw_stream) -> "Generator[dict, None, None]":
         raise NotImplementedError
 
+    def _chatcompletions_user_content(self, blocks: "list[dict]") -> "list[dict]":
+        """Chat Completions content parts for a message with non-text blocks.
+
+        Structural, not a type list: text blocks become text parts, portable
+        images/documents become their wire parts, and every other block --
+        any future or foreign type -- rides as its native form under the
+        catch-all. Nothing is dropped for lack of an entry in a table."""
+
+        parts: "list[dict]" = []
+        for b in blocks:
+            if b["type"] == "metadata":
+                # Host bookkeeping, not model-visible content.
+                continue
+            if b["type"] == "text":
+                part = {"type": "text", "text": b.get("text", "")}
+                # Every other field of the text block rides on the part,
+                # except a cache marker: this wire has no slot (implicit
+                # prefix caching), so it stays recorded in the store.
+                for key, value in b.items():
+                    if key not in ("type", "index", "text", "cache_control"):
+                        part[key] = value
+                parts.append(part)
+            elif b["type"] == "image":
+                parts.append(portable_content.image_to_chatcompletions(b))
+            elif b["type"] == "document":
+                parts.append(portable_content.document_to_chatcompletions(b))
+            else:
+                legacy = portable_content.portable_from_prefixed(b)
+                if legacy is not None:
+                    converter = (
+                        portable_content.image_to_chatcompletions
+                        if legacy["type"] == "image"
+                        else portable_content.document_to_chatcompletions
+                    )
+                    parts.append(converter(legacy))
+                else:
+                    parts.append(portable_content.native_replay(b))
+        return parts
+
+    @staticmethod
+    def _blocks_flatten_to_text(blocks: "list[dict]") -> bool:
+        """Whether a message's blocks are all plain text blocks: the only
+        shape a single content string can carry without loss."""
+        return all(b.get("type") == "text" and set(b) <= {"type", "index", "text"} for b in blocks)
+
     def build_kwargs(self, messages: list[dict], openai_tools: "list | None" = None) -> dict:
+
         _OPENAI_GEN_PARAMS = {
             "temperature",
             "reasoning_effort",
@@ -497,16 +597,23 @@ class agllm:
                         "model will not see its previous reasoning. Use "
                         "provider='openai_responses' to preserve it.",
                     )
-                text = "".join(b["text"] for b in blocks if b["type"] == "text")
-                tool_calls = [
-                    {
+                text = portable_content.text_of(blocks)
+                tool_calls = []
+                for b in blocks:
+                    if b["type"] != "tool_use":
+                        continue
+                    tool_call = {
                         "id": b["id"],
                         "type": "function",
                         "function": {"name": b["name"], "arguments": b["arguments"]},
                     }
-                    for b in blocks
-                    if b["type"] == "tool_use"
-                ]
+                    # Every other field of the tool_use block rides on the
+                    # tool call under its own name (Gemini's thought-
+                    # signature carrier extra_content and future fields).
+                    for key, value in b.items():
+                        if key not in ("type", "index", "id", "name", "arguments"):
+                            tool_call[key] = value
+                    tool_calls.append(tool_call)
                 # Chat Completions permits null assistant content only when
                 # the same message carries a tool call. Responses-style
                 # clients can emit metadata-only assistant turns after their
@@ -525,12 +632,17 @@ class agllm:
                 )
                 if reasoning_text:
                     wire_msg["reasoning_content"] = reasoning_text
-                # Resend extended-thinking/other unknown blocks verbatim too.
+                # Catch-all replay: any prefixed native block rides the wire
+                # as its native form. No prefix list to maintain; the provider
+                # decides what it accepts. Metadata blocks are host
+                # bookkeeping, not model-visible content.
                 for b in blocks:
-                    for prefix in _UNKNOWN_FIELD_PREFIXES:
-                        if b["type"].startswith(prefix):
-                            wire_msg[b["type"][len(prefix) :]] = b.get("data")
-                            break
+                    if b["type"] == "metadata":
+                        continue
+                    prefix = portable_content.dialect_prefix_of(b["type"])
+                    if prefix is not None:
+                        native = portable_content.native_replay(b)
+                        wire_msg[native.pop("type")] = native.get("data", native)
                 # LiteLLM's replay shape for signed (Anthropic/Bedrock) thinking; overrides
                 # any raw streamed thinking_blocks fragments resent just above.
                 signed = [
@@ -547,11 +659,31 @@ class agllm:
                     ]
             elif role == "tool":
                 result_block = next((b for b in blocks if b["type"] == "tool_result"), None)
+                # Chat Completions tool messages accept text parts only, so
+                # multipart raw content degrades to its text.
+                content = ""
+                if result_block:
+                    content = result_block.get("text", "")
+                    if not content and result_block.get("raw_content"):
+                        content = "".join(
+                            part.get("text", "")
+                            for part in result_block["raw_content"]
+                            if isinstance(part, dict) and part.get("type") == "text"
+                        )
                 wire_msg = {
                     "role": "tool",
                     "tool_call_id": result_block.get("tool_call_id", "") if result_block else "",
-                    "content": result_block.get("text", "") if result_block else "",
+                    "content": content,
                 }
+                if result_block:
+                    # The whole result block rides as message fields for
+                    # everything the text slot cannot carry (raw content,
+                    # error flags): nothing about it is lost -- except a
+                    # cache marker, which this wire has no slot for
+                    # (implicit prefix caching; stays recorded in the store).
+                    for key, value in result_block.items():
+                        if key not in ("type", "index", "text", "tool_call_id", "cache_control"):
+                            wire_msg[key] = value
             elif is_system_class and (conversation_started or system_class_used):
                 # The wire schema itself allows this role anywhere in the
                 # array, but not every server's own chat template does --
@@ -561,8 +693,8 @@ class agllm:
                 # still ahead of the real conversation. Matches
                 # anthropic.py's/bedrock.py's own handling of a
                 # mid-conversation system message.
-                text = "".join(b["text"] for b in blocks if b["type"] == "text")
-                if not text:
+                text = portable_content.text_of(blocks)
+                if not text and self._blocks_flatten_to_text(blocks):
                     continue
                 _warn_once(
                     ("second_system_class", role),
@@ -572,12 +704,20 @@ class agllm:
                     "OpenAI-compatible server's chat template tolerates more "
                     "than one (this warning is printed once)",
                 )
-                wire_msg = {"role": "user", "content": text}
+                wire_msg = {"role": "user", "content": text or None}
+                if not self._blocks_flatten_to_text(blocks):
+                    wire_msg["content"] = self._chatcompletions_user_content(blocks)
             else:
                 if is_system_class:
                     system_class_used = True
-                text = "".join(b["text"] for b in blocks if b["type"] == "text")
-                wire_msg = {"role": role, "content": text}
+                text = portable_content.text_of(blocks)
+                if self._blocks_flatten_to_text(blocks):
+                    wire_msg = {"role": role, "content": text}
+                else:
+                    wire_msg = {
+                        "role": role,
+                        "content": self._chatcompletions_user_content(blocks),
+                    }
             wire_messages.append(wire_msg)
         kwargs: dict = dict(
             model=self.agconfig.llm.model or "",

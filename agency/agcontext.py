@@ -23,7 +23,8 @@ class agcontext:
                            ``message_block_lookup`` (block hash -> block
                            payload) and ``message_patch_lookup`` (original
                            block hash -> ordered hashes of the blocks that
-                           replace it); the lookups are kept across skill runs
+                           replace it), plus ``message_patch_origin`` (who
+                           made each patch); the lookups are kept across skill runs
     harness_sessions    : per-harness session continuity, e.g.
                            {"claude_code": {"session_id": ..., "blob_b64": ...}}
     retained_messages   : ordered user/system messages retained independently
@@ -31,6 +32,10 @@ class agcontext:
     harness_message_cursors
                         : last retained-message sequence incorporated into
                            each stateful harness session
+    session_affinity_key
+                        : stable per-lineage conversation key used for
+                          provider prompt-cache routing (llm/prompt_cache.py);
+                          forks and children inherit the parent's key
     """
 
     def __init__(
@@ -42,6 +47,7 @@ class agcontext:
         *,
         message_hash_list: "list[str] | None" = None,
         message_store: "MessageStore | None" = None,
+        session_affinity_key: "str | None" = None,
     ) -> None:
         self.message_hash_list: "list[str]" = (
             list(message_hash_list) if message_hash_list is not None else []
@@ -54,7 +60,20 @@ class agcontext:
         self.harness_message_cursors = (
             harness_message_cursors if harness_message_cursors is not None else {}
         )
+        self.session_affinity_key = session_affinity_key
         self._future = _future
+
+    def resolved_session_affinity_key(self) -> str:
+        """This conversation's cache-affinity key, minted on first use.
+
+        Explicit first (a key inherited from a parent context or set at
+        construction), else a fresh mint that stays stable for this
+        context's lifetime and is inherited by copies and forks."""
+        import uuid
+
+        if not self.session_affinity_key:
+            self.session_affinity_key = f"agency_{uuid.uuid4().hex}"
+        return self.session_affinity_key
 
     # ------------------------------------------------------------------
     # Future / lazy-resolution support
@@ -74,6 +93,9 @@ class agcontext:
         self.harness_sessions = prev_ctx.harness_sessions
         self.retained_messages = prev_ctx.retained_messages
         self.harness_message_cursors = prev_ctx.harness_message_cursors
+        # opencode's lineage rule: a forked/child conversation shares the
+        # parent's cache-affinity key, so both reuse one provider cache.
+        self.session_affinity_key = self.session_affinity_key or prev_ctx.session_affinity_key
         self._future = None
 
     # ------------------------------------------------------------------
@@ -110,6 +132,7 @@ class agcontext:
                 "message_block_lookup": dict(store.message_block_lookup),
                 "message_structure_lookup": dict(store.message_structure_lookup),
                 "message_patch_lookup": {k: list(v) for k, v in store.message_patch_lookup.items()},
+                "message_patch_origin": dict(store.message_patch_origin),
             }
 
     @classmethod
@@ -123,6 +146,7 @@ class agcontext:
                     dict(state.get("message_block_lookup") or {}),
                     dict(state.get("message_structure_lookup") or {}),
                     {k: list(v) for k, v in (state.get("message_patch_lookup") or {}).items()},
+                    dict(state.get("message_patch_origin") or {}),
                 ),
             }
         store = MessageStore()
@@ -176,6 +200,7 @@ class agcontext:
             harness_sessions=copy.deepcopy(self.harness_sessions),
             retained_messages=copy.deepcopy(self.retained_messages),
             harness_message_cursors=copy.deepcopy(self.harness_message_cursors),
+            session_affinity_key=self.session_affinity_key,
         )
         # Execution evidence is host-local metadata, never conversation data
         # or checkpoint state. Keeping it through copies records dependencies

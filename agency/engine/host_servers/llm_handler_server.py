@@ -33,16 +33,13 @@ from ...llm.response_check import (
     inspect_response,
     mark_incomplete_tool_calls,
 )
-from ...llm.message_store import MessageStore, split_tool_schema
-from ...llm.context_fit import (
-    SizeEstimator,
-    fit_messages,
-    is_context_overflow,
-    message_chars,
-    shrink,
+from ...llm.message_store import (
+    MessageStore,
+    replace_envelope_headers,
+    split_request_envelope,
+    split_tool_schema,
 )
 from ...llm.usage_tracker import LlmUsageTracker
-from ...native_harness.usage import prompt_tokens as whole_prompt_tokens
 
 if TYPE_CHECKING:
     from ...configs.agconfig import agconfig as agconfig_cls
@@ -57,12 +54,6 @@ _STREAM_QUEUE_MAXSIZE = 256
 _STREAM_JOIN_TIMEOUT_S = 5.0
 
 
-# A request the backend rejects for its size is cut further and sent again at
-# most this many times (llm/context_fit.py).
-_OVERFLOW_REFITS = 3
-_CONTEXT_OVERFLOW = "context_overflow"
-
-
 def _annotate(span, **metadata) -> None:
     annotate = getattr(span, "annotate", None)
     if annotate is not None:
@@ -70,7 +61,10 @@ def _annotate(span, **metadata) -> None:
 
 
 def _blocks_to_message(blocks: "dict[int, dict]") -> dict:
-    return {"role": "assistant", "blocks": [blocks[i] for i in sorted(blocks)]}
+    return {
+        "role": "assistant",
+        "blocks": [{**blocks[i], "index": i} for i in sorted(blocks)],
+    }
 
 
 def _response_profile_metadata(message: dict, usage: "dict | None", stop_reason) -> dict:
@@ -227,6 +221,37 @@ def _response_ids_of(message: "dict | None") -> dict:
     return {}
 
 
+# Headers never forwarded with a provider error: credentials and
+# transport-internal hop headers. Everything else rides; a provider that
+# adds a diagnostic header keeps it.
+_CREDENTIAL_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "openai-organization",
+        "openai-project",
+        "anthropic-api-key",
+        "x-amz-security-token",
+        "x-amz-date",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+    }
+)
+
+
+def _forwardable_headers(headers) -> dict:
+    return {
+        key: value
+        for key, value in (headers or {}).items()
+        if key.lower() not in _CREDENTIAL_HEADERS
+    }
+
+
 def _provider_error_fields(error: BaseException) -> dict:
     body = getattr(error, "provider_error", None)
     if body is None:
@@ -242,19 +267,7 @@ def _provider_error_fields(error: BaseException) -> dict:
     headers = getattr(error, "provider_headers", None)
     if headers is None:
         headers = getattr(getattr(error, "response", None), "headers", {})
-    safe = {
-        key.lower(): value
-        for key, value in (headers or {}).items()
-        if key.lower()
-        in {
-            "content-type",
-            "retry-after",
-            "retry-after-ms",
-            "x-should-retry",
-            "request-id",
-            "x-request-id",
-        }
-    }
+    safe = _forwardable_headers(headers)
     if safe:
         fields["provider_headers"] = safe
     return fields
@@ -347,20 +360,21 @@ class _StreamHandle:
             self._close_stream()
 
     def _close_stream(self) -> None:
+        stream = None
         with self._stream_ref_lock:
-            if self._stream_closed or self._stream_ref is None:
-                return
-            self._stream_closed = True
-            stream = self._stream_ref
-        try:
-            stream.close()
-        except BaseException:
-            # A failed close must remain retryable. In particular, stop()
-            # retains the handle after a timeout and may call cancel again.
-            with self._stream_ref_lock:
-                if self._stream_ref is stream:
-                    self._stream_closed = False
-            raise
+            if not (self._stream_closed or self._stream_ref is None):
+                self._stream_closed = True
+                stream = self._stream_ref
+        if stream is not None:
+            try:
+                stream.close()
+            except BaseException:
+                # A failed close must remain retryable. In particular, stop()
+                # retains the handle after a timeout and may call cancel again.
+                with self._stream_ref_lock:
+                    if self._stream_ref is stream:
+                        self._stream_closed = False
+                raise
 
     def first(self) -> dict:
         with self._queue_condition:
@@ -472,10 +486,18 @@ class LlmHandlerServer:
         self._message_store = context.message_store if context is not None else MessageStore()
         # Per call_label, from the request's arrival until the reply: the hashes of
         # the messages the harness sent and of the patched messages sent to the LLM
-        # backend, and the harness's own message dicts (for the usage tracker).
+        # backend, the harness's own message dicts (for the usage tracker), and the
+        # keys of the patches that replaced a block.
         self._call_messages: "dict[str, dict]" = {}
         self._call_messages_lock = threading.Lock()
         self._outputs_complete = outputs_complete
+        # The call_label of the latest request the harness itself made. Requests
+        # Agency makes on its own behalf carry an ``agency_internal_kind`` (a
+        # tool-policy check, the native harness's compaction summary) and are
+        # skipped, so latest_request() -- what the context tools list and edit --
+        # is always the harness's conversation.
+        self._latest_call_label: "str | None" = None
+        self._request_seq = itertools.count(1)
 
         self.change_config(agconfig)
 
@@ -544,12 +566,9 @@ class LlmHandlerServer:
         *,
         ttft_ms: "float | None" = None,
         retries: "list[dict] | None" = None,
-        sent_chars: "tuple[int, bool] | None" = None,
     ) -> None:
         """Enrich this exchange's metadata block with its own new (non-
-        cumulative) prompt token count and the skill/request it belongs to.
-        `sent_chars`, the size of what the backend was sent and whether it
-        was fitted, calibrates context fitting against the backend's count."""
+        cumulative) prompt token count and the skill/request it belongs to."""
         blocks = message.get("blocks") or []
         metadata_block = next((b for b in blocks if b.get("type") == "metadata"), None)
         if metadata_block is None:
@@ -581,16 +600,12 @@ class LlmHandlerServer:
         metadata_block["new_prompt_tokens"] = self._usage_tracker.resolve_new_prompt_tokens(
             request_messages, message, prompt_tokens, completion_tokens
         )
-        if sent_chars:
-            self._fit_size.observe(sent_chars[0], whole_prompt_tokens(usage).total, sent_chars[1])
         metadata_block["request_id"] = self._request_id
         metadata_block["skill"] = self._skill_name
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
         self._agconfig = agconfig
         self._backend = agllm.for_config(agconfig)
-        self._fit_limit: "int | None" = None
-        self._fit_size = SizeEstimator()
 
     def resolve_model(self) -> str:
         return self._backend.model or ""
@@ -621,7 +636,7 @@ class LlmHandlerServer:
     ) -> dict:
         from ...observability.profiler import agprof
 
-        internal_kind = split_tool_schema(request.get("messages") or [])[3].get(
+        internal_kind = split_request_envelope(request.get("messages") or [])[1]["consumed"].get(
             "agency_internal_kind"
         )
         call_label = uuid.uuid4().hex[:12]
@@ -629,6 +644,7 @@ class LlmHandlerServer:
             request,
             abort_event=abort_event,
             call_label=call_label,
+            internal_kind=internal_kind,
         )
         self._data_logger.record_event(
             type="agent_state",
@@ -673,7 +689,6 @@ class LlmHandlerServer:
         backend = self._backend
         unusable_left = policy.unusable_retries
         truncation_left = policy.truncation_retries
-        overflow_left = _OVERFLOW_REFITS
         retries: "list[dict]" = []
         attempt = 0
         try:
@@ -718,8 +733,6 @@ class LlmHandlerServer:
                             and not aborted()
                         ):
                             retry = (error.reason, f"{type(error).__name__}: {error}")
-                        elif overflow_left > 0 and self._refit_after_overflow(request, error):
-                            retry = (_CONTEXT_OVERFLOW, f"{type(error).__name__}: {error}")
                         else:
                             complete_failure(error)
                             classified = _classify_dispatch_exception(error, native=policy.native)
@@ -766,7 +779,6 @@ class LlmHandlerServer:
                                 result["message"],
                                 ttft_ms=ttft_ms,
                                 retries=retries,
-                                sent_chars=self._sent_chars(call_label),
                             )
                             with self._transcript_lock:
                                 self._transcript.append(
@@ -804,10 +816,7 @@ class LlmHandlerServer:
                             ) from error
                         retry = (verdict.reason, verdict.detail)
                 reason, detail = retry
-                if reason == _CONTEXT_OVERFLOW:
-                    overflow_left -= 1
-                    retries.append(self._record_retry(call_label, attempt, reason, detail))
-                elif reason == TRUNCATED:
+                if reason == TRUNCATED:
                     truncation_left -= 1
                     retries.append(
                         self._record_retry(
@@ -856,7 +865,7 @@ class LlmHandlerServer:
         handle = _handle if _handle is not None else self._new_stream_handle(abort_event)
         if abort_event is not None and handle._cancel_event is not abort_event:
             raise ValueError("stream handle and abort event must use the same event")
-        internal_kind = split_tool_schema(request.get("messages") or [])[3].get(
+        internal_kind = split_request_envelope(request.get("messages") or [])[1]["consumed"].get(
             "agency_internal_kind"
         )
         call_label = handle.call_label
@@ -864,6 +873,7 @@ class LlmHandlerServer:
             request,
             abort_event=handle._cancel_event,
             call_label=call_label,
+            internal_kind=internal_kind,
         )
         self._data_logger.record_event(
             type="agent_state",
@@ -1130,6 +1140,7 @@ class LlmHandlerServer:
         *,
         abort_event: "threading.Event | None" = None,
         call_label: "str | None" = None,
+        internal_kind: "str | None" = None,
     ) -> dict:
         prepared = copy.deepcopy(request)
         if abort_event is not None and abort_event.is_set():
@@ -1137,24 +1148,68 @@ class LlmHandlerServer:
         if call_label is not None:
             # Hash once, right after translation; everything below (the patches,
             # the record, the committed history) reuses these hashes.
-            self._stage_request(prepared, call_label)
+            self._stage_request(prepared, call_label, internal_kind=internal_kind)
         return prepared
+
+    def _inject_session_affinity_messages(self, messages: "list[dict]") -> None:
+        """Attach the resolved cache-affinity key when the harness emitted none.
+
+        The harness's own key (a prompt_cache_key body field or an
+        x-session-affinity header) already rides the envelope untouched and
+        wins. Otherwise the resolved key -- llmconfig.session_affinity, else
+        the conversation's minted key -- rides as agency affinity headers on
+        the request_envelope message's request_headers block, and each backend
+        lowers it to its wire's native form. Called on the patched copy the
+        backend is dispatched with, after the harness's messages were hashed
+        for the record. A request with no request_envelope message gets none
+        fabricated: agency's additions ride only the envelope the harness
+        actually sent."""
+        from ...llm import prompt_cache
+        from ...llm.message_store import REQUEST_ENVELOPE_ROLE
+
+        if not any(message.get("role") == REQUEST_ENVELOPE_ROLE for message in messages):
+            return
+        envelope = split_request_envelope(messages)[1]
+        if prompt_cache.harness_cache_key(envelope) or prompt_cache.header_affinity_key(envelope):
+            # The harness owns this request's affinity; agency adds nothing.
+            return
+        key = self._agconfig.llm.session_affinity
+        if key is None and self._context is not None:
+            key = self._context.resolved_session_affinity_key()
+        if not key:
+            return
+        headers = {
+            name: key
+            for name in prompt_cache.AGENCY_AFFINITY_HEADER_NAMES
+            if envelope["headers"].get(name) is None
+        }
+        if not headers:
+            return
+        replace_envelope_headers(messages, {**envelope["headers"], **headers})
 
     # ------------------------------------------------------------------
     # Message hashing and the persistent message_patch_lookup (llm/message_store.py)
     # ------------------------------------------------------------------
 
-    def _stage_request(self, prepared: dict, call_label: str) -> None:
+    def _stage_request(
+        self, prepared: dict, call_label: str, *, internal_kind: "str | None" = None
+    ) -> None:
         """Hash the harness's (translated) messages, then replace the request's
         messages with the same messages rebuilt through ``message_patch_lookup``."""
         harness_messages = prepared.get("messages")
         if not isinstance(harness_messages, list):
             return
+        applied_patch_keys: "set[str]" = set()
         with self._message_store:
             harness_message_hashes = self._message_store.add_messages(harness_messages)
-            patched_messages, fitted = self._fit_to_context(
-                self._message_store.materialize(harness_message_hashes), call_label
+            patched_messages = self._message_store.materialize(
+                harness_message_hashes, applied_patch_keys
             )
+            # Affinity injection on the patched copy, after the harness-side
+            # hashing: the headers are agency's addition, not the harness's
+            # emission, so the harness's recorded messages stay exactly what
+            # it sent and the patched hashes match what the backend sees.
+            self._inject_session_affinity_messages(patched_messages)
             patched_message_hashes = self._message_store.add_messages(patched_messages)
         prepared["messages"] = patched_messages
         with self._call_messages_lock:
@@ -1162,69 +1217,31 @@ class LlmHandlerServer:
                 "harness_message_hashes": harness_message_hashes,
                 "patched_message_hashes": patched_message_hashes,
                 "harness_messages": harness_messages,
-                # The size of what the backend is sent, for context fitting.
-                "sent_chars": sum(message_chars(m) for m in patched_messages),
-                "fitted": fitted,
+                "applied_patch_keys": frozenset(applied_patch_keys),
+                "seq": next(self._request_seq),
+            }
+            if internal_kind is None:  # not one of Agency's own calls
+                self._latest_call_label = call_label
+
+    def latest_request(self) -> "dict | None":
+        """The latest request a harness itself made, as staged:
+        ``harness_message_hashes`` (resolving against ``message_store``),
+        ``applied_patch_keys`` (the patches that replaced a block of it) and ``seq``
+        (requests are numbered from 1 in arrival order). ``None`` before the first."""
+        with self._call_messages_lock:
+            call = self._call_messages.get(self._latest_call_label)
+            if call is None:
+                return None
+            return {
+                "harness_message_hashes": list(call["harness_message_hashes"]),
+                "applied_patch_keys": call["applied_patch_keys"],
+                "seq": call["seq"],
             }
 
-    def _fit_to_context(self, messages: "list[dict]", call_label: str) -> "tuple[list[dict], bool]":
-        """A request the backend would reject for its size, with its oldest
-        tool output cleared until it fits (agency/llm/context_fit.py), and
-        whether anything was cleared."""
-        if not self._agconfig.llm.fit_to_context_limit:
-            return messages, False
-        if self._fit_limit is None:
-            try:
-                self._fit_limit = self.context_limit()
-            except Exception:  # noqa: S110 -- no limit known: send as is
-                return messages, False
-        budget = self._fit_size.budget(sum(message_chars(m) for m in messages), self._fit_limit)
-        fitted, cleared = fit_messages(messages, budget)
-        if cleared:
-            agname = getattr(self._data_logger, "_default_name", None)
-            self._data_logger.record_event(
-                type="context_fit",
-                payload={"cleared_tool_results": cleared, "context_limit": self._fit_limit},
-                call_label=call_label,
-                term_message=(
-                    f"[{agname}] LLM    ✂  request over the {self._fit_limit}-token context "
-                    f"limit: cleared {cleared} old tool result(s)"
-                ),
-                print_to_terminal=False,
-            )
-        return fitted, bool(cleared)
-
-    def _refit_after_overflow(self, request: dict, error: BaseException) -> bool:
-        """For a request the backend rejected for its size although context
-        fitting let it through, cut it further (in place) so that it can be
-        sent again, rather than handing the harness an error most harnesses
-        end their turn on. False if this is not that, or nothing is left."""
-        if not self._agconfig.llm.fit_to_context_limit or not is_context_overflow(str(error)):
-            return False
-        messages = request.get("messages")
-        if not isinstance(messages, list):
-            return False
-        shrunk, cleared = shrink(messages)
-        if not cleared:
-            return False
-        request["messages"] = shrunk
-        call_label = request.get("call_label")
-        agname = getattr(self._data_logger, "_default_name", None)
-        self._data_logger.record_event(
-            type="context_fit",
-            payload={"cleared_tool_results": cleared, "after_overflow": str(error)[:500]},
-            call_label=call_label,
-            term_message=f"[{agname}] LLM    ✂  backend rejected the size: cleared {cleared} more",
-            print_to_terminal=False,
-        )
-        return True
-
-    def _sent_chars(self, call_label: "str | None") -> "tuple[int, bool] | None":
-        """(characters sent, whether context fitting cleared any) for a call."""
-        call = self._call_messages_of(call_label)
-        if call is None or "sent_chars" not in call:
-            return None
-        return call["sent_chars"], call["fitted"]
+    @property
+    def message_store(self) -> MessageStore:
+        """The skill run's ``MessageStore``, whose patches every request goes through."""
+        return self._message_store
 
     def _call_messages_of(self, call_label: "str | None") -> "dict | None":
         with self._call_messages_lock:
@@ -1234,7 +1251,7 @@ class LlmHandlerServer:
         """The messages the usage tracker should match branches by: what the
         harness sent, not what ``message_patch_lookup`` turned it into, or a patched
         prefix would break the match with the harness's next, unpatched request. The
-        ``tool_schema`` message is left out as well: the tools a harness sends can
+        ``request_envelope`` message is left out as well: the tools a harness sends can
         change between the calls of one conversation."""
         call = self._call_messages_of(call_label)
         messages = call["harness_messages"] if call is not None else request["messages"]
@@ -1261,11 +1278,11 @@ class LlmHandlerServer:
         assistant message holding a single ``error`` or ``cancelled`` block."""
         agname = getattr(self._data_logger, "_default_name", None)
         if kind == "cancelled":
-            block = {"type": "cancelled", "index": 0}
+            block = {"type": "cancelled"}
             suffix = "cancelled"
         else:
             suffix = f"{type(error).__name__}: {error}"
-            block = {"type": "error", "index": 0, "error": suffix}
+            block = {"type": "error", "error": suffix}
         call = self._call_messages_of(call_label) if request else None
         with self._message_store:
             if call is not None:
@@ -1299,7 +1316,7 @@ class LlmHandlerServer:
     @staticmethod
     def _prompt_payloads(request: dict) -> "list[dict]":
         """This exchange's prompt as ordered ``{role, **block}`` payloads; the
-        tool schema travels as its own ``tool_schema`` message."""
+        request envelope travels as its own ``request_envelope`` message."""
         return [
             {"role": message.get("role"), **block}
             for message in request.get("messages") or []
@@ -1409,7 +1426,6 @@ class LlmHandlerServer:
             ),
         )
         retries: "list[dict]" = []
-        overflow_left = [_OVERFLOW_REFITS]
 
         def run_attempt(attempt: int, backend) -> tuple:
             """One ask of the provider. Returns ("stop",) once this producer
@@ -1433,6 +1449,7 @@ class LlmHandlerServer:
                     **agprof.detail_metadata("llm.messages", request.get("messages", [])),
                 )
                 t0 = time.perf_counter()
+                output = None
                 try:
                     stream_iter = iter(
                         backend.dispatch_stream(request, on_client=handle._set_stream_ref)
@@ -1443,25 +1460,26 @@ class LlmHandlerServer:
                     _annotate(attempt_span, **_response_profile_metadata(empty_message, None, None))
                     if policy.fail_on_empty:
                         _annotate(attempt_span, outcome="retry", retry_reason=EMPTY)
-                        return ("retry", EMPTY, "provider stream carried no events", None)
-                    _annotate(attempt_span, outcome="success")
-                    enqueued = handle.register_stream_exchange(
-                        {
-                            "type": "done",
-                            "message": empty_message,
-                            "usage": None,
-                            "stop_reason": None,
-                        },
-                        request=request,
-                        response=empty_message,
-                        streaming=False,
-                        **entry_fields,
-                    )
-                    if not enqueued:
-                        finalize_cancelled()
-                        return ("stop",)
-                    finalize_success(empty_message)
-                    return ("stop",)
+                        output = ("retry", EMPTY, "provider stream carried no events", None)
+                    else:
+                        _annotate(attempt_span, outcome="success")
+                        enqueued = handle.register_stream_exchange(
+                            {
+                                "type": "done",
+                                "message": empty_message,
+                                "usage": None,
+                                "stop_reason": None,
+                            },
+                            request=request,
+                            response=empty_message,
+                            streaming=False,
+                            **entry_fields,
+                        )
+                        if not enqueued:
+                            finalize_cancelled()
+                        else:
+                            finalize_success(empty_message)
+                        output = ("stop",)
                 except BaseException as e:
                     # A producer thread must always publish a first terminal
                     # item. Otherwise the synchronous route remains blocked in
@@ -1469,144 +1487,157 @@ class LlmHandlerServer:
                     _annotate(attempt_span, outcome="failure", error_type=type(e).__name__)
                     if handle._cancel_event.is_set():
                         finalize_cancelled()
-                        return ("stop",)
-                    if isinstance(e, UnusableResponseError) and _retry_in_place(e):
+                        output = ("stop",)
+                    elif isinstance(e, UnusableResponseError) and _retry_in_place(e):
                         # The provider answered and the answer was unusable;
                         # a transport failure before any answer is left to the
                         # SDK's own retries and to the harness.
-                        return ("retry", e.reason, f"{type(e).__name__}: {e}", e)
-                    if overflow_left[0] > 0 and self._refit_after_overflow(request, e):
-                        return ("overflow", f"{type(e).__name__}: {e}")
-                    classified = _classify_dispatch_exception(e, native=policy.native)
-                    status_code, transient = classified if classified is not None else (500, False)
-                    publish_error(e, status_code=status_code, transient=transient)
-                    return ("stop",)
-                ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
-                _annotate(attempt_span, ttft_ms=ttft_ms)
+                        output = ("retry", e.reason, f"{type(e).__name__}: {e}", e)
+                    else:
+                        classified = _classify_dispatch_exception(e, native=policy.native)
+                        status_code, transient = (
+                            classified if classified is not None else (500, False)
+                        )
+                        publish_error(e, status_code=status_code, transient=transient)
+                        output = ("stop",)
+                if output is None:
+                    ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
+                    _annotate(attempt_span, ttft_ms=ttft_ms)
 
-                handle.register_stream_exchange(
-                    request=request, response={"role": "assistant", "blocks": []}, **entry_fields
-                )
-                blocks: "dict[int, dict]" = {}
-                usage = None
-                stop_reason = None
-                try:
-                    for stream_item in itertools.chain([first_item], stream_iter):
+                    handle.register_stream_exchange(
+                        request=request,
+                        response={"role": "assistant", "blocks": []},
+                        **entry_fields,
+                    )
+                    blocks: "dict[int, dict]" = {}
+                    usage = None
+                    stop_reason = None
+                    try:
+                        for stream_item in itertools.chain([first_item], stream_iter):
+                            if handle._cancel_event.is_set():
+                                break
+                            self._data_logger.record_stream_delta(
+                                type="llm_stream_delta",
+                                payload=stream_item,
+                                call_label=handle.call_label,
+                            )
+                            if stream_item["type"] == "usage":
+                                if stream_item.get("usage") is not None:
+                                    usage = stream_item["usage"]
+                                if stream_item.get("stop_reason") is not None:
+                                    stop_reason = stream_item["stop_reason"]
+                                continue
+                            idx = stream_item["index"]
+                            now = time.time()
+                            block = blocks.setdefault(
+                                idx,
+                                {
+                                    "type": stream_item["block_type"],
+                                    "ts_start": now,
+                                },
+                            )
+                            # Every field the stream item carries rides onto
+                            # the block: a backend that adds a field keeps it,
+                            # with no list here to rot. String fragments
+                            # concatenate; lists extend; every other whole
+                            # value (a metadata dict, a tool id) accumulates
+                            # as a fragment list so later fragments never
+                            # clobber earlier ones.
+                            for key, value in stream_item.items():
+                                if key in ("type", "index", "block_type"):
+                                    continue
+                                existing = block.get(key)
+                                if isinstance(value, str) and isinstance(existing, str):
+                                    block[key] = existing + value
+                                elif isinstance(value, list) and isinstance(existing, list):
+                                    block[key] = existing + value
+                                else:
+                                    # `data` is the stream protocol's fragment
+                                    # slot (backends emit whole dicts/strings
+                                    # per delta); every other whole value
+                                    # replaces, as the backends define.
+                                    if key == "data":
+                                        fragments = existing
+                                        if not isinstance(fragments, list):
+                                            fragments = [] if fragments is None else [fragments]
+                                        fragments.append(value)
+                                        block[key] = fragments
+                                    else:
+                                        block[key] = value
+                            block["ts_end"] = now
+                            message = _blocks_to_message(blocks)
+                            handle.register_stream_exchange(response=message)
+                    except BaseException as e:
+                        partial = _blocks_to_message(blocks)
+                        _annotate(
+                            attempt_span,
+                            outcome="failure",
+                            error_type=type(e).__name__,
+                            **_response_profile_metadata(partial, usage, stop_reason),
+                        )
                         if handle._cancel_event.is_set():
-                            break
-                        self._data_logger.record_stream_delta(
-                            type="llm_stream_delta",
-                            payload=stream_item,
-                            call_label=handle.call_label,
-                        )
-                        if stream_item["type"] == "usage":
-                            if stream_item.get("usage") is not None:
-                                usage = stream_item["usage"]
-                            if stream_item.get("stop_reason") is not None:
-                                stop_reason = stream_item["stop_reason"]
-                            continue
-                        idx = stream_item["index"]
-                        now = time.time()
-                        block = blocks.setdefault(
-                            idx,
-                            {
-                                "type": stream_item["block_type"],
-                                "index": idx,
-                                "text": "",
-                                "signature": "",
-                                "id": "",
-                                "name": "",
-                                "arguments": "",
-                                "data": None,
-                                "citations": None,
-                                "ts_start": now,
-                            },
-                        )
-                        text_piece = stream_item.get("text") or ""
-                        if text_piece:
-                            block["text"] += text_piece
-                        citations_piece = stream_item.get("citations")
-                        if citations_piece:
-                            if block["citations"] is None:
-                                block["citations"] = []
-                            block["citations"].extend(citations_piece)
-                        sig_piece = stream_item.get("signature") or ""
-                        if sig_piece:
-                            block["signature"] += sig_piece
-                        if stream_item.get("id"):
-                            block["id"] = stream_item["id"]
-                        name_piece = stream_item.get("name") or ""
-                        if name_piece:
-                            block["name"] += name_piece
-                        args_piece = stream_item.get("arguments") or ""
-                        if args_piece:
-                            block["arguments"] += args_piece
-                        if stream_item.get("data") is not None:
-                            if block["data"] is None:
-                                block["data"] = []
-                            block["data"].append(stream_item["data"])
-                        if stream_item.get("phase"):
-                            block["phase"] = stream_item["phase"]
-                        block["ts_end"] = now
-                        message = _blocks_to_message(blocks)
-                        handle.register_stream_exchange(response=message)
-                except BaseException as e:
-                    partial = _blocks_to_message(blocks)
-                    _annotate(
-                        attempt_span,
-                        outcome="failure",
-                        error_type=type(e).__name__,
-                        **_response_profile_metadata(partial, usage, stop_reason),
-                    )
-                    if handle._cancel_event.is_set():
-                        finalize_cancelled()
-                        return ("stop",)
-                    if _retry_in_place(e):
-                        if not getattr(e, "response_ids", None):
-                            with suppress(Exception):
-                                e.response_ids = _response_ids_of(partial)
-                        return (
-                            "retry",
-                            getattr(e, "reason", "stream_interrupted"),
-                            f"{type(e).__name__}: {e}",
-                            e,
-                        )
-                    classified = _classify_dispatch_exception(e, native=policy.native)
-                    status_code, transient = classified if classified is not None else (500, False)
-                    publish_error(
-                        e,
-                        status_code=status_code,
-                        transient=transient,
-                        streaming=False,
-                        error=f"{type(e).__name__}: {e}",
-                    )
-                    return ("stop",)
+                            finalize_cancelled()
+                            output = ("stop",)
+                        elif _retry_in_place(e):
+                            if not getattr(e, "response_ids", None):
+                                with suppress(Exception):
+                                    e.response_ids = _response_ids_of(partial)
+                            output = (
+                                "retry",
+                                getattr(e, "reason", "stream_interrupted"),
+                                f"{type(e).__name__}: {e}",
+                                e,
+                            )
+                        else:
+                            classified = _classify_dispatch_exception(e, native=policy.native)
+                            status_code, transient = (
+                                classified if classified is not None else (500, False)
+                            )
+                            publish_error(
+                                e,
+                                status_code=status_code,
+                                transient=transient,
+                                streaming=False,
+                                error=f"{type(e).__name__}: {e}",
+                            )
+                            output = ("stop",)
 
-                if handle._cancel_event.is_set():
-                    finalize_cancelled()
-                    return ("stop",)
-                message = _blocks_to_message(blocks)
-                verdict = policy.inspect(
-                    message,
-                    stop_reason,
-                    empty_is_unusable=(
-                        policy.fail_on_empty
-                        and not self._can_finish_empty(stop_reason, internal_kind)
-                    ),
-                )
-                _annotate(
-                    attempt_span,
-                    outcome="success" if verdict.usable else "unusable",
-                    **({} if verdict.usable else {"unusable_reason": verdict.reason}),
-                    **_response_profile_metadata(message, usage, stop_reason),
-                )
-                if verdict.usable:
-                    return ("ok", message, usage, stop_reason, ttft_ms, verdict)
-                if verdict.reason == TRUNCATED:
-                    return ("truncated", message, usage, stop_reason, ttft_ms, verdict)
-                cause = UnusableResponseError(verdict.reason, verdict.detail)
-                cause.response_ids = _response_ids_of(message)
-                return ("retry", verdict.reason, verdict.detail, cause)
+                    if output is None:
+                        if handle._cancel_event.is_set():
+                            finalize_cancelled()
+                            output = ("stop",)
+                        else:
+                            message = _blocks_to_message(blocks)
+                            verdict = policy.inspect(
+                                message,
+                                stop_reason,
+                                empty_is_unusable=(
+                                    policy.fail_on_empty
+                                    and not self._can_finish_empty(stop_reason, internal_kind)
+                                ),
+                            )
+                            _annotate(
+                                attempt_span,
+                                outcome="success" if verdict.usable else "unusable",
+                                **({} if verdict.usable else {"unusable_reason": verdict.reason}),
+                                **_response_profile_metadata(message, usage, stop_reason),
+                            )
+                            if verdict.usable:
+                                output = ("ok", message, usage, stop_reason, ttft_ms, verdict)
+                            elif verdict.reason == TRUNCATED:
+                                output = (
+                                    "truncated",
+                                    message,
+                                    usage,
+                                    stop_reason,
+                                    ttft_ms,
+                                    verdict,
+                                )
+                            else:
+                                cause = UnusableResponseError(verdict.reason, verdict.detail)
+                                cause.response_ids = _response_ids_of(message)
+                                output = ("retry", verdict.reason, verdict.detail, cause)
+            return output
 
         def deliver(message, usage, stop_reason, ttft_ms) -> None:
             enqueued = handle.register_stream_exchange(
@@ -1633,7 +1664,6 @@ class LlmHandlerServer:
                 message,
                 ttft_ms=ttft_ms,
                 retries=retries,
-                sent_chars=self._sent_chars(handle.call_label),
             )
             finalize_success(message)
 
@@ -1658,15 +1688,6 @@ class LlmHandlerServer:
                 if kind == "ok":
                     deliver(*outcome[1:5])
                     return
-                if kind == "overflow":
-                    overflow_left[0] -= 1
-                    retries.append(
-                        self._record_retry(
-                            handle.call_label, attempt, _CONTEXT_OVERFLOW, outcome[1]
-                        )
-                    )
-                    attempt += 1
-                    continue
                 if kind == "truncated":
                     _, message, usage, stop_reason, ttft_ms, verdict = outcome
                     next_cap = (

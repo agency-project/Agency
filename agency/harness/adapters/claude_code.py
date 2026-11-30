@@ -12,7 +12,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import sys
 import uuid
 from pathlib import Path
@@ -20,6 +19,8 @@ from pathlib import Path
 from fastapi import Request
 
 from .base import AdapterRuntime, AttemptResult, HarnessAdapter, fetch_context_limit
+from .. import agharness
+from ..pins import managed_binary
 from .pty.driver import PtyDriver, run_pty_attempt
 from .streaming import start_streaming_response, stream_response, upstream_error
 from ...llm.message_store import with_tool_schema
@@ -29,7 +30,7 @@ from ..executable import HARNESS_PATH
 
 
 def claude_code_available() -> bool:
-    return shutil.which("claude") is not None
+    return managed_binary("claude_code") is not None
 
 
 _DEFAULT_TIMEOUT_S = 300
@@ -57,15 +58,11 @@ def _anthropic_error_frame(exc: BaseException) -> str:
 
 def _anthropic_error_response(exc: BaseException):
     from fastapi.responses import JSONResponse
+    from ...engine.host_servers.llm_handler_server import _forwardable_headers
 
     body = getattr(exc, "provider_error", None)
     if isinstance(body, dict):
-        headers = {
-            key.lower(): value
-            for key, value in (getattr(exc, "provider_headers", None) or {}).items()
-            if key.lower()
-            in {"retry-after", "retry-after-ms", "x-should-retry", "request-id", "x-request-id"}
-        }
+        headers = _forwardable_headers(getattr(exc, "provider_headers", None))
         return JSONResponse(body, status_code=upstream_error(exc)[1], headers=headers)
     return None
 
@@ -160,6 +157,10 @@ def _text_block_from_anthropic(block: dict, index: int) -> dict:
     agency_block = {"type": "text", "index": index, "text": block.get("text", "")}
     if block.get("citations"):
         agency_block["citations"] = block["citations"]
+    if block.get("cache_control") is not None:
+        # A harness-placed cache marker rides the agency block; each
+        # backend lowers it to its own wire's marker form.
+        agency_block["cache_control"] = block["cache_control"]
     return agency_block
 
 
@@ -243,18 +244,24 @@ def _strip_unsupported_schema_keywords(schema):
 def _anthropic_tools_to_agency(tools) -> "list[dict] | None":
     if not tools:
         return None
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": t.get("name", ""),
-                "description": t.get("description", ""),
-                "parameters": _strip_unsupported_schema_keywords(t.get("input_schema"))
-                or {"type": "object", "properties": {}},
-            },
+    converted = []
+    for t in tools:
+        fn = {
+            "name": t.get("name", ""),
+            "description": t.get("description", ""),
+            "parameters": _strip_unsupported_schema_keywords(t.get("input_schema"))
+            or {"type": "object", "properties": {}},
         }
-        for t in tools
-    ]
+        # Every other field of the tool rides in a side dict when non-empty,
+        # merged back on egress: a future Anthropic tool field survives.
+        extra = {
+            k: v for k, v in t.items() if k not in ("name", "description", "input_schema", "type")
+        }
+        converted_tool = {"type": "function", "function": fn}
+        if extra:
+            converted_tool["anthropic_tool_fields"] = extra
+        converted.append(converted_tool)
+    return converted
 
 
 def _anthropic_tool_choice_to_agency(tool_choice):
@@ -419,16 +426,21 @@ class ClaudeDriver(PtyDriver):
         )
         if max_steps is not None:
             self.argv += ["--max-turns", str(max_steps)]
-        context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
-        if context_limit is not None:
+        self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
+        if self.context_limit is not None:
             # Otherwise Claude Code sizes auto-compaction for whatever it
             # thinks the model name is (200K when it doesn't know it), not
             # for the model actually proxied behind Agency.
-            model, argv, env = claude_code_window_settings(runtime.model, context_limit)
+            model, argv, env = claude_code_window_settings(runtime.model, self.context_limit)
             if model != runtime.model:
                 self.argv[self.argv.index("--model") + 1] = model
             self.argv += argv
             self.env.update(env)
+        self._installed_mcp_servers = agharness.mcp_config_for(
+            runtime.harness_base_url,
+            runtime.token,
+            has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
+        )["mcpServers"]
 
     def _transcript(self):
         if self.session_id is None:
@@ -586,6 +598,7 @@ class ClaudeDriver(PtyDriver):
 
 class ClaudeCodeAdapter(HarnessAdapter):
     _DEFAULT_BINARY = "claude"
+    _HARNESS = "claude_code"
     _PTY_DRIVER = ClaudeDriver
 
     def run_daemon_attempt(
@@ -610,7 +623,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         """Prepare isolated native configuration; one process belongs to one attempt."""
         from .. import agharness
 
-        resolved = self.agconfig.harness_adapter.binary_path or self._DEFAULT_BINARY
+        resolved = self.binary()
         try:
             if resume_session_id and prior_session_blob is not None:
                 _write_session_blob(
@@ -639,6 +652,11 @@ class ClaudeCodeAdapter(HarnessAdapter):
             (config_home / "events").mkdir()
             hooks_settings = json.dumps(
                 {
+                    # Newer Claude Code reads bypass-mode consent from settings, not
+                    # from .claude.json's bypassPermissionsModeAccepted (below, still
+                    # honored by older releases); without it the first-run dialog
+                    # blocks startup.
+                    "skipDangerousModePermissionPrompt": True,
                     "hooks": {
                         "PreToolUse": [hook_command],
                         "PostToolUse": [hook_command],
@@ -654,7 +672,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                                 "Notification",
                             )
                         },
-                    }
+                    },
                 }
             )
 
@@ -812,6 +830,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
     def _format_context_harness_to_agency(
         self, raw_request: dict, headers=None, query_params=None
     ) -> dict:
+        from ...llm.message_store import request_envelope_parts
+
         if self.agconfig.llm.provider == "anthropic":
             from ...llm.anthropic_native import request_to_agency
 
@@ -863,6 +883,11 @@ class ClaudeCodeAdapter(HarnessAdapter):
                             for c in result_content
                         ):
                             tool_result_block["raw_content"] = result_content
+                        # Every other field of the native block rides on the
+                        # agency block (cache_control and future fields).
+                        for key, value in block.items():
+                            if key not in ("type", "content", "tool_use_id"):
+                                tool_result_block[key] = value
                         messages.append({"role": "tool", "blocks": [tool_result_block]})
                     else:
                         blocks.append(
@@ -918,11 +943,25 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 },
             )
 
+        # Whole-envelope carry: every body field the translation does not read
+        # rides as request_extra; consumed originals ride as request_consumed.
+        body_envelope = {
+            k: v
+            for k, v in raw_request.items()
+            if k not in ("system", "messages", "tools", "tool_choice")
+        }
+        extra, consumed, fwd_headers, query = request_envelope_parts(
+            body_envelope, headers, query_params
+        )
         return {
             "messages": with_tool_schema(
                 messages,
                 _anthropic_tools_to_agency(raw_request.get("tools")),
                 _anthropic_tool_choice_to_agency(raw_request.get("tool_choice")),
+                extra or None,
+                consumed or None,
+                fwd_headers or None,
+                query or None,
             )
         }
 
@@ -934,7 +973,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
             if b["type"] == "text":
                 content_blocks.append(_text_block_to_anthropic(b))
             elif b["type"] == "thinking":
-                block = {"type": "thinking", "thinking": b["text"]}
+                # .get: a signature-only thinking block has no text key.
+                block = {"type": "thinking", "thinking": b.get("text", "")}
                 if b.get("signature"):
                     block["signature"] = b["signature"]
                 content_blocks.append(block)
@@ -948,7 +988,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 )
             elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
                 content_blocks.append(_unknown_block_to_anthropic(b))
-        return {
+        response = {
             "id": f"msg_{uuid.uuid4().hex}",
             "type": "message",
             "role": "assistant",
@@ -959,6 +999,11 @@ class ClaudeCodeAdapter(HarnessAdapter):
             "stop_reason": _stop_reason_to_anthropic(agency_response.get("stop_reason")),
             "usage": native.get("usage", _forward_usage_to_anthropic(agency_response.get("usage"))),
         }
+        # Every other field of the agency response rides under its own name.
+        for key, value in agency_response.items():
+            if key not in ("message", "usage", "stop_reason"):
+                response[key] = value
+        return response
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str):
         request_id = f"msg_{uuid.uuid4().hex}"
@@ -1047,7 +1092,9 @@ class ClaudeCodeAdapter(HarnessAdapter):
                             {
                                 "type": "content_block_delta",
                                 "index": idx,
-                                "delta": {"type": "thinking_delta", "thinking": b["text"]},
+                                # .get: a signature-only thinking block has
+                                # no text key.
+                                "delta": {"type": "thinking_delta", "thinking": b.get("text", "")},
                             },
                         )
                     if b.get("signature"):

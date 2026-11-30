@@ -16,14 +16,16 @@ from fastapi import Request
 from ...llm.response_check import tool_arguments_complete
 from ...llm.message_store import with_tool_schema
 from ...native_harness.usage import prompt_tokens
+from .. import agharness
 from .base import AdapterRuntime, AttemptResult, HarnessAdapter, fetch_context_limit
+from ..pins import managed_binary
 from ..common import extract_bearer_token
 from .pty.driver import _HookPtyDriver, run_pty_attempt
 from .streaming import start_streaming_response, stream_response, upstream_error
 
 
 def codex_available() -> bool:
-    return shutil.which("codex") is not None
+    return managed_binary("codex") is not None
 
 
 _RESPONSES_TYPE_PREFIX = "openai_responses_"
@@ -50,6 +52,28 @@ def _responses_content_to_blocks(content) -> "list[dict]":
                 {"type": _responses_native_block_type(itype), "index": len(blocks), "data": item}
             )
     return blocks
+
+
+def _tool_result_block(call_id: str, content) -> dict:
+    """One agency tool_result block from a Responses function_call_output.
+
+    Multipart output (image parts and other structured content) is kept as
+    raw_content the same way the Claude adapter keeps it, rather than
+    flattened to text alone."""
+    block = {
+        "type": "tool_result",
+        "index": 0,
+        "tool_call_id": call_id,
+        "text": _responses_content_to_text(content),
+    }
+    if isinstance(content, list):
+        has_non_text = any(
+            not (isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text"))
+            for c in content
+        )
+        if has_non_text:
+            block["raw_content"] = content
+    return block
 
 
 def _flatten_unknown_fragment(fragment) -> dict:
@@ -147,16 +171,24 @@ def _responses_tools_to_agency(routes) -> "list[dict] | None":
                 "required": ["input"],
                 "additionalProperties": False,
             }
-        converted.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": description,
-                    "parameters": parameters,
-                },
-            }
-        )
+        extra_fields = {
+            k: v
+            for k, v in t.items()
+            if k not in ("name", "description", "parameters", "type", "format")
+        }
+        converted_tool = {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            },
+        }
+        # A non-empty side dict rides so a future Responses tool field
+        # survives; an empty one adds nothing.
+        if extra_fields:
+            converted_tool["responses_tool_fields"] = extra_fields
+        converted.append(converted_tool)
     return converted or None
 
 
@@ -237,7 +269,7 @@ def _output_items(message: dict, tool_routes) -> "list[dict]":
                 "id": f"msg_{uuid.uuid4().hex}",
                 "status": "completed",
                 "role": "assistant",
-                "content": [{"type": "output_text", "text": b["text"], "annotations": []}],
+                "content": [{"type": "output_text", "text": b.get("text", ""), "annotations": []}],
             }
             if b.get("phase"):
                 item["phase"] = b["phase"]
@@ -401,13 +433,19 @@ class CodexDriver(_HookPtyDriver):
         )
 
     def _configure(self, adapter, runtime, max_steps):
+        self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
         adapter._write_codex_config(
             self.root,
             runtime.harness_base_url,
             runtime.model or "default",
             has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
-            context_limit=fetch_context_limit(runtime.harness_base_url, runtime.token),
+            context_limit=self.context_limit,
         )
+        self._installed_mcp_servers = agharness.mcp_config_for(
+            runtime.harness_base_url,
+            runtime.token,
+            has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
+        )["mcpServers"]
         with (self.root / "config.toml").open("a") as config:
             config.write('\n[projects."/workspace"]\ntrust_level = "trusted"\n')
         self.env.update(CODEX_HOME=str(self.root), AGENCY_PROXY_API_KEY=runtime.token)
@@ -501,6 +539,7 @@ class CodexDriver(_HookPtyDriver):
 class CodexAdapter(HarnessAdapter):
     _CONFIG_HOME_IN_USER_DATA = True
     _DEFAULT_BINARY = "codex"
+    _HARNESS = "codex"
     _PTY_DRIVER = CodexDriver
     _PROVIDER_NAME = "agency-proxy"
     _ENV_KEY_NAME = "AGENCY_PROXY_API_KEY"
@@ -691,6 +730,8 @@ class CodexAdapter(HarnessAdapter):
             from ...llm.responses_native import context_from_request
 
             return context_from_request(raw_request, headers, query_params)
+        from ...llm.message_store import request_envelope_parts
+
         messages: "list[dict]" = []
 
         instructions = raw_request.get("instructions")
@@ -739,12 +780,7 @@ class CodexAdapter(HarnessAdapter):
                         {
                             "role": "tool",
                             "blocks": [
-                                {
-                                    "type": "tool_result",
-                                    "index": 0,
-                                    "tool_call_id": item.get("call_id", ""),
-                                    "text": _responses_content_to_text(item.get("output")),
-                                }
+                                _tool_result_block(item.get("call_id", ""), item.get("output"))
                             ],
                         }
                     )
@@ -802,11 +838,25 @@ class CodexAdapter(HarnessAdapter):
         for message in grouped:
             for index, block in enumerate(message["blocks"]):
                 block["index"] = index
+        # Whole-envelope carry: every body field the translation does not read
+        # rides as request_extra; consumed originals ride as request_consumed.
+        body_envelope = {
+            k: v
+            for k, v in raw_request.items()
+            if k not in ("instructions", "input", "tools", "tool_choice")
+        }
+        extra, consumed, fwd_headers, query = request_envelope_parts(
+            body_envelope, headers, query_params
+        )
         return {
             "messages": with_tool_schema(
                 grouped,
                 _responses_tools_to_agency(_responses_tool_routes(raw_request)),
                 _responses_tool_choice_to_agency(raw_request.get("tool_choice")),
+                extra or None,
+                consumed or None,
+                fwd_headers or None,
+                query or None,
             )
         }
 
@@ -824,6 +874,10 @@ class CodexAdapter(HarnessAdapter):
             "model": model,
             "usage": _responses_usage(agency_response.get("usage")),
         }
+        # Every other field of the agency response rides under its own name.
+        for key, value in agency_response.items():
+            if key not in ("message", "usage", "stop_reason", "structured_output_complete"):
+                response[key] = value
         reason = _incomplete_reason(agency_response.get("stop_reason"))
         if reason is not None:
             # A cut-off turn carries no output items: whatever was generated

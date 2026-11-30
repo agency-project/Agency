@@ -487,7 +487,9 @@ class ZfsRuntimeStorage:
         inspection = json.loads(
             sandbox._run(["docker", "inspect", sandbox._name], check=True).stdout
         )[0]
-        dataset = inspection.get("GraphDriver", {}).get("Data", {}).get("Dataset")
+        # `Data` is null (not absent) under the containerd snapshotter.
+        graph_data = (inspection.get("GraphDriver") or {}).get("Data") or {}
+        dataset = graph_data.get("Dataset")
         if not isinstance(dataset, str) or not dataset.startswith(self.parent + "/"):
             raise CheckpointCapabilityError(
                 "Docker did not report a container-owned ZFS dataset under checkpoint_zfs_parent"
@@ -521,8 +523,7 @@ class ZfsRuntimeStorage:
             # removes the container.  Marking this unprepared here makes
             # _run() reject the subsequent `docker rm`, leaking the live
             # container and its writable dataset.
-            return
-        if self.created:
+        elif self.created:
             # The generated dataset is private; no shared runtime store is removed.
             # Runtime teardown and short-lived host readers can retain a VFS
             # reference briefly after the container's mounts disappear. Retry
@@ -623,7 +624,7 @@ class CowZfsCheckpoint:
             )
 
     def _runtime_checkpoint(self, sandbox):
-        if sandbox._gpu_count_requested:
+        if sandbox._virtual_gpu_count_requested:
             raise CheckpointCapabilityError("CRIU fast resume is disabled for GPU sandboxes")
         storage = sandbox._checkpoint_storage
         if sandbox._runtime not in {"docker", "podman"} or not storage.criu_ready:

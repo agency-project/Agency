@@ -19,14 +19,16 @@ non-Anthropic equivalent on that product).
 
 from __future__ import annotations
 import base64
+import copy
 import json
 import os
 import re
 import httpx
 import openai
 
-from .agllm import agllm
-from .message_store import split_tool_schema
+from . import portable_content, prompt_cache
+from .agllm import _warn_once, agllm
+from .openai_responses import ENCRYPTED_REASONING_TAG, _OpenAIResponsesBackend
 from .openai import _OpenAICompatibleBackend
 from .anthropic import (
     _AnthropicBackend,
@@ -53,6 +55,34 @@ def _is_anthropic_bedrock_model(model: str) -> bool:
 # Bedrock for gpt-5.4/5.5/5.6-luna/5.6-sol/5.6-terra. Update if more Bedrock
 # models are confirmed to need this route too.
 _BEDROCK_CONVERSE_MODEL_RE = re.compile(r"^(?:(?:us|eu|apac|global)\.)?openai\.gpt-5(?:[.\-]|$)")
+
+# gpt-5 and later on Bedrock ride the gateway's Responses API: chat-
+# completions 400s for these models ("isn't supported on this route" for
+# gpt-5; "function tools with reasoning_effort" for gpt-6 -- OpenAI's own
+# rule, inherited by the gateway), while Responses serves function tools at
+# any effort and returns reasoning items with encrypted_content -- thinking
+# state that round-trips. Live-verified against Bedrock for
+# us.openai.gpt-5.6-terra/luna/sol and us.openai.gpt-6-luna (including the
+# full tool-call + replay round trip). Supersedes the Converse route below.
+_BEDROCK_RESPONSES_MODEL_RE = re.compile(
+    r"^(?:(?:us|eu|apac|global)\.)?openai\.gpt-(?:[5-9]|\d{2,})(?:[.\-]|$)"
+)
+
+
+def _needs_bedrock_responses(model: str) -> bool:
+    return bool(_BEDROCK_RESPONSES_MODEL_RE.match(model or ""))
+
+
+# Published input caps for models on the OpenAI-compatible gateway.
+_BEDROCK_GATEWAY_MAX_INPUT_TOKENS: "dict[str, int]" = {
+    "openai.gpt-6-luna": 922_000,
+    "openai.gpt-6-sol": 922_000,
+    "openai.gpt-6.1-sol": 922_000,
+    "openai.gpt-6-astra": 922_000,
+    "openai.gpt-5.6-luna": 922_000,
+    "openai.gpt-5.6-sol": 922_000,
+    "openai.gpt-5.6-terra": 922_000,
+}
 
 
 def _needs_bedrock_converse(model: str) -> bool:
@@ -84,6 +114,61 @@ class _OpenAICompatibleBedrockBackend(_OpenAICompatibleBackend):
     endpoint (its /openai/v1 path) — every Bedrock model except Anthropic's
     own and openai.gpt-5.x (see module docstring above)."""
 
+    # These models 400 on "Function tools with reasoning_effort" in
+    # /v1/chat/completions ("... set reasoning_effort to 'none'"), confirmed
+    # directly against Bedrock: function tools only ride this gateway with
+    # the effort pinned to none.
+    _FUNCTION_TOOLS_NEED_EFFORT_NONE = re.compile(
+        r"^(?:(?:us|eu|apac|global)\.)?openai\.gpt-(?:5|6)(?:[.\-]|$)"
+    )
+
+    def _validate_config(self) -> None:
+        agllm._validate_config(self)
+
+    def _format_context_agency_to_backend(self, request: dict) -> dict:
+        kwargs = super()._format_context_agency_to_backend(request)
+        if (
+            kwargs.get("tools")
+            and self.agconfig.llm.reasoning_effort is None
+            and self._FUNCTION_TOOLS_NEED_EFFORT_NONE.match(self.agconfig.llm.model or "")
+        ):
+            # The gateway's own documented workaround; only applied in the
+            # absence of an explicit operator setting.
+            kwargs["reasoning_effort"] = "none"
+        return kwargs
+
+    def make_client(self, timeout: httpx.Timeout) -> openai.OpenAI:
+        region = self.agconfig.llm.region or "us-east-1"
+        api_key = _require_bedrock_bearer_token(self.agconfig.llm)
+        runtime_url = f"https://bedrock-runtime.{region}.amazonaws.com/openai/v1"
+        return openai.OpenAI(api_key=api_key, base_url=runtime_url, timeout=timeout)
+
+    def tokenize_url(self) -> "str | None":
+        return None  # Bedrock has no vLLM-style /tokenize endpoint
+
+    def known_context_limit(self, model: str) -> "int | None":
+        # The gateway has no /v1/models; these are the providers' published
+        # input caps for the models routed here.
+        stripped = re.sub(r"^(?:us|eu|apac|global)\.", "", model or "")
+        for known_id, limit in _BEDROCK_GATEWAY_MAX_INPUT_TOKENS.items():
+            if stripped.startswith(known_id) and re.fullmatch(
+                r"(?:-\d{4}-\d{2}-\d{2})?(?:-v\d+)?(?::\d+(?:\.\d+)?)?",
+                stripped[len(known_id) :],
+            ):
+                return limit
+        return None
+
+
+class _BedrockResponsesBackend(_OpenAIResponsesBackend):
+    """gpt-6 models on Bedrock, via bedrock-runtime's OpenAI-compatible
+    endpoint's Responses API (/openai/v1/responses) -- live-verified against
+    Bedrock: the gateway serves it for us.openai.gpt-6-luna, function tools
+    work at any reasoning effort (chat-completions 400s on that combination,
+    OpenAI's own rule, inherited by the gateway), and reasoning items come
+    back with encrypted_content at higher efforts so thinking state
+    round-trips -- the same property that makes provider='openai_responses'
+    the better wire for OpenAI models generally."""
+
     def _validate_config(self) -> None:
         agllm._validate_config(self)
 
@@ -95,6 +180,9 @@ class _OpenAICompatibleBedrockBackend(_OpenAICompatibleBackend):
 
     def tokenize_url(self) -> "str | None":
         return None  # Bedrock has no vLLM-style /tokenize endpoint
+
+    def known_context_limit(self, model: str) -> "int | None":
+        return _OpenAICompatibleBedrockBackend.known_context_limit(self, model)
 
 
 class _AnthropicBedrockBackend(_AnthropicBackend):
@@ -225,8 +313,84 @@ def _flush_deferred_converse_text(out: list[dict], deferred: "list[str]") -> Non
     deferred.clear()
 
 
-def _agency_messages_to_converse(messages: list[dict]) -> "tuple[str | None, list[dict]]":
-    system_parts: list[str] = []
+def _converse_content_blocks(blocks: "list[dict]") -> "list[dict]":
+    """Converse content blocks for a user-role message.
+
+    Structural, not a type list: text and portable content get their wire
+    shapes, every other block rides the catch-all as its native form."""
+
+    content: "list[dict]" = []
+    for b in blocks:
+        if b["type"] == "metadata":
+            # Host bookkeeping, not model-visible content.
+            continue
+        if b["type"] == "text":
+            content.append({"text": b["text"]})
+            marker = b.get("cache_control")
+            if isinstance(marker, dict) and marker.get("type") in ("ephemeral", "persistent"):
+                ttl = marker.get("ttl")
+                content.append(
+                    {
+                        "cachePoint": {
+                            "type": "default",
+                            **({"ttl": ttl} if ttl is not None else {}),
+                        }
+                    }
+                )
+        elif b["type"] == "image":
+            content.append(portable_content.image_to_converse(b))
+        elif b["type"] == "document":
+            content.append(portable_content.document_to_converse(b))
+        elif b["type"].startswith(_CONVERSE_TYPE_PREFIX):
+            content.append(_unknown_block_to_converse(b))
+        else:
+            legacy = portable_content.portable_from_prefixed(b)
+            if legacy is not None:
+                converter = (
+                    portable_content.image_to_converse
+                    if legacy["type"] == "image"
+                    else portable_content.document_to_converse
+                )
+                content.append(converter(legacy))
+            else:
+                # Any other block rides in Converse's own typed-envelope
+                # shape: {type_key: value}. A dialect-prefixed block's data
+                # is its native payload (minus the redundant type tag); an
+                # unprefixed block rides whole (minus index), so every field
+                # of either survives.
+                prefix = portable_content.dialect_prefix_of(b["type"])
+                if prefix is not None:
+                    native = portable_content.native_replay(b)
+                    native.pop("type", None)
+                    data = native.pop("data", None)
+                    payload = data if data is not None else native
+                    if isinstance(payload, dict):
+                        payload = {k: v for k, v in payload.items() if k != "type"}
+                    content.append({b["type"][len(prefix) :]: payload})
+                else:
+                    payload = {k: v for k, v in b.items() if k not in ("index",)}
+                    block_type = payload.pop("type")
+                    content.append({block_type: payload})
+    return content
+
+
+def _converse_blocks_with_cache_points(blocks: "list[dict]") -> "list[dict]":
+    """Wire content blocks with each marked block followed by its cachePoint.
+
+    Converse markers are positional: the cachePoint content block sits
+    immediately after the content it covers. A block's marker rides its
+    ``cache_control`` field (set by a harness or by agency's placement)."""
+    out: "list[dict]" = []
+    for block in blocks:
+        out.append(block)
+        cache_point = prompt_cache.converse_cache_point(block)
+        if cache_point is not None:
+            out.append(cache_point)
+    return out
+
+
+def _agency_messages_to_converse(messages: list[dict]) -> "tuple[object | None, list[dict]]":
+    system_parts: "list" = []
     out: list[dict] = []
     conversation_started = False
     pending_tool_ids: "set[str]" = set()
@@ -241,11 +405,25 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[str | None, lis
                 pending_tool_ids.clear()
                 _flush_deferred_converse_text(out, deferred_text)
         if role in _SYSTEM_CLASS_ROLES:
-            text = "".join(b["text"] for b in blocks if b["type"] == "text")
-            if not text:
+            text = portable_content.text_of(blocks)
+            non_text = [b for b in blocks if b["type"] != "text"]
+            marker = next(
+                (
+                    prompt_cache.converse_cache_point(b)
+                    for b in reversed(blocks)
+                    if b.get("cache_control")
+                ),
+                None,
+            )
+            if not text and not non_text:
                 continue
             if not conversation_started:
-                system_parts.append(text)
+                if non_text:
+                    system_parts.append(_converse_content_blocks(blocks))
+                else:
+                    system_parts.append(text)
+                if marker is not None:
+                    system_parts.append(marker)
             else:
                 print(
                     f"[bedrock] WARNING: harness emitted a mid-conversation "
@@ -259,22 +437,46 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[str | None, lis
                 else:
                     out.append({"role": "user", "content": [{"text": text}]})
         elif role == "user":
-            content = []
-            for b in blocks:
-                if b["type"] == "text":
-                    content.append({"text": b["text"]})
-                elif b["type"].startswith(_CONVERSE_TYPE_PREFIX):
-                    content.append(_unknown_block_to_converse(b))
+            content = _converse_blocks_with_cache_points(_converse_content_blocks(blocks))
             out.append({"role": "user", "content": content or [{"text": ""}]})
         elif role == "assistant":
             content = []
             for b in blocks:
+                if b["type"] == "metadata":
+                    # Host bookkeeping, not model-visible content.
+                    continue
                 if b["type"] == "text":
                     content.append({"text": b["text"]})
+                    marker = b.get("cache_control")
+                    if isinstance(marker, dict) and marker.get("type") in (
+                        "ephemeral",
+                        "persistent",
+                    ):
+                        ttl = marker.get("ttl")
+                        content.append(
+                            {
+                                "cachePoint": {
+                                    "type": "default",
+                                    **({"ttl": ttl} if ttl is not None else {}),
+                                }
+                            }
+                        )
                 elif b["type"] == "thinking":
+                    signature = b.get("signature") or ""
+                    if signature.startswith(ENCRYPTED_REASONING_TAG):
+                        # Another provider's opaque reasoning state cannot be
+                        # replayed as Converse reasoningText; the turn's text
+                        # and tool calls are kept, like the Anthropic backend.
+                        _warn_once(
+                            ("converse_drops_foreign_reasoning",),
+                            "dropping a reasoning block that carries another provider's opaque "
+                            "state: it cannot be replayed on the Converse API, so the model will "
+                            "not see that turn's reasoning.",
+                        )
+                        continue
                     reasoning_text: dict = {"text": b["text"]}
-                    if b.get("signature"):
-                        reasoning_text["signature"] = b["signature"]
+                    if signature:
+                        reasoning_text["signature"] = signature
                     content.append({"reasoningContent": {"reasoningText": reasoning_text}})
                 elif b["type"] == "tool_use":
                     try:
@@ -284,35 +486,82 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[str | None, lis
                     content.append(
                         {"toolUse": {"toolUseId": b["id"], "name": b["name"], "input": tool_input}}
                     )
-                elif b["type"].startswith(_CONVERSE_TYPE_PREFIX):
-                    content.append(_unknown_block_to_converse(b))
+                else:
+                    content.extend(_converse_content_blocks([b]))
             # A turn can end with genuinely no text/tool_use/thinking (e.g.
             # gpt-5.6-terra ending a tool-loop with a bare stop, nothing else
             # in the message) -- Converse rejects an empty content array on
             # replay ("The content field in the Message object ... is
             # empty."), confirmed directly against Bedrock. Same fallback the
             # user-role branch above already uses.
-            out.append({"role": "assistant", "content": content or [{"text": ""}]})
+            out.append(
+                {
+                    "role": "assistant",
+                    "content": _converse_blocks_with_cache_points(content) or [{"text": ""}],
+                }
+            )
             pending_tool_ids = {c["toolUse"]["toolUseId"] for c in content if "toolUse" in c}
         elif role == "tool":
             result_block = next((b for b in blocks if b["type"] == "tool_result"), None)
-            result = {
-                "toolResult": {
-                    "toolUseId": result_block.get("tool_call_id", "") if result_block else "",
-                    "content": [{"text": result_block.get("text", "") if result_block else ""}],
-                    "status": "success",
-                }
+            raw_content = result_block.get("raw_content") if result_block else None
+            if raw_content is not None:
+                # Structured content rides as its parts: each raw part is
+                # already in the dialect's own wire shape (it came from an
+                # ingress), so text parts become text blocks and every other
+                # part rides verbatim.
+                parts = raw_content if isinstance(raw_content, list) else [raw_content]
+                content_blocks = []
+                for part in parts:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        content_blocks.append({"text": part.get("text", "")})
+                    elif isinstance(part, dict) and (
+                        "text" in part or "image" in part or "document" in part
+                    ):
+                        content_blocks.append(part)
+                    else:
+                        content_blocks.append({"text": _jsonable_to_bytes(part).__repr__()})
+            else:
+                content_blocks = [{"text": result_block.get("text", "") if result_block else ""}]
+            tool_result = {
+                "toolUseId": result_block.get("tool_call_id", "") if result_block else "",
+                "content": content_blocks or [{"text": ""}],
+                "status": "error" if result_block and result_block.get("is_error") else "success",
             }
+            if result_block and result_block.get("text") and raw_content is not None:
+                # The block's own text rides beside the structured content
+                # so neither form is lost.
+                tool_result["agency_text"] = result_block["text"]
+            if result_block:
+                # Every other field of the result block rides on the wire
+                # block: error flags and future fields alike.
+                for key, value in result_block.items():
+                    if key not in ("type", "index", "text", "tool_call_id", "raw_content"):
+                        tool_result[key] = value
+            result = {"toolResult": tool_result}
+            cache_point = prompt_cache.converse_cache_point(result_block) if result_block else None
             prev = out[-1] if out and out[-1]["role"] == "user" else None
             if prev is not None:
                 prev["content"].append(result)
             else:
                 out.append({"role": "user", "content": [result]})
+            if cache_point is not None:
+                # The marker rides the result block (charged there by the
+                # catch-all loop above); its wire form is positional.
+                if prev is not None:
+                    prev["content"].append(cache_point)
+                else:
+                    out[-1]["content"].append(cache_point)
+                tool_result.pop("cache_control", None)
             pending_tool_ids.discard(result["toolResult"]["toolUseId"])
             if not pending_tool_ids:
                 _flush_deferred_converse_text(out, deferred_text)
     _flush_deferred_converse_text(out, deferred_text)
-    return ("\n\n".join(system_parts) or None), out
+    text_parts = [part for part in system_parts if isinstance(part, str)]
+    if len(text_parts) == len(system_parts):
+        return ("\n\n".join(system_parts) or None), out
+    # Mixed text and block system parts: text becomes text blocks, blocks ride.
+    system_blocks = [{"text": part} if isinstance(part, str) else part for part in system_parts]
+    return (system_blocks or None), out
 
 
 def _agency_tools_to_converse(tools: "list[dict] | None") -> "list[dict] | None":
@@ -321,17 +570,34 @@ def _agency_tools_to_converse(tools: "list[dict] | None") -> "list[dict] | None"
     converted = []
     for t in tools:
         fn = t.get("function", t)
-        converted.append(
-            {
-                "toolSpec": {
-                    "name": fn.get("name", ""),
-                    "description": fn.get("description", ""),
-                    "inputSchema": {
-                        "json": fn.get("parameters") or {"type": "object", "properties": {}}
-                    },
-                }
+        spec = {
+            "name": fn.get("name", ""),
+            "description": fn.get("description", ""),
+            "inputSchema": {"json": fn.get("parameters") or {"type": "object", "properties": {}}},
+        }
+        # A harness's extra tool fields ride inside the toolSpec, each under
+        # its own name; a future tool field survives the round trip.
+        for fields_key in (
+            "anthropic_tool_fields",
+            "responses_tool_fields",
+            "chatcompletions_tool_fields",
+        ):
+            for k, v in (t.get(fields_key) or {}).items():
+                spec.setdefault(k, copy.deepcopy(v))
+        # A Chat Completions harness's extras ride inside the function dict.
+        for k, v in fn.items():
+            if k not in ("name", "description", "parameters", "strict"):
+                spec.setdefault(k, copy.deepcopy(v))
+        # A harness's own tool-level cache marker lowers to the toolSpec's
+        # positional cachePoint (Converse's only tool-marker form).
+        marker = t.get("cache_control")
+        if isinstance(marker, dict) and marker.get("type") in ("ephemeral", "persistent"):
+            ttl = marker.get("ttl")
+            spec["cachePoint"] = {
+                "type": "default",
+                **({"ttl": ttl} if ttl is not None else {}),
             }
-        )
+        converted.append({"toolSpec": spec})
     return converted
 
 
@@ -379,11 +645,17 @@ class _BedrockConverseBackend(agllm):
         return None
 
     def _format_context_agency_to_backend(self, request: dict) -> dict:
-        messages, tools, tool_choice, _extra = split_tool_schema(request["messages"])
+        from .message_store import split_request_envelope
+
+        messages, envelope = split_request_envelope(request["messages"])
+        tools, tool_choice = envelope["tools"], envelope["tool_choice"]
         system, converse_messages = _agency_messages_to_converse(messages)
         kwargs: dict = dict(modelId=self.agconfig.llm.model or "", messages=converse_messages)
         if system:
-            kwargs["system"] = [{"text": system}]
+            if isinstance(system, str):
+                kwargs["system"] = [{"text": system}]
+            else:
+                kwargs["system"] = list(system)
         inference_config: dict = {
             "maxTokens": (
                 self.agconfig.llm.max_completion_tokens
@@ -400,6 +672,48 @@ class _BedrockConverseBackend(agllm):
             inference_config["stopSequences"] = [stop] if isinstance(stop, str) else list(stop)
         kwargs["inferenceConfig"] = inference_config
         converse_tools = None if tool_choice == "none" else _agency_tools_to_converse(tools)
+        # Agency's own cache markers (llmconfig.cache_policy, default auto):
+        # the last tool definition, the system prompt, the conversation
+        # tail, as positional cachePoint blocks within the 4-slot budget.
+        # Harness-placed markers (already lowered above) count first.
+        policy = self._cache_placement()
+        if policy:
+            budget = prompt_cache.BreakpointBudget()
+            charged = 0
+            for message in converse_messages:
+                charged += sum(1 for b in message.get("content", []) if "cachePoint" in b)
+            if isinstance(kwargs.get("system"), list):
+                charged += sum(1 for b in kwargs["system"] if "cachePoint" in b)
+            if converse_tools:
+                charged += sum(1 for t in converse_tools if "cachePoint" in t.get("toolSpec", {}))
+            budget.charge(charged)
+            marker = prompt_cache.marker_for(policy)
+            cache_point = {
+                "cachePoint": {
+                    "type": "default",
+                    **({"ttl": marker["ttl"]} if "ttl" in marker else {}),
+                }
+            }
+            if policy.get("tools") and converse_tools:
+                spec = converse_tools[-1].setdefault("toolSpec", {})
+                if "cachePoint" not in spec and budget.take():
+                    spec["cachePoint"] = dict(cache_point["cachePoint"])
+            if policy.get("system"):
+                system_list = kwargs.get("system")
+                if isinstance(system_list, list) and system_list:
+                    if not any("cachePoint" in b for b in system_list) and budget.take():
+                        system_list.append(dict(cache_point))
+            tail = int(policy.get("messages_tail", 0) or 0)
+            if tail > 0 and converse_messages:
+                start = max(0, len(converse_messages) - tail)
+                for i in range(len(converse_messages) - 1, start - 1, -1):
+                    content = converse_messages[i].get("content")
+                    if not content or any("cachePoint" in b for b in content):
+                        break
+                    if budget.take():
+                        content.append(dict(cache_point))
+                    break
+            budget.warn_dropped("bedrock-converse")
         if converse_tools:
             tool_config: dict = {"tools": converse_tools}
             converse_tool_choice = _agency_tool_choice_to_converse(tool_choice)
@@ -409,6 +723,16 @@ class _BedrockConverseBackend(agllm):
         extra_body = self.agconfig.llm.extra_body or {}
         if extra_body:
             kwargs["additionalModelRequestFields"] = extra_body
+        # The riding envelope: every harness request field Agency does not
+        # consume rides in additionalModelRequestFields (Bedrock's own slot
+        # for extra body fields); boto3 rejects unknown kwargs, so headers and
+        # query params cannot ride on this wire and stay recorded only.
+        # Dialect request fields (cache key, output cap, stream/toolcall/
+        # reasoning spellings) are translated, not replayed; Converse has no
+        # body slot for the key, so it stays recorded only.
+        extra = prompt_cache.strip_dialect_request_fields(envelope["extra"])
+        if extra:
+            kwargs.setdefault("additionalModelRequestFields", {}).update(copy.deepcopy(extra))
         return kwargs
 
     def _call_backend(self, backend_request: dict):

@@ -40,6 +40,7 @@ def test_claude_native_input_is_acknowledged_or_execution_is_retired(tmp_path, m
     script = Path(__file__).parents[1] / "fixtures" / "claude_pty_cli.py"
     adapter = SimpleNamespace(
         agconfig=agconfig(),
+        binary=lambda: "claude",
         prepare_pty=lambda *args, **kwargs: ([sys.executable, str(script)], env),
     )
     paused = threading.Event()
@@ -142,6 +143,7 @@ def test_autocompact_leaves_claudes_reserve_above_90_percent_of_the_limit(
     )
     adapter = SimpleNamespace(
         agconfig=agconfig(),
+        binary=lambda: "claude",
         prepare_pty=lambda *args, **kwargs: (["claude"], {}),
     )
     runtime = AdapterRuntime(
@@ -166,6 +168,7 @@ def test_no_autocompact_flag_when_context_limit_lookup_fails(tmp_path, monkeypat
     )
     adapter = SimpleNamespace(
         agconfig=agconfig(),
+        binary=lambda: "claude",
         prepare_pty=lambda *args, **kwargs: (["claude"], {}),
     )
     runtime = AdapterRuntime(
