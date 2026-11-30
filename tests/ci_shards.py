@@ -106,6 +106,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_pause_ack.py",
         "tests/harness/test_control_observation.py",
         "tests/harness/test_traced_pty.py",
+        "tests/harness/test_inherited_stdio.py",
         "tests/harness/test_claude_prompt_ack.py",
         "tests/harness/test_context_window.py",
         "tests/harness/test_claude_pty.py",
