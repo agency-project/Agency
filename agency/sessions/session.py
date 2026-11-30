@@ -43,6 +43,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -1317,6 +1318,20 @@ def _post_cli_sigint(session, *, enabled: bool):
         signal.signal(signal.SIGINT, previous)
 
 
+_DEFAULT_UI_PORT = 7860
+
+
+def _free_ui_port(first: int = _DEFAULT_UI_PORT, attempts: int = 50) -> int:
+    """The first unused loopback port from *first* on, so a second session
+    started beside a running one gets its own dashboard instead of failing.
+    An explicit --port is never replaced."""
+    for port in range(first, first + attempts):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            if probe.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+    return first
+
+
 def main(session_class, command: str, argv) -> int:
     """`agency <command>`: run a native CLI with the shared Agency runtime."""
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -1325,7 +1340,12 @@ def main(session_class, command: str, argv) -> int:
         description=f"Run {session_class.label} in your terminal with Agency observation and controls.",
     )
     parser.add_argument("--cwd", default=".", help=f"Directory {session_class.label} works in")
-    parser.add_argument("--port", type=int, default=7860, help="Web UI port (127.0.0.1 only)")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"Web UI port, 127.0.0.1 only (default: {_DEFAULT_UI_PORT}, or the next free one)",
+    )
     parser.add_argument(
         "--terminal",
         choices=["native", "browser"],
@@ -1468,13 +1488,15 @@ def main(session_class, command: str, argv) -> int:
     from ..observability.agwebui import agwebui
     from ..utils.agutil import _DEFAULT_LOG_DIR
 
+    port = args.port if args.port is not None else _free_ui_port()
+
     try:
         session = session_class(
             cwd=cwd,
             binary=binary,
             cli_args=args.cli_args,
             run_dir=_DEFAULT_LOG_DIR,
-            ui_port=args.port,
+            ui_port=port,
             use_scope=use_scope,
             capture=capture,
             terminal_mode=args.terminal,
@@ -1497,7 +1519,7 @@ def main(session_class, command: str, argv) -> int:
     with _post_cli_sigint(session, enabled=args.terminal == "native"):
         agwebui.run(
             interactive_session,
-            port=args.port,
+            port=port,
             host="127.0.0.1",
             linger=args.terminal == "browser" and not args.no_linger,
         )

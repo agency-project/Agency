@@ -123,8 +123,20 @@ With capture off, Agency does not replace the native provider or login.
 Subscription-preserving exact request capture is separate future work.
 Capture on selects the LiteLLM API-key route; it does not preserve native
 subscription billing. Native Codex runs with `--no-daemon` so its actual
-execution remains in this session's tracing/control scope. Native approval
+execution remains in this session's tracing/control scope; a build without
+the shared daemon, such as the pinned 0.147.0, does not have that option and
+already runs in the launched process, so Agency omits it. Native approval
 and sandbox flags are not replaced with managed-harness bypass flags.
+
+## Codex versions and several sessions
+
+`agency codex` runs the `codex` on `PATH`, or the one named by `--codex`. It
+works with the version Agency pins for managed runs (0.147.0) and with
+0.162.1. Other builds are not rejected, but have not been validated.
+
+Each session serves its dashboard on 127.0.0.1. Without `--port` it uses 7860,
+or the next free port when another session already holds it; the chosen
+address is printed at startup. An explicit `--port` is used as given.
 
 ## Three-way comparison
 

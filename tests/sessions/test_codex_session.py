@@ -225,3 +225,19 @@ def test_fake_codex_session_end_to_end(make_codex):
     client.type(b"q")
     eventually(lambda: require(session.ended.is_set()))
     client.close()
+
+
+@pytest.mark.parametrize("daemon", [True, False])
+def test_no_daemon_is_passed_only_to_builds_that_have_a_daemon(make_codex, tmp_path, daemon):
+    """The pinned Codex 0.147.0 has no shared daemon and rejects --no-daemon."""
+    binary = tmp_path / "codex"
+    listing = "Options:\n      --no-daemon  Run without the background server\n" if daemon else ""
+    binary.write_text(f"#!/bin/sh\ncat <<'END'\nUsage: codex [OPTIONS]\n{listing}END\n")
+    binary.chmod(0o755)
+    session = make_codex()
+    session.binary = str(binary)
+    assert ("--no-daemon" in session._cli_argv()) is daemon
+
+
+def test_no_daemon_probe_tolerates_an_unrunnable_binary(tmp_path):
+    assert codex._has_daemon(str(tmp_path / "missing")) is False

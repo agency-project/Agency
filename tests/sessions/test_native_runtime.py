@@ -325,3 +325,17 @@ finally:s.close();logger.stop()
             process.kill()
             process.wait()
         os.close(master)
+
+
+def test_default_ui_port_moves_past_a_port_in_use():
+    """A second session beside a running one gets its own dashboard port."""
+    import socket
+
+    from agency.sessions.session import _free_ui_port
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen(1)
+        first = taken.getsockname()[1]
+        chosen = _free_ui_port(first)
+    assert first < chosen < first + 50

@@ -1,6 +1,7 @@
 """`agency codex`: an interactive Codex CLI session (see session.py).
 
-Codex specifics, each checked against Codex CLI 0.162.1:
+Codex specifics, each checked against Codex CLI 0.162.1 (the session also
+runs the pinned 0.147.0, which has no daemon and so no `--no-daemon`):
 
 * Hooks are command hooks only, added as `-c hooks.<Event>=...` overrides,
   which Codex merges with the user's own hooks. Codex runs a non-managed hook
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import threading
 import tomllib
 from dataclasses import replace
@@ -57,6 +59,26 @@ HOOK_EVENTS = (
 _HOOK_TIMEOUT_S = 3
 # Codex reports an approval prompt answered "no" (or cancelled) like this.
 _REJECTED_DECISIONS = {"denied", "abort"}
+
+
+def _has_daemon(binary: str) -> bool:
+    """Whether this Codex build has the shared background server, and with it
+    the `--no-daemon` option that keeps a session's tools in its own process."""
+    try:
+        # Asked before the session owns the terminal: no stdin and its own
+        # process session, so the probe can never read from or stop on the tty.
+        listing = subprocess.run(
+            [binary, "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            start_new_session=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--no-daemon" in listing.stdout
 
 
 class CodexSession(CliSession):
@@ -141,7 +163,10 @@ class CodexSession(CliSession):
         # A shared daemon would run the actual tools outside this session's
         # tracing and workload scope. Keep the native TUI and local server
         # together; this does not change approval or sandbox settings.
-        return [self.binary, "--no-daemon", *overrides, *self.cli_args, *capture]
+        # Builds without a daemon (the pinned 0.147.0) reject the flag and
+        # already run everything in the launched process.
+        daemon = ["--no-daemon"] if _has_daemon(self.binary) else []
+        return [self.binary, *daemon, *overrides, *self.cli_args, *capture]
 
     def _cli_environment(self, env: dict) -> None:
         exporter = _configured_otel_exporter(env)
