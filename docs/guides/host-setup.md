@@ -113,11 +113,14 @@ See [checkpoint semantics](checkpoints.md) for snapshot scope and limitations.
 
 ## Live six-harness validation
 
-`tests/host/test_live_harnesses_linux.py` is an opt-in paid E2E test for Native,
-Claude Code, Codex, Grok, OpenCode, and Kimi. It uses actual `gpt-5.6-luna`
-responses, the public `Agent.run()` API, three invocations per harness, cumulative
-filesystem state, and profiler artifacts. Fast-resume profiles require retained
-CLI/PTY identities and no fallback. It is skipped in ordinary pytest runs.
+`tests/live/` holds the live suites, never collected by default (`live_*.py`):
+`live_continuity.py` runs each harness against a real backend across two
+invocations (session resume, history retention, cumulative filesystem state),
+and `live_claude_adapter.py` covers Claude Code adapter specifics. They skip
+without backend credentials. On this provisioned host the ZFS/CRIU suites
+(`tests/sandbox/test_cow_zfs_criu_linux.py`,
+`tests/sandbox/test_harness_checkpoint_matrix_linux.py`) also run
+automatically -- they discover the `agency_host` pool on their own.
 
 Install the pinned CLIs on the host with `agency install-harnesses`; Agency
 mounts them into the sandbox read-only, so the sandbox image needs no CLIs. An
@@ -128,17 +131,16 @@ sudo podman build -t localhost/agency-host-sandbox \
   -f tests/host/fixtures/Dockerfile.sandbox .
 ```
 
-Set `AGENCY_TEST_HARNESS_IMAGE=localhost/agency-host-sandbox`. The native harness
-is supplied by Agency.
+Set `AGENCY_TEST_HARNESS_IMAGE=localhost/agency-host-sandbox` when running the
+live suites with this image. The native harness is supplied by Agency.
 
-After provisioning, supply `AGENCY_HOST_LUNA_E2E=1`,
-`AGENCY_TEST_API_KEY_FILE` (a private file), and `AGENCY_TEST_HARNESS_IMAGE`.
-Set `AGENCY_HOST_E2E_RESULTS` to the artifact directory, then launch:
+After provisioning, supply the backend credentials and, for the CRIU LLM
+continuity test, `AGENCY_TEST_API_KEY_FILE` (a private file), then launch:
 
 ```sh
 # Supply the variables above to this privileged process using your normal
 # secure environment mechanism. The API key itself is never a command argument.
-sudo .venv/bin/agency run -- -m pytest tests/host/test_live_harnesses_linux.py -v
+sudo .venv/bin/agency run -- -m pytest tests/sandbox/test_cow_zfs_criu_linux.py -v
 ```
 
 `agency setup-host` provisions container/checkpoint infrastructure, not external
