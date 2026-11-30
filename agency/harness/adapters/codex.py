@@ -267,7 +267,7 @@ def _output_items(message: dict, tool_routes) -> "list[dict]":
                 "id": f"msg_{uuid.uuid4().hex}",
                 "status": "completed",
                 "role": "assistant",
-                "content": [{"type": "output_text", "text": b["text"], "annotations": []}],
+                "content": [{"type": "output_text", "text": b.get("text", ""), "annotations": []}],
             }
             if b.get("phase"):
                 item["phase"] = b["phase"]

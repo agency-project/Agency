@@ -162,6 +162,10 @@ def context_from_request(body, headers=None, query_params=None):
                 "content-length",
                 "transfer-encoding",
                 "connection",
+                # Hop framing, not payload: the SDK sets its own (an inbound
+                # copy merges into "application/json, application/json").
+                "content-type",
+                "content-encoding",
             }
         },
         "query": dict(query_params or {}),

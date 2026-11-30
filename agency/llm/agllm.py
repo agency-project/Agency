@@ -237,8 +237,10 @@ class agllm:
         from .bedrock import (
             _is_anthropic_bedrock_model,
             _needs_bedrock_converse,
+            _needs_bedrock_responses,
             _AnthropicBedrockBackend,
             _BedrockConverseBackend,
+            _BedrockResponsesBackend,
             _OpenAICompatibleBedrockBackend,
             _AnthropicAWSBackend,
         )
@@ -254,6 +256,8 @@ class agllm:
         elif provider == "bedrock":
             if _is_anthropic_bedrock_model(model):
                 output = _AnthropicBedrockBackend(agconfig)
+            elif _needs_bedrock_responses(model):
+                output = _BedrockResponsesBackend(agconfig)
             elif _needs_bedrock_converse(model):
                 output = _BedrockConverseBackend(agconfig)
             else:
@@ -266,12 +270,31 @@ class agllm:
             from .openai_responses import _OpenAIResponsesBackend
 
             output = _OpenAIResponsesBackend(agconfig)
+        elif provider in ("gemini", "google"):
+            from .gemini import _GeminiBackend
+
+            output = _GeminiBackend(agconfig)
+        elif provider == "zai":
+            from .zai import _ZaiBackend
+
+            output = _ZaiBackend(agconfig)
         else:
             # _OpenAICompatibleBackend.__init__ -> change_config() validates the
             # required base_url -- no need to duplicate that check here just to
             # fail one call frame earlier.
             output = _OpenAICompatibleBackend(agconfig)
         return output
+
+    def _cache_placement(self) -> dict:
+        """The effective cache-marker placement policy (llm/prompt_cache.py)
+        from this backend's llmconfig.cache_policy."""
+        from . import prompt_cache
+
+        return prompt_cache.resolve_policy(self.agconfig.llm.cache_policy)
+
+    def _session_affinity_key(self) -> "str | None":
+        """The operator's explicit session affinity key from llmconfig."""
+        return self.agconfig.llm.session_affinity
 
     def make_client(self, timeout: httpx.Timeout):
         """Build and return a client exposing `.chat.completions.create()` and `.close()`."""
@@ -304,6 +327,13 @@ class agllm:
         extra = getattr(info, "model_extra", None) or {}
         if "max_model_len" in extra:
             return int(extra["max_model_len"])
+        # OpenRouter's listing spells the window "context_length" (a plain
+        # attribute on older SDKs, a model_extra field on newer ones).
+        context_length = getattr(info, "context_length", None)
+        if context_length is None:
+            context_length = extra.get("context_length")
+        if context_length is not None:
+            return int(context_length)
         max_input_tokens = getattr(info, "max_input_tokens", None)
         if max_input_tokens is not None:
             return int(max_input_tokens)
@@ -476,9 +506,11 @@ class agllm:
                 continue
             if b["type"] == "text":
                 part = {"type": "text", "text": b.get("text", "")}
-                # Every other field of the text block rides on the part.
+                # Every other field of the text block rides on the part,
+                # except a cache marker: this wire has no slot (implicit
+                # prefix caching), so it stays recorded in the store.
                 for key, value in b.items():
-                    if key not in ("type", "index", "text"):
+                    if key not in ("type", "index", "text", "cache_control"):
                         part[key] = value
                 parts.append(part)
             elif b["type"] == "image":
@@ -566,15 +598,22 @@ class agllm:
                         "provider='openai_responses' to preserve it.",
                     )
                 text = portable_content.text_of(blocks)
-                tool_calls = [
-                    {
+                tool_calls = []
+                for b in blocks:
+                    if b["type"] != "tool_use":
+                        continue
+                    tool_call = {
                         "id": b["id"],
                         "type": "function",
                         "function": {"name": b["name"], "arguments": b["arguments"]},
                     }
-                    for b in blocks
-                    if b["type"] == "tool_use"
-                ]
+                    # Every other field of the tool_use block rides on the
+                    # tool call under its own name (Gemini's thought-
+                    # signature carrier extra_content and future fields).
+                    for key, value in b.items():
+                        if key not in ("type", "index", "id", "name", "arguments"):
+                            tool_call[key] = value
+                    tool_calls.append(tool_call)
                 # Chat Completions permits null assistant content only when
                 # the same message carries a tool call. Responses-style
                 # clients can emit metadata-only assistant turns after their
@@ -639,9 +678,11 @@ class agllm:
                 if result_block:
                     # The whole result block rides as message fields for
                     # everything the text slot cannot carry (raw content,
-                    # error flags): nothing about it is lost.
+                    # error flags): nothing about it is lost -- except a
+                    # cache marker, which this wire has no slot for
+                    # (implicit prefix caching; stays recorded in the store).
                     for key, value in result_block.items():
-                        if key not in ("type", "index", "text", "tool_call_id"):
+                        if key not in ("type", "index", "text", "tool_call_id", "cache_control"):
                             wire_msg[key] = value
             elif is_system_class and (conversation_started or system_class_used):
                 # The wire schema itself allows this role anywhere in the

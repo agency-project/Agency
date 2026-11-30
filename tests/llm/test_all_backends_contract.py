@@ -27,7 +27,7 @@ from agency.llm.anthropic import _AnthropicBackend
 from agency.llm.bedrock import (
     _AnthropicAWSBackend,
     _AnthropicBedrockBackend,
-    _BedrockConverseBackend,
+    _BedrockResponsesBackend,
     _OpenAICompatibleBedrockBackend,
 )
 from agency.llm.openai import _OpenAICompatibleBackend
@@ -70,9 +70,11 @@ BACKENDS = [
         _AnthropicBedrockBackend,
     ),
     (
-        "bedrock_converse",
+        # gpt-5+ now routes to the gateway's Responses API (live-verified:
+        # tools + effort + encrypted thinking, full round trip).
+        "bedrock_responses",
         dict(provider="bedrock", api_key="k", model="us.openai.gpt-5.6-terra"),
-        _BedrockConverseBackend,
+        _BedrockResponsesBackend,
     ),
     (
         "bedrock_openai",
@@ -651,3 +653,181 @@ def test_unknown_modality_blocks_ride_every_wire(backend, modality_block):
     assert modality_block["type"] in rendered, (
         f"{dialect_of(type(backend))} lost the type of unknown modality {modality_block['type']!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Prompt-cache markers and session affinity, driven by the preservation policy
+# ---------------------------------------------------------------------------
+
+_CACHE_MARKER = {"type": "ephemeral", "ttl": "5m"}
+
+
+@pytest.mark.parametrize(
+    "family,marked_messages,marked_tools",
+    [
+        (
+            "cache marker (text block)",
+            [
+                {
+                    "role": "user",
+                    "blocks": [
+                        {
+                            "type": "text",
+                            "index": 0,
+                            "text": "mark me",
+                            "cache_control": _CACHE_MARKER,
+                        }
+                    ],
+                }
+            ],
+            None,
+        ),
+        (
+            "cache marker (tool definition)",
+            [{"role": "user", "blocks": [{"type": "text", "index": 0, "text": "hi"}]}],
+            [
+                {
+                    "type": "function",
+                    "function": {"name": "f", "parameters": {}},
+                    "cache_control": _CACHE_MARKER,
+                }
+            ],
+        ),
+        (
+            "cache marker (tool result)",
+            [
+                {
+                    "role": "assistant",
+                    "blocks": [
+                        {
+                            "type": "tool_use",
+                            "index": 0,
+                            "id": "t1",
+                            "name": "f",
+                            "arguments": "{}",
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "blocks": [
+                        {
+                            "type": "tool_result",
+                            "index": 0,
+                            "tool_call_id": "t1",
+                            "text": "result",
+                            "cache_control": _CACHE_MARKER,
+                        }
+                    ],
+                },
+            ],
+            None,
+        ),
+    ],
+)
+def test_cache_markers_follow_the_preservation_policy(
+    backend, family, marked_messages, marked_tools
+):
+    """A harness-placed cache_control marker lowers to each wire's native
+    form: cache_control on the Anthropic family, a positional cachePoint on
+    Converse, nothing on the OpenAI family's implicit caching."""
+    from tests.preservation_policy import DROPPED, PRESERVED, TRANSLATED, policy
+
+    dialect = dialect_of(type(backend))
+    expected = policy(family, "egress", dialect)
+    # Harness markers win: agency's own auto placement must stay silent so
+    # the harness's markers are the only ones on the wire.
+    backend.agconfig.llm.cache_policy = "none"
+    request = {"messages": marked_messages}
+    if marked_tools is not None:
+        from agency.llm.message_store import with_tool_schema
+
+        request = {"messages": with_tool_schema(marked_messages, marked_tools)}
+    rendered = _wire_text(_egress_request(backend, request["messages"]))
+    if expected == DROPPED:
+        assert "cache_control" not in rendered and "cachePoint" not in rendered, (
+            f"{dialect} has no inline-marker slot; the marker must stay recorded only"
+        )
+    elif expected == PRESERVED:
+        assert '"cache_control"' in rendered, f"{dialect} lost a harness cache marker"
+    elif expected == TRANSLATED:
+        assert "cachePoint" in rendered, f"{dialect} lost the marker's cachePoint form"
+
+
+def test_session_affinity_key_body_field_rides_every_wire(backend):
+    """A harness-emitted prompt_cache_key is translated, never replayed raw
+    (strict providers 400 on unknown body fields): it rides under its own
+    name on OpenAI-family wires and the Anthropic native path's extra_body,
+    is lowered to metadata.user_id on the Anthropic Messages wire, and is
+    recorded only on Converse (whose client takes no extra fields)."""
+    from agency.llm.message_store import with_tool_schema
+
+    dialect = dialect_of(type(backend))
+    backend.agconfig.llm.cache_policy = "none"
+    backend.agconfig.llm.session_affinity = None
+    messages = with_tool_schema(
+        [{"role": "user", "blocks": [{"type": "text", "index": 0, "text": "hi"}]}],
+        extra={"prompt_cache_key": "harness-session-1"},
+    )
+    rendered = _wire_text(_egress_request(backend, messages))
+    if dialect == "B":
+        # Converse has no slot: translated to nothing on the wire, original
+        # recorded in the envelope.
+        assert "harness-session-1" not in rendered
+    else:
+        assert "harness-session-1" in rendered
+
+
+def test_agency_auto_placement_is_silent_when_the_harness_marked_everything(backend):
+    """Auto placement fills only unmarked slots: with harness markers on
+    system, tools and tail, the wire carries exactly those three -- the
+    harness's markers, never agency's additions on top."""
+    from agency.llm.message_store import with_tool_schema
+
+    dialect = dialect_of(type(backend))
+    messages = with_tool_schema(
+        [
+            {
+                "role": "system",
+                "blocks": [
+                    {
+                        "type": "text",
+                        "index": 0,
+                        "text": "s",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "blocks": [
+                    {
+                        "type": "text",
+                        "index": 0,
+                        "text": "hi",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+        ],
+        [
+            {
+                "type": "function",
+                "function": {"name": "f", "parameters": {}},
+                "cache_control": {"type": "ephemeral"},
+            }
+        ],
+    )
+    wire = backend._format_context_agency_to_backend({"messages": messages})
+    rendered = _wire_text(wire)
+    marker_count = rendered.count('"ephemeral"') + rendered.count("cachePoint")
+    if dialect in ("R", "C"):
+        # The OpenAI family has no inline-marker slot: the harness's markers
+        # stay recorded in the store, and auto placement adds nothing.
+        assert marker_count == 0
+    elif dialect == "B":
+        # Converse lowers each marker to a cachePoint; three markers, three
+        # cachePoints, no fourth from auto placement.
+        assert marker_count == 3
+    else:
+        assert rendered.count('"ephemeral"') == 3

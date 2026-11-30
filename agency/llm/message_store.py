@@ -202,6 +202,12 @@ _CREDENTIAL_HEADER_NAMES = frozenset(
         "content-length",
         "transfer-encoding",
         "connection",
+        # Content framing describes the hop, not the payload: the backend's
+        # own client sets it for its connection. Replaying an inbound
+        # content-type alongside the client's merges into e.g.
+        # "application/json, application/json" and the provider 400s.
+        "content-type",
+        "content-encoding",
     }
 )
 
@@ -230,6 +236,28 @@ def request_envelope_parts(
     consumed = {key: body[key] for key in CONSUMED_REQUEST_FIELDS if key in body}
     extra = {key: value for key, value in body.items() if key not in CONSUMED_REQUEST_FIELDS}
     return extra, consumed, forwardable_headers(headers), dict(query_params or {})
+
+
+def replace_envelope_headers(messages: "list[dict]", headers: dict) -> None:
+    """Replace the request_headers block's value in the tool_schema message,
+    in place. A message list with no tool_schema message gains one when
+    *headers* is non-empty (the LLM handler server's affinity injection is
+    the caller)."""
+    if not headers:
+        return
+    for message in messages:
+        if message.get("role") != TOOL_SCHEMA_ROLE:
+            continue
+        for block in message.get("blocks") or ():
+            if block.get("type") == "request_headers":
+                block["value"] = dict(headers)
+                return
+        message.setdefault("blocks", []).append({"type": "request_headers", "value": dict(headers)})
+        return
+    messages.insert(
+        0,
+        {"role": TOOL_SCHEMA_ROLE, "blocks": [{"type": "request_headers", "value": dict(headers)}]},
+    )
 
 
 class MessageBlock:

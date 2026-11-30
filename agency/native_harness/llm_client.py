@@ -79,6 +79,7 @@ class LLMClient:
         max_attempts: int = _DISPATCH_MAX_RETRIES,
         deadline: float | None = None,
         send_internal_kind: bool = True,
+        session_id: "str | None" = None,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be positive")
@@ -86,13 +87,20 @@ class LLMClient:
         self.max_attempts = max_attempts
         self.deadline = deadline
         self.send_internal_kind = send_internal_kind
+        self.session_id = session_id
         self.model_settings = dict(model_settings or {})
         self.observer = observer
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        if session_id:
+            # opencode's affinity-header set: providers that pin a
+            # conversation to one serving machine read these.
+            headers["x-session-affinity"] = session_id
+            headers["X-Session-Id"] = session_id
         self._client = httpx.Client(
             base_url=base_url,
             # 0 = wait indefinitely: a bridged response arrives only once complete.
             timeout=None if timeout_s == 0 else timeout_s,
-            headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
+            headers=headers,
         )
 
     def dispatch(
@@ -111,6 +119,11 @@ class LLMClient:
             kwargs["tools"] = tools
         if internal_kind is not None and self.send_internal_kind:
             kwargs["agency_internal_kind"] = internal_kind
+        # The harness's own session identity: opencode's model requests carry
+        # their session key the same way, so a provider that routes its
+        # prompt cache by key sees one stable key for the whole session.
+        if self.session_id and internal_kind is None:
+            kwargs.setdefault("prompt_cache_key", self.session_id)
 
         last_error = "dispatch failed with no attempts made"
         output = None
