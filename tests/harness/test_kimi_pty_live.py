@@ -1,7 +1,6 @@
-"""Opt-in: the real Kimi Code CLI through the shared runner, synthetic model only."""
+"""The real Kimi Code CLI through the shared runner, synthetic model only."""
 
 import json
-import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -13,11 +12,12 @@ from agency.configs.agconfig import agconfig
 from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
 from agency.harness.adapters.pty.driver import driver_for
 from agency.harness.adapters.pty.execution import PtyExecution
+from agency.harness.ptrace.supervisor import ptrace_available
 from tests.harness_installs import require_harness
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("AGENCY_TEST_EXTERNAL_PTY") != "1",
-    reason="opt-in real Linux external PTY test",
+    not ptrace_available(),
+    reason="requires Linux x86_64 ptrace",
 )
 
 REPLY = "hello from the synthetic model"

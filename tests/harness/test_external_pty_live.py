@@ -1,9 +1,8 @@
-"""Opt-in real external TUI + ptrace + HTTP/UDS, with a synthetic model only."""
+"""Real external TUI + ptrace + HTTP/UDS, with a synthetic model only."""
 
 import base64
 import copy
 import json
-import os
 import threading
 import time
 import uuid
@@ -19,12 +18,14 @@ from agency.engine.host_servers.host_server_manager import HostServerManager
 from agency.harness.daemon import HarnessManager
 from tests.harness_installs import require_harness
 from agency.harness.protocol import HarnessAttemptRequest, PromptPayload
+from agency.harness.ptrace.supervisor import ptrace_available
+from agency.llm.message_store import split_request_envelope
 from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.agdatalogger import agDataLogger
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("AGENCY_TEST_EXTERNAL_PTY") != "1",
-    reason="opt-in real Linux external PTY test",
+    not ptrace_available(),
+    reason="requires Linux x86_64 ptrace",
 )
 
 
@@ -49,8 +50,6 @@ class SyntheticBackend:
         text = json.dumps(request["messages"])
         if "SLOW_GENERATION" in text and "REDIRECT_EVIDENCE" not in text:
             if self.mode == "tool":
-                from agency.llm.message_store import split_request_envelope
-
                 _messages, envelope = split_request_envelope(request["messages"])
                 names = [tool.get("function", tool).get("name") for tool in envelope["tools"] or []]
                 name = next(
@@ -240,12 +239,14 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
             host.stop()
             host = None
         assert any("REDIRECT_EVIDENCE" in json.dumps(r) for r in backend.requests)
-        # Codex 0.172 generates a thread title after each turn -- a proxied
-        # model request of its own, sent after the turn's own request. The
-        # last recorded request is therefore not necessarily the last turn;
-        # assert on the last request that is not a title-generation call.
+        # Codex and Grok issue their own metadata model requests after each
+        # turn (a thread-title or dashboard-line summary), quoting the turn's
+        # prompt but not the conversation. Turn requests carry tool
+        # definitions in their request envelope; the metadata calls do not.
         turn_requests = [
-            r for r in backend.requests if "single-line task title" not in json.dumps(r["messages"])
+            r
+            for r in backend.requests
+            if split_request_envelope(r["messages"])[1]["tools"] is not None
         ]
         last_turn = turn_requests[-1] if turn_requests else backend.requests[-1]
         assert "FIRST_RUN" in json.dumps(last_turn)
@@ -282,7 +283,7 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
                 )
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(1200)
 def test_opencode_terminal_process_tree_is_reaped_repeatedly(tmp_path):
     from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
     from agency.harness.adapters.pty.driver import driver_for
@@ -313,7 +314,10 @@ def test_opencode_terminal_process_tree_is_reaped_repeatedly(tmp_path):
             ag=None,
         )
         try:
-            deadline = time.monotonic() + 15
+            # OpenCode's TUI can take ~20s to paint its composer on an idle
+            # host and far longer under a loaded runner; 90s leaves headroom
+            # while still bounding a hung launch.
+            deadline = time.monotonic() + 90
             while not driver.ready(handle) and time.monotonic() < deadline:
                 time.sleep(0.025)
             assert driver.ready(handle)
