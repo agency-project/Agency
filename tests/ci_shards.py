@@ -1,13 +1,14 @@
 """CI shard definitions for the sandbox/harness pytest job.
 
 The CI workflow (.github/workflows/tests.yml) runs tests/sandbox and
-tests/harness as 3 parallel matrix shards, each serial on its own runner,
+tests/harness as 4 parallel matrix shards, each serial on its own runner,
 because those tests are sensitive to CPU contention (cgroup throughput
 assertions, wall-clock budgets, ptrace timing). The split follows observed
 CI wall time: the x3-backend parametrized contract file ran ~22 minutes
 alone, so it was split into two files (contract basics vs checkpoints and
-process tracking) that get one runner each; every other sandbox/harness
-file together runs well under that and shares the third runner.
+process tracking) that get one runner each; the remaining files split by
+domain -- container-backend behavior (drivers, squash, hibernation,
+ZFS/CRIU) vs harness PTY/ptrace/daemon/adapter behavior -- one runner each.
 
 Everything outside tests/sandbox and tests/harness runs in the separate
 "general" job with pytest-xdist and needs no shard list.
@@ -22,8 +23,9 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/sandbox/test_all_backends_common.py",
     ],
     "all_backends_checkpoints": ["tests/sandbox/test_all_backends_checkpoints.py"],
-    # All remaining sandbox/harness files.
-    "everything_else": [
+    # The remaining sandbox files: container-backend behavior (drivers,
+    # squash, hibernation, ZFS/CRIU) -- the slow container-lifecycle tests.
+    "sandbox_backends": [
         "tests/sandbox/test_container_backends.py",
         "tests/sandbox/test_cpu_controller_probe.py",
         "tests/sandbox/test_chroot_backend.py",
@@ -38,6 +40,10 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/sandbox/test_cow_zfs_fast_resume.py",
         "tests/sandbox/test_cow_zfs_linux.py",
         "tests/sandbox/test_cow_zfs.py",
+        "tests/sandbox/test_harness_checkpoint_matrix_linux.py",
+    ],
+    # The remaining harness files: PTY/ptrace/daemon/adapter behavior.
+    "harness_everything_else": [
         "tests/harness/test_external_pty.py",
         "tests/harness/test_harness_contract.py",
         "tests/harness/test_agproxy_ptrace.py",
@@ -85,7 +91,6 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/adapters/test_opencode.py",
         "tests/harness/adapters/test_codex.py",
         "tests/harness/test_ptrace_read_edge_linux.py",
-        "tests/sandbox/test_harness_checkpoint_matrix_linux.py",
     ],
 }
 

@@ -155,6 +155,95 @@ class TestLocateLayerDiffDir:
         assert any("mounts" in c for c in calls)
         assert any(c[-2:] == ["snapshots", "rm"] or "rm" in c for c in calls)
 
+    def test_overlayfs_retries_when_gc_reaps_the_view(self, tmp_path):
+        """The CI flake: containerd's garbage collector reaps the temporary
+        view snapshot between `view` and `mounts` (observed as "snapshot ...
+        does not exist"). One retry with a fresh view must recover."""
+        import agency.sandbox.docker as _mod
+
+        sb = make_backend("docker")
+        root = self._fake_docker_root(tmp_path)
+        snap_fs = tmp_path / "snapshots" / "9" / "fs"
+        snap_fs.mkdir(parents=True)
+        (snap_fs / "marker").write_text("ok")
+        diff_ids = ["sha256:" + "a" * 64, "sha256:" + "b" * 64]
+        mounts_out = (
+            f"mount -t overlay overlay /tmp/x -o "
+            f"lowerdir={snap_fs}:{tmp_path}/snapshots/8/fs,index=off\n"
+        )
+
+        class _Done:
+            def __init__(self, returncode=0, stdout="", stderr=b""):
+                self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = stderr
+
+        mounts_results = [
+            # First attempt: the GC reaped the view before mounts read it.
+            _Done(
+                returncode=1, stderr=b"ctr: snapshot agency-locate-x does not exist: not found\n"
+            ),
+            _Done(stdout=mounts_out),
+        ]
+        view_calls = []
+
+        def fake_run(args, **kwargs):
+            if "view" in args:
+                view_calls.append(list(args))
+            if "mounts" in args:
+                return mounts_results.pop(0)
+            return _Done()
+
+        with patch.object(
+            _mod._DockerBackend, "_docker_data_root_and_driver", return_value=(root, "overlayfs")
+        ):
+            with patch.object(_mod._DockerBackend, "_ctr_argv", return_value=["ctr"]):
+                with patch.object(_mod.subprocess, "run", side_effect=fake_run):
+                    result = sb._locate_layer_diff_dir(diff_ids[-1], diff_ids=diff_ids)
+
+        assert result == snap_fs
+        # A fresh view was created for the retry (two distinct view names:
+        # `ctr snapshots view <name> <chain-id>`).
+        assert len(view_calls) == 2
+        assert view_calls[0][-2] != view_calls[1][-2]
+
+    def test_overlayfs_gives_up_after_one_retry(self, tmp_path):
+        """Both attempts' views reaped: the lookup degrades to None (fast
+        squash unavailable), never loops or raises."""
+        import agency.sandbox.docker as _mod
+
+        sb = make_backend("docker")
+        root = self._fake_docker_root(tmp_path)
+        diff_ids = ["sha256:" + "a" * 64, "sha256:" + "b" * 64]
+
+        class _Done:
+            def __init__(self, returncode=0, stdout="", stderr=b""):
+                self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = stderr
+
+        view_calls = []
+
+        def fake_run(args, **kwargs):
+            if "view" in args:
+                view_calls.append(list(args))
+            if "mounts" in args:
+                return _Done(
+                    returncode=1,
+                    stderr=b"ctr: snapshot agency-locate-x does not exist: not found\n",
+                )
+            return _Done()
+
+        with patch.object(
+            _mod._DockerBackend, "_docker_data_root_and_driver", return_value=(root, "overlayfs")
+        ):
+            with patch.object(_mod._DockerBackend, "_ctr_argv", return_value=["ctr"]):
+                with patch.object(_mod.subprocess, "run", side_effect=fake_run):
+                    result = sb._locate_layer_diff_dir(diff_ids[-1], diff_ids=diff_ids)
+
+        assert result is None
+        assert len(view_calls) == 2  # initial + exactly one retry
+
     def test_chain_id_matches_containerd_definition(self):
         from agency.sandbox.docker import _chain_id_for_diff_ids
         import hashlib
