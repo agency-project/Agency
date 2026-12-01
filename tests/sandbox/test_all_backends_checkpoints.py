@@ -15,10 +15,13 @@ from tests.sandbox.test_all_backends_common import (  # noqa: F401
     _HEARTBEAT_LOOP,
     _Box,
     backend_view,
+    average_cpus_used as average_cpus_used_by,
     box,
+    effective_limits,
     heartbeat_advances,
     ok,
     read_heartbeat,
+    require_enforced,
     sb,
     sha256,
     wait_until,
@@ -199,6 +202,48 @@ class TestProcessTracking:
         )
         sb.exec("python3 /workspace/daemon.py")
         assert len(sb.get_live_pids()) > 0
+
+    def test_setsid_daemon_is_tracked_and_killed_by_stop(self, box, sb):
+        # A daemon that leaves the command's session/process group (nohup,
+        # setsid, daemonize libraries) must still count as the sandbox's.
+        box.requires("session_escape_tracking")
+        sb.exec(f'setsid sh -c "{_HEARTBEAT_LOOP.format(name="hb")}" >/dev/null 2>&1 &')
+        assert heartbeat_advances(sb)
+        assert wait_until(lambda: sb.get_live_pids(), timeout=20), "setsid daemon not tracked"
+        assert sb._has_pending_background_work() is True
+        sb.stop()
+        assert sb.get_live_pids() == set()
+        assert not heartbeat_advances(sb), "setsid daemon survived stop()"
+
+    def test_setsid_daemon_blocks_wait_for_processes_until_released(self, box, sb):
+        box.requires("session_escape_tracking")
+        sb.exec("setsid sleep 60 >/dev/null 2>&1 &")
+        msg = sb.wait_for_processes("skill", None, ping_interval_s=1, poll_interval_s=0.2)
+        assert msg is not None and "still running" in msg
+        for pid in list(sb.get_live_pids()):
+            sb.release_daemon(pid)
+        assert sb.wait_for_processes("skill", None, ping_interval_s=1, poll_interval_s=0.2) is None
+
+    def test_a_grandchild_orphaned_after_release_stays_released(self, box, sb):
+        # Release the whole tree while it is intact, then let the middle
+        # process exit: the grandchild is reparented to init, so no parent
+        # link leads back to a released ancestor any more.
+        box.requires("session_escape_tracking")
+        sb.write_file(
+            "/workspace/chain.py",
+            (
+                "import subprocess, time\n"
+                "subprocess.Popen(['sh', '-c', 'sleep 60 & sleep 3'])\n"
+                "time.sleep(60)\n"
+            ),
+        )
+        sb.exec("python3 /workspace/chain.py >/dev/null 2>&1 &")
+        assert wait_until(lambda: len(sb.get_live_pids()) >= 3, timeout=20)
+        for pid in list(sb.get_live_pids()):
+            sb.release_daemon(pid)
+        assert sb.get_live_pids() == set()
+        time.sleep(4)  # the middle sh has now exited and orphaned its sleep
+        assert sb.get_live_pids() == set()
 
     def test_get_live_pids_empty_when_nothing_runs_in_the_background(self, sb):
         sb.exec("echo hi")
@@ -392,28 +437,37 @@ class TestResourceLimits:
         if cpu_cap > (os.cpu_count() or 0):
             pytest.skip(f"host has fewer than {cpu_cap} CPUs")
         sb = box.sandbox(agconfig=box.config(idle_cpus=cpu_cap))
-        limit_text = ok(sb, "cat /sys/fs/cgroup/cpu.max")
-        quota_microseconds, period_microseconds = limit_text.split()
-        assert int(quota_microseconds) / int(period_microseconds) == cpu_cap
+        require_enforced(box, sb, "cpu")
+        ok(sb, "true")
+        assert effective_limits(sb, box.kind)[0] == cpu_cap
 
-        measurement = ok(sb, _BURN_AND_MEASURE)
-        average_cpus_used = float(measurement.split("average_cpus_used=")[1].split()[0])
+        average_cpus_used = average_cpus_used_by(sb, box.kind)
         assert cpu_cap * 0.3 < average_cpus_used <= cpu_cap * 1.15  # busy, yet never above the cap
 
     def test_update_limits_reaches_the_cgroup_cpu_quota(self, box, sb):
         box.requires("cgroup_limits")
-        if not backend_class(box.kind)._cfs_supported():
-            pytest.skip("kernel cannot enforce a CPU quota here (no cgroup cpu controller)")
+        require_enforced(box, sb, "cpu")
         ok(sb, "true")
         sb.update_limits(cpus=1.0)
-        quota, period = ok(sb, "cat /sys/fs/cgroup/cpu.max").split()
-        assert int(quota) / int(period) == min(1.0, os.cpu_count() or 1)
+        assert effective_limits(sb, box.kind)[0] == min(1.0, os.cpu_count() or 1)
 
     def test_update_limits_reaches_the_cgroup_memory_limit(self, box, sb):
         box.requires("cgroup_limits")
+        require_enforced(box, sb, "memory")
         ok(sb, "true")
         sb.update_limits(memory="256m")
-        assert int(ok(sb, "cat /sys/fs/cgroup/memory.max")) == 256 * 2**20
+        assert effective_limits(sb, box.kind)[1] == 256 * 2**20
+
+    def test_update_limits_none_leaves_the_other_limit_alone(self, box):
+        box.requires("cgroup_limits")
+        sb = box.sandbox(agconfig=box.config(idle_cpus=2, idle_memory="512m"))
+        require_enforced(box, sb, "cpu")
+        require_enforced(box, sb, "memory")
+        ok(sb, "true")
+        sb.update_limits(memory="256m")
+        assert effective_limits(sb, box.kind) == (2, 256 * 2**20)
+        sb.update_limits(cpus=1.0)
+        assert effective_limits(sb, box.kind) == (1.0, 256 * 2**20)
 
     @pytest.mark.parametrize(
         ("memory", "expected_bytes"),
@@ -426,14 +480,17 @@ class TestResourceLimits:
         if expected_bytes > host_memory:
             pytest.skip(f"host has less than {memory} of memory")
         sb = box.sandbox(agconfig=box.config(idle_memory=memory))
-        assert int(ok(sb, "cat /sys/fs/cgroup/memory.max")) == expected_bytes
+        require_enforced(box, sb, "memory")
+        ok(sb, "true")
+        assert effective_limits(sb, box.kind)[1] == expected_bytes
 
     def test_cpu_cap_above_the_host_cpu_count_is_not_clamped(self, box):
         box.requires("cgroup_limits")
         cap = (os.cpu_count() or 1) + 4  # above physical capacity: nonbinding
         sb = box.sandbox(agconfig=box.config(idle_cpus=cap))
-        quota_microseconds, period_microseconds = ok(sb, "cat /sys/fs/cgroup/cpu.max").split()
-        assert int(quota_microseconds) / int(period_microseconds) == cap
+        require_enforced(box, sb, "cpu")
+        ok(sb, "true")
+        assert effective_limits(sb, box.kind)[0] == cap
 
     def test_cpu_and_memory_bookkeeping_through_the_pool(self, sb):
         pool = agResourcePool(gpus=[0], idle_cpus=1.0, idle_memory="1024m")
@@ -474,16 +531,6 @@ class TestResourceLimits:
 
 
 # Starts busy loops for a few seconds and prints the CPU time the container's cgroup used meanwhile.
-_BURN_AND_MEASURE = r"""
-usage_usec() { awk '/^usage_usec/ {print $2}' /sys/fs/cgroup/cpu.stat; }
-before=$(usage_usec)
-for _ in $(seq 8); do timeout 4 sh -c 'while :; do :; done' & done
-wait
-after=$(usage_usec)
-echo "average_cpus_used=$(awk -v b=$before -v a=$after 'BEGIN {printf "%.2f", (a-b)/4000000}')"
-"""
-
-
 class TestGpuLeasing:
     """Physical-GPU leasing through the facade, against a fake pool (no real
     GPU needed: only the lease bookkeeping and the visible-devices env var are

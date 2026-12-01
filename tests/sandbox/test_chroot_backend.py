@@ -49,6 +49,14 @@ def _make_backend(**kwargs):
     return make_backend("chroot", **kwargs)
 
 
+@pytest.fixture
+def pgid_fallback(monkeypatch):
+    """Run with no cgroup mechanism, i.e. the process-group tracking fallback
+    these classes pin down. (With a mechanism, tracking reads the jail cgroup
+    instead -- see test_chroot_cgroup.py.)"""
+    monkeypatch.setattr("agency.sandbox.chroot.select_cgroup_factory", lambda: None)
+
+
 # ===========================================================================
 # 1. NON-CONTAINER FAMILY BEHAVIOURS
 #    What a backend that is not a container does for the agSandbox contract,
@@ -97,6 +105,7 @@ class TestDetachedExecution:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("pgid_fallback")
 class TestOwnHostPids:
     def test_matches_pgid_matched_pids(self, monkeypatch):
         sb = _make_backend()
@@ -487,6 +496,7 @@ class TestSanitizeTag:
         assert _sanitize_tag("a/b") != _sanitize_tag("a-b")
 
 
+@pytest.mark.usefixtures("pgid_fallback")
 class TestChrootDoesNotAdoptUnwatchedLivePids:
     def test_flag_disabled(self):
         assert _make_backend()._adopt_unwatched_live_pids is False
@@ -540,6 +550,7 @@ class TestChrootDoesNotAdoptUnwatchedLivePids:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("pgid_fallback")
 class TestChrootInvocationPgidTracking:
     def _sb(self, **kwargs):
         sb = _make_backend()
@@ -651,6 +662,7 @@ class TestChrootInvocationPgidTracking:
 
 
 @chroot
+@pytest.mark.usefixtures("pgid_fallback")
 class TestChrootDelayedChildSafety:
     """End-to-end reproduction, against a real jail, of the bug PGID-based
     tracking was introduced to fix: a child spawned by an already-tracked
@@ -661,7 +673,9 @@ class TestChrootDelayedChildSafety:
     chroot.py's module docstring), so both now agree the child is alive."""
 
     def test_setsid_detached_daemon_is_not_tracked(self):
-        """The accepted, deliberate blind spot (see chroot.py's module
+        """The accepted, deliberate blind spot OF THE PGID FALLBACK (used
+        only when no cgroup mechanism is usable -- with one, the jail
+        cgroup catches this process; see test_chroot_cgroup.py). See chroot.py's module
         docstring and TestChrootInvocationPgidTracking's class comment): a
         process that detaches into its own new process group via setsid
         (the same mechanism `nohup`/`disown`/many "daemonize" library

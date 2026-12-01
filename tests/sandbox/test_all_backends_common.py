@@ -113,6 +113,58 @@ def wait_until(predicate, *, timeout: float = 30.0, interval: float = 0.25):
         time.sleep(interval)
 
 
+def effective_limits(sandbox, kind: str) -> "tuple[float | None, int | None]":
+    """``(cpus, memory_bytes)`` actually in force for *sandbox* (None =
+    unlimited). Containers expose their cgroup inside the sandbox; a chroot
+    jail has no /sys, so its limits are read back from its cgroup from outside."""
+    if kind == "chroot":
+        driver = sandbox._backend._cgroup_driver()
+        limits = driver.read_limits()
+        return limits["cpus"], limits["memory_bytes"]
+    quota, period = ok(sandbox, "cat /sys/fs/cgroup/cpu.max").split()
+    memory = ok(sandbox, "cat /sys/fs/cgroup/memory.max")
+    return (
+        None if quota == "max" else int(quota) / int(period),
+        None if memory == "max" else int(memory),
+    )
+
+
+def require_enforced(box, sandbox, controller: str) -> None:
+    """Skip unless this host can enforce *controller* ("cpu"/"memory") for
+    the backend under test."""
+    if box.kind == "chroot":
+        driver = sandbox._backend._cgroup_driver()
+        if driver is None or controller not in driver.enforces:
+            pytest.skip(f"no cgroup {controller} controller usable for the chroot backend here")
+    elif controller == "cpu" and not backend_class(box.kind)._cfs_supported():
+        pytest.skip("kernel cannot enforce a CPU quota here (no cgroup cpu controller)")
+
+
+# Eight 4s busy loops; prints the average number of CPUs they consumed. A
+# container reads its own cgroup's accounting; a jail has no /sys, so it uses
+# the shell's `times` (CPU of waited-for children) instead.
+BURN_AND_MEASURE_CGROUP = r"""
+usage_usec() { awk '/^usage_usec/ {print $2}' /sys/fs/cgroup/cpu.stat; }
+before=$(usage_usec)
+for _ in $(seq 8); do timeout 4 sh -c 'while :; do :; done' & done
+wait
+after=$(usage_usec)
+echo "average_cpus_used=$(awk -v b=$before -v a=$after 'BEGIN {printf "%.2f", (a-b)/4000000}')"
+"""
+BURN_AND_MEASURE_TIMES = r"""
+for _ in $(seq 8); do timeout 4 sh -c 'while :; do :; done' & done
+wait
+times > /tmp/.agency_times  # not piped: a subshell would have no children
+tail -1 /tmp/.agency_times | awk '{ n = split($1, u, /[ms]/); m = split($2, k, /[ms]/);
+  printf "average_cpus_used=%.2f\n", ((u[1]*60 + u[2]) + (k[1]*60 + k[2])) / 4 }'
+"""
+
+
+def average_cpus_used(sandbox, kind: str) -> float:
+    script = BURN_AND_MEASURE_TIMES if kind == "chroot" else BURN_AND_MEASURE_CGROUP
+    return float(ok(sandbox, script).split("average_cpus_used=")[1].split()[0])
+
+
 def read_heartbeat(sandbox, name: str = "hb") -> str:
     out, rc = sandbox.exec(f"cat /workspace/{name}")
     return out.strip() if rc == 0 else ""

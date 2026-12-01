@@ -30,6 +30,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/sandbox/test_container_backends.py",
         "tests/sandbox/test_cpu_controller_probe.py",
         "tests/sandbox/test_chroot_backend.py",
+        "tests/sandbox/test_chroot_cgroup.py",
         "tests/sandbox/test_docker_backend.py",
         "tests/sandbox/test_podman_backend.py",
         "tests/sandbox/test_layer_squash.py",
