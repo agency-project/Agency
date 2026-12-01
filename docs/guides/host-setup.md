@@ -123,16 +123,10 @@ without backend credentials. On this provisioned host the ZFS/CRIU suites
 automatically -- they discover the `agency_host` pool on their own.
 
 Install the pinned CLIs on the host with `agency install-harnesses`; Agency
-mounts them into the sandbox read-only, so the sandbox image needs no CLIs. An
-image recipe with Python and Agency's runtime packages is provided:
-
-```sh
-sudo podman build -t localhost/agency-host-sandbox \
-  -f tests/host/fixtures/Dockerfile.sandbox .
-```
-
-Set `AGENCY_TEST_HARNESS_IMAGE=localhost/agency-host-sandbox` when running the
-live suites with this image. The native harness is supplied by Agency.
+mounts them into the sandbox read-only, so the sandbox image needs no CLIs.
+The live suites run on the default base image (`python:3.12-slim`); Agency
+installs its runtime packages into a cached prepared image on first use, so no
+image needs to be built beforehand. The native harness is supplied by Agency.
 
 After provisioning, supply the backend credentials and, for the CRIU LLM
 continuity test, `AGENCY_TEST_API_KEY_FILE` (a private file), then launch:

@@ -24,9 +24,9 @@ from agency.sandbox.agsandbox import agSandbox
 from agency.utils.agutil import new_uds_path
 from ._rootful_zfs_detect import criu_available, rootful_linux, zfs_parent
 
-# The six-harness sandbox image the matrix expects: the same local image the
-# CRIU tests use (built with tests/host/fixtures/Dockerfile.sandbox plus the
-# harness runtimes, or any image that can run the pinned CLIs).
+# The six-harness sandbox image the matrix expects: any image that can run
+# the pinned CLIs (the default python:3.12-slim base works; Agency installs
+# its runtime packages into a cached prepared image on first use).
 MATRIX_IMAGE = "agency-sandbox:latest"
 MATRIX_TURNS = 3
 
