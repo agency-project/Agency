@@ -107,11 +107,15 @@ import json,os,signal,termios,tty
 assert os.tcgetpgrp(0)==os.getpgrp()==os.getpid()
 assert os.ttyname(0)==os.environ['EXPECTED_TTY']
 tty.setcbreak(0)
-signal.signal(signal.SIGINT,lambda *_: print('NATIVE_SIGINT',flush=True))
-signal.signal(signal.SIGWINCH,lambda *_: print('NATIVE_SIZE',os.get_terminal_size(0).columns,flush=True))
-print('CHILD_READY',flush=True)
+# os.write, not print: a handler printing into a stdout the main code is
+# already printing to raises "reentrant call".
+def say(*words):
+ os.write(1,(' '.join(map(str,words))+chr(10)).encode())
+signal.signal(signal.SIGINT,lambda *_: say('NATIVE_SIGINT'))
+signal.signal(signal.SIGWINCH,lambda *_: say('NATIVE_SIZE',os.get_terminal_size(0).columns))
+say('CHILD_READY')
 assert os.read(0,1)==b'x'
-print('NATIVE_INPUT',flush=True)
+say('NATIVE_INPUT')
 assert os.read(0,1)==b'q'
 os._exit(7)  # leave cbreak mode behind: restore must repair forced exits too
 """

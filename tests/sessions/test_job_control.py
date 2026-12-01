@@ -49,15 +49,19 @@ from pathlib import Path
 Path(os.environ['JOB_CONTROL_FIXTURE_ROOT']).joinpath('cli.pid').write_text(str(os.getpid()))
 tty.setcbreak(0)
 raw=termios.tcgetattr(0)
+# os.write, not print: SIGCONT can arrive while the main loop is printing, and a
+# buffered stdout raises "reentrant call" when the handler prints into it.
+def say(*words):
+ os.write(1,(' '.join(map(str,words))+chr(10)).encode())
 def continued(*_):
- print('JOB_CONT',os.tcgetpgrp(0)==os.getpgrp(),termios.tcgetattr(0)==raw,flush=True)
+ say('JOB_CONT',os.tcgetpgrp(0)==os.getpgrp(),termios.tcgetattr(0)==raw)
 signal.signal(signal.SIGCONT,continued)
-print('JOB_READY',flush=True)
+say('JOB_READY')
 while True:
  data=os.read(0,1)
  if data==b'q':break
- print('JOB_INPUT',data.hex(),flush=True)
-print('CLI_FINISHED',flush=True)
+ say('JOB_INPUT',data.hex())
+say('CLI_FINISHED')
 sys.exit(7)
 """
     )
@@ -111,8 +115,11 @@ print('JOB_FINISHED',flush=True)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             wrapper = tmp_path / "wrapper.pid"
-            if wrapper.exists() and _state(int(wrapper.read_text())) == "T":
-                return
+            try:
+                if wrapper.exists() and _state(int(wrapper.read_text())) == "T":
+                    return
+            except FileNotFoundError:  # the wrapper died: show why, not a /proc path
+                break
             time.sleep(0.02)
         pytest.fail(received.decode(errors="replace"))
 
