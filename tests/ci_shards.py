@@ -1,13 +1,14 @@
 """CI shard definitions for the sandbox/harness pytest job.
 
 The CI workflow (.github/workflows/tests.yml) runs tests/sandbox and
-tests/harness as 9 parallel matrix shards, each serial on its own runner,
+tests/harness as 10 parallel matrix shards, each serial on its own runner,
 because those tests are sensitive to CPU contention (cgroup throughput
 assertions, wall-clock budgets, ptrace timing). The split follows observed
 CI wall time: the x3-backend parametrized contract file ran ~22 minutes
-alone, so it was split by domain into four files (exec/file I/O,
-mounts/isolation/lifecycle, checkpoints/process tracking,
-resources/network/ptrace) with one runner each. The remaining sandbox files
+alone, so it was split by domain into five files (exec/file I/O,
+mounts/isolation/lifecycle, agent save/load and process tracking,
+ptrace ingest/daemons/unix sockets, resources/network/ptrace) with one
+runner each. The remaining sandbox files
 split in two (mock-heavy container unit tests vs real-runtime backend
 files), and the harness side splits into the slow live-CLI PTY tier plus
 two halves of everything else (ptrace/daemon/containers vs PTY fakes and
@@ -22,14 +23,17 @@ from __future__ import annotations
 _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
     # The tier-3 contract file, split by domain so each part gets a runner:
     # exec/file I/O/workspace/output_dir, mounts/isolation/lifecycle,
-    # checkpoints/process tracking/daemons/sockets, and
-    # resources/GPU/network/ptrace/pause.
+    # agent save/load and process tracking, ptrace ingest/daemons/sockets,
+    # and resources/GPU/network/ptrace/pause.
     "all_backends_contract": [
         "tests/sandbox/test_all_backends.py",
         "tests/sandbox/test_all_backends_common.py",
     ],
     "all_backends_lifecycle": ["tests/sandbox/test_all_backends_lifecycle.py"],
     "all_backends_checkpoints": ["tests/sandbox/test_all_backends_checkpoints.py"],
+    "all_backends_ptrace_ingest_daemons_sockets": [
+        "tests/sandbox/test_all_backends_ptrace_ingest_daemons_sockets.py"
+    ],
     "all_backends_resources": ["tests/sandbox/test_all_backends_resources.py"],
     # The remaining sandbox files, in two halves. The first is the
     # mock-heavy container-family unit file plus the small host/liveness

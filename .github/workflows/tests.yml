@@ -31,10 +31,10 @@ jobs:
   # Sandbox + harness tests. These are sensitive to CPU contention
   # (cgroup throughput assertions, wall-clock budgets, ptrace timing), so
   # every shard runs serially on its own runner -- never with xdist.
-  # Nine shards, each sized to stay well under ~8 minutes of pytest: the
-  # x3-backend parametrized contract file is split four ways (exec/file I/O,
-  # mounts/isolation/lifecycle, checkpoints/process tracking,
-  # resources/network/ptrace); the remaining sandbox files split in two
+  # Ten shards, each sized to stay well under ~8 minutes of pytest: the
+  # x3-backend parametrized contract file is split five ways (exec/file I/O,
+  # mounts/isolation/lifecycle, agent save/load and process tracking,
+  # ptrace ingest/daemons/unix sockets, resources/network/ptrace); the remaining sandbox files split in two
   # (mock-heavy container unit tests vs the real-runtime backend files); and
   # the harness side splits into the slow live-CLI PTY tier plus two halves
   # of everything else (ptrace/daemon/containers vs PTY fakes/adapters). The
@@ -50,6 +50,7 @@ jobs:
             all_backends_contract,
             all_backends_lifecycle,
             all_backends_checkpoints,
+            all_backends_ptrace_ingest_daemons_sockets,
             all_backends_resources,
             sandbox_backends,
             sandbox_runtimes,
@@ -75,7 +76,7 @@ jobs:
           uv pip install -e ".[dev]"
 
       - name: Install harness CLIs
-        # Each of the 9 shards downloads the same harness packages from
+        # Each of the 10 shards downloads the same harness packages from
         # external CDNs; concurrent bursts occasionally hit TLS handshake
         # timeouts, so retry the whole install before failing the shard.
         run: |
