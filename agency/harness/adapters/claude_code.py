@@ -521,7 +521,9 @@ class ClaudeDriver(PtyDriver):
             event.update(kind="stop", text=payload.get("last_assistant_message") or "")
         elif kind in {"StopFailure", "SessionEnd"}:
             error = payload.get("error", "session ended")
-            event.update(kind="error", error=f"Claude {kind}: {error}")
+            # SessionEnd carries why the session ended; keep it for diagnosis.
+            reason = f" (reason={payload['reason']})" if payload.get("reason") else ""
+            event.update(kind="error", error=f"Claude {kind}: {error}{reason}")
         else:
             return None
         return event

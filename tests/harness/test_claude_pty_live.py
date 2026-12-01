@@ -5,7 +5,6 @@ import copy
 import json
 import re
 import threading
-import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +19,7 @@ from agency.harness.daemon import HarnessManager
 from tests.harness_installs import require_harness
 from agency.harness.protocol import HarnessAttemptRequest, PromptPayload
 from agency.harness.ptrace.supervisor import ptrace_available
+from agency.llm.message_store import split_request_envelope
 from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.agdatalogger import agDataLogger
 
@@ -35,8 +35,14 @@ class SyntheticBackend:
     def __init__(self, mode):
         self.mode = mode
         self.requests = []
+        # (kind, current turn text) per request, in arrival order.
+        self.classified = []
         self.started = threading.Event()
-        self.interrupted = threading.Event()
+        self._lock = threading.Lock()
+        # Only ever incremented: a later request can never erase the evidence
+        # that an earlier one was cancelled.
+        self.cancellations = 0
+        self.uncancelled = []
 
     def build_kwargs(self, messages, tools):
         return {"messages": messages, "tools": tools}
@@ -67,10 +73,26 @@ class SyntheticBackend:
             return str(request.get("prompt") or "")
         return texts[-1]
 
+    def _cancelled(self, event):
+        with self._lock:
+            self.cancellations += 1
+        event.set()
+
+    def describe_requests(self) -> str:
+        return "\n".join(
+            f"  request {index}: {kind} {text[:160]!r}"
+            for index, (kind, text) in enumerate(self.classified)
+        )
+
     def dispatch_stream(self, request, *, on_client=None):
         self.requests.append(copy.deepcopy(request))
         turn = self._current_turn_text(request)
-        if "SLOW_GENERATION" in turn and "REDIRECT_EVIDENCE" not in turn:
+        # Metadata calls (titles, summaries) quote the prompt but carry no
+        # tool definitions; only a real turn request may block.
+        is_turn = split_request_envelope(request["messages"])[1]["tools"] is not None
+        slow = is_turn and "SLOW_GENERATION" in turn and "REDIRECT_EVIDENCE" not in turn
+        self.classified.append(("slow" if slow else "turn" if is_turn else "metadata", turn))
+        if slow:
             if self.mode == "tool":
                 yield {
                     "type": "content",
@@ -84,18 +106,16 @@ class SyntheticBackend:
                 }
                 yield {"type": "usage", "usage": None, "stop_reason": "tool_use"}
                 return
-            # Re-arm before registering the disconnect hook: a stale set Event
-            # (from an earlier interrupted turn) would pass the wait below
-            # instantly and yield nothing; and once on_client() is handed out,
-            # the server may call it at any moment, so the clear must happen
-            # before, never after.
-            self.interrupted.clear()
+            # One event per request, so no request can consume or reset
+            # another's cancellation.
+            cancelled = threading.Event()
             if on_client:
-                on_client(SimpleNamespace(close=self.interrupted.set))
+                on_client(SimpleNamespace(close=lambda: self._cancelled(cancelled)))
             self.started.set()
-            assert self.interrupted.wait(30), (
-                "Claude disconnect did not cancel the host model request"
-            )
+            # This runs on the server's thread, where an assert would only be
+            # logged; the tests assert on uncancelled instead.
+            if not cancelled.wait(30):
+                self.uncancelled.append(turn)
             return
         yield {"type": "content", "index": 0, "block_type": "text", "text": "NATIVE_REPLY"}
         yield {
@@ -145,7 +165,7 @@ def test_real_claude_interrupt_acknowledgment_and_resumed_transcript(mode, monke
     from agency.agpolicy import agpolicy
 
     def syscall(event):
-        if event.argv and event.argv[0].endswith("sleep"):
+        if mode == "tool" and event.argv and event.argv[0].endswith("sleep"):
             backend.started.set()
         return True
 
@@ -233,14 +253,9 @@ def test_real_claude_interrupt_acknowledgment_and_resumed_transcript(mode, monke
             worker = threading.Thread(target=run, daemon=True)
             worker.start()
             if index == 1:
-                assert backend.started.wait(40), (results, errors)
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline:
-                    handler = daemon._redirect_handler
-                    if handler is not None and handler.__self__._active:
-                        break
-                    time.sleep(0.01)
-                with HarnessInteractionClient(str(root / "sandbox.sock"), timeout_s=50) as client:
+                assert backend.started.wait(40), (results, errors, backend.describe_requests())
+                # The daemon holds a redirect until the attempt accepts one.
+                with HarnessInteractionClient(str(root / "sandbox.sock"), timeout_s=90) as client:
                     assert client.redirect_harness("0", "MUST_NOT_REACH_SECOND_RUN") is False
                     assert client.redirect_harness("1", "REDIRECT_EVIDENCE") is True
             worker.join(65)
@@ -262,8 +277,10 @@ def test_real_claude_interrupt_acknowledgment_and_resumed_transcript(mode, monke
             host = None
         assert any("REDIRECT_EVIDENCE" in json.dumps(r) for r in backend.requests)
         if mode == "generation":
-            assert backend.interrupted.is_set()
+            assert backend.cancellations >= 1, backend.describe_requests()
+        assert not backend.uncancelled, (backend.uncancelled, backend.describe_requests())
     finally:
+        print("MODEL REQUESTS\n" + backend.describe_requests())
         daemon.control("cancel", request_id=daemon._current_request_id)
         if worker is not None:
             worker.join(5)
@@ -308,13 +325,11 @@ def test_public_agent_redirect_and_late_queue_in_docker(monkeypatch, tmp_path):
         first = owner.run(skill, agdata(instruction="FIRST_RUN"))
         assert first.wait(timeout=90).to_dict() == {"result": "NATIVE_REPLY"}
         result = owner.run(skill, agdata(instruction="SLOW_GENERATION"))
-        assert backend.started.wait(60)
-        # The model request follows the native submit hook; allow its filesystem
-        # acknowledgment to be collected by the sandbox adapter polling thread.
-        time.sleep(0.1)
+        assert backend.started.wait(60), backend.describe_requests()
+        # The daemon holds this redirect until the attempt accepts one.
         owner.redirect(result, "REDIRECT_EVIDENCE")
         assert result.wait(timeout=60).to_dict() == {"result": "NATIVE_REPLY"}
-        assert backend.interrupted.is_set()
+        assert backend.cancellations >= 1, backend.describe_requests()
         # The successful run hibernated its sandbox. A late redirect must enqueue
         # without trying to reach that stopped daemon or waking a new execution.
         owner.redirect(first, "LATE_CONTEXT_EVIDENCE")
@@ -332,7 +347,9 @@ def test_public_agent_redirect_and_late_queue_in_docker(monkeypatch, tmp_path):
             "REDIRECT_EVIDENCE" in json.dumps(r) and "[Agency redirect]" in json.dumps(r)
             for r in backend.requests
         )
+        assert not backend.uncancelled, (backend.uncancelled, backend.describe_requests())
     finally:
+        print("MODEL REQUESTS\n" + backend.describe_requests())
         if result is not None and result.is_pending():
             owner.cancel(result)
         if owner.sandbox is not None:
