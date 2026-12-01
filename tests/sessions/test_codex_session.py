@@ -229,7 +229,7 @@ def test_fake_codex_session_end_to_end(make_codex):
 
 @pytest.mark.parametrize("daemon", [True, False])
 def test_no_daemon_is_passed_only_to_builds_that_have_a_daemon(make_codex, tmp_path, daemon):
-    """The pinned Codex 0.147.0 has no shared daemon and rejects --no-daemon."""
+    """Codex 0.147.0 has no shared daemon and rejects --no-daemon."""
     binary = tmp_path / "codex"
     listing = "Options:\n      --no-daemon  Run without the background server\n" if daemon else ""
     binary.write_text(f"#!/bin/sh\ncat <<'END'\nUsage: codex [OPTIONS]\n{listing}END\n")
@@ -245,7 +245,7 @@ def test_no_daemon_probe_tolerates_an_unrunnable_binary(tmp_path):
 
 @pytest.mark.parametrize(
     ("reported", "warned"),
-    [("codex-cli 0.147.0", None), ("codex-cli 0.162.1", None), ("codex-cli 0.172.0", "0.172.0")],
+    [("codex-cli 0.172.0", None), ("codex-cli 0.162.1", None), ("codex-cli 0.199.0", "0.199.0")],
 )
 def test_only_an_unvalidated_codex_version_is_reported(tmp_path, reported, warned):
     binary = tmp_path / "codex"

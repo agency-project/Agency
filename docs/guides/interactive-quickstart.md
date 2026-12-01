@@ -17,7 +17,8 @@ or `agency install-harnesses`.
   once on its own; Agency does not log in for you.
 - A real terminal. Piped or redirected input is rejected in this mode.
 
-Codex 0.147.0 (the version Agency pins) and 0.162.1 are the validated builds.
+Codex 0.172.0 (the version Agency pins), 0.162.1 and 0.147.0 are the validated
+builds.
 Claude Code was validated with 2.1.299 and 2.1.332.
 
 ## 1. Start a session
