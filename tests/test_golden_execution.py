@@ -53,7 +53,7 @@ from tests.harness_installs import skip_or_fail
 from .conftest import CONTAINER_BACKEND
 
 # for_config() currently uses these strings; there is no harness enum/registry.
-HARNESSES = ("native", "claude_code", "codex", "opencode", "grok")
+HARNESSES = ("native", "claude_code", "codex", "opencode", "grok", "kimi")
 INPUT = "golden invocation input"
 QUEUED = "golden queued message"
 REDIRECT = "golden redirect"
@@ -79,7 +79,17 @@ def _harness_problem(harness: str, image: str) -> "str | None":
     volumes = [arg for src, dst, mode in mounts.values() for arg in ("-v", f"{src}:{dst}:{mode}")]
     try:
         proc = subprocess.run(
-            [CONTAINER_BACKEND, "run", "--rm", *volumes, image, binary, "--version"],
+            [
+                CONTAINER_BACKEND,
+                "run",
+                "--rm",
+                "-e",
+                "KIMI_CODE_NO_AUTO_UPDATE=1",
+                *volumes,
+                image,
+                binary,
+                "--version",
+            ],
             capture_output=True,
             text=True,
             timeout=120,
@@ -207,7 +217,22 @@ class _GoldenReplay(_MockBackend):
 
 
 @pytest.mark.timeout(420)
-@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(
+    "harness",
+    [
+        pytest.param(
+            "kimi",
+            marks=pytest.mark.xfail(
+                reason="Kimi's interrupt handling ends the whole session (StopFailure: "
+                "session ended) instead of just the current turn, so the golden "
+                "redirect phase cannot complete. Tracked for a driver fix; all "
+                "other lifecycle phases pass up to that point.",
+                strict=True,
+            ),
+        ),
+        *(name for name in HARNESSES if name != "kimi"),
+    ],
+)
 def test_golden_execution(harness, golden_image, harness_ready, golden_profile, monkeypatch):
     # Keep the span in the call: pytest does not throw failures into yield fixtures.
     with agprof.span(f"golden-execution:{harness}"):

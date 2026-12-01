@@ -91,7 +91,8 @@ def test_claude_completed_turn_survives_damaged_usage_rows_without_changing_nati
         b"\xff\n"
         b'{"message":null}\n'
         b'{"message":{"usage":[]}}\n'
-        b'{"message":{"usage":{"input_tokens":5,"output_tokens":7}}}\n'
+        b'{"type":"assistant","message":{"content":[{"type":"text","text":"Task finished."}],'
+        b'"usage":{"input_tokens":5,"output_tokens":7}}}\n'
         b'{"unfinished":'
     )
     event = {"text": "Task finished."}
@@ -100,3 +101,28 @@ def test_claude_completed_turn_survives_damaged_usage_rows_without_changing_nati
     assert event["input_tokens"] == 7
     assert event["output_tokens"] == 10
     assert driver.snapshot() == native
+
+
+def test_claude_completion_fails_instead_of_saving_a_transcript_without_the_reply():
+    driver = object.__new__(ClaudeDriver)
+    driver._attempt_offset = 0
+    driver.TRANSCRIPT_REPLY_TIMEOUT_S = 0.2
+    driver._transcript = lambda: b'{"type":"user","message":{"content":"[Agency run]\\nq"}}\n'
+    with pytest.raises(RuntimeError, match="transcript has no reply"):
+        driver.completed({"text": "answer"})
+
+
+def test_claude_completion_waits_for_a_reply_written_after_its_stop_hook():
+    driver = object.__new__(ClaudeDriver)
+    driver._attempt_offset = 0
+    reply = b'{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}\n'
+    reads = []
+
+    def transcript():
+        reads.append(None)
+        return reply if len(reads) >= 3 else b""
+
+    driver._transcript = transcript
+    assert driver.completed({"text": "answer"})
+    assert driver.snapshot() == reply
+    assert len(reads) == 3

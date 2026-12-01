@@ -64,13 +64,12 @@ class GrokDriver(_HookPtyDriver):
         if current.startswith("│ ❯"):
             return current
         # Some Grok releases leave the cursor on the login footer. Only
-        # accept an off-cursor prompt inside the composer's input border.
+        # accept an off-cursor prompt inside the composer's input border: its
+        # top border sits directly above the prompt line. A transcript prompt
+        # has no border; a restored multi-line draft may continue below, so
+        # the line after the prompt is not required to be the bottom border.
         for i in range(len(lines) - 2, 0, -1):
-            if (
-                lines[i].strip().startswith("│ ❯")
-                and lines[i - 1].strip().startswith("╭")
-                and lines[i + 1].strip().startswith("╰")
-            ):
+            if lines[i].strip().startswith("│ ❯") and lines[i - 1].strip().startswith("╭"):
                 return lines[i].strip()
         return ""
 

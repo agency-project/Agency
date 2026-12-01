@@ -1,14 +1,15 @@
 """CI shard definitions for the sandbox/harness pytest job.
 
 The CI workflow (.github/workflows/tests.yml) runs tests/sandbox and
-tests/harness as 4 parallel matrix shards, each serial on its own runner,
+tests/harness as 5 parallel matrix shards, each serial on its own runner,
 because those tests are sensitive to CPU contention (cgroup throughput
 assertions, wall-clock budgets, ptrace timing). The split follows observed
 CI wall time: the x3-backend parametrized contract file ran ~22 minutes
 alone, so it was split into two files (contract basics vs checkpoints and
 process tracking) that get one runner each; the remaining files split by
 domain -- container-backend behavior (drivers, squash, hibernation,
-ZFS/CRIU) vs harness PTY/ptrace/daemon/adapter behavior -- one runner each.
+ZFS/CRIU) vs harness behavior -- and the harness side splits again into
+the slow live-CLI PTY tier vs everything else.
 
 Everything outside tests/sandbox and tests/harness runs in the separate
 "general" job with pytest-xdist and needs no shard list.
@@ -42,7 +43,18 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/sandbox/test_cow_zfs.py",
         "tests/sandbox/test_harness_checkpoint_matrix_linux.py",
     ],
-    # The remaining harness files: PTY/ptrace/daemon/adapter behavior.
+    # The remaining harness files split in two by runtime profile. The
+    # *_live tier drives real harness TUIs through full container
+    # lifecycles (boot, attempt, interrupt, hibernate, resume) -- by far
+    # the slowest files, and the ones most sensitive to a busy runner.
+    "harness_live_pty": [
+        "tests/harness/test_external_pty_live.py",
+        "tests/harness/test_claude_pty_live.py",
+        "tests/harness/test_kimi_pty_live.py",
+        "tests/harness/test_context_window_live.py",
+    ],
+    # Everything else: PTY/ptrace/daemon/adapter behavior against fakes
+    # and short-lived containers.
     "harness_everything_else": [
         "tests/harness/test_external_pty.py",
         "tests/harness/test_harness_contract.py",
@@ -61,7 +73,6 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_time_ctrl_linux.py",
         "tests/harness/test_claude_prompt_ack.py",
         "tests/harness/test_context_window.py",
-        "tests/harness/test_context_window_live.py",
         "tests/harness/test_protocol.py",
         "tests/harness/test_gpu_exec_gate_linux.py",
         "tests/harness/test_fast_resume.py",
@@ -70,9 +81,6 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_claude_pty.py",
         "tests/harness/test_checkpoint_handoff_linux.py",
         "tests/harness/test_attribution_smoke.py",
-        "tests/harness/test_external_pty_live.py",
-        "tests/harness/test_claude_pty_live.py",
-        "tests/harness/test_kimi_pty_live.py",
         "tests/harness/test_host_services_client_mount.py",
         "tests/harness/test_executable_container.py",
         "tests/harness/test_dual_uds_rpc.py",

@@ -111,6 +111,11 @@ class PtyDriver:
             "XDG_DATA_HOME": str(root / "data"),
             "XDG_CACHE_HOME": str(root / "cache"),
             "XDG_STATE_HOME": str(root / "state"),
+            # Kimi's launcher runs an update preflight on every start that
+            # can install the newest CLI into its cache and re-exec it,
+            # replacing the pinned version mid-session. Harmless no-op for
+            # the harnesses without an updater.
+            "KIMI_CODE_NO_AUTO_UPDATE": "1",
         }
         self.argv = [adapter.binary()]
         self._configure(adapter, runtime, max_steps)

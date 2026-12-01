@@ -589,19 +589,38 @@ class _ContainerBackendBase(agsandbox_backend):
         """Deterministic image tag for this backend's prepared base image.
 
         Derived from the configured base image so different bases get
-        different prepared images, and identical bases share one. The
-        suffix records the tool-set definition's content, so changing the
-        required packages produces a new tag and a rebuild instead of
-        silently reusing a stale image.
+        different prepared images, and identical bases share one. Two
+        suffixes record what the prepared image actually contains:
+
+        * the base image's local ID -- the runtime's content identity of
+          the exact base layers the prepared image was built on. A
+          re-pulled base (upstream republished the tag with new layers)
+          gets a new ID and therefore a new prepared image, instead of
+          silently reusing one whose layer chain descends from the old
+          base. The squash accumulator's prefix check compares the
+          lifecycle chain against the CURRENT base's chain; a stale
+          prepared image breaks that prefix forever (observed: a base
+          tag republished upstream left every sandbox's fast squash
+          falling back to export/import).
+        * the tool-set definition's content digest, so changing the
+          required packages produces a new tag and a rebuild.
+
+        Returns None when the base image's ID cannot be read (not
+        pulled, or the runtime is unreachable) -- the caller falls back
+        to the unprepared base image rather than caching a prepared
+        image of unknown parentage.
         """
         import hashlib
 
         from .sandbox_tools import SANDBOX_PYTHON_PACKAGES, SANDBOX_SYSTEM_PACKAGES
 
+        base_id = self._image_id(self._resolve_image(self._base_image))
+        if base_id is None:
+            return ""
         content = ";".join(SANDBOX_SYSTEM_PACKAGES + SANDBOX_PYTHON_PACKAGES)
         content_digest = hashlib.sha256(content.encode()).hexdigest()[:12]
         base = self._base_image.replace("/", "_").replace(":", "_")
-        return f"agency-sandbox-prepared-{base}-{content_digest}"
+        return f"agency-sandbox-prepared-{base}-{base_id[:16]}-{content_digest}"
 
     def _image_exists(self, image: str) -> bool:
         """Whether *image* exists in the local runtime's store."""
@@ -617,6 +636,18 @@ class _ContainerBackendBase(agsandbox_backend):
         )
         return probe.returncode == 0
 
+    def _image_id(self, image_ref: str) -> "str | None":
+        """The image's local ID (content identity of its config+layers), or
+        None when it cannot be read (not pulled, runtime unreachable)."""
+        probe = self._run(
+            [self._runtime, "image", "inspect", "--format", "{{.Id}}", image_ref],
+            check=False,
+            timeout=self._agconfig.sandbox.inspect_timeout_s,
+        )
+        if probe.returncode != 0:
+            return None
+        return probe.stdout.decode("utf-8", errors="replace").strip() or None
+
     def _prepared_base_image(self) -> str:
         """The image every fresh container starts from: the configured base
         image with the shared sandbox tool set baked in.
@@ -629,6 +660,18 @@ class _ContainerBackendBase(agsandbox_backend):
         unprepared base image rather than making sandboxes impossible.
         """
         prepared = self._prepared_image_name()
+        if not prepared:
+            # The base image's ID is unreadable (not pulled, runtime down);
+            # do not cache a prepared image of unknown parentage.
+            base_resolved = self._resolve_image(self._base_image)
+            print(
+                "[agsandbox_backend] WARNING: could not read the base image's "
+                f"ID for {base_resolved}; starting from the unprepared base "
+                "image (no prepared-image cache this run)",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+            return base_resolved
         if self._image_exists(prepared):
             return prepared
 

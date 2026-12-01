@@ -6,7 +6,9 @@ one per harness. Used by `tests/integration/test_replay_real_recording.py`.
 
 ## When to refresh
 
-- Agency's own transcript format changes, or
+- Agency's own transcript format changes,
+- a harness pin changes (the recording must be replayed with the same harness
+  version that made it -- see *Version stamps* below), or
 - you want a different recorded conversation.
 
 Older recordings (pre `message_block_lookup`) carry their block payloads in
@@ -41,6 +43,13 @@ db.commit()
   done
   ```
 
+  The benchmarks suite pins its own (older) Agency API; if its `benchmark.py`
+  no longer runs against a current Agency checkout, an equivalent recording is
+  just one real `Agent.run` of the test's own `_bug_localizer_skill()` against
+  the instance's SWE-bench image (`agency-bench/bug-localization-py312:<id>`,
+  Python 3.11+ -- the daemon needs `tomllib`) with a live LLM, followed by
+  step 2 below.
+
 - **2. Freeze each run's db and copy `result.json`** — run this from the same directory:
   ```bash
   python3 - "$AGENCY_DIR" <<'EOF'
@@ -70,6 +79,18 @@ db.commit()
   ```bash
   cd "$AGENCY_DIR" && pytest tests/integration/test_replay_real_recording.py -v
   ```
+
+## Version stamps
+
+Every `agent_created` event carries a `provenance` record (agency version and
+commit, Python version, and the harness binary's self-reported `--version`
+output). `test_replay_real_recording.py` compares the recording's harness
+version against the installed pin and **warns** on mismatch or on a missing
+stamp (pre-stamping recordings have none). Treat that warning as "re-record
+soon": positional replay can misalign across harness versions -- codex 0.172
+added a title-generation model request the 0.147-era recordings never saw, and
+replay served it a recorded conversation answer, which surfaced as a bogus
+"high demand" error in CI.
 
 ## Why `VACUUM INTO`
 

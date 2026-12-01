@@ -329,7 +329,6 @@ class PtyExecution:
                     )
                 self._launched = True
             self.runtime.register_control_handle(self.handle)
-            self.runtime.register_redirect(self.redirect)
             with phase("harness:startup_ready"):
                 self._wait_until(
                     lambda: self.driver.ready(self.handle), "startup input", self.START_TIMEOUT
@@ -338,6 +337,9 @@ class PtyExecution:
                 self._submit(prompt, "run")
             with self._lock:
                 self._active = True
+            # Registered only once a redirect can actually be delivered, so the
+            # daemon can make an early redirect wait for this instead of failing.
+            self.runtime.register_redirect(self.redirect)
             last_poll = time.monotonic()
             last_generation = self.handle.terminal_screen()[3]
             # Explicit envelope, not a claim of idle CPU: the CLI may be

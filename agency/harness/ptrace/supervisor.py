@@ -415,9 +415,21 @@ class agProxyPtraceHandle:
     def wait(self, timeout: "float | None" = None) -> "tuple[str, str, int]":
         """Block until the root process exits (or *timeout* elapses).
         Returns `(stdout, stderr, returncode)`, mirroring `agSandbox.exec()`'s
-        shape with stderr broken out separately."""
+        shape with stderr broken out separately.
+
+        When the tracer thread itself died from an unhandled exception, the
+        traced tree was killed by the tracer's crash handler and the real
+        cause is appended to *stderr* -- without it, the tree's death would
+        masquerade as a kill with no explanation (and had the tracer not
+        killed it, every seccomp-trapped syscall would have returned ENOSYS
+        instead)."""
         returncode = self._loop.join(timeout=timeout)
         stdout, stderr = self._loop.read_output()
+        tracer_error = getattr(self._loop, "_tracer_error", None)
+        if tracer_error is not None:
+            stderr = (
+                f"{stderr}\n" if stderr else ""
+            ) + f"[agproxy_ptrace] tracer thread died: {tracer_error!r}"
         return stdout, stderr, (returncode if returncode is not None else -1)
 
     def write_terminal(self, data: bytes) -> None:

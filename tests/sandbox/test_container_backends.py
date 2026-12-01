@@ -262,6 +262,55 @@ IMAGE_ID = "--format={{.Id}}"
 # ===========================================================================
 
 
+class TestPreparedImageName:
+    """The prepared-image tag must identify the exact base layers it was
+    built on, not just the tool set: a re-pulled base tag (upstream
+    republished it with new layers) must produce a new prepared image
+    instead of silently reusing one whose chain descends from the old
+    base -- that mismatch broke the squash accumulator's prefix check
+    (every fast squash fell back to export/import) on a host whose base
+    tag had been republished after the prepared image was built."""
+
+    def test_tag_includes_base_id_and_toolset_digest(self, container_runtime):
+        from tests.sandbox.conftest import make_backend
+
+        backend = make_backend(container_runtime)
+        base_id = "sha256:" + "a" * 64
+        with patch.object(type(backend), "_image_id", return_value=base_id) as _probe:
+            name = backend._prepared_image_name()
+        base_part = backend._base_image.replace("/", "_").replace(":", "_")
+        assert name == (f"agency-sandbox-prepared-{base_part}-{base_id[:16]}-14899c8476da"), (
+            "tag must carry the base image's ID prefix and the toolset digest"
+        )
+
+    def test_repulled_base_invalidates_the_prepared_image(self, container_runtime):
+        """Same base tag, new content (new local ID) -> different prepared
+        image name, so the stale one is never reused."""
+        from tests.sandbox.conftest import make_backend
+
+        backend = make_backend(container_runtime)
+        with patch.object(type(backend), "_image_id", return_value="sha256:" + "a" * 64):
+            before = backend._prepared_image_name()
+        with patch.object(type(backend), "_image_id", return_value="sha256:" + "b" * 64):
+            after = backend._prepared_image_name()
+        assert before != after
+
+    def test_unreadable_base_id_means_no_prepared_image(self, container_runtime):
+        """Base image's ID unreadable (not pulled, runtime down) -> empty
+        name; _prepared_base_image falls back to the unprepared base
+        rather than caching a prepared image of unknown parentage."""
+        from tests.sandbox.conftest import make_backend
+
+        backend = make_backend(container_runtime)
+        with patch.object(type(backend), "_image_id", return_value=None):
+            assert backend._prepared_image_name() == ""
+            resolved = backend._resolve_image(backend._base_image)
+            with patch.object(type(backend), "_image_exists", return_value=False):
+                # Never builds; returns the unprepared base directly.
+                result = backend._prepared_base_image()
+            assert result == resolved
+
+
 class TestPidAlive:
     def test_own_pid_is_alive(self):
         assert _container._pid_alive(os.getpid()) is True

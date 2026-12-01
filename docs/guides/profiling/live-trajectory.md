@@ -4,8 +4,8 @@ Open `/profiler?run=live&view=trajectory` on the existing Agency web server.
 The Trajectory tab shows activity starts, running calls, returned evidence,
 attention signals, and a final execution state. Layout switches between the
 activity feed and agent trajectories on a shared clock. Other profiler tabs
-and the native dashboard at `/` remain available. The embedded Perfetto viewer
-has been removed; raw trace downloads remain available.
+and the native dashboard at `/` remain available. Raw trace downloads remain
+available.
 
 ## Run it locally
 
@@ -424,7 +424,7 @@ meaningful assertion (now summarized from actual output). The intentional
 unittest failures in the live smoke are workload evidence, not viewer test
 failures. The initial local-tool validation invoked no model. The real Codex
 validation below subsequently exercised an autonomous Agent with credentials.
-No optional LLM label request was made, and the upstream Perfetto build was not rerun.
+No optional LLM label request was made.
 
 ## Real Codex / GPT Luna validation — 2026-10-02
 

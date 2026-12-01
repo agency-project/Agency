@@ -25,6 +25,7 @@ class OpencodeDriver(PtyDriver):
     def _configure(self, adapter, runtime, max_steps):
         self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
         plugin = adapter._write_agpolicy_plugin(self.root)
+        adapter._seed_config_dependencies(self.env["XDG_CONFIG_HOME"])
         adapter._write_opencode_config(
             self.root,
             runtime.harness_base_url,
@@ -207,6 +208,28 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
             (Path(__file__).parent / "pty" / "_opencode_pty_plugin.js").read_bytes()
         )
         return plugin_path
+
+    def _seed_config_dependencies(self, xdg_config_home) -> None:
+        """Mark opencode's config-dir plugin SDK install as already done.
+
+        With any plugin configured, opencode npm-installs @opencode-ai/plugin
+        into its config directory before the TUI first paints, and every
+        launch here gets a fresh config directory -- so every launch paid a
+        full registry install (minutes on a loaded host). The agpolicy plugin
+        imports only Node built-ins and never needs the SDK. opencode skips
+        the install when node_modules exists and package-lock.json already
+        lists every package.json dependency."""
+        from pathlib import Path
+
+        from ..pins import harness_pins
+
+        dependencies = {"@opencode-ai/plugin": harness_pins()["opencode"]}
+        directory = Path(xdg_config_home) / "opencode"
+        (directory / "node_modules").mkdir(parents=True, exist_ok=True)
+        (directory / "package.json").write_text(json.dumps({"dependencies": dependencies}))
+        (directory / "package-lock.json").write_text(
+            json.dumps({"packages": {"": {"dependencies": dependencies}}})
+        )
 
 
 __all__ = ["OpenCodeAdapter", "opencode_available"]

@@ -24,10 +24,9 @@ The representative demo is available directly at
 (`view=resources`, `context`, `agents`, `compare`) open the trajectory. Export run downloads the normalized data,
 including source labels.
 
-All investigator views start without a viewer build. The embedded
-Perfetto viewer has been removed; recorded Chrome traces remain available
-through the raw trace download endpoints. Native observer JSONL remains
-available in the investigator.
+All investigator views start without a viewer build. Recorded Chrome traces
+remain available through the raw trace download endpoints. Native observer
+JSONL remains available in the investigator.
 
 For incremental execution, replay, provenance, and verification details, see
 [Live trajectory](live-trajectory.md). The current run is available at
@@ -66,7 +65,7 @@ For incremental execution, replay, provenance, and verification details, see
 read-only raw trace endpoint. Paths are server-side catalog entries, addressed
 by stable hashes; API callers cannot supply arbitrary filesystem paths.
 
-`investigator.py` adapts Chrome/Perfetto JSON and native observer JSONL into one
+`investigator.py` adapts Chrome-trace JSON and native observer JSONL into one
 schema: agents, actions, episodes, intervals, counters, edges, and obligations.
 It converts trace microseconds to seconds, retains outcome/timing/provenance
 metadata, decodes named resource counters, and groups consecutive actions per

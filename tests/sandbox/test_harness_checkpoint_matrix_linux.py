@@ -6,9 +6,7 @@ synthetic so session and filesystem continuity do not depend on model behavior.
 
 import copy
 import json
-import os
 import uuid
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,10 +22,40 @@ from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.agdatalogger import agDataLogger
 from agency.sandbox.agsandbox import agSandbox
 from agency.utils.agutil import new_uds_path
+from ._rootful_zfs_detect import criu_available, rootful_linux, zfs_parent
+
+# The six-harness sandbox image the matrix expects: any image that can run
+# the pinned CLIs (the default python:3.12-slim base works; Agency installs
+# its runtime packages into a cached prepared image on first use).
+MATRIX_IMAGE = "agency-sandbox:latest"
+MATRIX_TURNS = 3
+
+
+def _matrix_skip_reason() -> str:
+    if not rootful_linux():
+        return "requires root Linux"
+    if zfs_parent() is None:
+        return "no ZFS dataset found (agency setup-host pool or an agency-owned dataset)"
+    if not (criu_available("podman") or criu_available("docker")):
+        return "no rootful container runtime with CRIU"
+    from tests.harness_installs import require_harness
+
+    try:
+        missing = [
+            harness
+            for harness in ("claude_code", "codex", "grok", "opencode", "kimi")
+            if require_harness(harness) is None
+        ]
+    except Exception:
+        missing = ["claude_code", "codex", "grok", "opencode", "kimi"]
+    if missing:
+        return f"harness CLIs not installed: {missing}"
+    return ""
+
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("AGENCY_CHECKPOINT_HARNESS_MATRIX") != "1",
-    reason="requires opt-in rootful EC2 ZFS/CRIU and installed harnesses",
+    bool(_matrix_skip_reason()),
+    reason=_matrix_skip_reason() or "rootful ZFS/CRIU host with installed harnesses",
 )
 
 
@@ -74,10 +102,10 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
     cfg.agent.harness = harness
     cfg.llm.model = ReplyBackend.model
     cfg.sandbox.backend = runtime
-    cfg.sandbox.base_image = os.environ["AGENCY_MATRIX_IMAGE"]
+    cfg.sandbox.base_image = MATRIX_IMAGE
     cfg.sandbox.checkpoint_backend = "cow_zfs"
     cfg.sandbox.checkpoint_fast_resume = fast
-    cfg.sandbox.checkpoint_zfs_parent = os.environ[f"AGENCY_MATRIX_{runtime.upper()}_PARENT"]
+    cfg.sandbox.checkpoint_zfs_parent = zfs_parent()
     cfg.resources.idle_cpus = 2
     cfg.ptrace.file_access = True
     cfg.data_logger.db_path = str(tmp_path / "agent.db")
@@ -97,7 +125,7 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
     identities, checkpoints = [], []
     host = None
     try:
-        turns = int(os.environ.get("AGENCY_MATRIX_TURNS", "3"))
+        turns = MATRIX_TURNS
         assert turns >= 3
         for turn in range(turns):
             if turn:
@@ -155,7 +183,7 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
         else:
             assert len({tuple(identity) for identity in identities}) == turns
     finally:
-        destination = Path(os.environ.get("AGENCY_MATRIX_RESULTS", str(tmp_path)))
+        destination = tmp_path
         destination.mkdir(parents=True, exist_ok=True)
         (destination / f"{harness}-{runtime}.json").write_text(
             json.dumps(

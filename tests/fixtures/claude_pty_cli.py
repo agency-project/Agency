@@ -98,6 +98,11 @@ while True:
     if mode == "finished_empty":
         row("system", "", subtype="turn_duration")
         event("Stop")
+    elif mode == "finished_late_transcript":
+        # Claude can run its Stop hook before appending the reply row.
+        event("Stop", last_assistant_message="scripted final")
+        time.sleep(0.5)
+        row("assistant", "scripted final")
     elif prompt.startswith("[Agency redirect]") or mode == "finished":
         row("assistant", "scripted final")
         event("Stop", last_assistant_message="scripted final")

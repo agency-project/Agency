@@ -31,11 +31,12 @@ def test_ci_installs_the_pinned_versions_from_pyproject():
         ("2.1.311 (Claude Code)", "2.1.311", True),
         ("grok 1.0.77 (2fe064390d07)", "1.0.77", True),
         ("1.19.5\n", "1.19.5", True),
+        ("codex-cli 0.172.0", "0.172.0", True),
         ("grok 1.0.777", "1.0.77", False),
         ("grok 11.0.77", "1.0.77", False),
         ("grok 1.0.77.1", "1.0.77", False),
-        ("codex-cli 0.154.0", "0.147.0", False),
-        ("", "0.147.0", False),
+        ("codex-cli 0.147.0", "0.172.0", False),
+        ("", "0.172.0", False),
     ],
 )
 def test_reports_version_names_exactly_the_pinned_version(output, version, expected):

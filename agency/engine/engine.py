@@ -40,6 +40,8 @@ class AgentEngine:
         self._sandbox_interaction_client: "HarnessInteractionClient | None" = None
         self._daemon_handle: "DaemonHandle | None" = None
         self._services_lock = threading.RLock()
+        self._redirects_done = threading.Condition(self._services_lock)
+        self._redirects_in_flight = 0
         self._services_closed = True
         self._request_id: "str | None" = None
         self._pending_session_update: "tuple[agcontext, str, str, str, int | None] | None" = None
@@ -58,6 +60,7 @@ class AgentEngine:
         client_error: "BaseException | None" = None
         manager_error: "BaseException | None" = None
         with self._services_lock:
+            self._redirects_done.wait_for(lambda: self._redirects_in_flight == 0)
             if not self._services_closed:
                 client = self._sandbox_interaction_client
                 manager = self._host_server_manager
@@ -92,9 +95,17 @@ class AgentEngine:
             client = self._sandbox_interaction_client
             if self._services_closed or client is None:
                 return False
-            # Service teardown is serialized with this call. In particular,
-            # a late redirect never contacts a hibernated persistent daemon.
+            self._redirects_in_flight += 1
+        try:
+            # Outside the lock: the daemon may hold this call until the attempt
+            # accepts redirects, and cancel() must stay deliverable meanwhile.
+            # close() waits for it, so a late redirect never contacts a
+            # hibernated persistent daemon and its reply is never lost.
             return client.redirect_harness(self._request_id, message)
+        finally:
+            with self._services_lock:
+                self._redirects_in_flight -= 1
+                self._redirects_done.notify_all()
 
     def cancel(self, *, force: bool = True) -> None:
         with self._services_lock:
