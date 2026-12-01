@@ -40,10 +40,29 @@ class SyntheticBackend:
     def build_kwargs(self, messages, tools):
         return {"messages": messages, "tools": tools}
 
+    @staticmethod
+    def _current_turn_text(request) -> str:
+        """Classify only by the current turn's own text. Every past turn
+        (skill input, redirect) is quoted in resumed-session history, so a
+        whole-request substring match would misclassify later turns."""
+        texts = [
+            block["text"]
+            for message in request["messages"]
+            if isinstance(message, dict) and message.get("role") == "user"
+            for block in message.get("blocks")
+            or (message.get("content") if isinstance(message.get("content"), list) else [])
+            if isinstance(block, dict)
+            and isinstance(block.get("text"), str)
+            and block["text"].startswith(("[Agency run]", "[Agency redirect]"))
+        ]
+        if not texts:
+            return str(request.get("prompt") or "")
+        return texts[-1]
+
     def dispatch_stream(self, request, *, on_client=None):
         self.requests.append(copy.deepcopy(request))
-        text = json.dumps(request["messages"])
-        if "SLOW_GENERATION" in text and "REDIRECT_EVIDENCE" not in text:
+        turn = self._current_turn_text(request)
+        if "SLOW_GENERATION" in turn and "REDIRECT_EVIDENCE" not in turn:
             if self.mode == "tool":
                 yield {
                     "type": "content",
@@ -60,6 +79,9 @@ class SyntheticBackend:
             if on_client:
                 on_client(SimpleNamespace(close=self.interrupted.set))
             self.started.set()
+            # Re-arm before waiting: a stale set Event (from an earlier
+            # interrupted turn) would pass instantly and yield nothing.
+            self.interrupted.clear()
             assert self.interrupted.wait(30), (
                 "Claude disconnect did not cancel the host model request"
             )
@@ -287,8 +309,18 @@ def test_public_agent_redirect_and_late_queue_in_docker(monkeypatch, tmp_path):
         owner.redirect(first, "LATE_CONTEXT_EVIDENCE")
         final = owner.run(skill, agdata(instruction="NEXT_RUN"))
         assert final.wait(timeout=90).to_dict() == {"result": "NATIVE_REPLY"}
+        # LATE_CONTEXT_EVIDENCE is host-side queued context, so the resumed
+        # turn's request must always carry it.
         assert "LATE_CONTEXT_EVIDENCE" in json.dumps(backend.requests[-1])
-        assert "REDIRECT_EVIDENCE" in json.dumps(backend.requests[-1])
+        # REDIRECT_EVIDENCE was delivered live into run 2's conversation: its
+        # post-interrupt retry carries the "[Agency redirect]" submission.
+        # Whether Claude persists that turn into the resumed session's
+        # transcript before hibernation is a CLI-side race, so run 3's request
+        # is not guaranteed to quote it -- assert the guaranteed delivery.
+        assert any(
+            "REDIRECT_EVIDENCE" in json.dumps(r) and "[Agency redirect]" in json.dumps(r)
+            for r in backend.requests
+        )
     finally:
         if result is not None and result.is_pending():
             owner.cancel(result)

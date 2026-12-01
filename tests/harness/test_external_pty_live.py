@@ -45,10 +45,29 @@ class SyntheticBackend:
     def build_kwargs(self, messages, tools):
         return {"messages": messages, "tools": tools}
 
+    @staticmethod
+    def _current_turn_text(request) -> str:
+        """Classify only by the current turn's own text. Every past turn
+        (skill input, redirect) is quoted in resumed-session history, so a
+        whole-request substring match would misclassify later turns."""
+        texts = [
+            block["text"]
+            for message in request["messages"]
+            if isinstance(message, dict) and message.get("role") == "user"
+            for block in message.get("blocks")
+            or (message.get("content") if isinstance(message.get("content"), list) else [])
+            if isinstance(block, dict)
+            and isinstance(block.get("text"), str)
+            and block["text"].startswith(("[Agency run]", "[Agency redirect]"))
+        ]
+        if not texts:
+            return str(request.get("prompt") or "")
+        return texts[-1]
+
     def dispatch_stream(self, request, *, on_client=None):
         self.requests.append(copy.deepcopy(request))
-        text = json.dumps(request["messages"])
-        if "SLOW_GENERATION" in text and "REDIRECT_EVIDENCE" not in text:
+        turn = self._current_turn_text(request)
+        if "SLOW_GENERATION" in turn and "REDIRECT_EVIDENCE" not in turn:
             if self.mode == "tool":
                 _messages, envelope = split_request_envelope(request["messages"])
                 names = [tool.get("function", tool).get("name") for tool in envelope["tools"] or []]
@@ -83,6 +102,9 @@ class SyntheticBackend:
             if on_client:
                 on_client(SimpleNamespace(close=self.interrupted.set))
             self.started.set()
+            # Re-arm before waiting: a stale set Event (from an earlier
+            # interrupted turn) would pass instantly and yield nothing.
+            self.interrupted.clear()
             assert self.interrupted.wait(30), "TUI disconnect did not cancel the host model request"
             return
         yield {"type": "content", "index": 0, "block_type": "text", "text": "NATIVE_REPLY"}
