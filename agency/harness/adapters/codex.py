@@ -283,14 +283,69 @@ def _output_items(message: dict, tool_routes) -> "list[dict]":
 
 # models-manager/src/model_info.rs: model_info_from_slug's max_context_window.
 CODEX_UNKNOWN_MODEL_MAX_WINDOW = 272_000
-# The instructions Codex 0.147.0 gives a model it does not know
-# (codex-rs/models-manager/prompt.md at rust-v0.147.0; Codex is Apache-2.0).
+# The instructions Codex gives a model it does not know
+# (codex-rs/models-manager/prompt.md, unchanged from rust-v0.147.0 through
+# rust-v0.172.0; Codex is Apache-2.0).
 _CODEX_PROMPT = Path(__file__).with_name("codex_prompt.md")
 
 
+def _without_update_plan_instructions(instructions: str) -> str:
+    """codex-rs/prompts/src/update_plan_instructions.rs at rust-v0.172.0.
+
+    Codex strips its update_plan guidance from its own prompt when that tool
+    is disabled (the default), but not when a model catalog is configured,
+    so a catalog entry must carry the already-stripped text."""
+    lines = instructions.splitlines(keepends=True)
+    rendered = []
+    index = 0
+    while index < len(lines):
+        line = lines[index].rstrip()
+        if line in (
+            "## Planning",
+            "## `update_plan`",
+            "## Plan tool",
+            "## Plan Mode vs update_plan tool",
+        ):
+            end = next(
+                (
+                    following
+                    for following in range(index + 1, len(lines))
+                    if lines[following].startswith("# ") or lines[following].startswith("## ")
+                ),
+                len(lines),
+            )
+            is_checklist_section = line != "## Planning" or any(
+                section_line.startswith("You have access to an `update_plan` tool")
+                or section_line.startswith("When `update_plan` is available, follow this section")
+                for section_line in lines[index:end]
+            )
+            if is_checklist_section:
+                index = end
+                continue
+        if (
+            line == "Progress visibility:"
+            and index + 1 < len(lines)
+            and lines[index + 1].startswith("If update_plan is available")
+        ):
+            index += 2
+            if index < len(lines) and not lines[index].strip():
+                index += 1
+            continue
+        if line.startswith("- Use the plan tool ") or line.startswith(
+            "- If you create a checklist or task list,"
+        ):
+            index += 1
+            while index < len(lines) and lines[index][:1] in (" ", "\t"):
+                index += 1
+            continue
+        rendered.append(lines[index])
+        index += 1
+    return "".join(rendered)
+
+
 def codex_model_catalog(model: str, context_window: int) -> dict:
-    """A one-model `model_catalog_json`: what Codex 0.147.0 builds for a model
-    it does not know (model_info_from_slug), with the real context window.
+    """A one-model `model_catalog_json`: what Codex builds for a model it does
+    not know (model_info_from_slug), with the real context window.
     tests/harness/test_context_window_live.py checks that Codex sends the same
     request with it as without it."""
     return {
@@ -308,7 +363,11 @@ def codex_model_catalog(model: str, context_window: int) -> dict:
                 "service_tiers": [],
                 "availability_nux": None,
                 "upgrade": None,
-                "model_messages": {"instructions_template": _CODEX_PROMPT.read_text()},
+                "model_messages": {
+                    "instructions_template": _without_update_plan_instructions(
+                        _CODEX_PROMPT.read_text()
+                    )
+                },
                 "include_skills_usage_instructions": False,
                 "include_plugin_usage_instructions": False,
                 "include_apps_usage_instructions": False,
