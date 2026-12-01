@@ -415,9 +415,15 @@ class agProxyPtraceHandle:
     def wait(self, timeout: "float | None" = None) -> "tuple[str, str, int]":
         """Block until the root process exits (or *timeout* elapses).
         Returns `(stdout, stderr, returncode)`, mirroring `agSandbox.exec()`'s
-        shape with stderr broken out separately."""
+        shape with stderr broken out separately. If the tracer thread itself
+        died, the error is raised here as the attempt's real cause ("tracer
+        thread died: <exc>") -- without this, the killed tree surfaces as a
+        misleading downstream failure (an ENOSYS clock read in the tracee)."""
         returncode = self._loop.join(timeout=timeout)
         stdout, stderr = self._loop.read_output()
+        tracer_error = getattr(self._loop, "_tracer_error", None)
+        if tracer_error is not None:
+            raise RuntimeError(f"tracer thread died: {tracer_error!r}") from tracer_error
         return stdout, stderr, (returncode if returncode is not None else -1)
 
     def write_terminal(self, data: bytes) -> None:

@@ -28,6 +28,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import fcntl
+import logging
 import struct
 import termios
 import os
@@ -298,6 +299,7 @@ class TracerLoop:
         self._pending_syscall_exit: "dict[int, tuple]" = {}
         self._options_applied: "set[int]" = set()
         self._returncode: "int | None" = None
+        self._tracer_error: "BaseException | None" = None
         self._finished = threading.Event()
         # ``launch()`` must not return while the root process is still only
         # the forked Python image.  In particular, an immediately-ending
@@ -405,6 +407,28 @@ class TracerLoop:
             started.set()
             try:
                 self._run()
+            except BaseException as exc:  # noqa: BLE001 -- the tracer must never die silently
+                # An unhandled exception here leaves the traced tree RUNNING with the seccomp
+                # filter loaded but no tracer attached: every filtered syscall (clock_gettime
+                # above all) then returns ENOSYS, and the run limps on with a dead clock until
+                # an unrelated-looking crash (OSError Errno 38). Fail loudly instead: log the
+                # real cause, kill the whole tree, and let the caller see the failure.
+                logging.getLogger(__name__).exception(
+                    "tracer thread died for pid %s; killing the traced tree", self.root_pid
+                )
+                try:
+                    self.kill()
+                except BaseException as exc:  # noqa: BLE001 -- best-effort teardown during a crash
+                    logging.getLogger(__name__).warning(
+                        "teardown kill failed during tracer crash for pid %s: %s",
+                        self.root_pid,
+                        exc,
+                    )
+                with self._lock:
+                    self._tracer_error = exc
+                    if self._returncode is None:
+                        self._returncode = -1
+                raise
             finally:  # callers poll returncode and join(), so a dead tracer must set both
                 with self._lock:
                     if self._returncode is None:
@@ -1074,7 +1098,15 @@ class TracerLoop:
             self._restart(pid)
             return
         name = pt.SYSCALL_NAMES_BY_NUMBER.get(nr, f"nr:{nr}")
-        argv, envp, path, address, port = _resolve_syscall_args(pid, regs, nr)
+        # Arg resolution reads the tracee's memory: the task may exit (or unmap the page)
+        # between the seccomp stop and the read, and that race must not kill the tracer
+        # thread -- a dead tracer leaves the tree running with the seccomp filter loaded,
+        # so every traced syscall (clock_gettime above all) returns ENOSYS until the whole
+        # run dies. Deliver the event with whatever args resolved; all-None is valid.
+        try:
+            argv, envp, path, address, port = _resolve_syscall_args(pid, regs, nr)
+        except (OSError, ValueError, struct.error):
+            argv = envp = path = address = port = None
         stop = SeccompStop(
             pid=pid,
             syscall=name,

@@ -116,15 +116,28 @@ class _HostSyscallPolicy:
 
     def check(self, _agent, syscall):
         if syscall.syscall in self._hooked_syscalls or syscall.syscall in self._ALWAYS_SYNCHRONOUS:
-            try:
-                return self._host_services.check_syscall_policy(self._attempt_token, syscall)
-            except Exception:
-                if self._host_services.validate_token(self._attempt_token):
-                    raise
-                # A retained CLI can reach another exec stop as its completed
-                # attempt is revoked. Deny it without killing the tracer that
-                # must still quiesce the tree for checkpointing.
-                return False, "inactive harness attempt", None, None, None
+            # Transient transport failures (a connection reset from an overloaded interaction
+            # server) must not kill the tracer: one dropped request otherwise tears down the
+            # whole traced tree (the tracer re-raises out of the syscall hook). Retry with a
+            # short backoff; only a definitively revoked attempt denies without retry.
+            last_error = None
+            for attempt in range(4):
+                try:
+                    return self._host_services.check_syscall_policy(self._attempt_token, syscall)
+                except Exception as error:
+                    last_error = error
+                    if not self._host_services.validate_token(self._attempt_token):
+                        # A retained CLI can reach another exec stop as its completed
+                        # attempt is revoked. Deny it without killing the tracer that
+                        # must still quiesce the tree for checkpointing.
+                        return False, "inactive harness attempt", None, None, None
+                    if attempt < 3:
+                        time.sleep(0.2 * (attempt + 1))
+            # The interaction server stayed unreachable through every retry (a sustained
+            # starvation burst). Killing the tracer for a transport failure destroys a whole
+            # agent cycle; denying this one exec (as for a revoked attempt) keeps the tree
+            # alive and the failure contained to a single refused operation.
+            return False, f"interaction server unreachable: {last_error}", None, None, None
         _SYSCALL_LOG_POOL.submit(self._log_admission_best_effort, syscall)
         return (not self._default_to_deny, None, None, None, None)
 

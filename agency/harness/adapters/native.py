@@ -189,6 +189,29 @@ class NativeAdapter(HarnessAdapter):
                 "PATH": HARNESS_PATH,
                 "PYTHONPATH": pkg_pythonpath,
             }
+            # Forward the fleet/environment variables the research tools read at import
+            # (VLLM_BASE_URL, ANALYSIS_URL, LPS_LEDGER, ...): without these the react loop's
+            # tool commands see a bare environment and the agents must re-discover server
+            # addresses by probing — the historical source of stale-address contamination.
+            # Host-valued vars are rewritten to their jail equivalents: the launcher env
+            # carries /home/... paths for what the jail mounts at /workspace/...
+            _jail_rewrites = (
+                (
+                    "/home/js_park/agency_projects/projects/autosearch/reconstruction_search",
+                    "/workspace",
+                ),
+            )
+            for key, value in os.environ.items():
+                if key.startswith(
+                    ("VLLM_", "ANALYSIS_", "LPS_", "NLTK_", "HF_", "AGENCY_")
+                ) or key in ("OPENAI_API_KEY",):
+                    if key in envp:
+                        continue
+                    for host_prefix, jail_prefix in _jail_rewrites:
+                        if value.startswith(host_prefix):
+                            value = jail_prefix + value[len(host_prefix) :]
+                            break
+                    envp[key] = value
             if "HOME" in os.environ:
                 envp["HOME"] = os.environ["HOME"]
 
