@@ -3,6 +3,7 @@
 import base64
 import copy
 import json
+import re
 import threading
 import time
 import uuid
@@ -44,17 +45,24 @@ class SyntheticBackend:
     def _current_turn_text(request) -> str:
         """Classify only by the current turn's own text. Every past turn
         (skill input, redirect) is quoted in resumed-session history, so a
-        whole-request substring match would misclassify later turns."""
-        texts = [
-            block["text"]
-            for message in request["messages"]
-            if isinstance(message, dict) and message.get("role") == "user"
-            for block in message.get("blocks")
-            or (message.get("content") if isinstance(message.get("content"), list) else [])
-            if isinstance(block, dict)
-            and isinstance(block.get("text"), str)
-            and block["text"].startswith(("[Agency run]", "[Agency redirect]"))
-        ]
+        whole-request substring match would misclassify later turns. Grok
+        wraps submissions in <user_query> tags and codex embeds them after
+        other text, so the marker is matched anywhere in the block, not
+        just at the start."""
+        texts = []
+        for message in request["messages"]:
+            if not (isinstance(message, dict) and message.get("role") == "user"):
+                continue
+            blocks = message.get("blocks") or (
+                message.get("content") if isinstance(message.get("content"), list) else []
+            )
+            for block in blocks:
+                if (
+                    isinstance(block, dict)
+                    and isinstance(block.get("text"), str)
+                    and re.search(r"\[Agency (run|redirect)\b", block["text"])
+                ):
+                    texts.append(block["text"])
         if not texts:
             return str(request.get("prompt") or "")
         return texts[-1]
@@ -76,12 +84,15 @@ class SyntheticBackend:
                 }
                 yield {"type": "usage", "usage": None, "stop_reason": "tool_use"}
                 return
+            # Re-arm before registering the disconnect hook: a stale set Event
+            # (from an earlier interrupted turn) would pass the wait below
+            # instantly and yield nothing; and once on_client() is handed out,
+            # the server may call it at any moment, so the clear must happen
+            # before, never after.
+            self.interrupted.clear()
             if on_client:
                 on_client(SimpleNamespace(close=self.interrupted.set))
             self.started.set()
-            # Re-arm before waiting: a stale set Event (from an earlier
-            # interrupted turn) would pass instantly and yield nothing.
-            self.interrupted.clear()
             assert self.interrupted.wait(30), (
                 "Claude disconnect did not cancel the host model request"
             )
