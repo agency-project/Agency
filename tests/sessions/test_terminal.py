@@ -121,9 +121,9 @@ def test_resize_reaches_the_process_as_sigwinch(spawn):
         "import os,signal\n"
         "def report(*_):\n"
         "    size = os.get_terminal_size(0)\n"
-        "    print(f'size {size.columns}x{size.lines}', flush=True)\n"
+        "    os.write(1, f'size {size.columns}x{size.lines}\\n'.encode())\n"
         "signal.signal(signal.SIGWINCH, report)\n"
-        "print('ready', flush=True)\n"
+        "os.write(1, b'ready\\n')\n"
         "while True: signal.pause()\n"
     )
     viewer = Viewer(terminal)
