@@ -66,22 +66,37 @@ CAPABILITY_DESCRIPTIONS = {
     "ptrace_ingest": "ingest_ptrace_pids() feeds get_live_pids()",
     "pid_elapsed_summary": "pid_status_summary() reports per-PID elapsed time",
     "detached_pid_tracking": "exec_detached() daemons show up in get_live_pids()",
+    "session_escape_tracking": (
+        "processes that setsid()/double-fork away from the sandbox's process group "
+        "still show up in get_live_pids() and are killed by stop()"
+    ),
     "env_isolation": "host environment variables are not inherited by sandboxed commands",
 }
 BACKEND_CAPABILITIES: "dict[str, frozenset[str]]" = {
-    # chroot: shares the host network and PID namespaces, has no cgroup of
-    # its own, tracks background work by process group only (so, unlike the
-    # containers, it does see exec_detached daemons), inherits the host
-    # environment, and only has the commit()/restore() snapshot API.
+    # chroot: shares the host network and PID namespaces, tracks background
+    # work by process group only unless a cgroup mechanism is usable (then
+    # cgroup_limits and session_escape_tracking are granted dynamically by
+    # has_capability()), so, unlike the containers, it does see exec_detached
+    # daemons; it inherits the host environment and only has the
+    # commit()/restore() snapshot API.
     "chroot": frozenset({"detached_pid_tracking"}),
     "docker": frozenset(CAPABILITY_DESCRIPTIONS) - {"detached_pid_tracking"},
     "podman": frozenset(CAPABILITY_DESCRIPTIONS) - {"detached_pid_tracking"},
 }
 
 
+# Capabilities chroot has only when this host offers a usable cgroup mechanism
+# (delegated cgroup v2, a systemd user manager, or writable v1 controllers).
+_CHROOT_CGROUP_CAPABILITIES = frozenset({"cgroup_limits", "session_escape_tracking"})
+
+
 def has_capability(kind: str, capability: str) -> bool:
     if capability not in CAPABILITY_DESCRIPTIONS:
         raise KeyError(f"unknown capability {capability!r}")
+    if kind == "chroot" and capability in _CHROOT_CGROUP_CAPABILITIES:
+        from agency.sandbox._chroot_cgroup import select_cgroup_factory
+
+        return select_cgroup_factory() is not None
     return capability in BACKEND_CAPABILITIES[kind]
 
 

@@ -24,10 +24,6 @@ from agency.sandbox.agsandbox import agSandbox
 from agency.utils.agutil import new_uds_path
 from ._rootful_zfs_detect import criu_available, rootful_linux, zfs_parent
 
-# The six-harness sandbox image the matrix expects: any image that can run
-# the pinned CLIs (the default python:3.12-slim base works; Agency installs
-# its runtime packages into a cached prepared image on first use).
-MATRIX_IMAGE = "agency-sandbox:latest"
 MATRIX_TURNS = 3
 
 
@@ -101,11 +97,13 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
     cfg = agconfig()
     cfg.agent.harness = harness
     cfg.llm.model = ReplyBackend.model
+    # The gateway's backend is replaced by ReplyBackend; construction still
+    # needs a (never contacted) base_url.
+    cfg.llm.base_url = "http://127.0.0.1:9/v1"
     cfg.sandbox.backend = runtime
-    cfg.sandbox.base_image = MATRIX_IMAGE
     cfg.sandbox.checkpoint_backend = "cow_zfs"
     cfg.sandbox.checkpoint_fast_resume = fast
-    cfg.sandbox.checkpoint_zfs_parent = zfs_parent()
+    cfg.sandbox.checkpoint_zfs_parent = zfs_parent(runtime)
     cfg.resources.idle_cpus = 2
     cfg.ptrace.file_access = True
     cfg.data_logger.db_path = str(tmp_path / "agent.db")
@@ -145,6 +143,7 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
                 harness,
                 agconfig=cfg,
             )
+            requests_before_turn = len(backend.requests)
             with daemon.client(timeout_s=150) as client:
                 identities.append(client.daemon_identity())
                 result = client.run_harness_attempt(
@@ -162,7 +161,12 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
             assert result.final_text == "MATRIX_REPLY"
             if prior:
                 assert result.session_id == prior.session_id
-                assert "CHECKPOINT_TURN_0" in json.dumps(backend.requests[-1])
+                # Grok and Codex also send a small title request that can
+                # arrive after the turn's main request.
+                assert any(
+                    "CHECKPOINT_TURN_0" in json.dumps(request)
+                    for request in backend.requests[requests_before_turn:]
+                )
             prior = result
             host.clear_attempt_token(token)
             host.stop()

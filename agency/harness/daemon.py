@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Callable
@@ -75,6 +76,11 @@ _SYSCALL_LOG_POOL = concurrent.futures.ThreadPoolExecutor(
     max_workers=4, thread_name_prefix="syscall-admission-log"
 )
 
+# The tracer thread blocks on these calls, so a lost host connection is
+# retried a few times and then fails the one syscall instead of the tracer.
+_HOST_CALL_RETRY_DELAYS_S = (0.05, 0.2, 0.8)
+_retry_wait = time.sleep
+
 
 class _HostSyscallPolicy:
     """Ptrace policy adapter backed by the host interaction service.
@@ -121,15 +127,38 @@ class _HostSyscallPolicy:
 
     def check(self, _agent, syscall):
         if syscall.syscall in self._hooked_syscalls or syscall.syscall in self._ALWAYS_SYNCHRONOUS:
-            try:
-                return self._host_services.check_syscall_policy(self._attempt_token, syscall)
-            except Exception:
-                if self._host_services.validate_token(self._attempt_token):
-                    raise
-                # A retained CLI can reach another exec stop as its completed
-                # attempt is revoked. Deny it without killing the tracer that
-                # must still quiesce the tree for checkpointing.
-                return False, "inactive harness attempt", None, None, None
+            # One key for every attempt: the host admits the syscall once even
+            # when a retry follows a response that was lost in transit.
+            idempotency_key = uuid.uuid4().hex
+            transport_error = None
+            for delay in (*_HOST_CALL_RETRY_DELAYS_S, None):
+                try:
+                    return self._host_services.check_syscall_policy(
+                        self._attempt_token, syscall, idempotency_key
+                    )
+                except Exception as exc:
+                    if not self._host_services.validate_token(self._attempt_token):
+                        # A retained CLI can reach another exec stop as its
+                        # completed attempt is revoked. Deny it without killing
+                        # the tracer that must still quiesce the tree for
+                        # checkpointing.
+                        return False, "inactive harness attempt", None, None, None
+                    if not isinstance(exc, httpx.TransportError):
+                        raise
+                    transport_error = exc
+                if delay is not None:
+                    _retry_wait(delay)
+            # The host could not be reached: this one syscall fails, the tracer
+            # and the rest of the attempt carry on.
+            reason = (
+                f"host unreachable after {len(_HOST_CALL_RETRY_DELAYS_S) + 1} attempts: "
+                f"{transport_error!r}"
+            )
+            print(
+                f"[harness_daemon] WARNING: denying {syscall.syscall} (pid {syscall.pid}): {reason}",
+                file=sys.stderr,
+            )
+            return False, reason, None, None, None
         _SYSCALL_LOG_POOL.submit(self._log_admission_best_effort, syscall)
         return (not self._default_to_deny, None, None, None, None)
 
@@ -161,13 +190,28 @@ class _HostSyscallPolicy:
         # _tracer_loop.py), but stay defensive here too.
         if not call_id:
             return
-        try:
-            self._host_services.complete_syscall_policy(self._attempt_token, call_id, return_value)
-        except Exception:
-            if self._host_services.validate_token(self._attempt_token):
-                raise
-            # The syscall was already admitted. Its late completion cannot
-            # report into a retired host attempt or fail the retained tracer.
+        for delay in (*_HOST_CALL_RETRY_DELAYS_S, None):
+            try:
+                self._host_services.complete_syscall_policy(
+                    self._attempt_token, call_id, return_value
+                )
+                return
+            except Exception as exc:
+                if not self._host_services.validate_token(self._attempt_token):
+                    # The syscall was already admitted. Its late completion
+                    # cannot report into a retired host attempt or fail the
+                    # retained tracer.
+                    return
+                if not isinstance(exc, httpx.TransportError):
+                    raise
+                transport_error = exc
+            if delay is not None:
+                _retry_wait(delay)
+        # The syscall already ran; an unreported completion only loses telemetry.
+        print(
+            f"[harness_daemon] WARNING: dropping completion of call {call_id}: {transport_error!r}",
+            file=sys.stderr,
+        )
 
 
 class _LocalSandboxBackend:

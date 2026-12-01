@@ -19,8 +19,9 @@ the host's network stack), no PID namespace (background-process tracking
 works against the REAL host /proc rather than a jailed one -- see below --
 which means the jailed process can see -- though not touch, since real
 permission checks still key off the unprivileged host uid the mapped
-"root" resolves to -- every host process), no cgroup CPU/memory limits
-(update_limits() is a no-op), and only best-effort GPU device scoping: a
+"root" resolves to -- every host process), CPU/memory limits only
+where a cgroup mechanism is usable (per-jail cgroup v2/systemd/v1, probed once
+-- see `_chroot_cgroup.py`; update_limits() is a no-op when none is), and only best-effort GPU device scoping: a
 leased GPU's CUDA_VISIBLE_DEVICES/HIP_VISIBLE_DEVICES env vars are set
 exactly like the container backend, and `_chroot_gpu_dev_paths(gpu_id)`
 bind-mounts only that GPU's own compute node (plus the shared control
@@ -118,6 +119,17 @@ in exchange for one mechanism that serves both purposes (fine-grained-
 but-blind-to-later-children vs. coarse-but-complete) instead of needing
 two.
 
+WHEN A CGROUP MECHANISM IS ACTIVE (see `_chroot_cgroup.py`), none of the
+PGID machinery above is used for tracking: `get_live_pids()` /
+`_has_pending_background_work()` read the jail cgroup's members instead
+(`_live_cgroup_pids()`). Membership is kernel-enforced and inherited by every
+descendant, so `setsid()`/`setpgid()` daemons, double forks and reparented
+orphans are all tracked, no host-wide /proc scan is needed, and the state
+lives in the kernel -- a serialized copy of the backend sees the same
+processes. The paragraphs below describe the fallback used on hosts with no
+usable cgroup mechanism; the "accepted trade-off" and the "KNOWN, SEPARATE
+LIMITATION" apply to that fallback only.
+
 The accepted trade-off: a process that calls `setsid()`/`setpgid()` to
 detach into its own new group -- a common, legitimate daemonizing idiom
 (`nohup`, `setsid`, `disown`, many "daemonize" library patterns) --
@@ -178,6 +190,7 @@ from pathlib import Path
 
 from ..configs.agconfig import agconfig as agconfig_cls
 from ..utils.agutil import agency_run_dir_name, agency_tmp_dir, amd_render_node_paths_by_pci_bus
+from ._chroot_cgroup import CgroupDriver, select_cgroup_factory
 from .base import (
     AgSandboxBackendFields,
     agsandbox_backend,
@@ -422,6 +435,12 @@ class _ChrootBackend(agsandbox_backend):
         # and the separate cross-process (worker) limitation.
         self._invocation_pgids: set[int] = set()
         self._destroyed = False
+        self._cgroup: "CgroupDriver | None" = None
+        # Idle limits are applied once per jail, not whenever a driver object
+        # is (re)created -- a serialized copy re-attaching to the jail's
+        # existing cgroup must not reset limits acquire_cpu_mem() raised.
+        self._cgroup_limits_applied = False
+        self._cgroup_lock = threading.Lock()
         self._checkpoint_image: str | None = checkpoint_image
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
         self._validate_config(self._agconfig)
@@ -432,6 +451,45 @@ class _ChrootBackend(agsandbox_backend):
         from .chroot_template import start_chroot_template_build
 
         start_chroot_template_build()
+
+    def __getstate__(self) -> dict:
+        # The cgroup driver and its lock are process-local; a re-created copy
+        # re-attaches to the jail's existing cgroup lazily on first use.
+        state = super().__getstate__()
+        state["_cgroup"] = None
+        state.pop("_cgroup_lock", None)
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        super().__setstate__(state)
+        self._cgroup_lock = threading.Lock()
+
+    def _cgroup_driver(self) -> "CgroupDriver | None":
+        """This jail's cgroup, created (with the idle limits the container
+        backends apply at creation) on first use; None when no mechanism is
+        usable or the jail was destroyed."""
+        with self._cgroup_lock:
+            if self._cgroup is None and not self._destroyed:
+                factory = select_cgroup_factory()
+                if factory is None:
+                    return None
+                try:
+                    driver = factory.for_jail(self._name)
+                    if not self._cgroup_limits_applied:
+                        res = self._agconfig.resources
+                        driver.set_limits(cpus=res.idle_cpus, memory=res.idle_memory)
+                        driver.set_cpuset(
+                            self._agconfig.sandbox.cpuset_cpus, self._agconfig.sandbox.cpuset_mems
+                        )
+                        self._cgroup_limits_applied = True
+                except Exception as _e:
+                    print(
+                        f"[agsandbox_backend] WARNING: cgroup setup failed for {self._name}; "
+                        f"running without CPU/memory limits: {_e}"
+                    )
+                    return None
+                self._cgroup = driver
+            return self._cgroup
 
     def change_config(self, agconfig: "agconfig_cls | None") -> None:
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
@@ -449,8 +507,13 @@ class _ChrootBackend(agsandbox_backend):
         return self.get_live_pids()
 
     def get_live_pids(self) -> "set[int]":
-        """Every PID sharing one of this jail's tracked `_invocation_pgids`
-        (see module docstring)."""
+        """Every live process belonging to this jail: its cgroup's members
+        when a cgroup mechanism is active (see `_live_cgroup_pids()`), else
+        every PID sharing one of its tracked `_invocation_pgids` (see module
+        docstring)."""
+        cgroup = self._cgroup_driver()
+        if cgroup is not None:
+            return self._live_cgroup_pids(cgroup)
         return self._live_pgid_matched_pids()
 
     def pid_status_summary(self) -> str:
@@ -467,7 +530,68 @@ class _ChrootBackend(agsandbox_backend):
     def _has_pending_background_work(self) -> bool:
         """Whether any tracked process is still running (see the base
         class's docstring for why `_watched_pids` alone isn't safe here)."""
-        return bool(self._live_pgid_matched_pids())
+        return bool(self.get_live_pids())
+
+    @staticmethod
+    def _cgroup_proc_info(pids: "set[int]") -> "dict[int, tuple[int, str]]":
+        """``{pid: (ppid, state)}`` for *pids*, read straight from the host's
+        /proc (no subprocess, no host-wide scan). Processes that exit while
+        being read are simply absent."""
+        info: "dict[int, tuple[int, str]]" = {}
+        for pid in pids:
+            try:
+                raw = Path(f"/proc/{pid}/stat").read_text()
+            except OSError:
+                continue
+            # "pid (comm) state ppid ..." -- comm may itself contain ")".
+            fields = raw.rpartition(")")[2].split()
+            if len(fields) >= 2:
+                try:
+                    info[pid] = (int(fields[1]), fields[0])
+                except ValueError:
+                    continue
+        return info
+
+    def _live_cgroup_pids(self, cgroup: "CgroupDriver") -> "set[int]":
+        """Live, non-released members of the jail's cgroup.
+
+        Kernel-enforced membership replaces process-group matching: every
+        descendant of a jailed command inherits its cgroup, so there is no
+        way to leave it by `setsid()`/`setpgid()`, double-forking or
+        reparenting, and no host-wide /proc scan is needed. It also lives in
+        the kernel rather than in this object, so a serialized copy of the
+        backend (e.g. in a worker process) sees the same processes. Zombies
+        are excluded; explicitly released daemons and their descendants (by
+        parent links among members) are too."""
+        info = self._cgroup_proc_info(cgroup.pids())
+        daemons = set(self._daemon_pids)
+        changed = True
+        while changed:
+            changed = False
+            for pid, (ppid, _) in info.items():
+                if pid not in daemons and ppid in daemons:
+                    daemons.add(pid)
+                    changed = True
+        return {pid for pid, (_, state) in info.items() if state != "Z" and pid not in daemons}
+
+    def release_daemon(self, pid: int) -> None:
+        """As the base class, but also release every process of the jail
+        already descended from *pid*: once an intermediate parent exits, a
+        grandchild is reparented to init and the parent links the live-pid
+        scan relies on are gone, so they are captured now."""
+        super().release_daemon(pid)
+        cgroup = self._cgroup
+        if cgroup is not None:
+            info = self._cgroup_proc_info(cgroup.pids())
+            released = {pid}
+            changed = True
+            while changed:
+                changed = False
+                for child, (ppid, _) in info.items():
+                    if child not in released and ppid in released:
+                        released.add(child)
+                        changed = True
+            self._daemon_pids |= released
 
     def _live_pgid_matched_pids(self) -> "set[int]":
         """Every PID sharing one of this jail's tracked `_invocation_pgids`
@@ -588,6 +712,14 @@ class _ChrootBackend(agsandbox_backend):
                 print(
                     f"[agsandbox_backend] WARNING: failed to kill process group {pgid} in {self._name}: {_e}"
                 )
+        # The cgroup also catches setsid()/daemonized descendants that left
+        # their process group.
+        cgroup = self._cgroup_driver()
+        if cgroup is not None:
+            try:
+                cgroup.kill()
+            except Exception as _e:
+                print(f"[agsandbox_backend] WARNING: cgroup kill failed for {self._name}: {_e}")
 
     def _ensure_started(self) -> None:
         """Create the jail's own filesystem on first use (restoring from
@@ -750,7 +882,9 @@ class _ChrootBackend(agsandbox_backend):
         `_live_pgid_matched_pids()`'s docstring for why that
         (deliberately) escapes the tracking built on top of this.
         """
+        cgroup = self._cgroup_driver()
         args = [
+            *(cgroup.command_prefix() if cgroup else []),
             *_chroot_unshare_prefix(),
             "--user",
             "--map-root-user",
@@ -890,8 +1024,15 @@ class _ChrootBackend(agsandbox_backend):
         return output, rc
 
     def update_limits(self, *, cpus: float | None = None, memory: str | None = None) -> None:
-        """No-op -- chroot jails have no cgroup of their own to update."""
-        return
+        """Live-update the jail's cgroup CPU/memory limits, with the same
+        semantics as the container backends (`cpus` in CPUs, `memory` a docker
+        style string like "512m"; None leaves that limit unchanged). A no-op
+        when no cgroup mechanism is usable on this host."""
+        if cpus is None and memory is None:
+            return
+        cgroup = self._cgroup_driver()
+        if cgroup is not None:
+            cgroup.set_limits(cpus=cpus, memory=memory)
 
     def commit(self, tag: "str | None" = None) -> bool:
         """Snapshot the current workspace to *tag* (default: this jail's own
@@ -980,6 +1121,16 @@ class _ChrootBackend(agsandbox_backend):
             # below removes anything left over; safe to call unconditionally
             # even though it duplicates that one step.
             self.rm_container()
+            with self._cgroup_lock:
+                self._destroyed = True
+                cgroup, self._cgroup = self._cgroup, None
+            if cgroup is not None:
+                try:
+                    cgroup.remove()
+                except Exception as _e:
+                    print(
+                        f"[agsandbox_backend] WARNING: cgroup removal failed for {self._name}: {_e}"
+                    )
             if self._root.exists():
                 shutil.rmtree(self._root, ignore_errors=True)
             if self._checkpoint_image:

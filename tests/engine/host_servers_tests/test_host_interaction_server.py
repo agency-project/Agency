@@ -638,6 +638,118 @@ def test_admit_syscall_and_complete_syscall_record_event_and_span():
     assert logger.spans[0][0] == "syscall:openat"
 
 
+def test_admit_syscall_with_the_same_idempotency_key_admits_once():
+    logger = _FakeDataLogger()
+    server = _make_server(policy=agpolicy(), data_logger=logger)
+    event = _make_syscall(syscall="openat", path="/tmp/x")
+
+    first = server.admit_syscall(event, "key-1")
+    repeat = server.admit_syscall(event, "key-1")
+    other = server.admit_syscall(event, "key-2")
+
+    assert repeat == first
+    assert other["call_id"] != first["call_id"]
+    assert [e[0] for e in logger.events].count("syscall_call") == 2
+    assert len(server._pending_calls) == 2
+
+
+def test_admit_syscall_without_a_key_always_admits():
+    logger = _FakeDataLogger()
+    server = _make_server(policy=agpolicy(), data_logger=logger)
+    event = _make_syscall(syscall="openat", path="/tmp/x")
+
+    assert server.admit_syscall(event)["call_id"] != server.admit_syscall(event)["call_id"]
+
+
+def test_admit_syscall_repeat_does_not_lease_gpus_again():
+    sandbox = _FakeSandbox(gpu_count_requested=1)
+    server = _make_server(sandbox=sandbox)
+    event = _make_syscall(syscall="execve", path="/bin/true")
+    acquisitions = []
+    acquire = sandbox.acquire_real_gpus_for
+    sandbox.acquire_real_gpus_for = lambda *a, **k: acquisitions.append(a) or acquire(*a, **k)
+
+    first = server.admit_syscall(event, "exec-1")
+    repeat = server.admit_syscall(event, "exec-1")
+
+    assert repeat == first
+    assert len(acquisitions) == 1
+    server.admit_syscall(event, "exec-2")
+    assert len(acquisitions) == 2
+
+
+def test_admit_syscall_concurrent_repeats_wait_for_the_first_decision():
+    import threading
+
+    server = _make_server(policy=agpolicy())
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    original = server.check_syscall
+
+    def slow_check(syscall):
+        calls.append(syscall)
+        entered.set()
+        assert release.wait(timeout=5)
+        return original(syscall)
+
+    server.check_syscall = slow_check
+    event = _make_syscall(syscall="openat", path="/tmp/x")
+    results = []
+    first = threading.Thread(target=lambda: results.append(server.admit_syscall(event, "key")))
+    first.start()
+    assert entered.wait(timeout=5)
+    repeat = threading.Thread(target=lambda: results.append(server.admit_syscall(event, "key")))
+    repeat.start()
+    release.set()
+    first.join(timeout=5)
+    repeat.join(timeout=5)
+
+    assert len(calls) == 1
+    assert len(results) == 2 and results[0] == results[1]
+
+
+def test_admit_syscall_failed_first_attempt_can_be_retried_under_the_same_key():
+    server = _make_server(policy=agpolicy())
+    event = _make_syscall(syscall="openat", path="/tmp/x")
+    original = server.check_syscall
+    attempts = []
+
+    def flaky_check(syscall):
+        attempts.append(None)
+        if len(attempts) == 1:
+            raise RuntimeError("host failed mid-admission")
+        return original(syscall)
+
+    server.check_syscall = flaky_check
+    try:
+        server.admit_syscall(event, "key")
+    except RuntimeError:
+        pass
+    assert server.admit_syscall(event, "key")["allowed"] is True
+
+
+def test_build_app_check_syscall_route_honours_the_idempotency_key():
+    logger = _FakeDataLogger()
+    server = _make_server(policy=agpolicy(), data_logger=logger)
+    client = TestClient(server.build_app())
+    body = {
+        "syscall": "openat",
+        "pid": 1,
+        "tid": 1,
+        "argv": None,
+        "envp": None,
+        "path": "/tmp/x",
+        "timestamp": 0.0,
+        "idempotency_key": "route-key",
+    }
+
+    first = client.post("/check_syscall", json=body).json()
+    repeat = client.post("/check_syscall", json=body).json()
+
+    assert repeat == first
+    assert [e[0] for e in logger.events].count("syscall_call") == 1
+
+
 def test_build_app_complete_tool_route_records_result_and_span():
     logger = _FakeDataLogger()
     server = _make_server(policy=agpolicy(), data_logger=logger)

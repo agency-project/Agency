@@ -91,6 +91,9 @@ select = ["F", "S110", "S112", "B012", "PLR0911", "PLR1711", "RET501", "RET502",
 # redefinitions of the imported fixtures.
 "tests/sandbox/test_all_backends.py" = ["F401", "F811"]
 "tests/sandbox/test_all_backends_checkpoints.py" = ["F401", "F811"]
+"tests/sandbox/test_all_backends_resources.py" = ["F401", "F811"]
+"tests/sandbox/test_all_backends_ptrace_ingest_daemons_sockets.py" = ["F401", "F811"]
+"tests/sandbox/test_all_backends_lifecycle.py" = ["F401", "F811"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

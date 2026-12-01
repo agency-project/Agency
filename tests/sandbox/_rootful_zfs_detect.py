@@ -20,10 +20,38 @@ import shutil
 import subprocess
 
 
-def zfs_parent() -> "str | None":
-    """An existing ZFS dataset usable as a checkpoint parent, or None."""
+def _docker_data_root_dataset() -> "str | None":
+    """The ZFS dataset mounted at the Docker daemon's data root, or None."""
+    info = subprocess.run(
+        ["docker", "info", "--format", "{{.DockerRootDir}}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if info.returncode != 0:
+        return None
+    datasets = subprocess.run(
+        ["zfs", "list", "-H", "-o", "name,mountpoint"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    for line in datasets.stdout.splitlines():
+        name, _, mountpoint = line.partition("\t")
+        if mountpoint == info.stdout.strip():
+            return name
+    return None
+
+
+def zfs_parent(runtime: str = "podman") -> "str | None":
+    """An existing ZFS dataset usable as a checkpoint parent, or None.
+
+    Docker's parent must be the dataset mounted at the daemon's data root.
+    """
     if shutil.which("zfs") is None:
         return None
+    if runtime == "docker":
+        return _docker_data_root_dataset()
     # The dataset agency setup-host provisions for its docker runtime.
     for candidate in ("agency_host/d", "agency_host"):
         probe = subprocess.run(

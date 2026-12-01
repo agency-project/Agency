@@ -3,7 +3,7 @@
 These run automatically on a host that has the prerequisites -- root Linux,
 an existing ZFS dataset (discovered via agency setup-host's pool or the
 setup ownership tag, see _rootful_zfs_detect.py), a rootful container
-runtime, CRIU, and the sandbox image -- and skip with a clear reason
+runtime and CRIU -- and skip with a clear reason
 anywhere else (e.g. GitHub runners, which have no ZFS). Select Podman (the
 default) or Docker by which rootful runtime is usable. Enabled tests fail,
 rather than skip, on missing capabilities. PTY tests use Agency's actual
@@ -59,7 +59,6 @@ def sandbox(request, tmp_path):
     cfg.sandbox.checkpoint_backend = "cow_zfs"
     cfg.sandbox.checkpoint_fast_resume = True
     cfg.sandbox.checkpoint_zfs_parent = zfs_parent()
-    cfg.sandbox.base_image = "agency-sandbox:latest"
     if RUNTIME == "docker":
         # Moby's experimental restore cannot currently recreate its managed
         # network namespace. Host networking keeps this opt-in test focused on
@@ -309,7 +308,7 @@ def test_actual_agency_pty_accepts_commands_after_three_restores(sandbox, tmp_pa
         return result.final_text.split("|"), result.session_id
 
     prior, session = command(
-        "exec 9<>/dev/tty; printf agency-pty >/proc/$$/comm; SESSION_RAM=$RANDOM$RANDOM; COUNT=0; RAM_TTY=$(readlink /proc/$$/fd/0); cd /etc; printf 0 >/workspace/pty-count",
+        "exec 9<&0; printf agency-pty >/proc/$$/comm; SESSION_RAM=$RANDOM$RANDOM; COUNT=0; RAM_TTY=$(readlink /proc/$$/fd/0); cd /etc; printf 0 >/workspace/pty-count",
         0,
     )
     assert prior[3] == "/etc" and prior[4].startswith("/dev/pts/")
@@ -322,7 +321,7 @@ def test_actual_agency_pty_accepts_commands_after_three_restores(sandbox, tmp_pa
         sandbox.restore(checkpoint)
         assert sandbox.read_file("/workspace/pty-count") == str(number - 1)
         current, current_session = command(
-            "[[ $(readlink /proc/$$/fd/9) == /dev/tty ]] && COUNT=$((COUNT+1)); printf %s $COUNT >/workspace/pty-count",
+            "[[ $(readlink /proc/$$/fd/9) == $RAM_TTY ]] && COUNT=$((COUNT+1)); printf %s $COUNT >/workspace/pty-count",
             number,
         )
         assert current_session == session

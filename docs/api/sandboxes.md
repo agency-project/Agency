@@ -19,7 +19,7 @@ Facade methods delegate with `*args, **kwargs`; these are the useful backend for
 | `exec_detached(cmd: str, workdir="/workspace")` | Starts detached command and returns `None` without tracking output/exit status. Container-backed backends only. |
 | `read_file(path: str)` / `read_file_bytes(path: str)` | Blocking text str / bytes read from sandbox. File/runtime errors propagate. |
 | `write_file(path: str, content: str)` / `write_file_bytes(path: str, data: bytes)` | Blocking write, creates parent directories; returns `None`. |
-| `update_limits(*, cpus=None, memory=None)` | Applies sandbox CPU/memory limits, returns `None`. None leaves that limit unchanged; returns without action if the container is not running. Direct limit updates do not apply resource-pool minimum floors. |
+| `update_limits(*, cpus=None, memory=None)` | Applies sandbox CPU/memory limits, returns `None`. None leaves that limit unchanged; returns without action if the container is not running. Direct limit updates do not apply resource-pool minimum floors. The chroot backend enforces the same limits through a per-jail cgroup (direct cgroup v2, the systemd user manager, or cgroup v1, whichever the host allows; `AGENCY_CHROOT_CGROUP=off` disables it) and is a no-op with a one-time warning when none is usable. |
 | `stop()` | Stops working runtime/processes and releases attached resources, retaining checkpoint state; returns `None`. Subsequent operation can recreate working state. |
 | `rm_container()` | Removes working container without deleting checkpoint images; returns `None`, infrastructure operation. |
 | `destroy()` | Idempotent best-effort final cleanup of working sandbox and owned checkpoint resources; returns `None`. No sandbox context-manager protocol. |

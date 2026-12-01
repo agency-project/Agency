@@ -69,6 +69,12 @@ _BARE_POPEN_ALLOWLIST = {
         "agency/sandbox/chroot.py",
         "_ChrootBackend._run_unshared._call",
     ): (1, "chroot sandbox exec"),
+    # One short-lived helper process while probing a cgroup mechanism on first
+    # use; killed and reaped before returning, not agent work.
+    (
+        "agency/sandbox/_chroot_cgroup.py",
+        "_verify_membership",
+    ): (1, "cgroup mechanism probe helper"),
     # Opens the profiled subprocess and records its own launch-to-reap span.
     ("agency/native_harness/profiling.py", "run_process"): (
         1,
