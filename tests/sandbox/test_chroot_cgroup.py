@@ -108,7 +108,7 @@ class TestSelection:
     def test_probe_order_prefers_v2_then_systemd_then_v1(self, monkeypatch):
         monkeypatch.delenv("AGENCY_CHROOT_CGROUP", raising=False)
         monkeypatch.setattr(cg, "_probe_v2", lambda: None)
-        monkeypatch.setattr(cg, "_probe_systemd", lambda: {"cpu", "memory"})
+        monkeypatch.setattr(cg, "_probe_systemd", lambda: ({"cpu", "memory"}, []))
         monkeypatch.setattr(cg, "_probe_v1", lambda: pytest.fail("v1 probed despite systemd"))
         assert cg.select_cgroup_factory().mechanism == "systemd"
 
@@ -222,6 +222,50 @@ class TestMembershipVerification:
         monkeypatch.setattr(cg, "_verify_membership", lambda f: f.mechanism == "second")
         assert cg.select_cgroup_factory().mechanism == "second"
         assert "'first' looked usable but failed" in capsys.readouterr().out
+
+
+class TestArgumentFidelity:
+    """A launcher that rewrites arguments (systemd-run's `$$` -> `$` unit-file
+    unescaping) would corrupt every jailed command, e.g. `echo $$`."""
+
+    _MANGLER = [
+        "python3",
+        "-c",
+        "import os, sys; os.execvp(sys.argv[1], [a.replace('$$', '$') for a in sys.argv[1:]])",
+    ]
+
+    def test_passthrough_prefix_survives(self):
+        assert cg._arguments_survive(["env"]) is True
+
+    def test_rewriting_prefix_is_detected(self):
+        assert cg._arguments_survive(self._MANGLER) is False
+
+    def test_failing_prefix_is_not_a_pass(self):
+        assert cg._arguments_survive(["false"]) is False
+
+    def test_mechanism_that_rewrites_arguments_is_rejected(self):
+        driver = MagicMock()
+        driver.command_prefix.return_value = self._MANGLER
+        driver.pids.return_value = set()
+        assert cg._verify_membership(cg.CgroupFactory("fake", lambda jail: driver)) is False
+
+    def test_systemd_negotiation_prefers_no_extra_option(self, monkeypatch):
+        monkeypatch.setattr(cg, "_arguments_survive", lambda prefix: True)
+        assert cg._negotiate_systemd_arguments("s.slice") == []
+
+    def test_systemd_negotiation_falls_back_to_disabling_expansion(self, monkeypatch):
+        monkeypatch.setattr(
+            cg, "_arguments_survive", lambda prefix: "--expand-environment=no" in prefix
+        )
+        assert cg._negotiate_systemd_arguments("s.slice") == ["--expand-environment=no"]
+
+    def test_systemd_negotiation_gives_up_when_nothing_preserves_arguments(self, monkeypatch):
+        monkeypatch.setattr(cg, "_arguments_survive", lambda prefix: False)
+        assert cg._negotiate_systemd_arguments("s.slice") is None
+
+    def test_systemd_driver_prefix_carries_the_negotiated_option(self):
+        prefix = cg._SystemdDriver("j", {"cpu"}, ["--expand-environment=no"]).command_prefix()
+        assert prefix[-2:] == ["--expand-environment=no", "--"]
 
 
 class TestCgroupBasedTracking:

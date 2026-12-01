@@ -327,8 +327,55 @@ def _systemctl(*args: str, timeout: int = 10) -> "subprocess.CompletedProcess[st
     )
 
 
-def _probe_systemd() -> "set[str] | None":
-    """Controllers the user manager can limit, or None if unusable."""
+# Characters systemd (or a wrapper shell) may treat specially in command lines:
+# "$$" and "$VAR"/"${VAR}" (environment expansion), "%h"/"%%" (specifiers).
+_ARGUMENT_FIDELITY_PAYLOAD = "$$ ${HOME} $HOME %h %% $(x) '\"\\"
+
+
+def _arguments_survive(prefix: "list[str]") -> bool:
+    """Whether a command run behind *prefix* receives its arguments exactly as
+    given. A launcher that expands or unescapes them (systemd-run applies
+    unit-file style `$$` and `$VAR` handling to command lines unless told not
+    to) would silently alter every jailed command."""
+    try:
+        r = subprocess.run(
+            [*prefix, "sh", "-c", 'printf %s "$1"', "sh", _ARGUMENT_FIDELITY_PAYLOAD],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and r.stdout == _ARGUMENT_FIDELITY_PAYLOAD
+
+
+def _systemd_run_prefix(slice_name: str, extra_args: "list[str]") -> "list[str]":
+    return [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        f"--slice={slice_name}",
+        *extra_args,
+        "--",
+    ]
+
+
+def _negotiate_systemd_arguments(slice_name: str) -> "list[str] | None":
+    """Extra systemd-run options under which arguments reach the command
+    untouched: none where that is already the default (older systemd), else
+    ``--expand-environment=no`` (newer systemd, where the default differs).
+    None if neither works."""
+    for extra in ([], ["--expand-environment=no"]):
+        if _arguments_survive(_systemd_run_prefix(slice_name, extra)):
+            return extra
+    return None
+
+
+def _probe_systemd() -> "tuple[set[str], list[str]] | None":
+    """``(controllers the user manager can limit, extra systemd-run options)``,
+    or None if unusable."""
     import shutil
 
     if not (shutil.which("systemd-run") and shutil.which("systemctl")):
@@ -365,7 +412,10 @@ def _probe_systemd() -> "set[str] | None":
         controllers = set((manager / "cgroup.controllers").read_text().split())
     except OSError:
         return None
-    return controllers if controllers & {"cpu", "memory"} else None
+    if not controllers & {"cpu", "memory"}:
+        return None
+    extra_args = _negotiate_systemd_arguments(slice_name)
+    return None if extra_args is None else (controllers, extra_args)
 
 
 _TIMESPAN_UNITS = {"us": 1e-6, "ms": 1e-3, "s": 1.0, "min": 60.0, "h": 3600.0}
@@ -382,24 +432,19 @@ def _parse_timespan_s(text: str) -> float:
 class _SystemdDriver(CgroupDriver):
     mechanism = "systemd"
 
-    def __init__(self, jail: str, controllers: "set[str]") -> None:
+    def __init__(
+        self, jail: str, controllers: "set[str]", extra_args: "list[str] | None" = None
+    ) -> None:
         super().__init__(jail)
         self._controllers = controllers
+        self._extra_args = list(extra_args or [])
         self.enforces = frozenset(controllers & {"cpu", "memory"})
         self._cached_dir: "Path | None" = None
         # systemd treats "-" as a hierarchy separator in slice names.
         self._slice = "agencyjail_" + re.sub(r"[^A-Za-z0-9]", "_", jail) + ".slice"
 
     def command_prefix(self) -> "list[str]":
-        return [
-            "systemd-run",
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            f"--slice={self._slice}",
-            "--",
-        ]
+        return _systemd_run_prefix(self._slice, self._extra_args)
 
     def _set_property(self, *props: str) -> bool:
         try:
@@ -617,9 +662,10 @@ def _candidates(choice: str):
             atexit.register(lambda: _try_rmdir(base))
             yield CgroupFactory("v2", lambda jail: _V2Driver(jail, base, enabled))
     if choice in ("auto", "systemd"):
-        ctrl = _probe_systemd()
-        if ctrl:
-            yield CgroupFactory("systemd", lambda jail: _SystemdDriver(jail, ctrl))
+        systemd = _probe_systemd()
+        if systemd:
+            ctrl, extra_args = systemd
+            yield CgroupFactory("systemd", lambda jail: _SystemdDriver(jail, ctrl, extra_args))
     if choice in ("auto", "v1"):
         groups = _probe_v1()
         if groups:
@@ -627,14 +673,18 @@ def _candidates(choice: str):
 
 
 def _verify_membership(factory: "CgroupFactory") -> bool:
-    """End-to-end check that a process started through the driver's command
-    prefix really shows up in the jail's cgroup. Process tracking trusts
-    cgroup membership, so a mechanism whose join step silently fails (the
-    prefix swallows errors by design) must never be selected."""
+    """End-to-end check of a mechanism before it is selected: arguments must
+    reach a command behind the driver's prefix unchanged, and a process
+    started through it must really show up in the jail's cgroup. Process
+    tracking trusts cgroup membership, so a mechanism whose join step silently
+    fails (the prefix swallows errors by design) must never be selected, and
+    one that alters arguments would corrupt every jailed command."""
     driver = None
     proc = None
     try:
         driver = factory.for_jail(f"probe-{os.getpid()}")
+        if not _arguments_survive(driver.command_prefix()):
+            return False
         proc = subprocess.Popen(
             [*driver.command_prefix(), "sleep", "30"],
             stdin=subprocess.DEVNULL,
@@ -665,7 +715,9 @@ def _build_factory(choice: str) -> "CgroupFactory | None":
     for factory in _candidates(choice):
         if _verify_membership(factory):
             return factory
-        _warn(f"cgroup mechanism {factory.mechanism!r} looked usable but failed the join check")
+        _warn(
+            f"cgroup mechanism {factory.mechanism!r} looked usable but failed verification (argument fidelity or cgroup join)"
+        )
     return None
 
 
