@@ -1,7 +1,7 @@
 """`agency codex`: an interactive Codex CLI session (see session.py).
 
 Codex specifics, each checked against Codex CLI 0.162.1 (the session also
-runs the pinned 0.147.0, which has no daemon and so no `--no-daemon`):
+runs 0.147.0, which has no daemon and so no `--no-daemon`, and 0.172.0):
 
 * Hooks are command hooks only, added as `-c hooks.<Event>=...` overrides,
   which Codex merges with the user's own hooks. Codex runs a non-managed hook
@@ -63,7 +63,7 @@ _REJECTED_DECISIONS = {"denied", "abort"}
 
 
 # Builds this session's flags, hooks and telemetry were checked against.
-_VALIDATED_VERSIONS = ("0.147.0", "0.162.1")
+_VALIDATED_VERSIONS = ("0.147.0", "0.162.1", "0.172.0")
 
 
 def _ask(binary: str, option: str) -> str:
@@ -180,7 +180,7 @@ class CodexSession(CliSession):
         # A shared daemon would run the actual tools outside this session's
         # tracing and workload scope. Keep the native TUI and local server
         # together; this does not change approval or sandbox settings.
-        # Builds without a daemon (the pinned 0.147.0) reject the flag and
+        # Builds without a daemon (0.147.0) reject the flag and
         # already run everything in the launched process.
         daemon = ["--no-daemon"] if _has_daemon(self.binary) else []
         return [self.binary, *daemon, *overrides, *self.cli_args, *capture]
