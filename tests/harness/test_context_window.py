@@ -25,8 +25,10 @@ import pytest
 
 import agency.llm.anthropic as anthropic_llm
 import agency.llm.bedrock as bedrock_llm
+import agency.llm.gemini  # noqa: F401  (registers _GeminiBackend)
 import agency.llm.openai as openai_llm
 import agency.llm.openai_responses as openai_responses_llm
+import agency.llm.zai  # noqa: F401  (registers _ZaiBackend)
 from agency.configs.agconfig import agconfig
 from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
 from agency.harness.adapters.claude_code import (
@@ -106,8 +108,8 @@ def _openai_responses_usage():
 
 # Backend class -> the usage it reports for the prompt above. Anthropic-on-AWS
 # and Claude-on-Bedrock inherit the Anthropic serializer; Bedrock's
-# OpenAI-compatible (Mantle) route inherits OpenAI's, and Bedrock's
-# Responses route the Responses serializer.
+# OpenAI-compatible (Mantle) route, Gemini and Z.ai inherit OpenAI's, and
+# Bedrock's Responses route the Responses serializer.
 BACKEND_USAGE = {
     "_AnthropicBackend": _anthropic_usage,
     "_AnthropicBedrockBackend": _anthropic_usage,
@@ -115,6 +117,8 @@ BACKEND_USAGE = {
     "_BedrockConverseBackend": _bedrock_converse_usage,
     "_OpenAICompatibleBackend": _openai_usage,
     "_OpenAICompatibleBedrockBackend": _openai_usage,
+    "_GeminiBackend": _openai_usage,
+    "_ZaiBackend": _openai_usage,
     "_OpenAIResponsesBackend": _openai_responses_usage,
     "_BedrockResponsesBackend": _openai_responses_usage,
 }

@@ -24,5 +24,8 @@ def build_http_app(server, *, live_session=False):
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
     if live_session:
+        # The 2026-07-28 protocol carries the same optional event stream as a
+        # POST whose response never ends; decline it the same way.
+        server._lowlevel_server._request_handlers.pop("subscriptions/listen", None)
         app.add_middleware(_RequestOnlyMcp)
     return app

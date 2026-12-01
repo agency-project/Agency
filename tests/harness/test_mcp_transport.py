@@ -66,3 +66,51 @@ def test_mcp_live_sessions_decline_event_streams_but_accept_requests(surface, li
                     assert "tools" in response.json()["result"]
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("surface", ["host", "sandbox"])
+def test_mcp_live_sessions_decline_the_modern_listen_stream(surface):
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "checkpoint-test", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+
+    async def post(client, request_id, method, params=None):
+        return await client.post(
+            "/mcp",
+            headers={
+                "accept": "application/json, text/event-stream",
+                "mcp-protocol-version": "2026-07-28",
+                "mcp-method": method,
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                "params": {"_meta": meta, **(params or {})},
+            },
+        )
+
+    async def check():
+        app = make_app(surface, True)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await asyncio.wait_for(
+                    post(
+                        client,
+                        "listen:0",
+                        "subscriptions/listen",
+                        {"notifications": {"toolsListChanged": True}},
+                    ),
+                    5,
+                )
+                assert response.status_code == 404, response.text
+                assert response.json()["error"]["code"] == -32601
+                response = await asyncio.wait_for(post(client, 1, "tools/list"), 5)
+                assert response.status_code == 200
+                assert "tools" in response.json()["result"]
+
+    asyncio.run(check())

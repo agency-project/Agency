@@ -1290,6 +1290,7 @@ class TestJailFilesystem:
         """The jail owns its filesystem (a template copy), so system
         directories accept writes and stay isolated from the host: a file
         created inside the jail must not appear on the host."""
+        sb._ensure_started()
         jail_dir = sb._root / base
         if not jail_dir.is_dir():
             pytest.skip(f"/{base} does not exist in the template")
@@ -1297,8 +1298,13 @@ class TestJailFilesystem:
         output, rc = sb.exec(f"touch /{base}/{marker} && echo rc=0")
         assert rc == 0, f"write to /{base} failed inside the jail: {output}"
         assert "rc=0" in output, output
-        assert not (jail_dir / marker).exists(), (
+        from agency.sandbox.chroot_template import chroot_template_dir
+
+        assert not (chroot_template_dir() / base / marker).exists(), (
             f"file written inside the jail leaked to the template's /{base}"
+        )
+        assert not (Path("/") / base / marker).exists(), (
+            f"file written inside the jail leaked to the host's /{base}"
         )
 
     def test_an_existing_system_file_is_isolated_from_the_host(self, sb):
