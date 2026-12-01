@@ -268,7 +268,9 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
                 # The daemon holds a redirect until the attempt accepts one.
                 with HarnessInteractionClient(str(root / "sandbox.sock"), timeout_s=90) as client:
                     assert client.redirect_harness("0", "MUST_NOT_REACH_SECOND_RUN") is False
-                    assert client.redirect_harness("1", "REDIRECT_EVIDENCE") is True
+                    delivered = client.redirect_harness("1", "REDIRECT_EVIDENCE")
+                    worker.join(0 if delivered else 65)
+                    assert delivered is True, (results, errors, backend.describe_requests())
             worker.join(65)
             assert not worker.is_alive(), "TUI attempt did not finish"
             assert not errors, errors
