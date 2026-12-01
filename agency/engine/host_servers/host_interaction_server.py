@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Callable
 
 from fastapi import FastAPI, Request
@@ -30,6 +31,18 @@ if TYPE_CHECKING:
 # which forces exactly these two past the short-circuit so this class's
 # check_syscall() is actually consulted synchronously for them).
 _GPU_GATED_SYSCALLS = frozenset({"execve", "execveat"})
+
+# Recent syscall admissions kept by idempotency key, so a daemon that retries
+# an admission whose response was lost gets the original decision back.
+_ADMISSION_CACHE_LIMIT = 4096
+
+
+class _SyscallAdmission:
+    __slots__ = ("done", "result")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: "dict | None" = None
 
 
 def _gpu_environment(gpu_ids: "list[int]") -> "dict[str, str]":
@@ -69,6 +82,8 @@ class HostInteractionServer:
         # a denied call never really runs, so it has nothing to complete.
         self._pending_calls: "dict[str, tuple]" = {}
         self._pending_calls_lock = threading.Lock()
+        self._syscall_admissions: "OrderedDict[str, _SyscallAdmission]" = OrderedDict()
+        self._syscall_admissions_lock = threading.Lock()
         # Set by record_event() whenever a "harness_bootstrap_progress" event
         # arrives -- ensure_harness_daemon()'s readiness wait reads this to
         # reset its own deadline on every fresh ping, rather than needing the
@@ -440,8 +455,43 @@ class HostInteractionServer:
             },
         )
 
-    def admit_syscall(self, syscall: "agsyscallevent") -> dict:
-        """Admission + telemetry entry point for a syscall"""
+    def admit_syscall(
+        self, syscall: "agsyscallevent", idempotency_key: "str | None" = None
+    ) -> dict:
+        """Admission + telemetry entry point for a syscall.
+
+        Calls sharing an *idempotency_key* are one admission: a repeat returns
+        the first call's decision instead of admitting (and, for an exec,
+        leasing GPUs) a second time."""
+        if idempotency_key is None:
+            return self._admit_syscall(syscall)
+        with self._syscall_admissions_lock:
+            admission = self._syscall_admissions.get(idempotency_key)
+            first = admission is None
+            if first:
+                admission = _SyscallAdmission()
+                self._syscall_admissions[idempotency_key] = admission
+                while len(self._syscall_admissions) > _ADMISSION_CACHE_LIMIT:
+                    oldest = next(iter(self._syscall_admissions))
+                    if not self._syscall_admissions[oldest].done.is_set():
+                        break
+                    del self._syscall_admissions[oldest]
+        if first:
+            try:
+                admission.result = self._admit_syscall(syscall)
+            except BaseException:
+                with self._syscall_admissions_lock:
+                    self._syscall_admissions.pop(idempotency_key, None)
+                raise
+            finally:
+                admission.done.set()
+        else:
+            admission.done.wait()
+            if admission.result is None:
+                raise RuntimeError("the first attempt at this syscall admission failed")
+        return dict(admission.result)
+
+    def _admit_syscall(self, syscall: "agsyscallevent") -> dict:
         allowed, reason, env_overrides, gpu_state = self.check_syscall(syscall)
         call_id = self._record_admission(
             "syscall",
@@ -599,8 +649,12 @@ class HostInteractionServer:
 
         @app.post("/check_syscall")
         def _check_syscall(request: dict, http_request: Request) -> JSONResponse:
+            request = dict(request)
+            idempotency_key = request.pop("idempotency_key", None)
             return JSONResponse(
-                http_request.app.state.interaction_server.admit_syscall(agsyscallevent(**request))
+                http_request.app.state.interaction_server.admit_syscall(
+                    agsyscallevent(**request), idempotency_key
+                )
             )
 
         @app.post("/gpu_wait")

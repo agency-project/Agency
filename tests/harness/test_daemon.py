@@ -611,7 +611,7 @@ def test_host_syscall_policy_check_forwards_hooked_syscalls_to_host_services():
             self.check_calls = []
             self.complete_calls = []
 
-        def check_syscall_policy(self, token, syscall):
+        def check_syscall_policy(self, token, syscall, idempotency_key=None):
             self.check_calls.append((token, syscall))
             return (True, None, "call-1")
 
@@ -687,6 +687,116 @@ def test_syscall_racing_attempt_retirement_preserves_the_tracer(monkeypatch, com
                 invoke()
     finally:
         bridge.close()
+
+
+def _connection_reset():
+    import httpx
+
+    return httpx.ReadError("[Errno 104] Connection reset by peer")
+
+
+def _policy_with_scripted_host(monkeypatch, outcomes, *, token_valid=True):
+    from types import SimpleNamespace
+
+    from agency.harness import daemon as daemon_module
+    from agency.harness.daemon import _HostSyscallPolicy
+
+    waits = []
+    monkeypatch.setattr(daemon_module, "_retry_wait", waits.append)
+
+    class _ScriptedHost:
+        def __init__(self):
+            self.check_keys = []
+            self.complete_calls = 0
+
+        def validate_token(self, token):
+            return token_valid
+
+        def check_syscall_policy(self, token, syscall, idempotency_key=None):
+            self.check_keys.append(idempotency_key)
+            outcome = outcomes[len(self.check_keys) - 1]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        def complete_syscall_policy(self, token, call_id, return_value):
+            self.complete_calls += 1
+            outcome = outcomes[self.complete_calls - 1]
+            if isinstance(outcome, BaseException):
+                raise outcome
+
+    host = _ScriptedHost()
+    policy = _HostSyscallPolicy(host, "attempt-token", hooked_syscalls=frozenset({"openat"}))
+    return policy, host, waits, SimpleNamespace(syscall="openat", pid=7)
+
+
+def test_host_syscall_policy_retries_a_reset_connection_with_one_idempotency_key(monkeypatch):
+    admitted = (True, None, "call-1", None, None)
+    policy, host, waits, event = _policy_with_scripted_host(
+        monkeypatch, [_connection_reset(), _connection_reset(), admitted]
+    )
+
+    assert policy.check(None, event) == admitted
+    assert len(host.check_keys) == 3
+    assert len(set(host.check_keys)) == 1 and host.check_keys[0]
+    assert waits == [0.05, 0.2]
+
+
+def test_host_syscall_policy_uses_a_fresh_idempotency_key_per_syscall(monkeypatch):
+    admitted = (True, None, "call-1", None, None)
+    policy, host, _waits, event = _policy_with_scripted_host(monkeypatch, [admitted, admitted])
+
+    policy.check(None, event)
+    policy.check(None, event)
+
+    assert len(set(host.check_keys)) == 2
+
+
+def test_host_syscall_policy_denies_one_syscall_when_the_host_stays_unreachable(
+    monkeypatch, capsys
+):
+    policy, host, waits, event = _policy_with_scripted_host(monkeypatch, [_connection_reset()] * 4)
+
+    allowed, reason, call_id, env_overrides, gpu_state = policy.check(None, event)
+
+    assert (allowed, call_id, env_overrides, gpu_state) == (False, None, None, None)
+    assert "host unreachable after 4 attempts" in reason and "Connection reset" in reason
+    assert len(host.check_keys) == 4
+    assert waits == [0.05, 0.2, 0.8]
+    assert "denying openat (pid 7)" in capsys.readouterr().err
+
+
+def test_host_syscall_policy_keeps_serving_after_a_denied_syscall(monkeypatch):
+    admitted = (True, None, "call-1", None, None)
+    policy, _host, _waits, event = _policy_with_scripted_host(
+        monkeypatch, [_connection_reset()] * 4 + [admitted]
+    )
+
+    assert policy.check(None, event)[0] is False
+    assert policy.check(None, event) == admitted
+
+
+def test_host_syscall_policy_does_not_retry_an_error_that_is_not_a_lost_connection(monkeypatch):
+    policy, host, waits, event = _policy_with_scripted_host(
+        monkeypatch, [RuntimeError("host rejected the request")]
+    )
+
+    with pytest.raises(RuntimeError, match="host rejected the request"):
+        policy.check(None, event)
+    assert len(host.check_keys) == 1 and waits == []
+
+
+def test_host_syscall_policy_completion_retries_then_drops_without_raising(monkeypatch, capsys):
+    policy, host, waits, _event = _policy_with_scripted_host(
+        monkeypatch, [_connection_reset(), None]
+    )
+    policy.check_completion(None, "call-1", 0)
+    assert host.complete_calls == 2 and waits == [0.05]
+
+    policy, host, waits, _event = _policy_with_scripted_host(monkeypatch, [_connection_reset()] * 4)
+    policy.check_completion(None, "call-1", 0)
+    assert host.complete_calls == 4 and waits == [0.05, 0.2, 0.8]
+    assert "dropping completion of call call-1" in capsys.readouterr().err
 
 
 def test_pause_finishes_before_a_concurrent_redirect_can_start():
