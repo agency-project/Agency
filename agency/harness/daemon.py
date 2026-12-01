@@ -46,6 +46,10 @@ from .servers import HarnessInteractionServer
 
 _HARNESS_API_PORT = 8766
 
+# How long a redirect for the running attempt waits for that attempt to accept
+# redirects (its CLI acknowledged the prompt) before falling back to the queue.
+_REDIRECT_REGISTRATION_TIMEOUT_S = 60.0
+
 # Checked (and installed, if the harness Python isn't pinned) by a
 # dependency-free pre-exec step *before* this module is ever imported -- see
 # `_package_bootstrap_command()` in `engine/harness_daemon_launcher.py`.
@@ -459,6 +463,12 @@ class HarnessManager:
         # duration (see _dispatch_attempt()) -- a /control/* request must be
         # served concurrently with an in-flight attempt, not block behind it.
         self._control_lock = threading.Lock()
+        # Signalled whenever the redirect handler or the current request changes.
+        self._redirect_changed = threading.Condition(self._control_lock)
+        # Only PTY adapters register a redirect handler; for the rest a
+        # redirect falls back to the queue at once.
+        self._accepts_redirects = getattr(harness_backend, "_PTY_DRIVER", None) is not None
+        self._redirect_registration_pending = False
         self._current_control_handle: object = None
         self._current_request_cancelled = False
         self._current_cancel_force = True
@@ -577,16 +587,37 @@ class HarnessManager:
             self._current_control_handle = None
             self._current_request_id = None
             self._redirect_handler = None
+            self._redirect_registration_pending = False
+            self._notify_redirect_changed()
+
+    def _notify_redirect_changed(self) -> None:
+        """Caller holds _control_lock."""
+        changed = getattr(self, "_redirect_changed", None)
+        if changed is not None:
+            changed.notify_all()
 
     def _register_redirect(self, handler: "Callable[[str], bool]") -> None:
         with self._control_lock:
             self._redirect_handler = handler
+            self._redirect_registration_pending = False
+            self._notify_redirect_changed()
 
     def redirect(self, request_id: str, message: str) -> bool:
         # Hold the existing control lock through delivery and terminal cleanup.
         # _attempt_lock keeps the next attempt from starting before that cleanup.
         # The adapter also fences its native completion against prompt acceptance.
         with self._control_lock:
+            changed = getattr(self, "_redirect_changed", None)
+            if changed is not None and request_id == self._current_request_id:
+                # The attempt is running but its CLI has not acknowledged the
+                # prompt yet. Waiting releases the lock, so control stays live.
+                changed.wait_for(
+                    lambda: (
+                        request_id != self._current_request_id
+                        or not getattr(self, "_redirect_registration_pending", False)
+                    ),
+                    timeout=_REDIRECT_REGISTRATION_TIMEOUT_S,
+                )
             if request_id != self._current_request_id or self._redirect_handler is None:
                 return False
             try:
@@ -685,6 +716,8 @@ class HarnessManager:
                 self._current_request_cancelled = False
                 self._current_cancel_force = True
                 self._redirect_handler = None
+                self._redirect_registration_pending = getattr(self, "_accepts_redirects", False)
+                self._notify_redirect_changed()
             _ping_daemon_lifecycle(
                 getattr(self, "_host_uds_path", ""),
                 "harness_daemon_dispatching_attempt",

@@ -729,6 +729,52 @@ def test_pause_finishes_before_a_concurrent_redirect_can_start():
     assert order == ["paused", "redirect"]
 
 
+def _attempt_started(manager, request_id):
+    """What _dispatch_attempt does when an attempt begins, before its CLI runs."""
+    with manager._control_lock:
+        manager._current_request_id = request_id
+        manager._redirect_handler = None
+        manager._redirect_registration_pending = manager._accepts_redirects
+        manager._notify_redirect_changed()
+
+
+def test_redirect_during_startup_waits_for_the_attempt_to_accept_it():
+    from concurrent.futures import ThreadPoolExecutor
+
+    manager = HarnessManager("/unused/sandbox", "/unused/host", "agent", "claude_code")
+    _attempt_started(manager, "run")
+    delivered = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        redirected = pool.submit(manager.redirect, "run", "early message")
+        # Control stays deliverable while the redirect waits.
+        pool.submit(manager.control, "pause").result(timeout=2)
+        assert not redirected.done()
+        manager._register_redirect(lambda message: delivered.append(message) or True)
+        assert redirected.result(timeout=2) is True
+    assert delivered == ["early message"]
+
+
+def test_redirect_during_startup_falls_back_when_the_attempt_ends_first():
+    from concurrent.futures import ThreadPoolExecutor
+
+    manager = HarnessManager("/unused/sandbox", "/unused/host", "agent", "claude_code")
+    _attempt_started(manager, "run")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        redirected = pool.submit(manager.redirect, "run", "early message")
+        assert not redirected.done()
+        manager._clear_control_handle()
+        assert redirected.result(timeout=2) is False
+
+
+def test_redirect_for_another_request_or_native_harness_does_not_wait():
+    manager = HarnessManager("/unused/sandbox", "/unused/host", "agent", "claude_code")
+    _attempt_started(manager, "run")
+    assert manager.redirect("other", "message") is False
+    native = HarnessManager("/unused/sandbox", "/unused/host", "agent", "native")
+    _attempt_started(native, "run")
+    assert native.redirect("run", "message") is False
+
+
 def test_host_syscall_policy_short_circuits_unhooked_syscalls_by_default():
     """No hook for this syscall -- the decision must be `not default_to_deny`,
     computed locally, without ever *waiting* on the host RPC (proven here by
