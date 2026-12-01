@@ -1,9 +1,9 @@
 """Shared harness for the tier-3 sandbox-wide ``agSandbox`` contract tests.
 
-The contract tests live in test_all_backends.py and
- test_all_backends_checkpoints.py (split for CI wall time); both import
-this module's ``_Box`` factory, fixtures, and helpers so the two files
-exercise identical setup. Each test is parametrized over ``sandbox_kind``
+The contract tests live in test_all_backends.py,
+test_all_backends_lifecycle.py, test_all_backends_checkpoints.py and
+test_all_backends_resources.py (split for CI wall time); all four import this module's ``_Box`` factory,
+fixtures, and helpers so they exercise identical setup. Each test is parametrized over ``sandbox_kind``
 (chroot, docker, podman) and only uses the public ``agSandbox`` facade.
 """
 

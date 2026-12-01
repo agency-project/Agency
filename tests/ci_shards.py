@@ -1,15 +1,17 @@
 """CI shard definitions for the sandbox/harness pytest job.
 
 The CI workflow (.github/workflows/tests.yml) runs tests/sandbox and
-tests/harness as 5 parallel matrix shards, each serial on its own runner,
+tests/harness as 9 parallel matrix shards, each serial on its own runner,
 because those tests are sensitive to CPU contention (cgroup throughput
 assertions, wall-clock budgets, ptrace timing). The split follows observed
 CI wall time: the x3-backend parametrized contract file ran ~22 minutes
-alone, so it was split into two files (contract basics vs checkpoints and
-process tracking) that get one runner each; the remaining files split by
-domain -- container-backend behavior (drivers, squash, hibernation,
-ZFS/CRIU) vs harness behavior -- and the harness side splits again into
-the slow live-CLI PTY tier vs everything else.
+alone, so it was split by domain into four files (exec/file I/O,
+mounts/isolation/lifecycle, checkpoints/process tracking,
+resources/network/ptrace) with one runner each. The remaining sandbox files
+split in two (mock-heavy container unit tests vs real-runtime backend
+files), and the harness side splits into the slow live-CLI PTY tier plus
+two halves of everything else (ptrace/daemon/containers vs PTY fakes and
+adapters).
 
 Everything outside tests/sandbox and tests/harness runs in the separate
 "general" job with pytest-xdist and needs no shard list.
@@ -18,26 +20,35 @@ Everything outside tests/sandbox and tests/harness runs in the separate
 from __future__ import annotations
 
 _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
-    # The two halves of the split tier-3 contract file.
+    # The tier-3 contract file, split by domain so each part gets a runner:
+    # exec/file I/O/workspace/output_dir, mounts/isolation/lifecycle,
+    # checkpoints/process tracking/daemons/sockets, and
+    # resources/GPU/network/ptrace/pause.
     "all_backends_contract": [
         "tests/sandbox/test_all_backends.py",
         "tests/sandbox/test_all_backends_common.py",
     ],
+    "all_backends_lifecycle": ["tests/sandbox/test_all_backends_lifecycle.py"],
     "all_backends_checkpoints": ["tests/sandbox/test_all_backends_checkpoints.py"],
-    # The remaining sandbox files: container-backend behavior (drivers,
-    # squash, hibernation, ZFS/CRIU) -- the slow container-lifecycle tests.
+    "all_backends_resources": ["tests/sandbox/test_all_backends_resources.py"],
+    # The remaining sandbox files, in two halves. The first is the
+    # mock-heavy container-family unit file plus the small host/liveness
+    # files; the second is the real-runtime backend files (docker, podman,
+    # chroot, cgroup), base-class tests and the ZFS/CRIU files.
     "sandbox_backends": [
         "tests/sandbox/test_container_backends.py",
         "tests/sandbox/test_cpu_controller_probe.py",
+        "tests/sandbox/test_layer_squash.py",
+        "tests/sandbox/test_hibernation_liveness.py",
+        "tests/sandbox/test_pid_diagnostics.py",
+    ],
+    "sandbox_runtimes": [
         "tests/sandbox/test_chroot_backend.py",
         "tests/sandbox/test_chroot_cgroup.py",
         "tests/sandbox/test_docker_backend.py",
         "tests/sandbox/test_podman_backend.py",
-        "tests/sandbox/test_layer_squash.py",
         "tests/sandbox/test_base.py",
         "tests/sandbox/test_base_gpu_lease.py",
-        "tests/sandbox/test_hibernation_liveness.py",
-        "tests/sandbox/test_pid_diagnostics.py",
         "tests/sandbox/test_cow_zfs_criu_linux.py",
         "tests/sandbox/test_cow_zfs_fast_resume.py",
         "tests/sandbox/test_cow_zfs_linux.py",
@@ -54,32 +65,25 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_kimi_pty_live.py",
         "tests/harness/test_context_window_live.py",
     ],
-    # Everything else: PTY/ptrace/daemon/adapter behavior against fakes
-    # and short-lived containers.
+    # Everything else, in two halves by runtime profile. The first drives
+    # ptrace, the harness daemon, executables and short-lived containers
+    # (the heavier files); the second is PTY driver tests against fakes plus
+    # the adapter/translation contracts and context-window logic.
     "harness_everything_else": [
-        "tests/harness/test_external_pty.py",
-        "tests/harness/test_harness_contract.py",
         "tests/harness/test_agproxy_ptrace.py",
         "tests/harness/test_daemon.py",
         "tests/harness/test_executable.py",
-        "tests/harness/test_kimi_pty.py",
         "tests/harness/test_harness_permission_hook.py",
         "tests/harness/test_host_client_routes.py",
         "tests/harness/test_native_hooks.py",
         "tests/harness/test_harness_pins.py",
-        "tests/harness/test_pause_ack.py",
-        "tests/harness/test_control_observation.py",
-        "tests/harness/test_traced_pty.py",
         "tests/harness/test_sandbox_mcp.py",
         "tests/harness/test_time_ctrl_linux.py",
-        "tests/harness/test_claude_prompt_ack.py",
-        "tests/harness/test_context_window.py",
         "tests/harness/test_protocol.py",
         "tests/harness/test_gpu_exec_gate_linux.py",
         "tests/harness/test_fast_resume.py",
         "tests/harness/test_native_lifecycle_boundary.py",
         "tests/harness/test_initial_exec_authorization.py",
-        "tests/harness/test_claude_pty.py",
         "tests/harness/test_checkpoint_handoff_linux.py",
         "tests/harness/test_attribution_smoke.py",
         "tests/harness/test_host_services_client_mount.py",
@@ -87,6 +91,18 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_dual_uds_rpc.py",
         "tests/harness/test_mcp_transport.py",
         "tests/harness/test_agharness.py",
+        "tests/harness/test_ptrace_read_edge_linux.py",
+    ],
+    "harness_pty_adapters": [
+        "tests/harness/test_external_pty.py",
+        "tests/harness/test_harness_contract.py",
+        "tests/harness/test_kimi_pty.py",
+        "tests/harness/test_pause_ack.py",
+        "tests/harness/test_control_observation.py",
+        "tests/harness/test_traced_pty.py",
+        "tests/harness/test_claude_prompt_ack.py",
+        "tests/harness/test_context_window.py",
+        "tests/harness/test_claude_pty.py",
         "tests/harness/adapters/test_codex_llm.py",
         "tests/harness/adapters/test_claude_code_llm.py",
         "tests/harness/adapters/test_chat_completions_protocol.py",
@@ -99,7 +115,6 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/adapters/test_grok.py",
         "tests/harness/adapters/test_opencode.py",
         "tests/harness/adapters/test_codex.py",
-        "tests/harness/test_ptrace_read_edge_linux.py",
     ],
 }
 
