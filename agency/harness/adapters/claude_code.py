@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -558,8 +559,46 @@ class ClaudeDriver(PtyDriver):
 
     def completed(self, event):
         super().completed(event)
-        self._record_usage(self._transcript(), event)
+        self._record_usage(self._await_reply_in_transcript(event["text"]), event)
         return True
+
+    # Claude's Stop hook can fire before Claude has appended the turn's reply
+    # to its transcript; snapshotting then saves a session that cannot resume.
+    TRANSCRIPT_REPLY_TIMEOUT_S = 30.0
+    TRANSCRIPT_REPLY_POLL_S = 0.05
+
+    def _reply_recorded(self, blob, text):
+        for line in blob[self._attempt_offset or 0 :].splitlines(keepends=True):
+            if not line.endswith(b"\n"):
+                continue
+            try:
+                row = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not (isinstance(row, dict) and row.get("type") == "assistant"):
+                continue
+            # Claude may store one message's text blocks in separate rows;
+            # the final one ends the reported text.
+            recorded = self._text(row).strip()
+            if recorded and (recorded == text.strip() or text.strip().endswith(recorded)):
+                return True
+        return False
+
+    def _await_reply_in_transcript(self, text):
+        if not text.strip():
+            # An empty final message leaves no assistant text row to wait for.
+            return self._transcript()
+        deadline = time.monotonic() + self.TRANSCRIPT_REPLY_TIMEOUT_S
+        while True:
+            blob = self._transcript()
+            if self._reply_recorded(blob, text):
+                return blob
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"claude reported its turn complete, but its transcript has no reply "
+                    f"after {self.TRANSCRIPT_REPLY_TIMEOUT_S:.0f}s; the session cannot be saved"
+                )
+            time.sleep(self.TRANSCRIPT_REPLY_POLL_S)
 
     def _record_usage(self, blob, event):
         """Sums every numeric usage field the CLI's rows carry, not just
