@@ -1,11 +1,11 @@
-"""The installed harness CLIs, not a restatement of their rules, compact where
+"""The pinned harness CLIs, not a restatement of their rules, compact where
 Agency configures them to.
 
-CI installs the latest Claude Code and Grok and the pinned Codex
-(.github/workflows/tests.yml), so a release that changes how one sizes
-auto-compaction fails here before it reaches a run. Each test talks to a local mock API that reports the usage
-Agency's adapter would forward; nothing leaves the machine. Skipped when the
-CLI is not on PATH.
+Each test runs the managed install of its CLI (`agency install-harnesses`), so
+a pin bump that changes how one sizes auto-compaction fails here before it
+reaches a run. Each test talks to a local mock API that reports the usage
+Agency's adapter would forward; nothing leaves the machine. A missing install
+skips locally and fails in CI (tests/harness_installs.py).
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +26,7 @@ from agency.harness.adapters.openai_chat_completions import _forward_usage
 from agency.harness.adapters.streaming import upstream_error_body
 from agency.harness.clients.host_services_client import HostDispatchError
 from agency.harness.executable import prepare_harness_executable_local
+from tests.harness_installs import require_harness
 
 pytestmark = pytest.mark.timeout(300)
 
@@ -193,7 +193,7 @@ def _run_claude(
     try:
         return subprocess.run(
             [
-                shutil.which("claude"),
+                str(require_harness("claude_code")),
                 "-p",
                 prompt,
                 "--model",
@@ -231,7 +231,6 @@ def _run_claude(
         api.close()
 
 
-@pytest.mark.skipif(shutil.which("claude") is None, reason="Claude Code is not installed")
 @pytest.mark.parametrize(
     "model,limit",
     [
@@ -256,7 +255,6 @@ def test_claude_code_compacts_at_90_percent(model, limit, tmp_path):
     assert abs(threshold - 0.9 * limit) <= 0.01 * limit, (model, limit, threshold)
 
 
-@pytest.mark.skipif(shutil.which("claude") is None, reason="Claude Code is not installed")
 def test_claude_code_takes_any_backends_overflow_for_one(tmp_path):
     """An OpenAI-style "maximum context length" error, as Agency's adapter
     passes it on, must start Claude Code's reactive compaction (shrink the
@@ -273,12 +271,12 @@ def test_claude_code_takes_any_backends_overflow_for_one(tmp_path):
     assert "Reactive compact" in debug, "Claude Code did not take the error for an overflow"
 
 
-@pytest.mark.skipif(shutil.which("grok") is None, reason="Grok is not installed")
 @pytest.mark.parametrize("share,compacts", [(0.80, False), (0.90, True)])
 def test_grok_compacts_on_a_cached_anthropic_prompt(share, compacts, tmp_path):
     """Usage as the Anthropic backend reports it, almost all cache reads,
     forwarded the way the adapter forwards it: Grok must see the whole prompt
     (it compacts at 85% of context_window)."""
+    grok = str(require_harness("grok"))
     window = 100_000
     whole = int(window * share)
     anthropic_usage = {
@@ -299,7 +297,7 @@ def test_grok_compacts_on_a_cached_anthropic_prompt(share, compacts, tmp_path):
     try:
         result = subprocess.run(
             [
-                shutil.which("grok"),
+                grok,
                 "-p",
                 "run true once with your shell tool",
                 "--always-approve",
@@ -390,11 +388,9 @@ class _MockResponses:
 
 
 def _run_codex(tmp_path, name, context_limit, first_prompt) -> "tuple[list[dict], str]":
+    require_harness("codex")
     adapter = CodexAdapter(agconfig())
-    try:
-        binary = prepare_harness_executable_local("codex", adapter.agconfig)
-    except RuntimeError as exc:
-        pytest.skip(str(exc))
+    binary = prepare_harness_executable_local("codex", adapter.agconfig)
     api = _MockResponses(first_prompt)
     home = tmp_path / name
     home.mkdir()
@@ -437,7 +433,6 @@ def _compacted(requests) -> bool:
     return any(not request.get("tools") for request in requests)
 
 
-@pytest.mark.skipif(shutil.which("codex") is None, reason="Codex is not installed")
 def test_codex_catalog_changes_nothing_but_the_window(tmp_path):
     """Above 272K the adapter hands Codex a catalog entry (codex_model_catalog);
     Codex must send the same request it sends on its own fallback metadata."""
@@ -475,7 +470,6 @@ def test_codex_catalog_changes_nothing_but_the_window(tmp_path):
     assert contents(a, fallback_home) == contents(b, catalog_home)
 
 
-@pytest.mark.skipif(shutil.which("codex") is None, reason="Codex is not installed")
 @pytest.mark.parametrize("prompt,compacts", [(300_000, False), (370_000, True)])
 def test_codex_compacts_at_90_percent_of_a_large_window(prompt, compacts, tmp_path):
     """400K limit: 90% is 360K. Codex's own cap for a model it doesn't know
