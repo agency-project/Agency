@@ -109,6 +109,8 @@ class TestSelection:
         monkeypatch.delenv("AGENCY_CHROOT_CGROUP", raising=False)
         monkeypatch.setattr(cg, "_probe_v2", lambda: None)
         monkeypatch.setattr(cg, "_probe_systemd", lambda: ({"cpu", "memory"}, []))
+        # Verification runs the real launcher, so stub it: this test is about order only.
+        monkeypatch.setattr(cg, "_verify_membership", lambda factory: True)
         monkeypatch.setattr(cg, "_probe_v1", lambda: pytest.fail("v1 probed despite systemd"))
         assert cg.select_cgroup_factory().mechanism == "systemd"
 
