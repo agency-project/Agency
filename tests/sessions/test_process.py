@@ -175,8 +175,11 @@ def test_root_exit_retires_background_children_without_changing_exit_status(tmp_
         pid = int(child_pid.read_text())
         status = Path(f"/proc/{pid}/stat")
         deadline = time.monotonic() + 2
-        while status.exists():
-            raw = status.read_text()
+        while True:
+            try:
+                raw = status.read_text()
+            except (FileNotFoundError, ProcessLookupError):
+                break  # reaped between two looks: it is gone, which is the point
             if raw[raw.rfind(")") + 2] == "Z":
                 break
             assert time.monotonic() < deadline, "background child still executing"
