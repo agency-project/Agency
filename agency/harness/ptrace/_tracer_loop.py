@@ -28,6 +28,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import fcntl
+import logging
 import struct
 import termios
 import os
@@ -299,6 +300,15 @@ class TracerLoop:
         self._options_applied: "set[int]" = set()
         self._returncode: "int | None" = None
         self._finished = threading.Event()
+        # Consecutive waitpid iterations with nothing to dispatch; the loop
+        # busy-polls a bounded number of them before sleeping between polls.
+        self._idle_polls = 0
+        # Set when the tracer thread died from an unhandled exception instead
+        # of observing the tree's exit. wait() reports it to the caller: a
+        # dead tracer leaves the traced tree filtered-but-untraced, where every
+        # seccomp-trapped syscall (clock_gettime under time_control) returns
+        # ENOSYS -- a downstream error that hides the real cause.
+        self._tracer_error: "BaseException | None" = None
         # ``launch()`` must not return while the root process is still only
         # the forked Python image.  In particular, an immediately-ending
         # profiler session needs the kernel-confirmed executable name before
@@ -742,104 +752,125 @@ class TracerLoop:
         (which has already handled the root process's initial stop and
         PTRACE_SETOPTIONS by the time this is called -- see `start()`)."""
         assert self.root_pid is not None
-        idle_polls = 0
+        self._idle_polls = 0
         while True:
-            if self._checkpoint_request is not None:
-                from . import _checkpoint_handoff
-
-                operation, timeout = self._checkpoint_request
-                try:
-                    getattr(_checkpoint_handoff, operation)(self, timeout)
-                except BaseException as exc:
-                    self._checkpoint_error = exc
-                finally:
-                    self._checkpoint_request = None
-                    self._checkpoint_done.set()
-                continue
-            if self._checkpoint_detached:
-                time.sleep(self._poll_interval_s)
-                continue
-            with self._lock:
-                pending = list(self._known_pids)
-                to_resume = list(self._resume_requests)
-                self._resume_requests.clear()
-                self._resume_in_progress.update(pid for pid, _, _ in to_resume)
-                everything_parked = (
-                    bool(pending)
-                    and self._pause_requested
-                    and self._known_pids
-                    <= self._parked_pids | set(self._vfork_blocked_parents.values())
-                )
-                # Tasks parked inside a syscall stop cannot run injected syscalls.
-                injectable_pids = [
-                    pid
-                    for pid in self._parked_pids
-                    if pid not in self._parked_restarts and pid not in self._gpu_waiting
-                ]
-                gpu_grants, self._gpu_grants = self._gpu_grants, []
-            if self._time is not None:
-                if to_resume and self._time.frozen:
-                    self._time.thaw()
-                elif everything_parked and not self._time.frozen:
-                    self._time.freeze(injectable_pids)
-            for pid, env_overrides in gpu_grants:
-                if pid not in self._gpu_waiting:
-                    continue  # the task died while it waited
-                with self._lock:
-                    stop, regs, decision = self._gpu_waiting.pop(pid)
-                    self._parked_pids.discard(pid)
-                if env_overrides is None:
-                    decision = StopDecision(kind="deny")
-                else:
-                    merged_envp = {**(stop.envp or {}), **env_overrides}
-                    decision = StopDecision(
-                        "rewrite", new_envp=merged_envp, call_id=decision.call_id
-                    )
-                    self._gpu_holders.add(pid)
-                self._finish_seccomp_stop(pid, stop, regs, decision)
-                if self._paused_by_gpu_wait and not self._gpu_waiting:
-                    self._paused_by_gpu_wait = False
-                    self.resume()
-            # resume()'s PTRACE_CONT must be issued from this dedicated
-            # tracer thread -- ptrace's tracer identity is per-thread, so a
-            # call from resume()'s own (arbitrary) caller thread would fail.
-            # resume() only queues the pids here; this loop is what actually
-            # restarts them, on its very next iteration.
-            if to_resume and self._checkpoint_group_stopped:
-                from ._checkpoint_handoff import resume_groups
-
-                resume_groups(self)
-            for pid, request, data in to_resume:
-                restarted = self._restart(pid, request, data)
-                with self._lock:
-                    if restarted is False:
-                        self._resume_unobserved.add(pid)
-                    self._resume_in_progress.discard(pid)
-            # A kill can overtake a clone notification. Its auto-attached child
-            # still needs its exit-stop resumed, even though it never entered
-            # _known_pids. Waiting only on known PIDs strands that child and
-            # leaves the group leader a zombie. Scope -1 to THIS tracer thread
-            # so concurrent harnesses and host subprocesses keep their own waits.
             try:
-                got_pid, status = os.waitpid(-1, os.WNOHANG | pt.WAIT_ALL | pt.WAIT_NOTHREAD)
+                self._run_loop_body()
             except ChildProcessError:
-                if pending:
-                    with self._lock:
+                # No traceable process remains: the tree's natural end.
+                with self._lock:
+                    pending = list(self._known_pids)
+                    if pending:
                         self._exit_observation_lost = True
-                for pid in pending:
-                    self._forget(pid, -1)
+                    for pid in pending:
+                        self._forget(pid, -1)
                 break
-            if got_pid == 0:
-                idle_polls += 1
-                if idle_polls > _BUSY_POLLS_AFTER_EVENT:
-                    time.sleep(self._poll_interval_s)
-                continue
-            idle_polls = 0
+            except BaseException as exc:
+                # A dead tracer must never leave the tree running: its seccomp
+                # filter survives the tracer, and with no tracer attached every
+                # SECCOMP_RET_TRACE syscall returns ENOSYS (clock_gettime under
+                # time_control, execve, ...). Kill the tree, record the cause,
+                # and surface it through wait() so the attempt fails with the
+                # tracer's real error instead of a downstream ENOSYS.
+                self._tracer_error = exc
+                logging.getLogger(__name__).exception(
+                    "agproxy_ptrace tracer thread died; killing traced tree"
+                )
+                self._kill_tree_from_tracer()
+                with self._lock:
+                    for pid in list(self._known_pids):
+                        self._forget(pid, -1)
+                break
+
+    def _run_loop_body(self) -> None:
+        """One turn of the trace loop's wait/dispatch cycle. Runs on the
+        dedicated tracer thread; returns to _run() between iterations."""
+        if self._checkpoint_request is not None:
+            from . import _checkpoint_handoff
+
+            operation, timeout = self._checkpoint_request
+            try:
+                getattr(_checkpoint_handoff, operation)(self, timeout)
+            except BaseException as exc:
+                self._checkpoint_error = exc
+            finally:
+                self._checkpoint_request = None
+                self._checkpoint_done.set()
+            return
+        if self._checkpoint_detached:
+            time.sleep(self._poll_interval_s)
+            return
+        with self._lock:
+            pending = list(self._known_pids)
+            to_resume = list(self._resume_requests)
+            self._resume_requests.clear()
+            self._resume_in_progress.update(pid for pid, _, _ in to_resume)
+            everything_parked = (
+                bool(pending)
+                and self._pause_requested
+                and self._known_pids
+                <= self._parked_pids | set(self._vfork_blocked_parents.values())
+            )
+            # Tasks parked inside a syscall stop cannot run injected syscalls.
+            injectable_pids = [
+                pid
+                for pid in self._parked_pids
+                if pid not in self._parked_restarts and pid not in self._gpu_waiting
+            ]
+            gpu_grants, self._gpu_grants = self._gpu_grants, []
+        if self._time is not None:
+            if to_resume and self._time.frozen:
+                self._time.thaw()
+            elif everything_parked and not self._time.frozen:
+                self._time.freeze(injectable_pids)
+        for pid, env_overrides in gpu_grants:
+            if pid not in self._gpu_waiting:
+                continue  # the task died while it waited
             with self._lock:
-                unknown = got_pid not in self._known_pids
-            if unknown:
-                self._remember_spawn(got_pid, is_process=None, unannounced=True)
-            self._dispatch(got_pid, status)
+                stop, regs, decision = self._gpu_waiting.pop(pid)
+                self._parked_pids.discard(pid)
+            if env_overrides is None:
+                decision = StopDecision(kind="deny")
+            else:
+                merged_envp = {**(stop.envp or {}), **env_overrides}
+                decision = StopDecision("rewrite", new_envp=merged_envp, call_id=decision.call_id)
+                self._gpu_holders.add(pid)
+            self._finish_seccomp_stop(pid, stop, regs, decision)
+            if self._paused_by_gpu_wait and not self._gpu_waiting:
+                self._paused_by_gpu_wait = False
+                self.resume()
+        # resume()'s PTRACE_CONT must be issued from this dedicated
+        # tracer thread -- ptrace's tracer identity is per-thread, so a
+        # call from resume()'s own (arbitrary) caller thread would fail.
+        # resume() only queues the pids here; this loop is what actually
+        # restarts them, on its very next iteration.
+        if to_resume and self._checkpoint_group_stopped:
+            from ._checkpoint_handoff import resume_groups
+
+            resume_groups(self)
+        for pid, request, data in to_resume:
+            restarted = self._restart(pid, request, data)
+            with self._lock:
+                if restarted is False:
+                    self._resume_unobserved.add(pid)
+                self._resume_in_progress.discard(pid)
+        # A kill can overtake a clone notification. Its auto-attached child
+        # still needs its exit-stop resumed, even though it never entered
+        # _known_pids. Waiting only on known PIDs strands that child and
+        # leaves the group leader a zombie. Scope -1 to THIS tracer thread
+        # so concurrent harnesses and host subprocesses keep their own waits.
+        got_pid, status = os.waitpid(-1, os.WNOHANG | pt.WAIT_ALL | pt.WAIT_NOTHREAD)
+        if got_pid == 0:
+            self._idle_polls += 1
+            if self._idle_polls > _BUSY_POLLS_AFTER_EVENT:
+                time.sleep(self._poll_interval_s)
+            return  # nothing to dispatch this iteration
+        self._idle_polls = 0
+        with self._lock:
+            unknown = got_pid not in self._known_pids
+        if unknown:
+            self._remember_spawn(got_pid, is_process=None, unannounced=True)
+        self._dispatch(got_pid, status)
 
     def _dispatch(self, pid: int, status: int) -> None:
         if os.WIFEXITED(status):
@@ -1074,7 +1105,17 @@ class TracerLoop:
             self._restart(pid)
             return
         name = pt.SYSCALL_NAMES_BY_NUMBER.get(nr, f"nr:{nr}")
-        argv, envp, path, address, port = _resolve_syscall_args(pid, regs, nr)
+        try:
+            argv, envp, path, address, port = _resolve_syscall_args(pid, regs, nr)
+        except (OSError, ValueError, struct.error):
+            # The tracee died or scribbled its arg pointers between the trap
+            # and this read (process_vm_readv/PEEKDATA failures are OSError/
+            # PtraceError; a short word read raises struct.error; a bad UTF-8
+            # tail in read_cstring raises UnicodeDecodeError, a ValueError).
+            # Deliver the event with unresolved args -- the same shape an
+            # unknown syscall number produces -- rather than killing the
+            # tracer over an unreadable argument.
+            argv, envp, path, address, port = None, None, None, None, None
         stop = SeccompStop(
             pid=pid,
             syscall=name,
@@ -1358,3 +1399,32 @@ class TracerLoop:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+    def _kill_tree_from_tracer(self) -> None:
+        """Crash-path kill, runnable only on the tracer thread itself: SIGKILL
+        every known pid, then PTRACE_CONT it so the pending kill is processed
+        -- a tracee sitting in a ptrace stop stays alive (and stopped, holding
+        every pipe fd open) until it next runs, and after this handler returns
+        the tracer thread exits, leaving no one to resume it."""
+        with self._lock:
+            pids = list(self._known_pids)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for pid in pids:
+            _ptrace_ignoring_esrch(pt.PTRACE_CONT, pid, 0, 0)
+        # Reap what the kill just felled, so the pids don't linger as zombies
+        # under this soon-to-exit tracer thread. (_forget takes the lock
+        # itself; the loop here must not hold it across the call.)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                got_pid, _ = os.waitpid(-1, os.WNOHANG | pt.WAIT_ALL | pt.WAIT_NOTHREAD)
+            except ChildProcessError:
+                break
+            if got_pid == 0:
+                time.sleep(0.01)
+                continue
+            self._forget(got_pid, -1)
