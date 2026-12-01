@@ -22,6 +22,7 @@ from agency.configs.agconfig import (
 from agency.engine.harness_daemon_launcher import ensure_harness_daemon
 from agency.harness.executable import (
     HARNESS_PATH,
+    _VERSION_PROBE_ENV,
     harness_installation_mounts,
     resolve_harness_binary,
 )
@@ -60,7 +61,7 @@ class StartupPolicy:
         return True
 
 handle = agProxyPtrace(agconfig(), allow_initial_exec=True).launch(
-    [prepared, "--version"], {{"PATH": {HARNESS_PATH!r}}},
+    [prepared, "--version"], {{"PATH": {HARNESS_PATH!r}, **{_VERSION_PROBE_ENV!r}}},
     cwd="/workspace", policy=StartupPolicy(), ag=None,
 )
 stdout, stderr, rc = handle.wait(timeout=30)
@@ -84,7 +85,9 @@ def test_real_installed_cli_launches_from_read_only_installation(harness, explic
     )
     resolved = resolve_harness_binary(harness, config)
     assert resolved == str(Path(host_binary).resolve())
-    host_version = subprocess.check_output([host_binary, "--version"], text=True).strip()
+    host_version = subprocess.check_output(
+        [host_binary, "--version"], text=True, env={**os.environ, **_VERSION_PROBE_ENV}
+    ).strip()
 
     sandbox = agSandbox(f"external-{harness}", agconfig=config)
     try:

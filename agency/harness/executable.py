@@ -28,6 +28,14 @@ HARNESS_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Why another version is refused, where it is known.
 _VERSION_NOTES: "dict[str, tuple]" = {}
 
+# Launch-time environment that pins a self-updating harness to its installed
+# version. Kimi's launcher runs an update preflight on every start (including
+# non-interactive ones) that can download the newest CLI into its cache and
+# re-exec it, so a pinned kimi-2.5.2 would silently become 2.8.x; the env var
+# is documented in the launcher itself ("disabling updates beats opting in").
+# Claude's equivalent (DISABLE_AUTOUPDATER) is set where it launches.
+_VERSION_PROBE_ENV = {"KIMI_CODE_NO_AUTO_UPDATE": "1"}
+
 
 def external_binary(harness, config) -> str | None:
     """The harness CLI to run, always as an absolute path: the explicit
@@ -152,7 +160,13 @@ def prepare_harness_executable_local(harness: str, config) -> "str | None":
         )
     resolved = str(resolved_path.resolve(strict=True))
 
-    proc = subprocess.run([resolved, "--version"], capture_output=True, text=True, timeout=30)
+    proc = subprocess.run(
+        [resolved, "--version"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={**os.environ, **_VERSION_PROBE_ENV},
+    )
     out = proc.stdout + proc.stderr
     if proc.returncode != 0:
         raise RuntimeError(

@@ -79,7 +79,17 @@ def _harness_problem(harness: str, image: str) -> "str | None":
     volumes = [arg for src, dst, mode in mounts.values() for arg in ("-v", f"{src}:{dst}:{mode}")]
     try:
         proc = subprocess.run(
-            [CONTAINER_BACKEND, "run", "--rm", *volumes, image, binary, "--version"],
+            [
+                CONTAINER_BACKEND,
+                "run",
+                "--rm",
+                "-e",
+                "KIMI_CODE_NO_AUTO_UPDATE=1",
+                *volumes,
+                image,
+                binary,
+                "--version",
+            ],
             capture_output=True,
             text=True,
             timeout=120,

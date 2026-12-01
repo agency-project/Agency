@@ -48,6 +48,7 @@ from .orchestrator import get_orchestrator
 from .sandbox.agsandbox import agSandbox
 from .llm.usage_tracker import LlmUsageTracker
 from .configs.agconfig import agconfig as agconfig_cls
+from .utils.provenance import provenance
 
 from .agname import agname as _agname
 from .observability.profiler import agprof
@@ -169,12 +170,16 @@ class agent:
 
             _llm_config = _llm_config_snapshot(self.agconfig)
             team_tag = f"  team={team_name}" if team_name else ""
+
             self._finish_construction(
                 event_type="agent_created",
                 event_payload={
                     "agname": self.agname,
                     "team": team_name,
                     "llm_config": _llm_config,
+                    "provenance": provenance(
+                        self.harness, self.agconfig.harness_adapter.binary_path
+                    ),
                 },
                 term_message=(
                     f"[{self.agname}] CREATED  model={_llm_config.get('model') or '?'}{team_tag}"
@@ -722,6 +727,7 @@ class agent:
                 "parent_agname": src.agname,
                 "team": team_name,
                 "llm_config": _llm_config_snapshot(ag.agconfig),
+                "provenance": provenance(ag.harness, ag.agconfig.harness_adapter.binary_path),
             },
             term_message=f"[{ag.agname}] FORKED   from {src.agname}",
         )
