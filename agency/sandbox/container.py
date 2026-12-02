@@ -1359,11 +1359,8 @@ class _ContainerBackendBase(agsandbox_backend):
             return False
 
     def _env_flags(self) -> list[str]:
-        """``--env KEY=VALUE`` flags for the config-supplied env_vars, so the
-        container's environment carries the same fixed values the chroot
-        backend exports. Empty when none are configured. The value is passed
-        raw: `run_cmd` is a direct argv (no shell), so the container runtime
-        receives it verbatim."""
+        """Flat `--env KEY=VALUE` argv pairs for the config env_vars,
+        concatenated onto the container run command."""
         self._agconfig.sandbox.validate_env_vars()
         return [
             arg

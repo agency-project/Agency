@@ -191,10 +191,8 @@ class NativeAdapter(HarnessAdapter):
             }
             if "HOME" in os.environ:
                 envp["HOME"] = os.environ["HOME"]
-            # Config-supplied environment variables reach the react loop's
-            # tool commands. The config is the source of truth, never the host
-            # process's environment, so the values are stable across host
-            # relaunches and identical for every agent in a fleet.
+            # Config-supplied env vars reach the react loop's tool commands;
+            # the config is the source of truth, never the host environment.
             runtime.agconfig.sandbox.validate_env_vars()
             for key, value in runtime.agconfig.sandbox.env_vars.items():
                 envp[key] = value

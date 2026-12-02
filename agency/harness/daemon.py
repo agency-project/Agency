@@ -265,11 +265,8 @@ class _HarnessApiServer:
     ) -> None:
         self._bridge = HostServicesClient(host_uds_path)
         self._port = port
-        # Candidate ports for the harness-facing API, tried in order. The
-        # default (a single fixed port) is unchanged behavior: it binds or
-        # the daemon fails to start. Multiple candidates matter for
-        # backends whose sandbox shares the host's network stack -- several
-        # daemons cannot hold the same port at once.
+        # Candidate ports for the harness-facing API, tried in order; a
+        # single candidate keeps the old bind-or-fail behavior.
         self._ports = list(ports) if ports else [port]
         self._harness_backend = harness_backend
         self._server: "uvicorn.Server | None" = None
@@ -302,9 +299,8 @@ class _HarnessApiServer:
         sock = self._bind_harness_api_socket()
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
         self._server = server
-        # The listener socket is bound here, not inside uvicorn: with a
-        # single candidate the behavior is the old bind-or-fail, and with
-        # several the next candidate is tried instead of exiting the daemon.
+        # Bound here, not inside uvicorn, so a taken candidate port is
+        # skipped instead of exiting the daemon on the bind failure.
         self._thread = threading.Thread(
             target=server.run,
             kwargs={"sockets": [sock]},
@@ -322,13 +318,8 @@ class _HarnessApiServer:
         self._port = sock.getsockname()[1]
 
     def _bind_harness_api_socket(self) -> socket.socket:
-        """Bind the first candidate port that is free and return the socket.
-
-        With a single candidate (the default) this is the old bind-and-fail
-        behavior. With several, a port held by another daemon -- possible
-        when the sandbox backend shares the host's network stack -- is
-        skipped. SO_REUSEADDR re-binds over TIME_WAIT, never over a live
-        listener, so two daemons still cannot share one port."""
+        """Bind the first free candidate port and return the socket.
+        SO_REUSEADDR re-binds over TIME_WAIT, never over a live listener."""
         errors: "list[str]" = []
         for port in self._ports:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

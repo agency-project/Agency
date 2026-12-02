@@ -113,13 +113,7 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
             # is allowed to self-heal that way -- see HarnessManager's own
             # bootstrap step in harness/daemon.py.
             "harness_python_path": agconfig.sandbox.harness_python_path,
-            # Config-supplied environment variables the daemon's sandbox and
-            # the react loop carry. Fixed at config time; the host's own
-            # environment is never consulted, so values are stable across
-            # host relaunches and identical for every agent in a fleet.
             "env_vars": dict(agconfig.sandbox.env_vars),
-            # Candidate ports for the harness-facing API, for backends whose
-            # sandbox shares the host's network stack (the chroot backend).
             "harness_api_ports": list(agconfig.sandbox.harness_api_ports),
         },
     }

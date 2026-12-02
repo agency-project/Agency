@@ -966,8 +966,7 @@ class _ChrootBackend(agsandbox_backend):
             f"nohup {shlex.quote(shell)} -c {shlex.quote(sh_cmd)} </dev/null >/dev/null 2>&1 &"
         )
         # Config-supplied env vars reach detached commands too, so every
-        # process launched in the jail sees the same fixed values -- the
-        # same guarantee the exec() path and the docker/podman backends give.
+        # process in the jail sees the same fixed values as the exec() path.
         output, rc = self._exec_with_pid_tracking(
             self._config_env_export(),
             command,

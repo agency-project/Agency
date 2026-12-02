@@ -441,10 +441,8 @@ class agsandbox_backend(AgSandboxBackendFields):
                 self._real_gpu_idle_thread = None
 
     def _config_env_export(self) -> str:
-        """Bash `export` lines for the config-supplied env_vars, applied to
-        every command the sandbox runs. Empty when none are configured. Keys
-        are validated once, so a malformed config raises here rather than
-        later inside the command string."""
+        """Bash `export` lines for the config env_vars, prefixed to every
+        command the sandbox runs; empty when none are configured."""
         self._agconfig.sandbox.validate_env_vars()
         return "".join(
             f"export {key}={shlex.quote(value)}\n"

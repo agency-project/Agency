@@ -206,15 +206,11 @@ class sandboxconfig(confignamespace):
     gpu_passthrough: bool = True
     # Optional immutable interpreter supplied by a sandbox-specific read-only mount.
     harness_python_path: "str | None" = None
-    # Environment variables passed through to every command run in the
-    # sandbox and to the harness process tree (chroot and docker/podman). The
-    # values are fixed at config time; the host process's own environment is
-    # never consulted.
+    # Environment variables passed through to every sandbox command and to the
+    # harness process tree; fixed at config time, host environment not consulted.
     env_vars: "dict[str, str]" = field(default_factory=dict)
-    # Candidate host ports, tried in order, for the harness-facing API when
-    # the sandbox shares the host's network stack (the chroot backend). The
-    # first port that binds is kept; when the list is empty or every port is
-    # taken the default port binds and startup fails, as before.
+    # Candidate host ports, tried in order, for the harness-facing API when the
+    # sandbox shares the host network stack (the chroot backend).
     harness_api_ports: "list[int]" = field(default_factory=list)
 
     backend: str = "auto"  # podman | docker | chroot | auto
@@ -278,9 +274,8 @@ class sandboxconfig(confignamespace):
         return self
 
     def validate_env_vars(self) -> None:
-        """Every env_vars key must be a valid shell variable name; the value
-        must be a string. Raises on the first bad entry, so a malformed
-        config surfaces at construction instead of at the first exec."""
+        """Every env_vars key must be a valid shell variable name and every
+        value a string; raise on the first bad entry at construction."""
         for key, value in self.env_vars.items():
             if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
                 raise ValueError(f"sandbox.env_vars key {key!r} is not a valid variable name")
