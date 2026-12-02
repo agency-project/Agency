@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import uuid
 from pathlib import Path
 
 from ..utils.agutil import agency_tmp_dir
@@ -145,6 +146,20 @@ def _existing_template_dir() -> "Path | None":
     return None
 
 
+def _publish_template(staging: Path, candidate: Path) -> None:
+    """Move the finished *staging* tree to *candidate*. A template already
+    there (built for another tool set, or restored from a cache keyed on an
+    older one) is moved aside first, since a rename onto a non-empty
+    directory fails."""
+    stale = None
+    if candidate.exists():
+        stale = candidate.with_name(f"{candidate.name}.stale-{uuid.uuid4().hex[:8]}")
+        candidate.rename(stale)
+    staging.rename(candidate)
+    if stale is not None:
+        shutil.rmtree(stale, ignore_errors=True)
+
+
 def _build_template_dir(timeout_s: float) -> "Path | None":
     """Build the template into a staging directory and publish it under the
     final name; None (with the staging directory removed) on any failure."""
@@ -252,7 +267,7 @@ def _build_template_dir(timeout_s: float) -> "Path | None":
         python_wrapper.write_text(_PYTHON_WRAPPER)
         python_wrapper.chmod(0o755)
         (staging / marker).write_text("ready\n")
-        staging.rename(candidate)
+        _publish_template(staging, candidate)
     except Exception as e:
         _warn(f"could not finalize the chroot filesystem template: {e}")
         shutil.rmtree(staging, ignore_errors=True)

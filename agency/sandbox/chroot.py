@@ -298,6 +298,8 @@ _CHROOT_RO_BASE_DIRS = ("bin", "sbin", "lib", "lib32", "lib64", "usr", "etc")
 # /dev/null, /dev/urandom etc. to be.
 _CHROOT_DEV_FILES = ("null", "zero", "random", "urandom", "tty", "full")
 
+_MAX_JAIL_SYMLINK_HOPS = 40
+
 _gpu_dev_paths_cache: "list[str] | None" = None
 _gpu_dev_paths_lock = threading.Lock()
 
@@ -373,6 +375,33 @@ def _detect_chroot_gpu_dev_paths() -> "list[str]":
     if dri.is_dir():
         paths.extend(str(p) for p in sorted(dri.iterdir()) if p.is_char_device())
     return paths
+
+
+def _jail_host_path(root: Path, container_path: str) -> str:
+    """Host path of *container_path* as the jail itself resolves it: a symlink
+    inside the jail (an absolute `/var/run -> /run`, say) is followed from the
+    jail's root, not the host's."""
+    pending = [part for part in container_path.split("/") if part]
+    resolved: "list[str]" = []
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part == ".":
+            continue
+        if part == "..":
+            if resolved:
+                resolved.pop()
+            continue
+        candidate = root.joinpath(*resolved, part)
+        if hops < _MAX_JAIL_SYMLINK_HOPS and candidate.is_symlink():
+            hops += 1
+            target = os.readlink(candidate)
+            if target.startswith("/"):
+                resolved = []
+            pending = [p for p in target.split("/") if p] + pending
+            continue
+        resolved.append(part)
+    return str(root.joinpath(*resolved))
 
 
 def _sanitize_tag(tag: str) -> str:
@@ -831,10 +860,16 @@ class _ChrootBackend(agsandbox_backend):
             lines.append(f"touch {shlex.quote(jail_dev)}")
             lines.append(f"mount --bind {shlex.quote(host_dev)} {shlex.quote(jail_dev)}")
         for host, container, mode in self._mounts.values():
-            jail_path = f"{root}{container}"
+            jail_path = _jail_host_path(self._root, container)
             lines.append(f"mkdir -p {shlex.quote(jail_path)}")
             lines.append(f"mkdir -p {shlex.quote(host)}")
-            lines.append(f"mount --rbind {shlex.quote(host)} {shlex.quote(jail_path)}")
+            # A configured mount that fails is fatal: running on without it
+            # lets processes write into the bare jail directory instead.
+            lines.append(
+                f"__mount_err=$(mount --rbind {shlex.quote(host)} {shlex.quote(jail_path)} 2>&1)"
+                f" || {{ printf 'agency jail setup: mount %s onto %s failed: %s\\n'"
+                f' {shlex.quote(host)} {shlex.quote(jail_path)} "$__mount_err" >&3; exit 97; }}'
+            )
             if mode == "ro":
                 lines.append(
                     f"mount -o remount,bind,ro {shlex.quote(jail_path)} 2>/dev/null || true"
@@ -844,14 +879,15 @@ class _ChrootBackend(agsandbox_backend):
         lines.append(f"mkdir -p {shlex.quote(root + '/tmp')}")
         return lines
 
+    def _setup_script(self) -> str:
+        """The setup lines as one silenced group. Its output must never reach
+        the caller (read_file() parses captured output as raw base64); only a
+        fatal configured-mount failure is reported, on the saved stderr (fd 3)."""
+        return "exec 3>&2\n{ " + "; ".join(self._setup_lines()) + "; } >/dev/null 2>&1\nexec 3>&-"
+
     def _build_jail_script(self, sh_cmd: str, *, workdir: str, shell: str) -> str:
         root = str(self._root)
-        lines = self._setup_lines()
-        # Setup (mkdir/mount) output must never reach the caller -- it isn't
-        # part of the command's own stdout/stderr, and read_file()/write_file()
-        # (inherited from agsandbox_backend) parse the captured output as raw
-        # base64, which a stray "mount: permission denied" line would corrupt.
-        setup = "{ " + "; ".join(lines) + "; } >/dev/null 2>&1"
+        setup = self._setup_script()
         inner_cmd = f"cd {shlex.quote(workdir)} 2>/dev/null; {sh_cmd}"
         exec_line = f"exec chroot {shlex.quote(root)} {shell} -c {shlex.quote(inner_cmd)}"
         return f"{setup}\n{exec_line}"
@@ -1009,7 +1045,7 @@ class _ChrootBackend(agsandbox_backend):
         write end too."""
         self._ensure_started()
         root = str(self._root)
-        setup = "{ " + "; ".join(self._setup_lines()) + "; } >/dev/null 2>&1"
+        setup = self._setup_script()
         inner_cmd = f"cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
         script = (
             f"{setup}\n"

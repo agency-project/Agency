@@ -20,10 +20,11 @@ SANDBOX_SYSTEM_PACKAGES = (
     "libstdc++6",
 )
 
-# Python packages baked into every sandbox, matching what the harness
-# daemon would otherwise pip-install at startup (see
-# agency/harness/daemon.py's required-package list).
+# Python packages baked into every sandbox: the harness daemon's required
+# packages (agency/harness/daemon.py) plus the native harness imports.
 SANDBOX_PYTHON_PACKAGES = (
+    # Editing this tuple changes the toolset digest in prepared image names:
+    # update the expected digest in test_tag_includes_base_id_and_toolset_digest.
     "fastapi",
     "uvicorn",
     "openai",
@@ -32,6 +33,8 @@ SANDBOX_PYTHON_PACKAGES = (
     "pyseccomp",
     "cloudpickle",
     "pyte",
+    "httpx2",
+    "html2text",
 )
 
 __all__ = ["SANDBOX_SYSTEM_PACKAGES", "SANDBOX_PYTHON_PACKAGES"]

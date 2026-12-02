@@ -1156,7 +1156,8 @@ class TestExecWithPidTracking:
         )
         assert sb._invocation_pgids == {777}
         script = captured["script"]
-        assert script.startswith("{ mkdir -p ") and ">/dev/null 2>&1" in script.splitlines()[0]
+        assert script.startswith("exec 3>&2\n{ mkdir -p ")
+        assert script.splitlines()[1].endswith("; } >/dev/null 2>&1")
         assert "mktemp" in script and "$(chroot" not in script
         assert f"chroot {sb._root} bash -c" in script and "export A=1; sleep 1 &" in script
         assert script.rstrip().endswith("exit $__AGENCY_RC")
@@ -1178,6 +1179,11 @@ class TestExecWithPidTracking:
 # --rbind works there. Setup output and failures must never reach the caller
 # or abort the command.
 # ---------------------------------------------------------------------------
+
+
+def _index_of_mount(lines, host_and_jail_path):
+    (index,) = [i for i, l in enumerate(lines) if f"mount --rbind {host_and_jail_path} " in l + " "]
+    return index
 
 
 def _lines(sb=None):
@@ -1211,8 +1217,8 @@ class TestJailSetupLines:
         sb = _make_backend(mounts={"a": (str(rw), "/data", "rw"), "b": (str(ro), "/ro/x", "ro")})
         _sb, lines = _lines(sb)
         root = str(sb._root)
-        i_rw = lines.index(f"mount --rbind {rw} {root}/data")
-        i_ro = lines.index(f"mount --rbind {ro} {root}/ro/x")
+        i_rw = _index_of_mount(lines, f"{rw} {root}/data")
+        i_ro = _index_of_mount(lines, f"{ro} {root}/ro/x")
         assert i_rw < i_ro
         assert f"mkdir -p {rw}" in lines[:i_rw] and f"mkdir -p {root}/ro/x" in lines[:i_ro]
         assert not any(l.startswith(f"mount -o remount,bind,ro {root}/data") for l in lines)
@@ -1252,21 +1258,97 @@ class TestJailSetupLines:
         assert f"mkdir -p {sb._root}/workspace" in lines and f"mkdir -p {sb._root}/tmp" in lines
 
 
+class TestJailHostPath:
+    """Mount points are created on the host, so a symlink inside the jail must
+    be resolved from the jail's root, never the host's."""
+
+    def test_an_absolute_symlink_is_followed_from_the_jail_root(self, tmp_path):
+        (tmp_path / "var").mkdir()
+        (tmp_path / "var" / "run").symlink_to("/run")
+        assert _chroot_mod._jail_host_path(tmp_path, "/var/run/gw") == str(tmp_path / "run" / "gw")
+
+    def test_a_relative_symlink_is_followed_from_its_own_directory(self, tmp_path):
+        (tmp_path / "var").mkdir()
+        (tmp_path / "var" / "run").symlink_to("../run")
+        assert _chroot_mod._jail_host_path(tmp_path, "/var/run/gw") == str(tmp_path / "run" / "gw")
+
+    def test_dotdot_never_escapes_the_jail_root(self, tmp_path):
+        assert _chroot_mod._jail_host_path(tmp_path, "/../../etc") == str(tmp_path / "etc")
+
+    def test_a_symlink_loop_terminates(self, tmp_path):
+        (tmp_path / "loop").symlink_to("/loop")
+        assert _chroot_mod._jail_host_path(tmp_path, "/loop/x").startswith(str(tmp_path))
+
+    def test_a_path_without_symlinks_is_the_plain_join(self, tmp_path):
+        assert _chroot_mod._jail_host_path(tmp_path, "/data/x") == str(tmp_path / "data" / "x")
+
+    def test_the_setup_script_mounts_onto_the_resolved_path(self, tmp_path):
+        (tmp_path / "var").mkdir()
+        (tmp_path / "var" / "run").symlink_to("/run")
+        sb = _make_backend(mounts={"gateway": ("/host/gw", "/var/run/gw", "rw")})
+        sb._root = tmp_path
+        lines = sb._setup_lines()
+        assert f"mkdir -p {tmp_path}/run/gw" in lines
+        assert any(f"mount --rbind /host/gw {tmp_path}/run/gw " in l + " " for l in lines)
+
+
+class TestConfiguredMountFailureIsFatal:
+    """A configured mount (for example the harness gateway) that fails to
+    mount must stop the jail command loudly, not run on without it."""
+
+    @staticmethod
+    def _run_setup(tmp_path, mount_stub_body):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "mount"
+        stub.write_text(f"#!/bin/sh\n{mount_stub_body}\n")
+        stub.chmod(0o755)
+        host_dir = tmp_path / "host_gateway"
+        sb = _make_backend(mounts={"gateway": (str(host_dir), "/var/run/gateway", "rw")})
+        sb._root = tmp_path / "jail"
+        script = sb._setup_script() + "\necho command-ran"
+        return subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        )
+
+    def test_a_failed_configured_mount_stops_the_script_and_reports_why(self, tmp_path):
+        result = self._run_setup(tmp_path, "echo 'mount: permission denied' >&2; exit 32")
+        assert result.returncode == 97
+        assert "command-ran" not in result.stdout
+        assert "agency jail setup: mount" in result.stderr
+        assert "/var/run/gateway failed: mount: permission denied" in result.stderr
+
+    def test_a_successful_configured_mount_is_silent_and_the_script_continues(self, tmp_path):
+        result = self._run_setup(tmp_path, "exit 0")
+        assert result.returncode == 0
+        assert result.stdout == "command-ran\n"
+        assert result.stderr == ""
+
+    def test_a_failing_dev_bind_alone_does_not_stop_the_script(self, tmp_path):
+        stub_body = 'case "$*" in *--rbind*) exit 0;; *) echo noise >&2; exit 1;; esac'
+        result = self._run_setup(tmp_path, stub_body)
+        assert result.returncode == 0
+        assert result.stdout == "command-ran\n" and result.stderr == ""
+
+
 class TestBuildJailScript:
     def test_setup_is_one_silenced_group_whose_failures_do_not_abort(self):
         sb = _make_backend()
         script = sb._build_jail_script("echo hi", workdir="/workspace", shell="bash")
-        setup, exec_line = script.split("\n", 1)
+        _save_stderr, setup, rest = script.split("\n", 2)
+        exec_line = rest.split("\n", 1)[1]
         assert setup.startswith("{ ") and setup.endswith("; } >/dev/null 2>&1")
-        assert "&&" not in setup, (
-            "a failing mount must not stop the later setup lines or the command"
-        )
+        assert rest.startswith("exec 3>&-\n")
+        assert "&&" not in setup, "a failing /dev bind must not stop the later setup lines"
         assert exec_line.startswith(f"exec chroot {sb._root} bash -c ")
 
     def test_the_command_runs_chrooted_from_its_workdir_with_the_requested_shell(self):
         sb = _make_backend()
         script = sb._build_jail_script("echo hi", workdir="/work dir", shell="sh")
-        exec_line = script.split("\n", 1)[1]
+        exec_line = script.split("\n")[-1]
         assert shlex.split(exec_line)[:4] == ["exec", "chroot", str(sb._root), "sh"]
         assert shlex.split(exec_line)[-1] == "cd '/work dir' 2>/dev/null; echo hi"
 
@@ -1405,3 +1487,31 @@ class TestChrootGpuDeviceDetection:
     def test_no_detected_gpus_means_no_device_paths(self, monkeypatch):
         monkeypatch.setattr("agency.utils.agutil.detect_gpus", lambda: [])
         assert _chroot_mod._detect_chroot_gpu_dev_paths() == []
+
+
+class TestPublishTemplate:
+    """A finished template replaces whatever already sits at the final path,
+    such as an older one restored from a cache keyed on a previous tool set."""
+
+    @staticmethod
+    def _tree(path, marker):
+        path.mkdir(parents=True)
+        (path / marker).write_text("ready\n")
+        return path
+
+    def test_it_publishes_when_nothing_is_there_yet(self, tmp_path):
+        from agency.sandbox import chroot_template
+
+        staging = self._tree(tmp_path / "staging", "new-marker")
+        chroot_template._publish_template(staging, tmp_path / "root")
+        assert (tmp_path / "root" / "new-marker").is_file() and not staging.exists()
+
+    def test_it_replaces_an_older_non_empty_template_and_leaves_nothing_behind(self, tmp_path):
+        from agency.sandbox import chroot_template
+
+        self._tree(tmp_path / "root", "old-marker")
+        staging = self._tree(tmp_path / "staging", "new-marker")
+        chroot_template._publish_template(staging, tmp_path / "root")
+        assert (tmp_path / "root" / "new-marker").is_file()
+        assert not (tmp_path / "root" / "old-marker").exists()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["root"]

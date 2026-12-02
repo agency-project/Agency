@@ -329,3 +329,37 @@ def test_reap_leaves_dirs_with_no_owner_record(_fresh_gateway):
 def test_pid_alive_agrees_with_reality():
     assert pid_alive(os.getpid())
     assert not pid_alive(_dead_pid())
+
+
+def test_pip_flags_include_break_system_packages_only_with_the_pep_668_marker(
+    monkeypatch, tmp_path
+):
+    from agency.utils import agutil
+
+    monkeypatch.setattr("sysconfig.get_path", lambda name: str(tmp_path))
+    assert agutil.pip_install_extra_flags() == []
+    (tmp_path / "EXTERNALLY-MANAGED").write_text("[externally-managed]\n")
+    assert agutil.pip_install_extra_flags() == ["--break-system-packages"]
+
+
+def test_missing_packages_are_installed_with_the_pep_668_override(monkeypatch):
+    import subprocess
+
+    from agency.utils import agutil
+
+    def _missing(name):
+        raise ImportError(name)
+
+    calls = []
+    monkeypatch.setattr("importlib.import_module", _missing)
+    monkeypatch.setattr(agutil, "_can_reach_pypi_locally", lambda *_a: True)
+    monkeypatch.setattr(agutil, "pip_install_extra_flags", lambda: ["--break-system-packages"])
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **_kw: calls.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""),
+    )
+
+    agutil.ensure_python_packages_locally(["html2text"])
+
+    assert calls and calls[0][-2:] == ["--break-system-packages", "html2text"]
