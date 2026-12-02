@@ -18,9 +18,7 @@ class HarnessInteractionClient:
     def __init__(self, uds_path: str, timeout_s: "float | None" = 300.0) -> None:
         self._uds_path = uds_path
         self._client = httpx.Client(
-            # A Unix socket never carries TLS; verify=False skips building a
-            # TLS context (~30 ms) for every client.
-            transport=httpx.HTTPTransport(uds=uds_path, verify=False),
+            transport=httpx.HTTPTransport(uds=uds_path),
             base_url="http://agency-sandbox",
             timeout=timeout_s,
         )

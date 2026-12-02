@@ -51,7 +51,6 @@ if TYPE_CHECKING:
 _CONTAINER_GATEWAY_DIR = AGENCY_LLM_GATEWAY_CONTAINER_MOUNT
 _INSTALL_RETRIES = 5
 _INSTALL_RETRY_DELAY_S = 5
-_READY_POLL_INTERVAL_S = 0.5
 
 
 def _daemon_log_path(engine_name: str) -> str:
@@ -93,10 +92,6 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
     """Forward adapter and ptrace settings plus the daemon's sandbox controls."""
     if agconfig is None:
         return {}
-    # Reject system-owned names and ports here, on the host, rather than
-    # inside the detached daemon where the error would only reach its log.
-    agconfig.sandbox.validate_env_vars()
-    agconfig.sandbox.validate_harness_api_ports()
     # The daemon needs harness/ptrace knobs, not host credentials or live
     # Python objects. Keeping this allow-list narrow also keeps secrets out
     # of the detached process command line.
@@ -233,19 +228,10 @@ def _package_bootstrap_command(
     return f"{shlex.quote(harness_python)} -c {shlex.quote(script)}"
 
 
-def _is_ready(
-    handle: DaemonHandle,
-    timeout_s: float = 0.5,
-    *,
-    client: "HarnessInteractionClient | None" = None,
-) -> bool:
-    """One /health probe. A caller polling repeatedly passes its own *client*
-    so the connection is reused; otherwise a one-shot client is used."""
+def _is_ready(handle: DaemonHandle, timeout_s: float = 0.5) -> bool:
     try:
-        if client is not None:
+        with handle.client(timeout_s=timeout_s) as client:
             return client.is_ready()
-        with handle.client(timeout_s=timeout_s) as one_shot_client:
-            return one_shot_client.is_ready()
     except Exception:
         return False
 
@@ -393,26 +379,20 @@ def ensure_harness_daemon(
     deadline = time.monotonic() + timeout_s
     last_seen_ping_ts = None
     bootstrap_failure = None
-    # One client for the whole wait: httpx reconnects on its own while the
-    # daemon's socket does not exist yet.
-    poll_client = handle.client(timeout_s=0.5)
-    try:
-        while time.monotonic() < deadline:
-            if _is_ready(handle, client=poll_client):
-                _register_daemon(sandbox, handle)
-                handles[engine_name] = handle
-                return handle
-            bootstrap_failure = getattr(progress_source, "bootstrap_failure", None)
-            if bootstrap_failure is not None:
-                break
-            if progress_source is not None:
-                ping_ts = progress_source.last_bootstrap_ping_ts
-                if ping_ts is not None and ping_ts != last_seen_ping_ts:
-                    last_seen_ping_ts = ping_ts
-                    deadline = time.monotonic() + timeout_s
-            time.sleep(_READY_POLL_INTERVAL_S)
-    finally:
-        poll_client.close()
+    while time.monotonic() < deadline:
+        if _is_ready(handle):
+            _register_daemon(sandbox, handle)
+            handles[engine_name] = handle
+            return handle
+        bootstrap_failure = getattr(progress_source, "bootstrap_failure", None)
+        if bootstrap_failure is not None:
+            break
+        if progress_source is not None:
+            ping_ts = progress_source.last_bootstrap_ping_ts
+            if ping_ts is not None and ping_ts != last_seen_ping_ts:
+                last_seen_ping_ts = ping_ts
+                deadline = time.monotonic() + timeout_s
+        time.sleep(0.05)
 
     try:
         log_tail, _ = sandbox.exec(

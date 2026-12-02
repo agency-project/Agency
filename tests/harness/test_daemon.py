@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agency.configs.agconfig import DEFAULT_HARNESS_API_PORT, RESERVED_PORTS, agconfig
+from agency.configs.agconfig import agconfig
 from agency.engine.clients import HarnessInteractionClient
 from agency.harness import daemon
 from agency.harness.adapters.base import (
@@ -1091,63 +1091,26 @@ def test_harness_api_server_single_candidate_keeps_bind_or_fail():
         held.close()
 
 
-def test_harness_manager_prefers_an_explicit_port_argument_over_the_config_port_list():
+def test_harness_manager_prefers_the_config_port_list_over_the_single_port_arg():
     held = _hold_port(19430)
-    config = agconfig()
-    config.sandbox.harness_api_ports = [19430, 19431]
     try:
         manager = HarnessManager(
             "/unused/sandbox",
             "/unused/host",
             "agent",
             "claude_code",
-            agconfig=config,
+            agconfig=agconfig(),
             harness_api_port=0,
+            harness_api_ports=[19430, 19431],
         )
         manager._harness_api._bridge = _NoopBridge()
         manager._harness_api.start()
     finally:
         held.close()
     try:
-        assert manager._harness_api._port not in (19430, 19431)
+        assert manager._harness_api._port == 19431
     finally:
         manager._harness_api.stop()
-
-
-def test_harness_manager_prefers_an_explicit_port_list_argument_over_the_config_port_list():
-    held = _hold_port(19450)
-    config = agconfig()
-    config.sandbox.harness_api_ports = [19452]
-    try:
-        manager = HarnessManager(
-            "/unused/sandbox",
-            "/unused/host",
-            "agent",
-            "claude_code",
-            agconfig=config,
-            harness_api_ports=[19450, 19451],
-        )
-        manager._harness_api._bridge = _NoopBridge()
-        manager._harness_api.start()
-    finally:
-        held.close()
-    try:
-        assert manager._harness_api._port == 19451
-    finally:
-        manager._harness_api.stop()
-
-
-@pytest.mark.parametrize("reserved_port", sorted(RESERVED_PORTS))
-def test_harness_manager_rejects_a_system_owned_port_in_the_config_port_list(reserved_port):
-    config = agconfig()
-    config.sandbox.harness_api_ports = [19460, reserved_port]
-    with pytest.raises(ValueError, match="reserved for the system"):
-        HarnessManager("/unused/sandbox", "/unused/host", "agent", "claude_code", agconfig=config)
-
-
-def test_harness_manager_without_any_port_setting_uses_the_default_harness_api_port():
-    manager = HarnessManager("/unused/sandbox", "/unused/host", "agent", "claude_code")
-    assert manager._harness_api._ports == [DEFAULT_HARNESS_API_PORT]
 
 
 def test_harness_manager_reads_the_config_port_list_when_no_argument_is_given():

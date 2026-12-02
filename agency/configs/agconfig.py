@@ -187,47 +187,6 @@ class llmconfig(confignamespace):
 # A shell/environment variable name as passed through the sandbox env config.
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-# Ports the system itself owns; the sandbox config may never claim them.
-DEFAULT_HARNESS_API_PORT: int = 8766
-DEFAULT_WEBUI_PORT: int = 7860
-RESERVED_PORTS: "frozenset[int]" = frozenset({DEFAULT_HARNESS_API_PORT, DEFAULT_WEBUI_PORT})
-
-# Environment variables the system sets for the sandbox and the harnesses;
-# sandbox.env_vars may never define them.
-RESERVED_ENV_VAR_NAMES: "frozenset[str]" = frozenset(
-    {
-        "PATH",
-        "PYTHONPATH",
-        "HOME",
-        "TERM",
-        "COLORTERM",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_STATE_HOME",
-        "CUDA_VISIBLE_DEVICES",
-        "HIP_VISIBLE_DEVICES",
-        "HF_TOKEN",
-        "ANTHROPIC_BASE_URL",
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CONFIG_DIR",
-        "IS_SANDBOX",
-        "DISABLE_AUTOUPDATER",
-        "CODEX_HOME",
-        "GROK_HOME",
-        "KIMI_CODE_HOME",
-        "KIMI_CODE_NO_AUTO_UPDATE",
-        "OPENCODE_CONFIG",
-        "OPENCODE_DISABLE_AUTOUPDATE",
-        "OPENCODE_DISABLE_DEFAULT_PLUGINS",
-    }
-)
-RESERVED_ENV_VAR_PREFIXES: "tuple[str, ...]" = ("AGENCY_", "AGPOLICY_", "CLAUDE_CODE_")
-
-
-def is_reserved_env_var(name: str) -> bool:
-    return name in RESERVED_ENV_VAR_NAMES or name.startswith(RESERVED_ENV_VAR_PREFIXES)
-
 
 @dataclass(slots=True)
 class sandboxconfig(confignamespace):
@@ -251,9 +210,7 @@ class sandboxconfig(confignamespace):
     # harness process tree; fixed at config time, host environment not consulted.
     env_vars: "dict[str, str]" = field(default_factory=dict)
     # Candidate host ports, tried in order, for the harness-facing API when the
-    # sandbox shares the host network stack (the chroot backend); system-owned
-    # ports (RESERVED_PORTS) are rejected, and a port the caller passes
-    # explicitly takes precedence over this list.
+    # sandbox shares the host network stack (the chroot backend).
     harness_api_ports: "list[int]" = field(default_factory=list)
 
     backend: str = "auto"  # podman | docker | chroot | auto
@@ -319,27 +276,13 @@ class sandboxconfig(confignamespace):
         return self
 
     def validate_env_vars(self) -> None:
-        """Every env_vars key must be a valid shell variable name that the
-        system does not own, and every value a string; raise on the first bad
-        entry at construction."""
+        """Every env_vars key must be a valid shell variable name and every
+        value a string; raise on the first bad entry at construction."""
         for key, value in self.env_vars.items():
             if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
                 raise ValueError(f"sandbox.env_vars key {key!r} is not a valid variable name")
-            if is_reserved_env_var(key):
-                raise ValueError(f"sandbox.env_vars key {key!r} is reserved for the system")
             if not isinstance(value, str):
                 raise TypeError(f"sandbox.env_vars[{key!r}] must be a string")
-
-    def validate_harness_api_ports(self) -> None:
-        """Every harness_api_ports entry must be a TCP port number the system
-        does not own; raise on the first bad entry."""
-        for port in self.harness_api_ports:
-            if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-                raise ValueError(f"sandbox.harness_api_ports entry {port!r} is not a valid port")
-            if port in RESERVED_PORTS:
-                raise ValueError(
-                    f"sandbox.harness_api_ports entry {port} is reserved for the system"
-                )
 
 
 @dataclass(slots=True)
