@@ -27,6 +27,11 @@ def driver_for(adapter, runtime, root, session_id, blob, max_steps):
 
 
 def run_pty_attempt(adapter, runtime, *, prompt, resume_session_id, prior_session_blob, max_steps):
+    if runtime.attached is not None:
+        from .attached import run_attached_attempt
+
+        return run_attached_attempt(adapter, runtime)
+
     from ...agharness import cleanup_config_home, materialize_config_home
     from ....native_harness.bridge_client import BridgeClient
     from ....native_harness.profiling import NativeProfiler

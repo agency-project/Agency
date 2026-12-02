@@ -8,6 +8,14 @@ import sys
 from agency.host.profile import DEFAULT_PROFILE, read_profile
 
 
+def _is_interactive_command(argv) -> bool:
+    """Whether *argv* is ``[agency options] claude|codex ...``; those options
+    may include ``--namespace.field=value`` overrides argparse does not know."""
+    from agency.utils.agutil import launched_as_interactive_command
+
+    return launched_as_interactive_command(["agency", *argv])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="agency")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -34,19 +42,15 @@ def main(argv=None):
         commands.add_parser(
             name,
             add_help=False,
-            help=f"Run {label} in your terminal with Agency observation (see: agency {name} --help)",
+            help=f"Run {label} on your terminal through Agency (see: agency --help)",
         )
     argv = sys.argv[1:] if argv is None else list(argv)
-    if argv[:1] in (["claude"], ["codex"]):
-        # Their own options (and the CLI's, after --) are parsed by the
-        # session. They run as the invoking user with their own CLI login;
-        # never root.
-        if argv[0] == "claude":
-            from agency.sessions.claude_code import main as interactive_session
-        else:
-            from agency.sessions.codex import main as interactive_session
+    if _is_interactive_command(argv):
+        # Agency's own options precede the command; everything after it is
+        # the CLI's. They run as the invoking user, never root.
+        from agency.interactive.entry import main as interactive_main
 
-        return interactive_session(argv[1:])
+        return interactive_main(argv)
     args = parser.parse_args(argv)
     try:
         if args.command == "setup-host":

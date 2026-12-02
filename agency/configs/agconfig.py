@@ -256,7 +256,7 @@ class sandboxconfig(confignamespace):
     # explicitly takes precedence over this list.
     harness_api_ports: "list[int]" = field(default_factory=list)
 
-    backend: str = "auto"  # podman | docker | chroot | auto
+    backend: str = "auto"  # podman | docker | chroot | host | auto
     checkpoint_backend: str = "image_commit"  # image_commit | cow_zfs
     # Keep the idle harness process tree as a best-effort CRIU acceleration
     # layer.  The ZFS snapshot remains authoritative and is always captured;

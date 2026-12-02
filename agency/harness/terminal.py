@@ -73,7 +73,9 @@ class InheritedTerminal:
         if self._fd is None:
             return
         self.release()
-        os.kill(os.getpid(), signal.SIGSTOP)
+        # The shell only sees its own child stop, so stop every process that
+        # shares this job (a launcher and its daemon), not just this one.
+        os.killpg(os.getpgrp(), signal.SIGSTOP)
         self.claim(pid)
         try:
             os.killpg(pid, signal.SIGCONT)

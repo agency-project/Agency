@@ -119,23 +119,22 @@ Open [localhost:7860](http://localhost:7860/) for live execution and [localhost:
 
 The dashboard binds to `0.0.0.0` by default; don't expose it to untrusted networks without appropriate access controls.
 
-### Use your own Claude Code or Codex
+### Use Claude Code or Codex in your terminal
 
-Agency can also sit underneath the CLI you already use. `agency claude` and
-`agency codex` start the real CLI in your terminal, with your own login,
-settings and permissions, and record its tool calls, model requests and
-resource use. No Docker, API key or harness install is needed.
+`agency claude` and `agency codex` run the real CLI in your terminal and
+project through the same agent, orchestrator, engine and harness daemon as a
+managed run, on the host. Pick the model backend with agconfig options before
+the command; everything after the command is the CLI's.
 
 ```bash
-uv run agency claude --cwd /path/to/project
-uv run agency codex  --cwd /path/to/project
-
-# The CLI's own options follow --; --capture-native also archives model traffic.
-uv run agency claude --capture-native --cwd /path/to/project -- --resume
+uv run agency install-harnesses claude_code codex
+uv run agency --llmconfig.provider=openai --llmconfig.model=gpt-6-luna \
+  --llmconfig.base_url=https://router.example/v1 --llmconfig.api_key=$KEY \
+  claude --resume
 ```
 
-Each session prints a dashboard address on 127.0.0.1 (7860, or the next free
-port). See the [interactive CLI tutorial](docs/guides/interactive-quickstart.md).
+Agency prints nothing to your terminal. The dashboard is on 127.0.0.1 (7860, or
+the next free port). See the [interactive CLI tutorial](docs/guides/interactive-quickstart.md).
 
 For Python integration, see [`examples/quickstart.py`](examples/quickstart.py). You can configure the harness and model independently, define tasks with typed inputs and outputs, and collect execution records for later analysis.
 

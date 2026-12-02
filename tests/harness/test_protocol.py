@@ -5,7 +5,12 @@ from dataclasses import asdict
 
 from fastapi.testclient import TestClient
 
-from agency.harness.protocol import HarnessAttemptRequest, HarnessAttemptResult, PromptPayload
+from agency.harness.protocol import (
+    AttachedLaunch,
+    HarnessAttemptRequest,
+    HarnessAttemptResult,
+    PromptPayload,
+)
 from agency.harness.servers.harness_interaction_server import HarnessInteractionServer
 
 
@@ -41,9 +46,30 @@ def test_harness_attempt_request_round_trips_through_json():
         "sandbox_mcp_tools_b64": "cGF5bG9hZA==",
         "syscall_default_to_deny": False,
         "syscall_hooked_names": None,
+        "attached": None,
     }
     prompt = PromptPayload(**decoded.pop("prompt"))
     assert HarnessAttemptRequest(prompt=prompt, **decoded) == request
+
+
+def test_attended_request_crosses_the_sandbox_attempt_route():
+    request = HarnessAttemptRequest(
+        prompt=PromptPayload("", ""),
+        harness="claude_code",
+        attempt_token="attempt-current",
+        attached=AttachedLaunch(workspace_dir="/work", cli_args=["--resume", "abc"]),
+    )
+    seen = []
+    result = HarnessAttemptResult(ok=False, exit_code=3, error_message="claude exited with 3")
+    server = HarnessInteractionServer(
+        "/unused/test.sock", lambda received: seen.append(received) or result
+    )
+
+    response = TestClient(server.build_app()).post("/harness_attempt", json=asdict(request))
+
+    assert seen == [request]
+    assert seen[0].attached == AttachedLaunch("/work", ["--resume", "abc"])
+    assert HarnessAttemptResult(**response.json()) == result
 
 
 def test_attempt_token_crosses_the_sandbox_attempt_route():
@@ -102,5 +128,6 @@ def test_harness_attempt_result_round_trips_through_json():
         "session_id": "session-123",
         "session_blob_b64": "c2Vzc2lvbiBzdGF0ZQ==",
         "error_message": "",
+        "exit_code": None,
     }
     assert HarnessAttemptResult(**decoded) == result

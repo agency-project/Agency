@@ -660,6 +660,67 @@ class ClaudeCodeAdapter(HarnessAdapter):
             max_steps=max_steps,
         )
 
+    def prepare_attached(self, runtime):
+        """Launch Claude Code in the caller's own project and terminal.
+
+        The caller's Claude settings, memory files, MCP servers and history
+        apply as usual. Agency adds only the model gateway, a tool hook that
+        reports to the host, and the context window, and the CLI's own
+        approval prompts decide whether a tool runs.
+        """
+        from .pty.attached import AttachedCommand, new_state_dir, policy_environment
+
+        resolved = self.binary()
+        state_dir = new_state_dir("agency-claude-attached-")
+        try:
+            hook_path = Path(__file__).parent.parent / "_harness_permission_hook.py"
+            hook = {
+                "hooks": [
+                    {"type": "command", "command": shlex.join([sys.executable, str(hook_path)])}
+                ]
+            }
+            settings = json.dumps(
+                {
+                    "hooks": {
+                        name: [hook] for name in ("PreToolUse", "PostToolUse", "PostToolUseFailure")
+                    }
+                }
+            )
+            model = runtime.model
+            env = dict(os.environ)
+            argv_extra: "list[str]" = []
+            context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
+            if context_limit is not None:
+                model, argv_extra, window_env = claude_code_window_settings(model, context_limit)
+                env.update(window_env)
+            env.pop("ANTHROPIC_API_KEY", None)
+            env.update(policy_environment(runtime, state_dir))
+            env.update(
+                {
+                    "ANTHROPIC_BASE_URL": runtime.harness_base_url,
+                    "ANTHROPIC_AUTH_TOKEN": runtime.token,
+                    "CLAUDE_CODE_USE_BEDROCK": "0",
+                    "CLAUDE_CODE_USE_VERTEX": "0",
+                    "DISABLE_AUTOUPDATER": "1",
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                }
+            )
+            argv = [
+                resolved,
+                "--model",
+                model,
+                "--settings",
+                settings,
+                *argv_extra,
+                *runtime.attached.cli_args,
+            ]
+            return AttachedCommand(argv, env, runtime.attached.workspace_dir, state_dir)
+        except BaseException:
+            import shutil
+
+            shutil.rmtree(state_dir, ignore_errors=True)
+            raise
+
     def prepare_pty(self, runtime, config_home, *, resume_session_id=None, prior_session_blob=None):
         """Prepare isolated native configuration; one process belongs to one attempt."""
         from .. import agharness
