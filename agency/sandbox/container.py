@@ -1063,6 +1063,7 @@ class _ContainerBackendBase(agsandbox_backend):
                 limit_flags.append(f"--cpuset-cpus={self._agconfig.sandbox.cpuset_cpus}")
             if self._agconfig.sandbox.cpuset_mems is not None:
                 limit_flags.append(f"--cpuset-mems={self._agconfig.sandbox.cpuset_mems}")
+            env_flags = self._env_flags()
             if self._checkpoint_image is not None:
                 # Restart from last committed checkpoint (set by commit()).
                 # /workspace and all state from the previous tool call are preserved.
@@ -1073,6 +1074,7 @@ class _ContainerBackendBase(agsandbox_backend):
                     + limit_flags
                     + cgroup_flags
                     + gpu_flags
+                    + env_flags
                     + self._vol_flags
                     + list(self._agconfig.sandbox.flags)
                     + [image, "tail", "-f", "/dev/null"]
@@ -1093,6 +1095,7 @@ class _ContainerBackendBase(agsandbox_backend):
                     + limit_flags
                     + cgroup_flags
                     + gpu_flags
+                    + env_flags
                     + self._vol_flags
                     + list(self._agconfig.sandbox.flags)
                     + [image, "tail", "-f", "/dev/null"]
@@ -1354,6 +1357,19 @@ class _ContainerBackendBase(agsandbox_backend):
             return "cpu" in Path(_CGROUP_V2_CONTROLLERS).read_text().split()
         except OSError:
             return False
+
+    def _env_flags(self) -> list[str]:
+        """``--env KEY=VALUE`` flags for the config-supplied env_vars, so the
+        container's environment carries the same fixed values the chroot
+        backend exports. Empty when none are configured. The value is passed
+        raw: `run_cmd` is a direct argv (no shell), so the container runtime
+        receives it verbatim."""
+        self._agconfig.sandbox.validate_env_vars()
+        return [
+            arg
+            for key, value in self._agconfig.sandbox.env_vars.items()
+            for arg in ("--env", f"{key}={value}")
+        ]
 
     def _run(
         self,

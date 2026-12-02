@@ -440,6 +440,17 @@ class agsandbox_backend(AgSandboxBackendFields):
             with self._real_gpu_lock:
                 self._real_gpu_idle_thread = None
 
+    def _config_env_export(self) -> str:
+        """Bash `export` lines for the config-supplied env_vars, applied to
+        every command the sandbox runs. Empty when none are configured. Keys
+        are validated once, so a malformed config raises here rather than
+        later inside the command string."""
+        self._agconfig.sandbox.validate_env_vars()
+        return "".join(
+            f"export {key}={shlex.quote(value)}\n"
+            for key, value in self._agconfig.sandbox.env_vars.items()
+        )
+
     def _exec_with_real_gpus(self, cmd: str, workdir: str, timeout: int) -> tuple[str, int]:
         # Restrict GPU access to the acquired GPU ID(s). Set both CUDA_VISIBLE_DEVICES
         # (NVIDIA/CUDA) and HIP_VISIBLE_DEVICES (AMD/ROCm) so only the leased
@@ -463,6 +474,7 @@ class agsandbox_backend(AgSandboxBackendFields):
             f"export HIP_VISIBLE_DEVICES={gpu_id}\n"
             f"readonly CUDA_VISIBLE_DEVICES HIP_VISIBLE_DEVICES\n"
             f"{hf_export}"
+            f"{self._config_env_export()}"
         )
 
         output, rc = self._exec_with_pid_tracking(env_export, cmd, workdir, timeout)

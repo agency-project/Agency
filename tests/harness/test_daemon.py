@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import socket
 import threading
 import uuid
 from pathlib import Path
@@ -16,7 +17,7 @@ from agency.harness.adapters.base import (
     AttemptResult,
     HarnessAdapter,
 )
-from agency.harness.daemon import HarnessManager
+from agency.harness.daemon import _HarnessApiServer, HarnessManager
 from agency.harness.protocol import HarnessAttemptRequest, HarnessAttemptResult, PromptPayload
 
 
@@ -1025,3 +1026,106 @@ def test_graceful_cancel_can_escalate_and_never_targets_a_different_request(late
     assert called == ["term", "kill"]
     manager.control("cancel", request_id="r", force=False)
     assert called[-1] == "kill"
+
+
+# ---------------------------------------------------------------------------
+# harness-facing API port selection
+# ---------------------------------------------------------------------------
+
+
+class _NoopBackend:
+    def register(self, app, bridge):
+        pass
+
+
+class _NoopBridge:
+    def close(self):
+        pass
+
+
+def _start_api_server(port, ports=None):
+    server = _HarnessApiServer("/nonexistent/uds", port, _NoopBackend(), ports=ports)
+    server._bridge = _NoopBridge()
+    server.start()
+    return server
+
+
+def _hold_port(port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", port))
+    sock.listen(1)
+    return sock
+
+
+def test_harness_api_server_binds_a_free_port_from_a_candidate_list():
+    held = _hold_port(19400)
+    try:
+        server = _start_api_server(19400, ports=[19400, 19401, 19402])
+    finally:
+        held.close()
+    try:
+        assert server._port == 19401
+        assert server.base_url == "http://127.0.0.1:19401"
+    finally:
+        server.stop()
+
+
+def test_harness_api_server_raises_when_every_candidate_port_is_taken():
+    held_a = _hold_port(19410)
+    held_b = _hold_port(19411)
+    try:
+        with pytest.raises(RuntimeError, match="no harness-facing API port could be bound"):
+            _start_api_server(19410, ports=[19410, 19411])
+    finally:
+        held_a.close()
+        held_b.close()
+
+
+def test_harness_api_server_single_candidate_keeps_bind_or_fail():
+    held = _hold_port(19420)
+    try:
+        with pytest.raises(RuntimeError, match="no harness-facing API port could be bound"):
+            _start_api_server(19420, ports=[19420])
+    finally:
+        held.close()
+
+
+def test_harness_manager_prefers_the_config_port_list_over_the_single_port_arg():
+    held = _hold_port(19430)
+    try:
+        manager = HarnessManager(
+            "/unused/sandbox",
+            "/unused/host",
+            "agent",
+            "claude_code",
+            agconfig=agconfig(),
+            harness_api_port=0,
+            harness_api_ports=[19430, 19431],
+        )
+        manager._harness_api._bridge = _NoopBridge()
+        manager._harness_api.start()
+    finally:
+        held.close()
+    try:
+        assert manager._harness_api._port == 19431
+    finally:
+        manager._harness_api.stop()
+
+
+def test_harness_manager_reads_the_config_port_list_when_no_argument_is_given():
+    held = _hold_port(19440)
+    config = agconfig()
+    config.sandbox.harness_api_ports = [19440, 19441]
+    try:
+        manager = HarnessManager(
+            "/unused/sandbox", "/unused/host", "agent", "claude_code", agconfig=config
+        )
+        manager._harness_api._bridge = _NoopBridge()
+        manager._harness_api.start()
+    finally:
+        held.close()
+    try:
+        assert manager._harness_api._port == 19441
+    finally:
+        manager._harness_api.stop()

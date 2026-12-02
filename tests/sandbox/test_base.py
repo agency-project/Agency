@@ -285,3 +285,43 @@ class TestBackendSerialization:
         copy = cloudpickle.loads(cloudpickle.dumps(make_backend(backend_kind)))
         with copy._real_gpu_lock:
             pass
+
+
+def test_config_env_export_is_empty_without_env_vars():
+    from agency.configs.agconfig import agconfig as agconfig_cls
+
+    from tests.sandbox.conftest import make_backend
+
+    backend = make_backend("chroot", agconfig=agconfig_cls())
+    assert backend._config_env_export() == ""
+
+
+def test_config_env_export_quotes_values_and_validates_keys():
+    from agency.configs.agconfig import agconfig as agconfig_cls
+
+    from tests.sandbox.conftest import make_backend
+
+    config = agconfig_cls()
+    config.sandbox.env_vars = {"VLLM_BASE_URL": "http://127.0.0.1:9211", "WITH_SPACE": "a b"}
+    backend = make_backend("chroot", agconfig=config)
+    exported = backend._config_env_export()
+    assert "export VLLM_BASE_URL=http://127.0.0.1:9211\n" in exported
+    # A value containing a space must be shell-quoted so `bash -c` parses it whole.
+    assert "export WITH_SPACE='a b'\n" in exported
+    # A malformed key must raise, not leak into the command string.
+    config.sandbox.env_vars = {"not a key": "v"}
+    with pytest.raises(ValueError):
+        backend._config_env_export()
+
+
+def test_container_env_flags_are_raw_and_flat():
+    from agency.configs.agconfig import agconfig as agconfig_cls
+
+    from tests.sandbox.conftest import make_backend
+
+    config = agconfig_cls()
+    config.sandbox.env_vars = {"VLLM_BASE_URL": "http://127.0.0.1:9211", "PATH_PREFIX": "/x"}
+    backend = make_backend("docker", agconfig=config)
+    flags = backend._env_flags()
+    # Flat list of strings: [--env, K=V, --env, K=V] -- concatenated onto run_cmd.
+    assert flags == ["--env", "VLLM_BASE_URL=http://127.0.0.1:9211", "--env", "PATH_PREFIX=/x"]
