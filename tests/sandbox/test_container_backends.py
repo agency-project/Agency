@@ -837,6 +837,7 @@ class TestRun:
                 backend._run([container_runtime, "x"], check=True, timeout=5)
 
     def test_ordinary_fast_timeout_still_raises_timeout_expired(self, backend, container_runtime):
+        # "x" is not a retried verb (only idempotent queries are): one attempt.
         with patch(
             "subprocess.run", side_effect=subprocess.TimeoutExpired([container_runtime, "x"], 5)
         ):
@@ -875,6 +876,109 @@ class TestRun:
                 backend._run([container_runtime, "x"], timeout=5)
         assert sem.acquire(blocking=False)
         sem.release()
+
+    def test_read_only_inspect_timeout_retries_with_exponential_backoff(
+        self, backend, container_runtime
+    ):
+        # A wedged inspect must not surface on the first attempt: back off and
+        # retry, then raise if the daemon does not recover within the budget.
+        sleeps = []
+        with patch(
+            "subprocess.run",
+            side_effect=subprocess.TimeoutExpired([container_runtime, "inspect"], 5),
+        ):
+            with patch("time.sleep", side_effect=sleeps.append):
+                with pytest.raises(subprocess.TimeoutExpired):
+                    backend._run([container_runtime, "inspect", "x"], timeout=5)
+        attempts = backend._agconfig.sandbox.run_retry_attempts
+        assert attempts == 5
+        assert sleeps == [1, 2, 4, 8]
+
+    def test_non_read_only_verb_is_not_retried_on_timeout(self, backend, container_runtime):
+        # An exec may still be running after its timeout: retrying would run
+        # the command twice, so it raises after the first attempt.
+        with patch(
+            "subprocess.run", side_effect=subprocess.TimeoutExpired([container_runtime, "exec"], 5)
+        ) as mock_run:
+            with pytest.raises(subprocess.TimeoutExpired):
+                backend._run([container_runtime, "exec", "x", "long-cmd"], timeout=5)
+        mock_run.assert_called_once()
+
+    def test_read_only_inspect_nonzero_exit_retries_then_returns_final_result(
+        self, backend, container_runtime
+    ):
+        # A transient daemon error on a read-only query is a valid error, not
+        # an answer: back off and re-query; the final result is what the
+        # caller sees (here the daemon recovers on the third attempt).
+        results = iter(
+            [
+                _Done(stdout=b"", returncode=1, stderr=b"daemon hiccup"),
+                _Done(stdout=b"", returncode=1, stderr=b"daemon hiccup"),
+                _Done(stdout=b"running\n", returncode=0),
+            ]
+        )
+        sleeps = []
+        with patch("subprocess.run", side_effect=lambda *a, **k: next(results)) as mock_run:
+            with patch("time.sleep", side_effect=sleeps.append):
+                proc = backend._run([container_runtime, "inspect", "x"], check=False, timeout=5)
+        assert mock_run.call_count == 3
+        assert proc.returncode == 0
+        assert sleeps == [1, 2]
+
+    def test_read_only_inspect_persistent_nonzero_exit_surfaces_after_retries(
+        self, backend, container_runtime
+    ):
+        # Exhausting the budget on a non-zero exit returns the final (failed)
+        # result after the full backoff schedule -- callers like
+        # _container_status map it to "" exactly as before.
+        results = iter([_Done(stdout=b"", returncode=1, stderr=b"daemon down")] * 5)
+        sleeps = []
+        with patch("subprocess.run", side_effect=lambda *a, **k: next(results)) as mock_run:
+            with patch("time.sleep", side_effect=sleeps.append):
+                proc = backend._run([container_runtime, "inspect", "x"], check=False, timeout=5)
+        attempts = backend._agconfig.sandbox.run_retry_attempts
+        assert mock_run.call_count == attempts
+        assert proc.returncode == 1
+        assert proc.stderr == b"daemon down"
+        assert sleeps == [1, 2, 4, 8]
+
+    def test_non_read_only_verb_nonzero_exit_is_not_retried(self, backend, container_runtime):
+        # A failed exec (check=False) must surface exactly once: the command
+        # may have side effects, so the first result is authoritative.
+        with patch(
+            "subprocess.run",
+            return_value=_Done(stdout=b"", returncode=127, stderr=b"command not found"),
+        ) as mock_run:
+            proc = backend._run([container_runtime, "exec", "x", "cmd"], check=False, timeout=5)
+        mock_run.assert_called_once()
+        assert proc.returncode == 127
+
+    def test_retried_attempts_reacquire_the_semaphore_slot_each_time(
+        self, backend, container_runtime
+    ):
+        # A give-up releases the shared semaphore slot before the backoff
+        # sleep; the next attempt must re-acquire it, or it would issue its
+        # daemon call untracked (letting other sandboxes' calls overtake it and
+        # over-subscribing the pool by the number of in-flight retries).
+        real_sem = _container._get_docker_semaphore()
+        fake_sem = MagicMock()
+        with patch.object(_container, "_get_docker_semaphore", return_value=fake_sem):
+            with patch(
+                "subprocess.run",
+                side_effect=subprocess.TimeoutExpired([container_runtime, "inspect"], 5),
+            ):
+                with patch("time.sleep"):
+                    with pytest.raises(subprocess.TimeoutExpired):
+                        backend._run([container_runtime, "inspect", "x"], timeout=5)
+        attempts = backend._agconfig.sandbox.run_retry_attempts
+        # One acquire per attempt. The give-up releases before the backoff
+        # sleep on every attempt, including the last (its release runs before
+        # the final raise), so acquire == release and the shared pool ends
+        # balanced.
+        assert fake_sem.acquire.call_count == attempts
+        assert fake_sem.release.call_count == attempts
+        assert real_sem.acquire(blocking=False)  # real pool untouched by the fake
+        real_sem.release()
 
     def test_private_storage_never_contacts_the_shared_store_before_provisioning(
         self, backend, container_runtime

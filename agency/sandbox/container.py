@@ -83,6 +83,10 @@ _CGROUP_V2_CONTROLLERS = "/sys/fs/cgroup/cgroup.controllers"
 # accidentally picked up by a new run that happens to get the same PID.
 _RUN_ID = agency_run_id()
 
+# Read-only daemon queries are retried (exponential backoff) on timeout or a
+# non-zero exit; only idempotent verbs — a timed-out exec may still be running.
+_RETRYABLE_READ_ONLY_VERBS = frozenset({"inspect", "ps", "top"})
+
 # Limit the number of containers starting simultaneously.  Each concrete
 # container backend construction acquires one slot for the duration of its
 # startup sequence (docker/podman run + first exec). Without this, a burst of
@@ -1386,6 +1390,11 @@ class _ContainerBackendBase(agsandbox_backend):
         starve every OTHER sandbox's ability to make a docker/podman call
         (see this module's docstring for the semaphore's shared-pool
         rationale).
+
+        For _RETRYABLE_READ_ONLY_VERBS, a timeout OR a non-zero daemon exit is
+        retried with exponential backoff before propagating (a transient
+        daemon hiccup is a valid error from a query the caller may rely on to
+        decide the container is absent); every other verb runs once.
         """
         operation = args[1] if len(args) > 1 else "unknown"
         storage = getattr(self, "_checkpoint_storage", None)
@@ -1396,29 +1405,58 @@ class _ContainerBackendBase(agsandbox_backend):
                 return subprocess.CompletedProcess(args, 1, b"", b"Private storage not provisioned")
             args = storage.prefix + args[1:]
         sem = _get_docker_semaphore()
+        held_slots = 1
+
+        def _give_up_release() -> None:
+            nonlocal held_slots
+            if held_slots > 0:
+                sem.release()
+                held_slots -= 1
+
         with agprof.span("sync:container"):
             sem.acquire()
-        released = False
-
-        def _release_once() -> None:
-            nonlocal released
-            if not released:
-                released = True
-                sem.release()
-
         try:
             # Excludes semaphore acquisition; includes CLI/daemon response time.
             # Record only the operation verb, never command payloads or credentials.
-            with agprof.span(f"runtime:container_call:{operation}"):
-                return run_with_unkillable_child_grace(
-                    lambda: subprocess.run(
-                        args, input=input, capture_output=True, timeout=timeout, check=check
-                    ),
-                    args=args,
-                    timeout=timeout,
-                    grace_s=self._agconfig.sandbox.unkillable_child_grace_s,
-                    on_give_up=_release_once,
-                )
+            attempts = (
+                self._agconfig.sandbox.run_retry_attempts
+                if operation in _RETRYABLE_READ_ONLY_VERBS
+                else 1
+            )
+            backoff = self._agconfig.sandbox.run_retry_base_backoff_s
+            for attempt in range(attempts):
+                try:
+                    with agprof.span(f"runtime:container_call:{operation}"):
+                        proc = run_with_unkillable_child_grace(
+                            lambda: subprocess.run(
+                                args, input=input, capture_output=True, timeout=timeout, check=check
+                            ),
+                            args=args,
+                            timeout=timeout,
+                            grace_s=self._agconfig.sandbox.unkillable_child_grace_s,
+                            on_give_up=_give_up_release,
+                        )
+                    # A non-zero exit is retried only for check=False read-only
+                    # queries: a transient daemon hiccup the caller could
+                    # misread as "container absent". check=True converted it
+                    # to CalledProcessError above (side-effectful verbs keep
+                    # their one-attempt, raise-once behavior).
+                    if attempt < attempts - 1 and proc.returncode != 0:
+                        _give_up_release()  # free the slot while we back off
+                        time.sleep(backoff * (2**attempt))
+                        with agprof.span("sync:container"):
+                            sem.acquire()
+                        held_slots += 1
+                        continue
+                    return proc
+                except subprocess.TimeoutExpired:
+                    if attempt < attempts - 1:
+                        time.sleep(backoff * (2**attempt))
+                        with agprof.span("sync:container"):
+                            sem.acquire()
+                        held_slots += 1
+                        continue
+                    raise
         except subprocess.CalledProcessError as e:
             err = (e.stderr or b"").decode("utf-8", errors="replace").strip()
             msg = f"{' '.join(args)} failed (exit {e.returncode})"
@@ -1426,7 +1464,9 @@ class _ContainerBackendBase(agsandbox_backend):
                 msg += f": {err}"
             raise RuntimeError(msg) from e
         finally:
-            _release_once()
+            for _ in range(held_slots):  # slots still held by in-flight retries
+                sem.release()
+            held_slots = 0
 
     def _rm_container(self, name: str) -> None:
         """Force-remove a container by name. Raises on failure."""
@@ -2091,11 +2131,13 @@ class _ContainerBackendBase(agsandbox_backend):
         (cost independent of image size), not a second commit.
 
         Returns False if there's no container to commit at all (e.g. a
-        skill that never touched the sandbox) -- otherwise True once the
-        plain commit (step 1 below) has succeeded, regardless of whether a
-        squash was due or how it went. Raises if the plain commit itself
-        fails after retrying; a squash failure only warns, since the
-        checkpoint from step 1 already succeeded either way.
+        skill that never touched the sandbox) -- otherwise True once the plain
+        commit (step 1 below) has succeeded, regardless of whether a squash
+        was due or how it went. Raises if the plain commit itself fails after
+        retrying; a squash failure only warns, since the checkpoint from step
+        1 already succeeded either way. A status read that times out after
+        every retry raises (subprocess.TimeoutExpired) rather than reporting
+        "nothing to commit".
         """
         if not self._container_status():
             return False
