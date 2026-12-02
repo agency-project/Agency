@@ -38,7 +38,7 @@ class _LeasedSandbox:
             agconfig=agconfig_cls(),
         )
         backend._container_running = lambda: self.running
-        backend._container_status = lambda: "running" if self.running else ""
+        backend._container_status = lambda: ("running", "") if self.running else ("", "")
         backend._rm_container = lambda _name: setattr(self, "running", False)
         backend._run = lambda *_args, **_kwargs: setattr(self, "running", False)
         backend._release_runtime_slot = lambda: setattr(

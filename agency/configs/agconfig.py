@@ -233,7 +233,7 @@ class sandboxconfig(confignamespace):
     cpuset_mems: "str | None" = None
     inspect_timeout_s: float = 120
     run_retry_attempts: int = 5
-    run_retry_base_backoff_s: float = 1
+    run_retry_base_backoff_s: float = 0.1
     exec_quick_timeout_s: float = 120
     docker_run_timeout_s: float = 120
     docker_rm_timeout_s: float = 120

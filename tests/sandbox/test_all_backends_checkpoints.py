@@ -319,7 +319,7 @@ class TestProcessTracking:
     def test_rm_container_kills_background_processes(self, sb):
         sb.exec(f"({_HEARTBEAT_LOOP.format(name='hb')}) >/dev/null 2>&1 &")
         assert heartbeat_advances(sb)
-        sb.commit()  # so the heartbeat file survives the rm_container() below
+        assert sb.commit(), "commit must succeed: the next assertions depend on the committed state"
         sb.rm_container()
         assert sb.get_live_pids() == set()
         assert not heartbeat_advances(sb), "background process survived rm_container()"

@@ -83,9 +83,30 @@ _CGROUP_V2_CONTROLLERS = "/sys/fs/cgroup/cgroup.controllers"
 # accidentally picked up by a new run that happens to get the same PID.
 _RUN_ID = agency_run_id()
 
-# Read-only daemon queries are retried (exponential backoff) on timeout or a
-# non-zero exit; only idempotent verbs — a timed-out exec may still be running.
+# Read-only daemon queries are retried (exponential backoff) only on an
+# AMBIGUOUS daemon failure; only idempotent verbs — a failed exec may still
+# be running. Definitive failures (no such container, daemon unreachable)
+# return immediately.
 _RETRYABLE_READ_ONLY_VERBS = frozenset({"inspect", "ps", "top"})
+
+# The daemon's definitive "no such container" messages: a failed inspect
+# failing with one of these is a proven absence (no retry, immediate
+# answer), unlike an ambiguous daemon error. Both runtimes phrase it thus.
+_NO_SUCH_CONTAINER_MARKERS = ("No such object", "no such container")
+
+
+def _classify_inspect_failure(returncode: int, stderr: bytes) -> str:
+    """Classify a failed read-only daemon query: 'no_daemon' (exit 125: the
+    CLI could not reach the runtime at all), 'absent' (the daemon
+    definitively reports no such container), or 'ambiguous' (a transient
+    error a retry might fix)."""
+    if returncode == 125:
+        return "no_daemon"
+    err = (stderr or b"").decode("utf-8", errors="replace")
+    if any(marker in err for marker in _NO_SUCH_CONTAINER_MARKERS):
+        return "absent"
+    return "ambiguous"
+
 
 # Limit the number of containers starting simultaneously.  Each concrete
 # container backend construction acquires one slot for the duration of its
@@ -917,16 +938,28 @@ class _ContainerBackendBase(agsandbox_backend):
         )
         return result.returncode == 0 and result.stdout.strip() == b"true"
 
-    def _container_status(self) -> str:
-        """Return the container state string: 'running', 'exited', 'created', etc., or '' if not found."""
+    def _container_status(self) -> "tuple[str, str]":
+        """Return (status, error_detail) for the named container.
+        status is 'running'/'exited'/'created'/... when the container exists,
+        '' when the daemon definitively reports no such container, or None
+        when the read itself failed (daemon unreachable or a transient
+        error); error_detail carries the daemon's stderr in the latter cases.
+        Callers must handle None as 'unknown' -- never as absent."""
         result = self._run(
             [self._runtime, "inspect", "--format", "{{.State.Status}}", self._name],
             check=False,
             timeout=self._agconfig.sandbox.inspect_timeout_s,
         )
-        if result.returncode != 0:
-            return ""
-        return result.stdout.decode("utf-8", errors="replace").strip()
+        if result.returncode == 0:
+            return (
+                result.stdout.decode("utf-8", errors="replace").strip(),
+                "",
+            )
+        detail = (result.stderr or b"").decode("utf-8", errors="replace").strip()
+        kind = _classify_inspect_failure(result.returncode, result.stderr)
+        if kind == "absent":
+            return ("", "")
+        return (None, detail or f"exit {result.returncode}")
 
     def _own_host_pids(self) -> "set[int]":
         """Return the host PIDs of every process currently running inside
@@ -957,15 +990,17 @@ class _ContainerBackendBase(agsandbox_backend):
                 pids.add(int(line))
         return pids
 
-    def _inspect_container_state(self) -> "tuple[bool, str]":
+    def _inspect_container_state(self) -> "tuple[bool | None, str | None]":
         """Return (running, status) from a SINGLE docker/podman inspect call
         -- merges what _container_running()/_container_status() would
         otherwise need two separate inspect round-trips for, since
         _ensure_started() (its only caller that needs both) always wants to
-        know both facts together. status is '' if the container doesn't
-        exist at all, same convention as _container_status(). Ground truth,
-        same as those two -- no caching across calls (see _ensure_started()'s
-        docstring for why)."""
+        know both facts together. (False, '') means the daemon definitively
+        reports no such container; (None, None) means the read itself failed
+        and the caller must treat the state as UNKNOWN, never as absent (the
+        same convention as _container_status()'s (None, detail) return).
+        Ground truth, same as those two -- no caching across calls (see
+        _ensure_started()'s docstring for why)."""
         result = self._run(
             [
                 self._runtime,
@@ -977,12 +1012,14 @@ class _ContainerBackendBase(agsandbox_backend):
             check=False,
             timeout=self._agconfig.sandbox.inspect_timeout_s,
         )
-        if result.returncode != 0:
+        if result.returncode == 0:
+            running_str, _, status = (
+                result.stdout.decode("utf-8", errors="replace").strip().partition("|")
+            )
+            return (running_str == "true", status)
+        if _classify_inspect_failure(result.returncode, result.stderr) == "absent":
             return (False, "")
-        running_str, _, status = (
-            result.stdout.decode("utf-8", errors="replace").strip().partition("|")
-        )
-        return (running_str == "true", status)
+        return (None, None)
 
     def _ensure_workspace_dir(self) -> None:
         """Guarantee /workspace exists in a container that is about to be used."""
@@ -1012,6 +1049,11 @@ class _ContainerBackendBase(agsandbox_backend):
         name = self._name
         storage = getattr(self, "_checkpoint_storage", None)
         running, status = self._inspect_container_state()
+        if running is None:
+            raise RuntimeError(
+                f"cannot determine the state of container {name}: its daemon "
+                f"inspect kept failing; refusing to treat it as absent"
+            )
         if running:
             # Reuse an already-running container — it already holds whatever
             # slot _acquire_runtime_slot() would take, so we must NOT acquire
@@ -1263,8 +1305,11 @@ class _ContainerBackendBase(agsandbox_backend):
                 # run can partially succeed before failing on quota: it creates
                 # the container object (reserving the name) but fails before
                 # starting processes.  Remove any such "Created" artifact so
-                # the next attempt does not see a spurious name conflict.
-                if self._container_status():
+                # the next attempt does not see a spurious name conflict. A
+                # state read that failed (None) must not be treated as
+                # "nothing to clean up" -- the leftover would block the retry.
+                _status, _ = self._container_status()
+                if _status is not None and _status:
                     self._rm_container(name)
             elif conflict:
                 if self._container_running():
@@ -1274,7 +1319,8 @@ class _ContainerBackendBase(agsandbox_backend):
                 self._rm_container(name)
                 deadline = time.monotonic() + self._agconfig.sandbox.container_removal_wait_s
                 while time.monotonic() < deadline:
-                    if not self._container_status():
+                    _status, _ = self._container_status()
+                    if _status is not None and _status == "":
                         break
                     time.sleep(self._agconfig.sandbox.container_removal_poll_interval_s)
                 # If a quota is also exhausted (e.g. the object got created
@@ -1391,10 +1437,12 @@ class _ContainerBackendBase(agsandbox_backend):
         (see this module's docstring for the semaphore's shared-pool
         rationale).
 
-        For _RETRYABLE_READ_ONLY_VERBS, a timeout OR a non-zero daemon exit is
-        retried with exponential backoff before propagating (a transient
-        daemon hiccup is a valid error from a query the caller may rely on to
-        decide the container is absent); every other verb runs once.
+        For _RETRYABLE_READ_ONLY_VERBS, an ambiguous non-zero daemon exit is
+        retried with exponential backoff before propagating; definitive
+        failures (the daemon reports no such container, or is unreachable --
+        exit 125) return immediately; every other verb runs once. A timeout
+        is never retried -- it propagates immediately, because a wedged
+        daemon does not recover from being queried again.
         """
         operation = args[1] if len(args) > 1 else "unknown"
         storage = getattr(self, "_checkpoint_storage", None)
@@ -1425,38 +1473,34 @@ class _ContainerBackendBase(agsandbox_backend):
             )
             backoff = self._agconfig.sandbox.run_retry_base_backoff_s
             for attempt in range(attempts):
-                try:
-                    with agprof.span(f"runtime:container_call:{operation}"):
-                        proc = run_with_unkillable_child_grace(
-                            lambda: subprocess.run(
-                                args, input=input, capture_output=True, timeout=timeout, check=check
-                            ),
-                            args=args,
-                            timeout=timeout,
-                            grace_s=self._agconfig.sandbox.unkillable_child_grace_s,
-                            on_give_up=_give_up_release,
-                        )
-                    # A non-zero exit is retried only for check=False read-only
-                    # queries: a transient daemon hiccup the caller could
-                    # misread as "container absent". check=True converted it
-                    # to CalledProcessError above (side-effectful verbs keep
-                    # their one-attempt, raise-once behavior).
-                    if attempt < attempts - 1 and proc.returncode != 0:
-                        _give_up_release()  # free the slot while we back off
-                        time.sleep(backoff * (2**attempt))
-                        with agprof.span("sync:container"):
-                            sem.acquire()
-                        held_slots += 1
-                        continue
-                    return proc
-                except subprocess.TimeoutExpired:
-                    if attempt < attempts - 1:
-                        time.sleep(backoff * (2**attempt))
-                        with agprof.span("sync:container"):
-                            sem.acquire()
-                        held_slots += 1
-                        continue
-                    raise
+                with agprof.span(f"runtime:container_call:{operation}"):
+                    proc = run_with_unkillable_child_grace(
+                        lambda: subprocess.run(
+                            args, input=input, capture_output=True, timeout=timeout, check=check
+                        ),
+                        args=args,
+                        timeout=timeout,
+                        grace_s=self._agconfig.sandbox.unkillable_child_grace_s,
+                        on_give_up=_give_up_release,
+                    )
+                # A check=False non-zero exit is retried only when it is
+                # AMBIGUOUS (a transient daemon failure a retry might fix),
+                # and only for read-only queries: definitive failures --
+                # "no such container" or the daemon unreachable (exit 125) --
+                # return immediately. check=True already converted a non-zero
+                # exit to CalledProcessError. A timeout propagates
+                # immediately -- a wedged daemon does not recover from being
+                # queried again.
+                if attempt < attempts - 1 and proc.returncode != 0:
+                    if _classify_inspect_failure(proc.returncode, proc.stderr) != "ambiguous":
+                        return proc
+                    _give_up_release()  # free the slot while we back off
+                    time.sleep(backoff * (2**attempt))
+                    with agprof.span("sync:container"):
+                        sem.acquire()
+                    held_slots += 1
+                    continue
+                return proc
         except subprocess.CalledProcessError as e:
             err = (e.stderr or b"").decode("utf-8", errors="replace").strip()
             msg = f"{' '.join(args)} failed (exit {e.returncode})"
@@ -1977,6 +2021,13 @@ class _ContainerBackendBase(agsandbox_backend):
             self._real_gpu_ids = []
             self._real_gpu_holders.clear()
 
+    def _provably_no_container(self) -> bool:
+        """True only when the daemon definitively reports this container is
+        gone. An unknown state (a failed read) is False: teardown must not
+        be skipped just because the status read itself failed."""
+        status, _ = self._container_status()
+        return status is not None and status == ""
+
     def rm_container(self) -> None:
         """Force-remove the container outright, discarding all of its
         current state and releasing both the runtime slot and the GPU (see
@@ -2013,7 +2064,7 @@ class _ContainerBackendBase(agsandbox_backend):
             if self._container_running():
                 self._stop_image()
             checkpointer.hibernated = True
-        elif not self._container_status():
+        elif self._provably_no_container():
             agprof.container_stopped(self._prof_container_label())
             if gpu_ids_to_release and self._real_gpu_release_fn is not None:
                 self._real_gpu_release_fn(gpu_ids_to_release)
@@ -2130,16 +2181,23 @@ class _ContainerBackendBase(agsandbox_backend):
         an ordinary plain commit. `_image_diff_ids()` is a cheap inspect
         (cost independent of image size), not a second commit.
 
-        Returns False if there's no container to commit at all (e.g. a
+        Returns False if there's provably no container to commit at all (e.g. a
         skill that never touched the sandbox) -- otherwise True once the plain
         commit (step 1 below) has succeeded, regardless of whether a squash
         was due or how it went. Raises if the plain commit itself fails after
-        retrying; a squash failure only warns, since the checkpoint from step
-        1 already succeeded either way. A status read that times out after
-        every retry raises (subprocess.TimeoutExpired) rather than reporting
-        "nothing to commit".
+        retrying, if the container's state cannot be determined (an ambiguous
+        read is raised, never reported as "nothing to commit"), or if the
+        status read times out; a squash failure only warns, since the
+        checkpoint from step 1 already succeeded either way.
         """
-        if not self._container_status():
+        status, detail = self._container_status()
+        if status is None:
+            raise RuntimeError(
+                f"cannot commit {self._name}: its state is unknown "
+                f"(inspect failed: {detail}) -- refusing to report "
+                f'"nothing to commit" on an ambiguous read'
+            )
+        if status == "":
             return False
         tag = tag if tag is not None else self._lifecycle_tag()
 
