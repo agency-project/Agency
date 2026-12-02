@@ -1,0 +1,210 @@
+"""``agency [options] claude|codex [CLI arguments]``.
+
+Boots one agent through the orchestrator and engine like any managed run,
+on the host sandbox: the engine starts the harness daemon, which launches the
+real CLI with the caller's terminal and project. Everything Agency prints
+goes to a log file, so the terminal belongs to the CLI alone.
+"""
+
+from __future__ import annotations
+
+import os
+import runpy
+import socket
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .config_args import ConfigOverrideError, apply_override, is_override
+
+DEFAULT_DASHBOARD_PORT = 7860
+
+# command -> (agent.harness value, display name)
+HARNESSES = {"claude": ("claude_code", "Claude Code"), "codex": ("codex", "Codex")}
+
+USAGE = """\
+usage: agency [--cwd DIR] [--port PORT] [--policy FILE] [--NAMESPACE.FIELD=VALUE ...]
+              {claude,codex} [CLI arguments ...]
+
+Options before the command are Agency's; everything after it goes to the CLI.
+  --cwd DIR                 directory the CLI works in (default: current)
+  --port PORT               dashboard port on 127.0.0.1 (default: 7860, or next free)
+  --policy FILE             Python file exporting policy = agpolicy(...)
+  --NAMESPACE.FIELD=VALUE   agconfig override, e.g. --llmconfig.model=gpt-6-luna
+                            --llmconfig.base_url=https://router.example/v1
+"""
+
+
+class UsageError(ValueError):
+    pass
+
+
+@dataclass
+class Arguments:
+    command: str
+    cli_args: "list[str]"
+    cwd: str = "."
+    port: "int | None" = None
+    policy: "str | None" = None
+    overrides: "list[str]" = field(default_factory=list)
+
+
+def parse_arguments(argv: "list[str]") -> Arguments:
+    arguments = Arguments(command="", cli_args=[])
+    index = 0
+
+    def value_of(name: str, token: str) -> str:
+        nonlocal index
+        if "=" in token:
+            return token.split("=", 1)[1]
+        index += 1
+        if index >= len(argv):
+            raise UsageError(f"{name} needs a value")
+        return argv[index]
+
+    while index < len(argv):
+        token = argv[index]
+        if token in HARNESSES:
+            arguments.command = token
+            rest = argv[index + 1 :]
+            arguments.cli_args = rest[1:] if rest[:1] == ["--"] else rest
+            return arguments
+        name = token.split("=", 1)[0]
+        if name == "--cwd":
+            arguments.cwd = value_of(name, token)
+        elif name == "--port":
+            try:
+                arguments.port = int(value_of(name, token))
+            except ValueError:
+                raise UsageError("--port needs an integer") from None
+        elif name == "--policy":
+            arguments.policy = value_of(name, token)
+        elif is_override(token):
+            arguments.overrides.append(token)
+        else:
+            raise UsageError(f"unexpected argument {token!r} before the command")
+        index += 1
+    raise UsageError("expected a command: claude or codex")
+
+
+def build_config(arguments: Arguments):
+    """The agconfig for this session: the caller's overrides on top of the
+    host-sandbox defaults of an attended run."""
+    from ..configs.agconfig import agconfig
+
+    config = agconfig()
+    for override in arguments.overrides:
+        apply_override(config, override)
+    config.agent.harness = HARNESSES[arguments.command][0]
+    config.sandbox.backend = "host"
+    # Pausing freezes clocks only when asked to; attended sessions never pay
+    # for trapping every clock read in the CLI.
+    config.ptrace.time_control = False
+    if not config.llm.model:
+        raise UsageError(
+            "no model: pass --llmconfig.model=NAME (and --llmconfig.base_url, "
+            "--llmconfig.provider, --llmconfig.api_key as the backend needs)"
+        )
+    return config
+
+
+def _load_policy(path: "str | None"):
+    from ..agpolicy import agpolicy
+
+    if path is None:
+        return agpolicy()
+    try:
+        policy = runpy.run_path(str(Path(path).resolve()))["policy"]
+    except (OSError, KeyError) as exc:
+        raise UsageError(f"cannot load policy: {exc}") from None
+    if not isinstance(policy, agpolicy):
+        raise UsageError("policy file must export an agpolicy instance named policy")
+    return policy
+
+
+def _free_dashboard_port(first: int = DEFAULT_DASHBOARD_PORT, attempts: int = 50) -> int:
+    for port in range(first, first + attempts):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            if probe.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+    return first
+
+
+def _move_output_to_log(command: str) -> Path:
+    """Python-level prints of this process leave the terminal; the file
+    descriptors stay as they are for the CLI."""
+    from ..utils.agutil import _DEFAULT_LOG_DIR
+
+    _DEFAULT_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    path = _DEFAULT_LOG_DIR / f"interactive-{command}-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    log = open(path, "a", buffering=1, encoding="utf-8")  # noqa: SIM115
+    sys.stdout = log
+    sys.stderr = log
+    return path
+
+
+def _exit_status(exit_code: int) -> int:
+    # A CLI killed by a signal reports a negative status; shells use 128+signal.
+    return 128 - exit_code if exit_code < 0 else exit_code
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] in (["-h"], ["--help"]):
+        print(USAGE)
+        return 0
+    try:
+        if not sys.platform.startswith("linux"):
+            raise UsageError("Linux only")
+        arguments = parse_arguments(argv)
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise UsageError("this needs your terminal on stdin and stdout")
+        cwd = Path(arguments.cwd).resolve()
+        if not cwd.is_dir():
+            raise UsageError(f"{cwd} is not a directory")
+        config = build_config(arguments)
+        policy = _load_policy(arguments.policy)
+        from ..harness.executable import external_binary
+        from ..harness.pins import HarnessNotInstalled
+
+        try:
+            external_binary(config.agent.harness, config)
+        except HarnessNotInstalled as exc:
+            raise UsageError(str(exc)) from None
+    except (UsageError, ConfigOverrideError) as exc:
+        print(f"agency: {exc}\n\n{USAGE}", file=sys.stderr)
+        return 2
+
+    os.chdir(cwd)
+    _move_output_to_log(arguments.command)
+    # Children (the harness daemon, the dashboard) import Agency too, and
+    # must keep their run state out of the project as well.
+    from ..utils.agutil import agency_runs_dir
+
+    os.environ["AGENCY_RUNS_ROOT"] = str(agency_runs_dir())
+
+    from ..agdata import agdata
+    from ..agent import agent
+    from ..observability.agwebui import agwebui
+    from .skill import agattachedskill
+
+    outcome: "dict[str, object]" = {}
+
+    def session() -> None:
+        ag = agent(arguments.command, agconfig=config)
+        skill = agattachedskill(str(cwd), arguments.cli_args, policy=policy)
+        result = skill.run(ag, agdata())
+        result.wait()
+        outcome.update(object.__getattribute__(result, "_data"))
+
+    port = arguments.port if arguments.port is not None else _free_dashboard_port()
+    agwebui.run(session, port=port, host="127.0.0.1", linger=False)
+    if "error" in outcome:
+        print(f"agency: {outcome['error']}", file=sys.__stderr__)
+        return 1
+    return _exit_status(int(outcome.get("exit_code", 0)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

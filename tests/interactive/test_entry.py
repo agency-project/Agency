@@ -1,0 +1,138 @@
+"""Argument handling of ``agency [options] claude|codex [CLI arguments]``."""
+
+from __future__ import annotations
+
+import pytest
+
+from agency import cli
+from agency.interactive import entry
+from agency.utils import agutil
+
+
+def test_options_before_the_command_are_agencys_and_the_rest_is_the_clis():
+    arguments = entry.parse_arguments(
+        [
+            "--cwd",
+            "/work",
+            "--port=7000",
+            "--policy",
+            "p.py",
+            "--llmconfig.model=m",
+            "--llmconfig.base_url=http://h/v1",
+            "claude",
+            "--resume",
+            "--port",
+            "9",
+        ]
+    )
+    assert arguments.command == "claude"
+    assert arguments.cwd == "/work"
+    assert arguments.port == 7000
+    assert arguments.policy == "p.py"
+    assert arguments.overrides == ["--llmconfig.model=m", "--llmconfig.base_url=http://h/v1"]
+    # Anything after the command is the CLI's, even what looks like Agency's.
+    assert arguments.cli_args == ["--resume", "--port", "9"]
+
+
+def test_a_leading_double_dash_after_the_command_is_dropped():
+    assert entry.parse_arguments(["codex", "--", "--sandbox", "read-only"]).cli_args == [
+        "--sandbox",
+        "read-only",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        ([], "expected a command"),
+        (["--cwd", "/x"], "expected a command"),
+        (["--port", "abc", "claude"], "--port needs an integer"),
+        (["--cwd"], "--cwd needs a value"),
+        (["--resume", "claude"], "unexpected argument '--resume'"),
+        (["bogus"], "unexpected argument 'bogus'"),
+    ],
+)
+def test_malformed_arguments_say_what_is_wrong(argv, message):
+    with pytest.raises(entry.UsageError, match=message):
+        entry.parse_arguments(argv)
+
+
+def test_config_is_the_overrides_on_top_of_host_sandbox_defaults():
+    config = entry.build_config(
+        entry.parse_arguments(["--llmconfig.model=m", "--llmconfig.base_url=http://h/v1", "codex"])
+    )
+    assert (config.llm.model, config.llm.base_url) == ("m", "http://h/v1")
+    assert config.agent.harness == "codex"
+    assert config.sandbox.backend == "host"
+    assert config.ptrace.time_control is False
+
+
+def test_a_model_is_required():
+    with pytest.raises(entry.UsageError, match="--llmconfig.model"):
+        entry.build_config(entry.parse_arguments(["claude"]))
+
+
+def test_the_command_chooses_the_harness():
+    for command, harness in (("claude", "claude_code"), ("codex", "codex")):
+        config = entry.build_config(entry.parse_arguments(["--llmconfig.model=m", command]))
+        assert config.agent.harness == harness
+
+
+def test_policy_file_must_export_a_policy(tmp_path):
+    good = tmp_path / "good.py"
+    good.write_text(
+        "from agency.agpolicy import agpolicy\npolicy = agpolicy(default_to_deny=True)\n"
+    )
+    assert entry._load_policy(str(good)).default_to_deny is True
+    bad = tmp_path / "bad.py"
+    bad.write_text("policy = 3\n")
+    with pytest.raises(entry.UsageError, match="agpolicy instance"):
+        entry._load_policy(str(bad))
+    with pytest.raises(entry.UsageError, match="cannot load policy"):
+        entry._load_policy(str(tmp_path / "missing.py"))
+
+
+def test_without_a_terminal_it_refuses_and_prints_usage(capsys, monkeypatch):
+    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: False, raising=False)
+    assert entry.main(["--llmconfig.model=m", "claude"]) == 2
+    error = capsys.readouterr().err
+    assert "needs your terminal" in error
+    assert "usage: agency" in error
+
+
+def test_help_prints_usage(capsys):
+    assert entry.main(["--help"]) == 0
+    assert "usage: agency" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["claude"], True),
+        (["--cwd", "/x", "claude", "--resume"], True),
+        (["--llmconfig.model=m", "codex"], True),
+        (["run", "script.py"], False),
+        (["--port", "1", "install-harnesses"], False),
+        ([], False),
+    ],
+)
+def test_which_command_lines_are_interactive(argv, expected):
+    assert cli._is_interactive_command(argv) is expected
+
+
+def test_an_interactive_run_keeps_its_files_out_of_the_project(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    interactive = ["/usr/bin/agency", "--llmconfig.model=m", "claude"]
+    assert agutil.launched_as_interactive_command(interactive)
+    monkeypatch.setattr(agutil.sys, "argv", interactive)
+    assert agutil.default_runs_root() == str(tmp_path / ".local/share/agency/runs")
+    monkeypatch.setattr(agutil.sys, "argv", ["/usr/bin/agency", "run", "x.py"])
+    assert agutil.default_runs_root() == "agency_runs"
+    monkeypatch.setattr(agutil.sys, "argv", ["pytest", "claude"])
+    assert agutil.default_runs_root() == "agency_runs"
+
+
+def test_exit_status_of_a_signalled_cli_follows_shell_convention():
+    assert entry._exit_status(0) == 0
+    assert entry._exit_status(7) == 7
+    assert entry._exit_status(-9) == 137
