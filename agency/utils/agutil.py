@@ -528,6 +528,16 @@ def _can_reach_pypi_locally(timeout_s: float = 30) -> bool:
         return False
 
 
+def pip_install_extra_flags() -> "list[str]":
+    """`--break-system-packages` when this interpreter carries the PEP 668
+    EXTERNALLY-MANAGED marker (Debian-family system Python), else no flags."""
+    import os
+    import sysconfig
+
+    marker = os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED")
+    return ["--break-system-packages"] if os.path.exists(marker) else []
+
+
 def ensure_python_packages_locally(
     packages,
     *,
@@ -567,7 +577,7 @@ def ensure_python_packages_locally(
         )
 
     proc = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--quiet", *missing],
+        [sys.executable, "-m", "pip", "install", "--quiet", *pip_install_extra_flags(), *missing],
         capture_output=True,
         text=True,
         timeout=timeout_s,

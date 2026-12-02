@@ -33,6 +33,10 @@ _PROGRESS_POLL_INTERVAL_S = 1.0
 # agProxyPtraceHandle.close()'s own kill()-then-join(timeout=10) sequence.
 _REAP_TIMEOUT_S = 10.0
 
+# Import names the native harness process needs; each must also be baked into
+# the sandbox (see SANDBOX_PYTHON_PACKAGES).
+NATIVE_REQUIRED_PACKAGES = ("httpx", "httpx2", "mcp", "html2text")
+
 _STOP_REASON_TO_OPENAI = {
     "end_turn": "stop",
     "tool_use": "tool_calls",
@@ -107,7 +111,7 @@ class NativeAdapter(HarnessAdapter):
 
         sandbox = runtime.sandbox
         assert sandbox is not None
-        ensure_python_packages_locally(["httpx", "httpx2", "mcp", "html2text"], timeout_s=180)
+        ensure_python_packages_locally(list(NATIVE_REQUIRED_PACKAGES), timeout_s=180)
 
         # Fresh scratch space per ATTEMPT, never reused across a
         # structured-output retry: session continuity across attempts flows

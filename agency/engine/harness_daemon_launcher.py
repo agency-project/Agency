@@ -158,7 +158,7 @@ def _package_bootstrap_command(
     cold pip install takes, capped by silence, not by a fixed total.
     """
     script = (
-        "import http.client, importlib, json, socket, subprocess, sys, time\n"
+        "import http.client, importlib, json, os, socket, subprocess, sys, sysconfig, time\n"
         f"ENGINE = {engine_name!r}\n"
         f"HOST_UDS = {container_host_uds_path!r}\n"
         "\n"
@@ -212,8 +212,10 @@ def _package_bootstrap_command(
         "def install():\n"
         "    with socket.create_connection(('pypi.org', 443), timeout=30):\n"
         "        pass\n"
+        "    marker = os.path.join(sysconfig.get_path('stdlib'), 'EXTERNALLY-MANAGED')\n"
+        "    flags = ['--break-system-packages'] if os.path.exists(marker) else []\n"
         "    subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', "
-        "*missing], timeout=600, check=True)\n"
+        "*flags, *missing], timeout=600, check=True)\n"
         "\n"
         "for retry in range(_INSTALL_RETRIES + 1):\n"
         "    try:\n"

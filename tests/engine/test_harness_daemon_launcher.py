@@ -175,7 +175,7 @@ def test_package_bootstrap_runs_before_the_daemon_module_is_ever_imported(monkey
 
     command = sandbox.detached[0][0]
     bootstrap_index = command.index(
-        "import http.client, importlib, json, socket, subprocess, sys, time"
+        "import http.client, importlib, json, os, socket, subprocess, sys, sysconfig, time"
     )
     daemon_index = command.index("-m agency.harness.daemon")
     assert bootstrap_index < daemon_index
@@ -559,3 +559,18 @@ def test_daemon_config_rejects_system_owned_env_vars_and_ports_on_the_host():
     config.sandbox.harness_api_ports = [min(RESERVED_PORTS)]
     with pytest.raises(ValueError, match="reserved for the system"):
         launcher._daemon_config(config)
+
+
+def test_bootstrap_install_carries_the_pep_668_override_when_the_marker_exists():
+    script = shlex.split(
+        launcher._package_bootstrap_command(
+            sys.executable,
+            ("fastapi",),
+            True,
+            engine_name="agent-1",
+            container_host_uds_path="/unused.sock",
+        )
+    )[2]
+    compile(script, "bootstrap", "exec")
+    assert "EXTERNALLY-MANAGED" in script and "--break-system-packages" in script
+    assert "*flags, *missing" in script
