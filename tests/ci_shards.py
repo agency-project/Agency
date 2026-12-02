@@ -45,6 +45,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/sandbox/test_layer_squash.py",
         "tests/sandbox/test_hibernation_liveness.py",
         "tests/sandbox/test_pid_diagnostics.py",
+        "tests/sandbox/test_sandbox_tools.py",
     ],
     "sandbox_runtimes": [
         "tests/sandbox/test_chroot_backend.py",

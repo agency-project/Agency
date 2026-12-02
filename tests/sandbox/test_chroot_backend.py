@@ -1487,3 +1487,31 @@ class TestChrootGpuDeviceDetection:
     def test_no_detected_gpus_means_no_device_paths(self, monkeypatch):
         monkeypatch.setattr("agency.utils.agutil.detect_gpus", lambda: [])
         assert _chroot_mod._detect_chroot_gpu_dev_paths() == []
+
+
+class TestPublishTemplate:
+    """A finished template replaces whatever already sits at the final path,
+    such as an older one restored from a cache keyed on a previous tool set."""
+
+    @staticmethod
+    def _tree(path, marker):
+        path.mkdir(parents=True)
+        (path / marker).write_text("ready\n")
+        return path
+
+    def test_it_publishes_when_nothing_is_there_yet(self, tmp_path):
+        from agency.sandbox import chroot_template
+
+        staging = self._tree(tmp_path / "staging", "new-marker")
+        chroot_template._publish_template(staging, tmp_path / "root")
+        assert (tmp_path / "root" / "new-marker").is_file() and not staging.exists()
+
+    def test_it_replaces_an_older_non_empty_template_and_leaves_nothing_behind(self, tmp_path):
+        from agency.sandbox import chroot_template
+
+        self._tree(tmp_path / "root", "old-marker")
+        staging = self._tree(tmp_path / "staging", "new-marker")
+        chroot_template._publish_template(staging, tmp_path / "root")
+        assert (tmp_path / "root" / "new-marker").is_file()
+        assert not (tmp_path / "root" / "old-marker").exists()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["root"]
