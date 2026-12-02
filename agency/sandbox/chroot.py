@@ -965,8 +965,13 @@ class _ChrootBackend(agsandbox_backend):
         command = (
             f"nohup {shlex.quote(shell)} -c {shlex.quote(sh_cmd)} </dev/null >/dev/null 2>&1 &"
         )
+        # Config-supplied env vars reach detached commands too, so every
+        # process in the jail sees the same fixed values as the exec() path.
         output, rc = self._exec_with_pid_tracking(
-            "", command, workdir, self._agconfig.sandbox.exec_quick_timeout_s
+            self._config_env_export(),
+            command,
+            workdir,
+            self._agconfig.sandbox.exec_quick_timeout_s,
         )
         if rc != 0:
             raise RuntimeError(f"Could not launch detached chroot command: {output}")

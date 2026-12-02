@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass, field, fields
 from typing import Any, Callable, ClassVar
 
@@ -183,6 +184,10 @@ class llmconfig(confignamespace):
     )
 
 
+# A shell/environment variable name as passed through the sandbox env config.
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 @dataclass(slots=True)
 class sandboxconfig(confignamespace):
     """Sandbox facade (agency/sandbox/agsandbox.py) and backend mechanics
@@ -201,6 +206,12 @@ class sandboxconfig(confignamespace):
     gpu_passthrough: bool = True
     # Optional immutable interpreter supplied by a sandbox-specific read-only mount.
     harness_python_path: "str | None" = None
+    # Environment variables passed through to every sandbox command and to the
+    # harness process tree; fixed at config time, host environment not consulted.
+    env_vars: "dict[str, str]" = field(default_factory=dict)
+    # Candidate host ports, tried in order, for the harness-facing API when the
+    # sandbox shares the host network stack (the chroot backend).
+    harness_api_ports: "list[int]" = field(default_factory=list)
 
     backend: str = "auto"  # podman | docker | chroot | auto
     checkpoint_backend: str = "image_commit"  # image_commit | cow_zfs
@@ -221,6 +232,8 @@ class sandboxconfig(confignamespace):
     cpuset_cpus: "str | None" = None
     cpuset_mems: "str | None" = None
     inspect_timeout_s: float = 120
+    run_retry_attempts: int = 5
+    run_retry_base_backoff_s: float = 0.1
     exec_quick_timeout_s: float = 120
     docker_run_timeout_s: float = 120
     docker_rm_timeout_s: float = 120
@@ -261,6 +274,15 @@ class sandboxconfig(confignamespace):
     def remove_mount(self, name: str) -> "sandboxconfig":
         self.mounts.pop(name, None)
         return self
+
+    def validate_env_vars(self) -> None:
+        """Every env_vars key must be a valid shell variable name and every
+        value a string; raise on the first bad entry at construction."""
+        for key, value in self.env_vars.items():
+            if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
+                raise ValueError(f"sandbox.env_vars key {key!r} is not a valid variable name")
+            if not isinstance(value, str):
+                raise TypeError(f"sandbox.env_vars[{key!r}] must be a string")
 
 
 @dataclass(slots=True)

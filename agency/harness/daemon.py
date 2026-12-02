@@ -14,6 +14,7 @@ import concurrent.futures
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -260,9 +261,13 @@ class _HarnessApiServer:
         harness_backend: HarnessAdapter,
         *,
         live_session: bool = False,
+        ports: "list[int] | None" = None,
     ) -> None:
         self._bridge = HostServicesClient(host_uds_path)
         self._port = port
+        # Candidate ports for the harness-facing API, tried in order; a
+        # single candidate keeps the old bind-or-fail behavior.
+        self._ports = list(ports) if ports else [port]
         self._harness_backend = harness_backend
         self._server: "uvicorn.Server | None" = None
         self._thread: "threading.Thread | None" = None
@@ -291,12 +296,14 @@ class _HarnessApiServer:
         app.include_router(interaction_router.build_router(self._bridge))
         app.include_router(mcp_proxy.build_router(self._bridge))
         app.mount("/sandbox", self._sandbox_mcp_endpoint)
-        server = uvicorn.Server(
-            uvicorn.Config(app, host="127.0.0.1", port=self._port, log_level="warning")
-        )
+        sock = self._bind_harness_api_socket()
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
         self._server = server
+        # Bound here, not inside uvicorn, so a taken candidate port is
+        # skipped instead of exiting the daemon on the bind failure.
         self._thread = threading.Thread(
             target=server.run,
+            kwargs={"sockets": [sock]},
             daemon=True,
             name="harness-facing-api",
         )
@@ -305,9 +312,26 @@ class _HarnessApiServer:
         while time.monotonic() < deadline and not server.started:
             time.sleep(0.01)
         if not server.started:
+            sock.close()
             self.stop()
             raise RuntimeError("harness-facing API did not start within timeout")
-        self._port = server.servers[0].sockets[0].getsockname()[1]
+        self._port = sock.getsockname()[1]
+
+    def _bind_harness_api_socket(self) -> socket.socket:
+        """Bind the first free candidate port and return the socket.
+        SO_REUSEADDR re-binds over TIME_WAIT, never over a live listener."""
+        errors: "list[str]" = []
+        for port in self._ports:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", port))
+            except OSError as exc:
+                errors.append(f"port {port}: {exc}")
+                sock.close()
+            else:
+                return sock
+        raise RuntimeError("no harness-facing API port could be bound: " + "; ".join(errors))
 
     async def _sandbox_mcp_endpoint(self, scope, receive, send) -> None:
         token = extract_bearer_token(Request(scope))
@@ -487,6 +511,7 @@ class HarnessManager:
         agconfig: "agconfig_cls | None" = None,
         attempt_handler: "Callable[[HarnessAttemptRequest], HarnessAttemptResult] | None" = None,
         harness_api_port: int = _HARNESS_API_PORT,
+        harness_api_ports: "list[int] | None" = None,
     ) -> None:
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
         self._host_uds_path = host_uds_path
@@ -495,8 +520,23 @@ class HarnessManager:
         self._bootstrapped = False
         self._persistent = bool(self._agconfig.sandbox.checkpoint_fast_resume)
         harness_backend = HarnessAdapter.for_config(harness, self._agconfig)
+        # The config's candidate list wins over the single --harness-api-port
+        # argument; neither set means the fixed default port.
+        ports = (
+            list(harness_api_ports)
+            if harness_api_ports
+            else (
+                list(self._agconfig.sandbox.harness_api_ports)
+                if self._agconfig.sandbox.harness_api_ports
+                else [harness_api_port]
+            )
+        )
         self._harness_api = _HarnessApiServer(
-            host_uds_path, harness_api_port, harness_backend, live_session=self._persistent
+            host_uds_path,
+            ports[0],
+            harness_backend,
+            live_session=self._persistent,
+            ports=ports,
         )
         self._attempt_handler = (
             attempt_handler if attempt_handler is not None else self._run_adapter_request

@@ -191,6 +191,11 @@ class NativeAdapter(HarnessAdapter):
             }
             if "HOME" in os.environ:
                 envp["HOME"] = os.environ["HOME"]
+            # Config-supplied env vars reach the react loop's tool commands;
+            # the config is the source of truth, never the host environment.
+            runtime.agconfig.sandbox.validate_env_vars()
+            for key, value in runtime.agconfig.sandbox.env_vars.items():
+                envp[key] = value
 
             # Same ptrace-supervised launch every other adapter uses (see
             # agProxyPtrace.launch()'s docstring) -- gives native the exact

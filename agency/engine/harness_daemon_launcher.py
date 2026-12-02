@@ -113,6 +113,8 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
             # is allowed to self-heal that way -- see HarnessManager's own
             # bootstrap step in harness/daemon.py.
             "harness_python_path": agconfig.sandbox.harness_python_path,
+            "env_vars": dict(agconfig.sandbox.env_vars),
+            "harness_api_ports": list(agconfig.sandbox.harness_api_ports),
         },
     }
     if agconfig.agent.annotation_arm != "baseline" or agconfig.agent.native_trace_file:

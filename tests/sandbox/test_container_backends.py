@@ -246,7 +246,7 @@ def _committing(sb, handler, *, max_depth=None, extra=()):
                 patch.object(sb._agconfig.sandbox, "checkpoint_squash_max_depth", max_depth)
             )
         stack.enter_context(patch.object(type(sb), "_run", _fn_run(handler)))
-        stack.enter_context(patch.object(sb, "_container_status", return_value="running"))
+        stack.enter_context(patch.object(sb, "_container_status", return_value=("running", "")))
         stack.enter_context(patch.object(sb, "_virtual_gpu_count_requested", 0))
         for cm in extra:
             stack.enter_context(cm)
@@ -837,6 +837,7 @@ class TestRun:
                 backend._run([container_runtime, "x"], check=True, timeout=5)
 
     def test_ordinary_fast_timeout_still_raises_timeout_expired(self, backend, container_runtime):
+        # "x" is not a retried verb (only idempotent queries are): one attempt.
         with patch(
             "subprocess.run", side_effect=subprocess.TimeoutExpired([container_runtime, "x"], 5)
         ):
@@ -876,6 +877,93 @@ class TestRun:
         assert sem.acquire(blocking=False)
         sem.release()
 
+    def test_read_only_inspect_timeout_is_not_retried(self, backend, container_runtime):
+        # A timeout propagates on the first attempt: a wedged daemon does not
+        # recover from being queried again, so retrying would only multiply
+        # the wait (and re-take a semaphore slot per attempt).
+        with patch(
+            "subprocess.run",
+            side_effect=subprocess.TimeoutExpired([container_runtime, "inspect"], 5),
+        ) as mock_run:
+            with pytest.raises(subprocess.TimeoutExpired):
+                backend._run([container_runtime, "inspect", "x"], timeout=5)
+        mock_run.assert_called_once()
+
+    def test_read_only_inspect_nonzero_exit_retries_then_returns_final_result(
+        self, backend, container_runtime
+    ):
+        # A transient daemon error on a read-only query is a valid error, not
+        # an answer: back off and re-query; the final result is what the
+        # caller sees (here the daemon recovers on the third attempt).
+        results = iter(
+            [
+                _Done(stdout=b"", returncode=1, stderr=b"daemon hiccup"),
+                _Done(stdout=b"", returncode=1, stderr=b"daemon hiccup"),
+                _Done(stdout=b"running\n", returncode=0),
+            ]
+        )
+        sleeps = []
+        with patch("subprocess.run", side_effect=lambda *a, **k: next(results)) as mock_run:
+            with patch("time.sleep", side_effect=sleeps.append):
+                proc = backend._run([container_runtime, "inspect", "x"], check=False, timeout=5)
+        assert mock_run.call_count == 3
+        assert proc.returncode == 0
+        assert sleeps == [0.1, 0.2]
+
+    def test_read_only_inspect_persistent_nonzero_exit_surfaces_after_retries(
+        self, backend, container_runtime
+    ):
+        # Exhausting the budget on an ambiguous non-zero exit returns the
+        # final (failed) result after the full backoff schedule -- callers
+        # like _container_status map it to (None, detail), never to absent.
+        results = iter([_Done(stdout=b"", returncode=1, stderr=b"daemon down")] * 5)
+        sleeps = []
+        with patch("subprocess.run", side_effect=lambda *a, **k: next(results)) as mock_run:
+            with patch("time.sleep", side_effect=sleeps.append):
+                proc = backend._run([container_runtime, "inspect", "x"], check=False, timeout=5)
+        attempts = backend._agconfig.sandbox.run_retry_attempts
+        assert mock_run.call_count == attempts
+        assert proc.returncode == 1
+        assert proc.stderr == b"daemon down"
+        assert sleeps == [0.1, 0.2, 0.4, 0.8]
+
+    def test_non_read_only_verb_nonzero_exit_is_not_retried(self, backend, container_runtime):
+        # A failed exec (check=False) must surface exactly once: the command
+        # may have side effects, so the first result is authoritative.
+        with patch(
+            "subprocess.run",
+            return_value=_Done(stdout=b"", returncode=127, stderr=b"command not found"),
+        ) as mock_run:
+            proc = backend._run([container_runtime, "exec", "x", "cmd"], check=False, timeout=5)
+        mock_run.assert_called_once()
+        assert proc.returncode == 127
+
+    def test_retried_attempts_reacquire_the_semaphore_slot_each_time(
+        self, backend, container_runtime
+    ):
+        # A retry gives up the shared semaphore slot before its backoff
+        # sleep; the next attempt must re-acquire it, or it would issue its
+        # daemon call untracked (letting other sandboxes' calls overtake it and
+        # over-subscribing the pool by the number of in-flight retries).
+        real_sem = _container._get_docker_semaphore()
+        fake_sem = MagicMock()
+        with patch.object(_container, "_get_docker_semaphore", return_value=fake_sem):
+            with patch(
+                "subprocess.run",
+                return_value=_Done(stdout=b"", returncode=1, stderr=b"daemon down"),
+            ):
+                with patch("time.sleep"):
+                    proc = backend._run([container_runtime, "inspect", "x"], check=False, timeout=5)
+        attempts = backend._agconfig.sandbox.run_retry_attempts
+        assert proc.returncode == 1
+        # One acquire per attempt; the retry gives up its slot before each
+        # backoff sleep, and the final attempt's slot is returned by the
+        # cleanup release, so acquire == release and the pool ends balanced.
+        assert fake_sem.acquire.call_count == attempts
+        assert fake_sem.release.call_count == attempts
+        assert real_sem.acquire(blocking=False)  # real pool untouched by the fake
+        real_sem.release()
+
     def test_private_storage_never_contacts_the_shared_store_before_provisioning(
         self, backend, container_runtime
     ):
@@ -895,12 +983,12 @@ class TestCommandHelpers:
     """``_rm_container`` / ``_rmi`` / state inspection / lifecycle tag."""
 
     @staticmethod
-    def _capture(backend, stdout=b"", returncode=0):
+    def _capture(backend, stdout=b"", returncode=0, stderr=b""):
         calls = []
 
         def handler(args, check, input, timeout):
             calls.append((args, check, timeout))
-            return _Done(stdout=stdout, returncode=returncode)
+            return _Done(stdout=stdout, returncode=returncode, stderr=stderr)
 
         return calls, patch.object(type(backend), "_run", _fn_run(handler))
 
@@ -946,11 +1034,28 @@ class TestCommandHelpers:
             assert backend._container_running() is expected
 
     @pytest.mark.parametrize(
-        "stdout,rc,expected",
-        [(b"exited\n", 0, "exited"), (b"created", 0, "created"), (b"", 1, "")],
+        "stdout,rc,stderr,expected",
+        [
+            (b"exited\n", 0, b"", ("exited", "")),
+            (b"created", 0, b"", ("created", "")),
+            (b"", 1, b"Error: No such object: c1", ("", "")),
+            (
+                b"",
+                125,
+                b'Error: inspecting object: no such object: "c1"',
+                ("", ""),
+            ),
+            (
+                b"",
+                125,
+                b"Cannot connect to the Docker daemon",
+                (None, "Cannot connect to the Docker daemon"),
+            ),
+            (b"", 1, b"daemon hiccup", (None, "daemon hiccup")),
+        ],
     )
-    def test_container_status_parses_inspect(self, backend, stdout, rc, expected):
-        _calls, patcher = self._capture(backend, stdout=stdout, returncode=rc)
+    def test_container_status_parses_inspect(self, backend, stdout, rc, stderr, expected):
+        _calls, patcher = self._capture(backend, stdout=stdout, returncode=rc, stderr=stderr)
         with patcher:
             assert backend._container_status() == expected
 
@@ -960,13 +1065,22 @@ class TestCommandHelpers:
             (b"true|running\n", 0, (True, "running")),
             (b"false|exited\n", 0, (False, "exited")),
             (b"false|created", 0, (False, "created")),
+            # The stderr carries the runtime's absence marker, so both failed
+            # reads classify as absent regardless of exit code (podman
+            # reports absence with 125, docker with 1).
+            (b"", 125, (False, "")),
             (b"", 1, (False, "")),
         ],
     )
     def test_inspect_container_state_is_one_merged_call(
         self, backend, container_runtime, stdout, rc, expected
     ):
-        calls, patcher = self._capture(backend, stdout=stdout, returncode=rc)
+        calls, patcher = self._capture(
+            backend,
+            stdout=stdout,
+            returncode=rc,
+            stderr=b"Error: No such object: c1",
+        )
         with patcher:
             assert backend._inspect_container_state() == expected
         assert len(calls) == 1
@@ -990,6 +1104,62 @@ class TestCommandHelpers:
     )
     def test_resolve_image_leaves_qualified_names_and_ids_alone(self, backend, ref):
         assert backend._resolve_image(ref) == ref
+
+    def test_container_status_fast_exits_on_definitive_absence(self, backend, container_runtime):
+        # The daemon's "no such container" message is a proven absence — on
+        # either exit code (podman reports absence with 125, docker with 1):
+        # answered immediately, not retried through the backoff budget.
+        results = iter([_Done(stdout=b"", returncode=125, stderr=b'no such object: "c1"')])
+        with patch("subprocess.run", side_effect=lambda *a, **k: next(results)) as mock_run:
+            with patch("time.sleep") as sleep_mock:
+                assert backend._container_status() == ("", "")
+        mock_run.assert_called_once()
+        sleep_mock.assert_not_called()
+
+    def test_container_status_fast_exits_when_the_daemon_is_unreachable(
+        self, backend, container_runtime
+    ):
+        # "Cannot connect" is NOT a proven absence (no absence marker in the
+        # message): it is retried through the backoff budget, then surfaces
+        # as an unknown state with the daemon's detail.
+        with patch(
+            "subprocess.run",
+            return_value=_Done(
+                stdout=b"",
+                returncode=125,
+                stderr=b"Cannot connect to the Docker daemon at unix:///var/run/docker.sock",
+            ),
+        ) as mock_run:
+            with patch("time.sleep") as sleep_mock:
+                status, detail = backend._container_status()
+        attempts = backend._agconfig.sandbox.run_retry_attempts
+        assert mock_run.call_count == attempts
+        assert sleep_mock.call_count == attempts - 1
+        assert status is None
+        assert "Cannot connect" in detail
+
+    def test_commit_image_raises_when_the_state_is_unknown(self, backend, container_runtime):
+        # An ambiguous read must never be reported as "nothing to commit":
+        # raising here is what keeps a lost checkpoint from being silent.
+        _calls, run_patcher = self._capture(backend)
+        status_patcher = patch.object(
+            type(backend), "_container_status", return_value=(None, "daemon hiccup")
+        )
+        with run_patcher, status_patcher:
+            with pytest.raises(RuntimeError, match="state is unknown"):
+                backend._commit_image("tag-x")
+        assert _calls == []
+
+    def test_commit_image_returns_false_when_there_is_provably_no_container(
+        self, backend, container_runtime
+    ):
+        # A proven absence is the intended "nothing to commit" case: False,
+        # and no commit or image cleanup is attempted.
+        _calls, run_patcher = self._capture(backend)
+        status_patcher = patch.object(type(backend), "_container_status", return_value=("", ""))
+        with run_patcher, status_patcher:
+            assert backend._commit_image("tag-x") is False
+        assert _calls == []
 
 
 # ===========================================================================
@@ -1408,7 +1578,7 @@ class TestProfilerContainerRegistration:
 
     def test_rm_deregisters_only_after_successful_removal(self, container_runtime):
         sb = self._sb(container_runtime)
-        with patch.object(sb, "_container_status", return_value="running"):
+        with patch.object(sb, "_container_status", return_value=("running", "")):
             with patch.object(sb, "_container_running", side_effect=[True, False]):
                 with patch.object(sb, "_rm_container"):
                     with patch.object(sb, "_release_runtime_slot"):
@@ -1418,7 +1588,7 @@ class TestProfilerContainerRegistration:
 
     def test_failed_rm_keeps_a_still_running_container_registered(self, container_runtime):
         sb = self._sb(container_runtime)
-        with patch.object(sb, "_container_status", return_value="running"):
+        with patch.object(sb, "_container_status", return_value=("running", "")):
             with patch.object(sb, "_container_running", side_effect=[True, True, True]):
                 with patch.object(sb, "_rm_container", side_effect=RuntimeError("rm failed")):
                     with patch.object(_container.time, "sleep"):
@@ -1429,7 +1599,7 @@ class TestProfilerContainerRegistration:
 
     def test_rm_of_a_missing_container_still_deregisters(self, container_runtime):
         sb = self._sb(container_runtime)
-        with patch.object(sb, "_container_status", return_value=""):
+        with patch.object(sb, "_container_status", return_value=("", "")):
             with patch.object(_container.agprof, "container_stopped") as stopped:
                 sb.rm_container()
         stopped.assert_called_once_with(self.LABEL)
@@ -1717,6 +1887,15 @@ class TestEnsureStarted:
                 error = e
         return acquire, release, calls, error
 
+    def test_unknown_state_never_creates_or_recycles_a_container(self, backend):
+        # A failed state read (None) is not an absence: _ensure_started must
+        # raise rather than fall into the fresh-run branch.
+        acquire, release, calls, error = self._start(backend, state=(None, None))
+        assert isinstance(error, RuntimeError) and "cannot determine the state" in str(error)
+        assert not calls, f"no container call may be issued: {calls}"
+        acquire.assert_not_called()
+        release.assert_not_called()
+
     def test_no_rm_when_there_is_no_leftover_container(self, backend):
         _acq, _rel, calls, error = self._start(backend, state=(False, ""))
         assert error is None
@@ -1820,7 +1999,7 @@ class TestRunWithConflictRetry:
         with patch.object(backend, "_run", side_effect=lambda *a, **k: next(results)):
             with patch.object(backend, "_is_quota_exhaustion_error", return_value=True):
                 with patch.object(backend, "_wait_for_quota_slot") as wait_mock:
-                    with patch.object(backend, "_container_status", return_value="created"):
+                    with patch.object(backend, "_container_status", return_value=("created", "")):
                         with patch.object(backend, "_rm_container") as rm_mock:
                             backend._run_with_conflict_retry(self._argv(container_runtime), "x")
         wait_mock.assert_called_once()
@@ -1833,7 +2012,7 @@ class TestRunWithConflictRetry:
         with patch.object(backend, "_run", side_effect=lambda *a, **k: next(results)):
             with patch.object(backend, "_is_quota_exhaustion_error", return_value=True):
                 with patch.object(backend, "_wait_for_quota_slot"):
-                    with patch.object(backend, "_container_status", return_value=""):
+                    with patch.object(backend, "_container_status", return_value=("", "")):
                         with patch.object(backend, "_rm_container") as rm_mock:
                             backend._run_with_conflict_retry(self._argv(container_runtime), "x")
         rm_mock.assert_not_called()
@@ -1844,7 +2023,7 @@ class TestRunWithConflictRetry:
         result = _FakeResult(1, b"unable to create session key: disk quota exceeded")
         with patch.object(backend, "_run", return_value=result) as run:
             with patch.object(backend, "_wait_for_quota_slot"):
-                with patch.object(backend, "_container_status", return_value=""):
+                with patch.object(backend, "_container_status", return_value=("", "")):
                     with patch.object(backend, "_quota_diagnostics", return_value="[diag: 9/9]"):
                         with pytest.raises(RuntimeError) as exc_info:
                             backend._run_with_conflict_retry(self._argv(container_runtime), "x")
@@ -1868,7 +2047,7 @@ class TestRunWithConflictRetry:
         result = _FakeResult(1, b"Conflict. The container name is already in use")
         with patch.object(backend, "_run", return_value=result):
             with patch.object(backend, "_container_running", return_value=False):
-                with patch.object(backend, "_container_status", return_value=""):
+                with patch.object(backend, "_container_status", return_value=("", "")):
                     with patch.object(backend, "_rm_container") as rm_mock:
                         with patch.object(backend, "_wait_for_quota_slot") as wait_mock:
                             with patch("time.sleep"):
@@ -1884,7 +2063,7 @@ class TestRunWithConflictRetry:
         results = iter([_FakeResult(1, b"Conflict: already in use"), _FakeResult(0)])
         with patch.object(backend, "_run", side_effect=lambda *a, **k: next(results)):
             with patch.object(backend, "_container_running", return_value=False):
-                with patch.object(backend, "_container_status", return_value=""):
+                with patch.object(backend, "_container_status", return_value=("", "")):
                     with patch.object(backend, "_rm_container") as rm_mock:
                         with patch.object(backend, "_wait_for_quota_slot"):
                             with patch("time.sleep"):
@@ -1897,7 +2076,7 @@ class TestRunWithConflictRetry:
         result = _FakeResult(1, b"Conflict. The container name is already in use")
         with patch.object(backend, "_run", return_value=result):
             with patch.object(backend, "_container_running", return_value=False):
-                with patch.object(backend, "_container_status", return_value=""):
+                with patch.object(backend, "_container_status", return_value=("", "")):
                     with patch.object(backend, "_rm_container"):
                         with patch.object(backend, "_wait_for_quota_slot"):
                             with patch.object(
@@ -2214,7 +2393,9 @@ class TestDestroySlot:
                     side_effect=lambda: answers.pop(0) if answers else False,
                 )
             )
-            stack.enter_context(patch.object(backend, "_container_status", return_value="running"))
+            stack.enter_context(
+                patch.object(backend, "_container_status", return_value=("running", ""))
+            )
             stack.enter_context(
                 patch.object(
                     _container._container_semaphore,
@@ -2252,7 +2433,7 @@ class TestDestroySlot:
 
         with patch.object(type(backend), "_run", _fn_run(handler)):
             with patch.object(backend, "_container_running", return_value=False):
-                with patch.object(backend, "_container_status", return_value=""):
+                with patch.object(backend, "_container_status", return_value=("", "")):
                     backend.destroy()
         assert not [a for a in calls if "rm" in a and "rmi" not in a], calls
 
@@ -2361,14 +2542,14 @@ class TestGpuReleaseGating:
     def test_rm_container_releases_gpu_when_already_confirmed_gone(self, backend):
         released = self._lease_gpu(backend)
         with patch.object(type(backend), "_run"):
-            with patch.object(backend, "_container_status", return_value=""):
+            with patch.object(backend, "_container_status", return_value=("", "")):
                 backend.rm_container()
         assert released == [3] and backend._real_gpu_ids == []
 
     def test_rm_container_releases_gpu_via_main_teardown_path_after_successful_rm(self, backend):
         released = self._lease_gpu(backend)
         with patch.object(type(backend), "_run", _fn_run(self._ok)):
-            with patch.object(backend, "_container_status", return_value="running"):
+            with patch.object(backend, "_container_status", return_value=("running", "")):
                 with patch.object(
                     backend, "_container_running", side_effect=self._answers([False, False])
                 ):
@@ -2380,7 +2561,7 @@ class TestGpuReleaseGating:
     ):
         released = self._lease_gpu(backend)
         with patch.object(type(backend), "_run", _fn_run(self._rm_explodes)):
-            with patch.object(backend, "_container_status", return_value="running"):
+            with patch.object(backend, "_container_status", return_value=("running", "")):
                 with patch.object(backend, "_container_running", return_value=True):
                     with patch.object(_container.time, "sleep"):
                         with pytest.raises(RuntimeError, match="rm exploded"):
@@ -2390,7 +2571,7 @@ class TestGpuReleaseGating:
     def test_rm_container_releases_gpu_when_rm_failed_but_container_is_gone(self, backend):
         released = self._lease_gpu(backend)
         with patch.object(type(backend), "_run", _fn_run(self._rm_explodes)):
-            with patch.object(backend, "_container_status", return_value="running"):
+            with patch.object(backend, "_container_status", return_value=("running", "")):
                 with patch.object(
                     backend, "_container_running", side_effect=self._answers([True, False, False])
                 ):
@@ -2410,7 +2591,7 @@ class TestGpuReleaseGating:
             return _Done()
 
         with patch.object(type(backend), "_run", _fn_run(flaky)):
-            with patch.object(backend, "_container_status", return_value="running"):
+            with patch.object(backend, "_container_status", return_value=("running", "")):
                 with patch.object(
                     backend, "_container_running", side_effect=self._answers([True, False, False])
                 ):
@@ -2428,7 +2609,7 @@ class TestGpuReleaseGating:
             return _Done()
 
         with patch.object(type(backend), "_run", _fn_run(always)):
-            with patch.object(backend, "_container_status", return_value="running"):
+            with patch.object(backend, "_container_status", return_value=("running", "")):
                 with patch.object(backend, "_container_running", return_value=True):
                     with patch.object(_container.time, "sleep"):
                         with pytest.raises(RuntimeError, match="persistent"):
@@ -2441,7 +2622,7 @@ class TestGpuReleaseGating:
         """stop() already released the slot; rm_container() must not credit
         the (non-bounded) semaphore a second time."""
         with patch.object(type(backend), "_run", _fn_run(self._ok)):
-            with patch.object(backend, "_container_status", return_value="exited"):
+            with patch.object(backend, "_container_status", return_value=("exited", "")):
                 with patch.object(backend, "_container_running", return_value=False):
                     with patch.object(backend, "_release_runtime_slot") as release:
                         backend.rm_container()
@@ -2449,7 +2630,7 @@ class TestGpuReleaseGating:
 
     def test_rm_container_of_a_running_container_releases_the_slot_once(self, backend):
         with patch.object(type(backend), "_run", _fn_run(self._ok)):
-            with patch.object(backend, "_container_status", return_value="running"):
+            with patch.object(backend, "_container_status", return_value=("running", "")):
                 with patch.object(
                     backend, "_container_running", side_effect=self._answers([True, False, False])
                 ):
@@ -2463,7 +2644,7 @@ class TestGpuReleaseGating:
         backend._ptrace_managed_pids = {3}
         backend._baseline_pids = {4}
         with patch.object(type(backend), "_run", _fn_run(self._ok)):
-            with patch.object(backend, "_container_status", return_value="running"):
+            with patch.object(backend, "_container_status", return_value=("running", "")):
                 with patch.object(
                     backend, "_container_running", side_effect=self._answers([True, False, False])
                 ):
@@ -2477,7 +2658,7 @@ class TestGpuReleaseGating:
             with patch.object(
                 backend, "_container_running", side_effect=self._answers([True, False])
             ):
-                with patch.object(backend, "_container_status", return_value="running"):
+                with patch.object(backend, "_container_status", return_value=("running", "")):
                     with patch.object(_container.time, "sleep"):
                         with pytest.raises(RuntimeError, match="rm exploded"):
                             backend.destroy()
@@ -2489,7 +2670,7 @@ class TestGpuReleaseGating:
         released = self._lease_gpu(backend)
         with patch.object(type(backend), "_run", _fn_run(self._rm_explodes)):
             with patch.object(backend, "_container_running", return_value=True):
-                with patch.object(backend, "_container_status", return_value="running"):
+                with patch.object(backend, "_container_status", return_value=("running", "")):
                     with patch.object(_container.time, "sleep"):
                         with pytest.raises(RuntimeError, match="rm exploded"):
                             backend.destroy()
@@ -2498,7 +2679,7 @@ class TestGpuReleaseGating:
     def test_gpu_released_exactly_once_across_rm_container_then_destroy(self, backend):
         released = self._lease_gpu(backend)
         with patch.object(type(backend), "_run"):
-            with patch.object(backend, "_container_status", return_value=""):
+            with patch.object(backend, "_container_status", return_value=("", "")):
                 with patch.object(backend, "_container_running", return_value=False):
                     backend.rm_container()
                     backend.destroy()
