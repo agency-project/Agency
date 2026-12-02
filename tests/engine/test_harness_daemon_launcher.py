@@ -93,6 +93,40 @@ def test_ensure_harness_daemon_launches_module_with_gateway_socket_paths(monkeyp
     assert workdir == "/workspace"
 
 
+def _launch_command(monkeypatch, tmp_path, backend_kind, *namespaces):
+    monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
+    sandbox = _fake_sandbox(tmp_path, *namespaces)
+    sandbox._backend = type("Backend", (), {"IMAGE_KIND": backend_kind})()
+    launcher.ensure_harness_daemon(
+        sandbox,
+        "/tmp/agency/gw/run/host-agent.sock",
+        "agent-1",
+        "claude_code",
+        agconfig=sandbox.agconfig,
+        timeout_s=1.0,
+    )
+    return sandbox.detached[0][0]
+
+
+def test_chroot_daemons_ask_the_kernel_for_their_own_api_port(monkeypatch, tmp_path):
+    command = _launch_command(monkeypatch, tmp_path, "chroot")
+    assert "--harness-api-port 0 " in command
+
+
+def test_container_daemons_keep_the_default_api_port(monkeypatch, tmp_path):
+    assert "--harness-api-port" not in _launch_command(monkeypatch, tmp_path, "container")
+
+
+def test_a_configured_port_list_replaces_the_kernel_chosen_chroot_port(monkeypatch, tmp_path):
+    from agency.configs.agconfig import sandboxconfig
+
+    command = _launch_command(
+        monkeypatch, tmp_path, "chroot", sandboxconfig(harness_api_ports=[9500, 9501])
+    )
+    assert "--harness-api-port" not in command
+    assert '"harness_api_ports":[9500,9501]' in command
+
+
 def test_pythonpath_is_exported_not_just_assigned(monkeypatch, tmp_path):
     """A bare `PYTHONPATH=val exec > log 2>&1` (no `export`) only persists it
     as a shell variable, per POSIX -- child processes (the bootstrap script,

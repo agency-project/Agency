@@ -360,8 +360,18 @@ def ensure_harness_daemon(
         engine_name=engine_name,
         container_host_uds_path=handle.container_host_uds_path,
     )
+    # A chroot sandbox shares the host's network stack, so daemons of
+    # different agents must not all bind the fixed default port; let the
+    # kernel pick one each, unless the config lists its own candidates.
+    shares_host_network = getattr(type(sandbox._backend), "IMAGE_KIND", "") == "chroot"
+    port_argument = (
+        "--harness-api-port 0 "
+        if shares_host_network and not config.sandbox.harness_api_ports
+        else ""
+    )
     daemon_cmd = (
         f"exec {shlex.quote(harness_python)} -m agency.harness.daemon "
+        f"{port_argument}"
         f"--sandbox-uds {shlex.quote(handle.container_sandbox_uds_path)} "
         f"--host-uds {shlex.quote(handle.container_host_uds_path)} "
         f"--engine-name {shlex.quote(engine_name)} "
