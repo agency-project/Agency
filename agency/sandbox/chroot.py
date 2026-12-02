@@ -298,6 +298,8 @@ _CHROOT_RO_BASE_DIRS = ("bin", "sbin", "lib", "lib32", "lib64", "usr", "etc")
 # /dev/null, /dev/urandom etc. to be.
 _CHROOT_DEV_FILES = ("null", "zero", "random", "urandom", "tty", "full")
 
+_MAX_JAIL_SYMLINK_HOPS = 40
+
 _gpu_dev_paths_cache: "list[str] | None" = None
 _gpu_dev_paths_lock = threading.Lock()
 
@@ -373,6 +375,33 @@ def _detect_chroot_gpu_dev_paths() -> "list[str]":
     if dri.is_dir():
         paths.extend(str(p) for p in sorted(dri.iterdir()) if p.is_char_device())
     return paths
+
+
+def _jail_host_path(root: Path, container_path: str) -> str:
+    """Host path of *container_path* as the jail itself resolves it: a symlink
+    inside the jail (an absolute `/var/run -> /run`, say) is followed from the
+    jail's root, not the host's."""
+    pending = [part for part in container_path.split("/") if part]
+    resolved: "list[str]" = []
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part == ".":
+            continue
+        if part == "..":
+            if resolved:
+                resolved.pop()
+            continue
+        candidate = root.joinpath(*resolved, part)
+        if hops < _MAX_JAIL_SYMLINK_HOPS and candidate.is_symlink():
+            hops += 1
+            target = os.readlink(candidate)
+            if target.startswith("/"):
+                resolved = []
+            pending = [p for p in target.split("/") if p] + pending
+            continue
+        resolved.append(part)
+    return str(root.joinpath(*resolved))
 
 
 def _sanitize_tag(tag: str) -> str:
@@ -831,7 +860,7 @@ class _ChrootBackend(agsandbox_backend):
             lines.append(f"touch {shlex.quote(jail_dev)}")
             lines.append(f"mount --bind {shlex.quote(host_dev)} {shlex.quote(jail_dev)}")
         for host, container, mode in self._mounts.values():
-            jail_path = f"{root}{container}"
+            jail_path = _jail_host_path(self._root, container)
             lines.append(f"mkdir -p {shlex.quote(jail_path)}")
             lines.append(f"mkdir -p {shlex.quote(host)}")
             # A configured mount that fails is fatal: running on without it

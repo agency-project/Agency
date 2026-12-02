@@ -1258,6 +1258,40 @@ class TestJailSetupLines:
         assert f"mkdir -p {sb._root}/workspace" in lines and f"mkdir -p {sb._root}/tmp" in lines
 
 
+class TestJailHostPath:
+    """Mount points are created on the host, so a symlink inside the jail must
+    be resolved from the jail's root, never the host's."""
+
+    def test_an_absolute_symlink_is_followed_from_the_jail_root(self, tmp_path):
+        (tmp_path / "var").mkdir()
+        (tmp_path / "var" / "run").symlink_to("/run")
+        assert _chroot_mod._jail_host_path(tmp_path, "/var/run/gw") == str(tmp_path / "run" / "gw")
+
+    def test_a_relative_symlink_is_followed_from_its_own_directory(self, tmp_path):
+        (tmp_path / "var").mkdir()
+        (tmp_path / "var" / "run").symlink_to("../run")
+        assert _chroot_mod._jail_host_path(tmp_path, "/var/run/gw") == str(tmp_path / "run" / "gw")
+
+    def test_dotdot_never_escapes_the_jail_root(self, tmp_path):
+        assert _chroot_mod._jail_host_path(tmp_path, "/../../etc") == str(tmp_path / "etc")
+
+    def test_a_symlink_loop_terminates(self, tmp_path):
+        (tmp_path / "loop").symlink_to("/loop")
+        assert _chroot_mod._jail_host_path(tmp_path, "/loop/x").startswith(str(tmp_path))
+
+    def test_a_path_without_symlinks_is_the_plain_join(self, tmp_path):
+        assert _chroot_mod._jail_host_path(tmp_path, "/data/x") == str(tmp_path / "data" / "x")
+
+    def test_the_setup_script_mounts_onto_the_resolved_path(self, tmp_path):
+        (tmp_path / "var").mkdir()
+        (tmp_path / "var" / "run").symlink_to("/run")
+        sb = _make_backend(mounts={"gateway": ("/host/gw", "/var/run/gw", "rw")})
+        sb._root = tmp_path
+        lines = sb._setup_lines()
+        assert f"mkdir -p {tmp_path}/run/gw" in lines
+        assert any(f"mount --rbind /host/gw {tmp_path}/run/gw " in l + " " for l in lines)
+
+
 class TestConfiguredMountFailureIsFatal:
     """A configured mount (for example the harness gateway) that fails to
     mount must stop the jail command loudly, not run on without it."""
