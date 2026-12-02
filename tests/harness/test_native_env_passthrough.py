@@ -96,6 +96,15 @@ def test_native_adapter_injects_config_env_vars_into_react_loop_envp(monkeypatch
     assert envp["PYTHONPATH"].endswith("/agency")
 
 
+def test_native_adapter_rejects_a_config_env_var_the_system_owns(monkeypatch, tmp_path):
+    import pytest
+
+    config = agconfig_cls()
+    config.sandbox.env_vars = {"PYTHONPATH": "/elsewhere"}
+    with pytest.raises(ValueError, match="reserved for the system"):
+        _run_attempt(monkeypatch, tmp_path, config)
+
+
 def test_native_adapter_envp_is_empty_of_config_vars_by_default(monkeypatch, tmp_path):
     captured = _run_attempt(monkeypatch, tmp_path, agconfig_cls())
     envp = captured["envp"]

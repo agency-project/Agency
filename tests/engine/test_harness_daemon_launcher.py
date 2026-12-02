@@ -67,7 +67,9 @@ def _fake_sandbox(tmp_path, *namespaces, stand_in_cli=True) -> _FakeSandbox:
 def test_ensure_harness_daemon_launches_module_with_gateway_socket_paths(monkeypatch, tmp_path):
     sandbox = _fake_sandbox(tmp_path, harnessadapterconfig(binary_path=str(FAKE_CLAUDE)))
     readiness = iter([False, True])
-    monkeypatch.setattr(launcher, "_is_ready", lambda _handle, timeout_s=0.5: next(readiness))
+    monkeypatch.setattr(
+        launcher, "_is_ready", lambda _handle, timeout_s=0.5, **_kw: next(readiness)
+    )
 
     handle = launcher.ensure_harness_daemon(
         sandbox,
@@ -176,7 +178,7 @@ def test_pinned_harness_python_path_is_passed_through_for_the_daemon_to_check_it
         harnessadapterconfig(binary_path=str(FAKE_CLAUDE)),
         sandboxconfig(harness_python_path="/opt/e1a1-venv/bin/python"),
     )
-    monkeypatch.setattr(launcher, "_is_ready", lambda _handle, timeout_s=0.5: True)
+    monkeypatch.setattr(launcher, "_is_ready", lambda _handle, timeout_s=0.5, **_kw: True)
     launcher.ensure_harness_daemon(
         sandbox,
         "/tmp/agency/gw/run/host-agent.sock",
@@ -197,11 +199,12 @@ def test_ensure_harness_daemon_waits_for_readiness_before_returning(monkeypatch,
     sandbox = _fake_sandbox(tmp_path)
     probes = []
 
-    def ready(_handle, timeout_s=0.5):
+    def ready(_handle, timeout_s=0.5, **_kw):
         probes.append(timeout_s)
         return len(probes) == 3
 
     monkeypatch.setattr(launcher, "_is_ready", ready)
+    monkeypatch.setattr(launcher, "_READY_POLL_INTERVAL_S", 0.01)
 
     launcher.ensure_harness_daemon(
         sandbox,
@@ -212,6 +215,40 @@ def test_ensure_harness_daemon_waits_for_readiness_before_returning(monkeypatch,
     )
 
     assert len(probes) == 3
+
+
+def test_readiness_polling_reuses_one_client_and_closes_it(monkeypatch, tmp_path):
+    sandbox = _fake_sandbox(tmp_path)
+    created, probes = [], []
+
+    class _PollClient:
+        closed = False
+
+        def is_ready(self):
+            probes.append(self)
+            return len(probes) == 4
+
+        def close(self):
+            self.closed = True
+
+    def client(self, timeout_s=300.0):
+        created.append(timeout_s)
+        return poll_client
+
+    poll_client = _PollClient()
+    monkeypatch.setattr(launcher.DaemonHandle, "client", client)
+    monkeypatch.setattr(launcher, "_READY_POLL_INTERVAL_S", 0.01)
+
+    launcher.ensure_harness_daemon(
+        sandbox, "/tmp/host.sock", "agent-1", "claude_code", timeout_s=5.0
+    )
+
+    assert len(probes) == 4 and set(probes) == {poll_client}
+    assert created.count(0.5) >= 1 and poll_client.closed
+
+
+def test_readiness_poll_interval_is_half_a_second():
+    assert launcher._READY_POLL_INTERVAL_S == 0.5
 
 
 def test_ensure_harness_daemon_resets_deadline_on_fresh_progress_ping(monkeypatch, tmp_path):
@@ -231,6 +268,7 @@ def test_ensure_harness_daemon_resets_deadline_on_fresh_progress_ping(monkeypatc
             progress.last_bootstrap_ping_ts = clock.now
 
     monkeypatch.setattr(launcher, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    monkeypatch.setattr(launcher, "_READY_POLL_INTERVAL_S", 0.05)
     with pytest.raises(RuntimeError):
         launcher.ensure_harness_daemon(
             sandbox,
@@ -248,6 +286,7 @@ def test_ensure_harness_daemon_resets_deadline_on_fresh_progress_ping(monkeypatc
 def test_ensure_harness_daemon_ignores_progress_source_with_no_ping_yet(monkeypatch, tmp_path):
     sandbox = _fake_sandbox(tmp_path)
     monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: False)
+    monkeypatch.setattr(launcher, "_READY_POLL_INTERVAL_S", 0.05)
     progress = SimpleNamespace(last_bootstrap_ping_ts=None)
 
     start = time.monotonic()
@@ -267,7 +306,9 @@ def test_ensure_harness_daemon_ignores_progress_source_with_no_ping_yet(monkeypa
 def test_duplicate_ensure_reuses_ready_daemon_without_relaunching(monkeypatch, tmp_path):
     sandbox = _fake_sandbox(tmp_path)
     readiness = iter([True, True])
-    monkeypatch.setattr(launcher, "_is_ready", lambda _handle, timeout_s=0.5: next(readiness))
+    monkeypatch.setattr(
+        launcher, "_is_ready", lambda _handle, timeout_s=0.5, **_kw: next(readiness)
+    )
 
     first = launcher.ensure_harness_daemon(
         sandbox,
@@ -295,7 +336,7 @@ def test_daemon_log_is_preclaimed_host_side_before_container_can_write_it(monkey
     what keeps it out of root's hands regardless of which side writes to it
     first. See _preclaim_host_daemon_log's docstring for the full story."""
     sandbox = _fake_sandbox(tmp_path)
-    monkeypatch.setattr(launcher, "_is_ready", lambda _handle, timeout_s=0.5: True)
+    monkeypatch.setattr(launcher, "_is_ready", lambda _handle, timeout_s=0.5, **_kw: True)
 
     launcher.ensure_harness_daemon(
         sandbox,
@@ -468,3 +509,19 @@ def test_ensure_harness_daemon_clears_a_bootstrap_failure_left_by_an_earlier_lau
 
     assert handle.engine_name == "agent-1"
     assert progress.bootstrap_failure is None
+
+
+def test_daemon_config_rejects_system_owned_env_vars_and_ports_on_the_host():
+    import pytest
+
+    from agency.configs.agconfig import RESERVED_PORTS, agconfig
+
+    config = agconfig()
+    config.sandbox.env_vars = {"ANTHROPIC_BASE_URL": "http://elsewhere"}
+    with pytest.raises(ValueError, match="reserved for the system"):
+        launcher._daemon_config(config)
+
+    config = agconfig()
+    config.sandbox.harness_api_ports = [min(RESERVED_PORTS)]
+    with pytest.raises(ValueError, match="reserved for the system"):
+        launcher._daemon_config(config)
