@@ -256,7 +256,7 @@ class sandboxconfig(confignamespace):
     # explicitly takes precedence over this list.
     harness_api_ports: "list[int]" = field(default_factory=list)
 
-    backend: str = "auto"  # podman | docker | chroot | auto
+    backend: str = "auto"  # podman | docker | chroot | host | auto
     # Chroot only: give each jail a full copy of the filesystem template instead
     # of an overlay over the shared one (copies are always used where overlays fail).
     chroot_copy_filesystem_template: bool = False

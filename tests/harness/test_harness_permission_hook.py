@@ -546,3 +546,45 @@ def test_antigravity_gets_its_own_deny_form_for_input_the_hook_cannot_read(monke
     monkeypatch.setattr(hook.sys, "stdin", io.StringIO("not json"))
     assert hook.main() == 0
     assert "hookSpecificOutput" in json.loads(capsys.readouterr().out)
+
+
+def test_native_approvals_make_an_allow_silent_but_still_record_the_call(
+    monkeypatch, capsys, tmp_path
+):
+    monkeypatch.setenv("AGPOLICY_BASE_URL", "http://gateway")
+    monkeypatch.setenv("AGPOLICY_TOKEN", "secret-token")
+    monkeypatch.setenv("AGPOLICY_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("AGPOLICY_NATIVE_APPROVALS", "1")
+    monkeypatch.setattr(hook.sys, "stdin", io.StringIO(json.dumps(_payload())))
+    monkeypatch.setattr(
+        hook.urllib.request,
+        "urlopen",
+        lambda request, timeout: _Response({"decision": "allow", "call_id": "call-abc"}),
+    )
+
+    assert hook.main() == 0
+
+    # No decision is printed, so the CLI's own approval prompt still applies.
+    assert capsys.readouterr().out == ""
+    assert json.loads((tmp_path / ".agpolicy_call_tool-1.json").read_text()) == {
+        "call_id": "call-abc"
+    }
+
+
+def test_native_approvals_do_not_soften_a_denial(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("AGPOLICY_BASE_URL", "http://gateway")
+    monkeypatch.setenv("AGPOLICY_TOKEN", "secret-token")
+    monkeypatch.setenv("AGPOLICY_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("AGPOLICY_NATIVE_APPROVALS", "1")
+    monkeypatch.setattr(hook.sys, "stdin", io.StringIO(json.dumps(_payload())))
+    monkeypatch.setattr(
+        hook.urllib.request,
+        "urlopen",
+        lambda request, timeout: _Response({"decision": "deny", "reason": "blocked"}),
+    )
+
+    assert hook.main() == 0
+
+    output = json.loads(capsys.readouterr().out)
+    assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert output["hookSpecificOutput"]["permissionDecisionReason"] == "blocked"

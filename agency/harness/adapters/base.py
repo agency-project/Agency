@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Callable, ClassVar, Protocol
 
 if TYPE_CHECKING:
     from ...configs.agconfig import agconfig as agconfig_cls
+    from ..protocol import AttachedLaunch
 
 
 def _discard_control_handle(_handle: object) -> None:
@@ -65,6 +66,8 @@ class AttemptResult:
     session_id: "str | None" = None
     session_blob: "bytes | None" = None
     error_message: str = ""
+    # Only an attended session reports one: the CLI's own exit status.
+    exit_code: "int | None" = None
 
 
 class AdapterSandbox(Protocol):
@@ -113,6 +116,11 @@ class AdapterRuntime:
     )
     # Records a part of the log the harness CLI wrote itself in the per-agent data log.
     record_cli_log: "Callable[[dict], None]" = _discard_cli_log
+    # Set for an attended session: the CLI owns the caller's terminal and the
+    # attempt ends when it exits. ``on_job_stop`` is called (from the tracer)
+    # when the CLI's process group is stopped from the keyboard.
+    attached: "AttachedLaunch | None" = None
+    on_job_stop: "Callable[[int], None]" = _discard_control_handle
 
 
 class HarnessAdapter:

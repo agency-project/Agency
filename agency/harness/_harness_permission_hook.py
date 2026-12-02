@@ -88,7 +88,10 @@ def main() -> int:
     kind, reason, call_id = _check_tool_policy(payload)
     if kind == "allow":
         _remember_call_id(payload, call_id)
-        _emit("allow", reason)
+        # An explicit allow would skip the CLI's own approval prompt; an
+        # attended session leaves that decision to the CLI.
+        if os.environ.get("AGPOLICY_NATIVE_APPROVALS") != "1":
+            _emit("allow", reason)
     elif kind == "deny":
         _emit("deny", reason or "denied by agpolicy")
     else:
