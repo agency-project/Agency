@@ -1042,6 +1042,12 @@ class TestCommandHelpers:
             (
                 b"",
                 125,
+                b'Error: inspecting object: no such object: "c1"',
+                ("", ""),
+            ),
+            (
+                b"",
+                125,
                 b"Cannot connect to the Docker daemon",
                 (None, "Cannot connect to the Docker daemon"),
             ),
@@ -1059,9 +1065,10 @@ class TestCommandHelpers:
             (b"true|running\n", 0, (True, "running")),
             (b"false|exited\n", 0, (False, "exited")),
             (b"false|created", 0, (False, "created")),
-            # stderr carries the runtime's "no such container" marker, so the
-            # failed reads classify as: 125 = no daemon (unknown), 1 = absent.
-            (b"", 125, (None, None)),
+            # The stderr carries the runtime's absence marker, so both failed
+            # reads classify as absent regardless of exit code (podman
+            # reports absence with 125, docker with 1).
+            (b"", 125, (False, "")),
             (b"", 1, (False, "")),
         ],
     )
@@ -1099,9 +1106,10 @@ class TestCommandHelpers:
         assert backend._resolve_image(ref) == ref
 
     def test_container_status_fast_exits_on_definitive_absence(self, backend, container_runtime):
-        # The daemon's "no such container" message is a proven absence:
+        # The daemon's "no such container" message is a proven absence — on
+        # either exit code (podman reports absence with 125, docker with 1):
         # answered immediately, not retried through the backoff budget.
-        results = iter([_Done(stdout=b"", returncode=1, stderr=b"Error: No such object: c1")])
+        results = iter([_Done(stdout=b"", returncode=125, stderr=b'no such object: "c1"')])
         with patch("subprocess.run", side_effect=lambda *a, **k: next(results)) as mock_run:
             with patch("time.sleep") as sleep_mock:
                 assert backend._container_status() == ("", "")
@@ -1111,21 +1119,22 @@ class TestCommandHelpers:
     def test_container_status_fast_exits_when_the_daemon_is_unreachable(
         self, backend, container_runtime
     ):
-        # Exit 125 (CLI cannot reach the runtime) is definitive too: no retry.
-        results = iter(
-            [
-                _Done(
-                    stdout=b"",
-                    returncode=125,
-                    stderr=b"Cannot connect to the Docker daemon at unix:///var/run/docker.sock",
-                )
-            ]
-        )
-        with patch("subprocess.run", side_effect=lambda *a, **k: next(results)) as mock_run:
+        # "Cannot connect" is NOT a proven absence (no absence marker in the
+        # message): it is retried through the backoff budget, then surfaces
+        # as an unknown state with the daemon's detail.
+        with patch(
+            "subprocess.run",
+            return_value=_Done(
+                stdout=b"",
+                returncode=125,
+                stderr=b"Cannot connect to the Docker daemon at unix:///var/run/docker.sock",
+            ),
+        ) as mock_run:
             with patch("time.sleep") as sleep_mock:
                 status, detail = backend._container_status()
-        mock_run.assert_called_once()
-        sleep_mock.assert_not_called()
+        attempts = backend._agconfig.sandbox.run_retry_attempts
+        assert mock_run.call_count == attempts
+        assert sleep_mock.call_count == attempts - 1
         assert status is None
         assert "Cannot connect" in detail
 

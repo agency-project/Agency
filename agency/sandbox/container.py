@@ -91,18 +91,21 @@ _RETRYABLE_READ_ONLY_VERBS = frozenset({"inspect", "ps", "top"})
 
 # The daemon's definitive "no such container" messages: a failed inspect
 # failing with one of these is a proven absence (no retry, immediate
-# answer), unlike an ambiguous daemon error. Both runtimes phrase it thus.
-_NO_SUCH_CONTAINER_MARKERS = ("No such object", "no such container")
+# answer), unlike an ambiguous daemon error. Docker says "No such object:
+# foo"; podman says 'inspecting object: no such object: "foo"' and
+# "no such container" (containers/podman#19027 — podman never capitalizes).
+_NO_SUCH_CONTAINER_MARKERS = (
+    "no such object",
+    "no such container",
+    "no container with name or id",
+)
 
 
 def _classify_inspect_failure(returncode: int, stderr: bytes) -> str:
-    """Classify a failed read-only daemon query: 'no_daemon' (exit 125: the
-    CLI could not reach the runtime at all), 'absent' (the daemon
-    definitively reports no such container), or 'ambiguous' (a transient
-    error a retry might fix)."""
-    if returncode == 125:
-        return "no_daemon"
-    err = (stderr or b"").decode("utf-8", errors="replace")
+    """Classify a failed read-only daemon query: 'absent' (the daemon
+    definitively reports no such container), or 'ambiguous' (anything else
+    -- a transient error, or the runtime unreachable, a retry might fix)."""
+    err = (stderr or b"").decode("utf-8", errors="replace").lower()
     if any(marker in err for marker in _NO_SUCH_CONTAINER_MARKERS):
         return "absent"
     return "ambiguous"
@@ -1438,11 +1441,11 @@ class _ContainerBackendBase(agsandbox_backend):
         rationale).
 
         For _RETRYABLE_READ_ONLY_VERBS, an ambiguous non-zero daemon exit is
-        retried with exponential backoff before propagating; definitive
-        failures (the daemon reports no such container, or is unreachable --
-        exit 125) return immediately; every other verb runs once. A timeout
-        is never retried -- it propagates immediately, because a wedged
-        daemon does not recover from being queried again.
+        retried with exponential backoff before propagating; a definitive
+        failure (the daemon reports no such container) returns immediately;
+        every other verb runs once. A timeout is never retried -- it
+        propagates immediately, because a wedged daemon does not recover
+        from being queried again.
         """
         operation = args[1] if len(args) > 1 else "unknown"
         storage = getattr(self, "_checkpoint_storage", None)
@@ -1485,10 +1488,12 @@ class _ContainerBackendBase(agsandbox_backend):
                     )
                 # A check=False non-zero exit is retried only when it is
                 # AMBIGUOUS (a transient daemon failure a retry might fix),
-                # and only for read-only queries: definitive failures --
-                # "no such container" or the daemon unreachable (exit 125) --
-                # return immediately. check=True already converted a non-zero
-                # exit to CalledProcessError. A timeout propagates
+                # and only for read-only queries: a definitive failure --
+                # the daemon reporting "no such container" -- returns
+                # immediately. Exit 125 alone is NOT definitive: podman uses
+                # it for absence too (containers/podman#19027), so the
+                # message text decides. check=True already converted a
+                # non-zero exit to CalledProcessError. A timeout propagates
                 # immediately -- a wedged daemon does not recover from being
                 # queried again.
                 if attempt < attempts - 1 and proc.returncode != 0:
