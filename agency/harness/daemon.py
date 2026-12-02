@@ -30,6 +30,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from ..configs.agconfig import (
+    DEFAULT_HARNESS_API_PORT,
     agconfig as agconfig_cls,
     agentconfig,
     harnessadapterconfig,
@@ -46,7 +47,7 @@ from .executable import prepare_harness_executable_local
 from .protocol import HarnessAttemptRequest, HarnessAttemptResult
 from .servers import HarnessInteractionServer
 
-_HARNESS_API_PORT = 8766
+_HARNESS_API_PORT = DEFAULT_HARNESS_API_PORT
 
 # How long a redirect for the running attempt waits for that attempt to accept
 # redirects (its CLI acknowledged the prompt) before falling back to the queue.
@@ -510,7 +511,7 @@ class HarnessManager:
         *,
         agconfig: "agconfig_cls | None" = None,
         attempt_handler: "Callable[[HarnessAttemptRequest], HarnessAttemptResult] | None" = None,
-        harness_api_port: int = _HARNESS_API_PORT,
+        harness_api_port: "int | None" = None,
         harness_api_ports: "list[int] | None" = None,
     ) -> None:
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
@@ -520,17 +521,17 @@ class HarnessManager:
         self._bootstrapped = False
         self._persistent = bool(self._agconfig.sandbox.checkpoint_fast_resume)
         harness_backend = HarnessAdapter.for_config(harness, self._agconfig)
-        # The config's candidate list wins over the single --harness-api-port
-        # argument; neither set means the fixed default port.
-        ports = (
-            list(harness_api_ports)
-            if harness_api_ports
-            else (
-                list(self._agconfig.sandbox.harness_api_ports)
-                if self._agconfig.sandbox.harness_api_ports
-                else [harness_api_port]
-            )
-        )
+        # A port the caller passes explicitly (0 = system-chosen) always wins;
+        # else the candidate list, else the fixed default port.
+        self._agconfig.sandbox.validate_harness_api_ports()
+        if harness_api_port is not None:
+            ports = [harness_api_port]
+        elif harness_api_ports:
+            ports = list(harness_api_ports)
+        elif self._agconfig.sandbox.harness_api_ports:
+            ports = list(self._agconfig.sandbox.harness_api_ports)
+        else:
+            ports = [_HARNESS_API_PORT]
         self._harness_api = _HarnessApiServer(
             host_uds_path,
             ports[0],
@@ -907,7 +908,7 @@ def _parse_args(argv: "list[str] | None" = None) -> argparse.Namespace:
     parser.add_argument("--engine-name", required=True)
     parser.add_argument("--harness", required=True)
     parser.add_argument("--config-json", default="{}")
-    parser.add_argument("--harness-api-port", type=int, default=_HARNESS_API_PORT)
+    parser.add_argument("--harness-api-port", type=int, default=None)
     return parser.parse_args(argv)
 
 
