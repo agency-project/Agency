@@ -279,7 +279,7 @@ class TestPreparedImageName:
         with patch.object(type(backend), "_image_id", return_value=base_id) as _probe:
             name = backend._prepared_image_name()
         base_part = backend._base_image.replace("/", "_").replace(":", "_")
-        assert name == (f"agency-sandbox-prepared-{base_part}-{base_id[:16]}-14899c8476da"), (
+        assert name == (f"agency-sandbox-prepared-{base_part}-{base_id[:16]}-16ba383e3056"), (
             "tag must carry the base image's ID prefix and the toolset digest"
         )
 
