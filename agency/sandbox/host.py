@@ -104,7 +104,7 @@ class _HostBackend(agsandbox_backend):
         stdin: "bytes | None" = None,
         shell: str = "bash",
     ) -> "tuple[str, int]":
-        args = [shell, "-c", sh_cmd]
+        args = [shell, "-c", f"{self._config_env_export()}{sh_cmd}"]
         try:
             completed = run_with_unkillable_child_grace(
                 lambda: subprocess.run(
@@ -140,7 +140,10 @@ class _HostBackend(agsandbox_backend):
         """Start a long-lived child that inherits this process's terminal,
         session and process group, so it takes part in the caller's job
         control rather than running as a detached service."""
-        process = subprocess.Popen([shell, "-c", sh_cmd], cwd=_host_directory(workdir))
+        process = subprocess.Popen(
+            [shell, "-c", f"{self._config_env_export()}{sh_cmd}"],
+            cwd=_host_directory(workdir),
+        )
         with self._detached_lock:
             self._detached.append(process)
 
