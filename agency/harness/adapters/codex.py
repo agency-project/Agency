@@ -711,10 +711,15 @@ class CodexAdapter(HarnessAdapter):
                 settings.append((f"{provider}.{name}", int(value)))
         if context_limit is not None:
             settings.append(("model_context_window", int(context_limit)))
-            if context_limit > CODEX_UNKNOWN_MODEL_MAX_WINDOW:
-                catalog = state_dir / "model_catalog.json"
-                catalog.write_text(json.dumps(codex_model_catalog(model, int(context_limit))))
-                settings.append(("model_catalog_json", str(catalog)))
+        # Custom providers like `agency-proxy` have no built-in Codex catalog,
+        # so Codex emits a missing-metadata warning unless a catalog entry is
+        # supplied for the configured model slug.
+        catalog_window = (
+            int(context_limit) if context_limit is not None else CODEX_UNKNOWN_MODEL_MAX_WINDOW
+        )
+        catalog = state_dir / "model_catalog.json"
+        catalog.write_text(json.dumps(codex_model_catalog(model, catalog_window)))
+        settings.append(("model_catalog_json", str(catalog)))
         overrides: "list[str]" = []
         for key, value in settings:
             overrides += ["-c", f"{key}={json.dumps(value)}"]
