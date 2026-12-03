@@ -121,10 +121,13 @@ def test_codex_keeps_the_callers_home_and_passes_agency_as_overrides(tmp_path, m
     try:
         assert launch.argv[0] == str(binary)
         assert launch.argv[-2:] == ["resume", "--last"]
-        for refused in ("--dangerously-bypass-approvals-and-sandbox", "--no-alt-screen"):
+        for refused in (
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--dangerously-bypass-hook-trust",
+            "--no-alt-screen",
+        ):
             assert refused not in launch.argv
         assert "--no-daemon" in launch.argv
-        assert "--dangerously-bypass-hook-trust" in launch.argv
         assert launch.env["CODEX_HOME"] == str(tmp_path / "user-codex")
         assert launch.env["AGENCY_PROXY_API_KEY"] == TOKEN
         assert launch.env["AGPOLICY_NATIVE_APPROVALS"] == "1"
@@ -148,6 +151,27 @@ def test_codex_without_a_shared_daemon_gets_no_daemon_option(tmp_path):
     launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     try:
         assert "--no-daemon" not in launch.argv
+    finally:
+        launch.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "expected_bypass"),
+    [
+        (("exec", "--skip-git-repo-check", "hi"), True),
+        (("e", "hi"), True),
+        (("-C", "/tmp", "--profile=work", "exec", "hi"), True),
+        ((), False),
+        (("resume", "--last"), False),
+        (("--", "exec"), False),
+        (("-m", "exec", "hi"), False),
+    ],
+)
+def test_codex_hook_trust_bypass_only_for_noninteractive_exec(tmp_path, cli_args, expected_bypass):
+    adapter, config, _ = _adapter("codex", tmp_path)
+    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=cli_args))
+    try:
+        assert ("--dangerously-bypass-hook-trust" in launch.argv) is expected_bypass
     finally:
         launch.cleanup()
 
