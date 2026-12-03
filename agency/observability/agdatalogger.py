@@ -862,8 +862,7 @@ def read_harness_sessions(db_path: "str | Path") -> "list[dict]":
     connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         rows = connection.execute(
-            "SELECT timestamp, payload FROM events "
-            "WHERE type = 'harness_session_bound' ORDER BY id"
+            "SELECT timestamp, payload FROM events WHERE type = 'harness_session_bound' ORDER BY id"
         ).fetchall()
     except sqlite3.OperationalError:
         return []
@@ -887,9 +886,7 @@ def read_harness_sessions(db_path: "str | Path") -> "list[dict]":
     return sessions
 
 
-def find_runs_for_session(
-    session_id: str, runs_root: "str | Path | None" = None
-) -> "list[Path]":
+def find_runs_for_session(session_id: str, runs_root: "str | Path | None" = None) -> "list[Path]":
     """Return every agent SQLite DB under *runs_root* that bound *session_id*,
     ordered chronologically so resumed invocations can be stitched at read time."""
     if runs_root is None:

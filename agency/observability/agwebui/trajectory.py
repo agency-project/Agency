@@ -1711,3 +1711,85 @@ def historical_projection(run):
 
     run["causal_graph"] = build_graph(run)
     return run
+
+
+def session_catalog(runs_root) -> "list[dict]":
+    """Return catalog entries for CLI sessions that span multiple Agency runs
+    under *runs_root* (newest first), so resumed runs can be viewed stitched."""
+    from ..agdatalogger import read_harness_sessions
+
+    root = Path(runs_root)
+    if not root.is_dir():
+        return []
+    by_session: "dict[str, dict[Path, float]]" = {}
+    for db_path in sorted(root.glob("*/logs/*_data.sqlite3")):
+        if db_path.name == "global_data.sqlite3":
+            continue
+        log_dir = db_path.parent
+        try:
+            entries = read_harness_sessions(db_path)
+        except sqlite3.Error:
+            continue
+        for entry in entries:
+            sid = entry["session_id"]
+            ts = float(entry["timestamp"])
+            runs = by_session.setdefault(sid, {})
+            if log_dir not in runs or ts < runs[log_dir]:
+                runs[log_dir] = ts
+
+    items = []
+    for sid, runs in by_session.items():
+        if len(runs) < 2:
+            continue
+        ordered = sorted(runs.items(), key=lambda pair: (pair[1], str(pair[0])))
+        first_name = ordered[0][0].parent.name
+        last_name = ordered[-1][0].parent.name
+        items.append(
+            (
+                ordered[-1][1],
+                {
+                    "id": f"session:{sid}",
+                    "title": f"Session {sid[:8]} ({len(ordered)} runs)",
+                    "subtitle": f"Stitched resumed runs · {first_name} → {last_name}",
+                    "source": "recorded",
+                    "model": "Recorded in event metadata",
+                    "harness": "Agency",
+                    "mode": "review",
+                },
+            )
+        )
+    items.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
+    return [entry for _ts, entry in items]
+
+
+def session_trajectory(session_id: str, runs_root) -> "tuple[dict, list[dict]]":
+    """Stitch all Agency runs bound to *session_id* under *runs_root* into one
+    review-mode Trajectory snapshot plus its canonical event list."""
+    from ..agdatalogger import find_runs_for_session
+
+    dbs = find_runs_for_session(session_id, runs_root=runs_root)
+    log_dirs = list(dict.fromkeys(db.parent for db in dbs))
+    if not log_dirs:
+        raise KeyError(session_id)
+
+    stitched: "list[dict]" = []
+    for log_dir in log_dirs:
+        src = LiveSource(log_dir)
+        for _ in range(50):
+            src.refresh(force=True)
+            if not src.model.run["coverage"].get("catching_up"):
+                break
+        prefix = f"{log_dir.parent.name}/"
+        for event in src.events:
+            stitched.append({**event, "id": prefix + event["id"]})
+
+    stitched.sort(key=lambda e: (e["ts"], e["id"]))
+    title = f"Session {session_id[:8]} ({len(log_dirs)} runs)"
+    model = Trajectory(f"session:{session_id}", title, mode="review", source="recorded")
+    model.run["subtitle"] = (
+        f"Stitched resumed runs · {log_dirs[0].parent.name} → {log_dirs[-1].parent.name}"
+    )
+    model.run["harness"] = "Agency"
+    for event in stitched:
+        model.apply(event)
+    return model.snapshot(), stitched
