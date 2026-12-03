@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Callable
 from . import tools
 from .profiling import profile_run, span as profile_span, tool_execution
 from .compaction import maybe_compact
+from .usage import prompt_tokens
 from .annotations import augment_schemas, extract, instruction, event_id, redact
 
 if TYPE_CHECKING:
@@ -33,6 +34,52 @@ if TYPE_CHECKING:
     from .mcp_client import McpToolset
 
 _DEFAULT_MAX_STEPS = 4096
+
+# Prompt-cache markers, opencode's auto placement: the last tool definition
+# and the conversation tail mark the cacheable prefix for providers with
+# explicit breakpoints (Anthropic family; lowered by the backend). The
+# system prompt is the first message, covered by the tools+system prefix.
+_AUTO_CACHE_MARKER = {"type": "ephemeral"}
+
+
+def _with_cache_markers(messages: list, tool_schemas: "list | None") -> "tuple[list, list | None]":
+    """Fresh cache breakpoints on copies, never on the history itself.
+
+    Markers are per-request wire concerns (opencode applies them at request
+    build and stores nothing): persisting them in the session would
+    accumulate one per turn and blow past the per-request breakpoint cap.
+    The tail message and the last tool definition are shallow-copied with
+    the marker; everything else is shared unchanged."""
+    if tool_schemas:
+        last = tool_schemas[-1]
+        if isinstance(last, dict) and "cache_control" not in last:
+            tool_schemas = list(tool_schemas)
+            tool_schemas[-1] = {**last, "cache_control": dict(_AUTO_CACHE_MARKER)}
+    for i in range(len(messages) - 1, -1, -1):
+        message = messages[i]
+        if message.get("role") == "system":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            marked = dict(message)
+            marked["content"] = [
+                {"type": "text", "text": content, "cache_control": dict(_AUTO_CACHE_MARKER)}
+            ]
+        elif isinstance(content, list) and content:
+            last_block = content[-1]
+            if not isinstance(last_block, dict) or "cache_control" in last_block:
+                break
+            marked = dict(message)
+            marked["content"] = [
+                *content[:-1],
+                {**last_block, "cache_control": dict(_AUTO_CACHE_MARKER)},
+            ]
+        else:
+            break
+        messages = list(messages)
+        messages[i] = marked
+        break
+    return messages, tool_schemas
 
 
 def _write_progress(
@@ -131,17 +178,21 @@ def run_react_loop(
             },
         )
 
+    measured = None
     for step in range(max_steps):
         with profile_span(bridge, f"turn{step}"):
             before_compaction = messages
             messages, previous_summary = maybe_compact(
-                messages, context_limit, llm, model, previous_summary
+                messages, context_limit, llm, model, previous_summary, measured
             )
+            if messages is not before_compaction:
+                measured = None
             if observer is not None and messages != before_compaction:
                 observer("compaction", {"exchange": step, "messages": messages})
 
             dispatch_started = time.perf_counter_ns()
-            resp = llm.dispatch(model, messages, tool_schemas or None)
+            dispatch_messages, dispatch_tools = _with_cache_markers(messages, tool_schemas or None)
+            resp = llm.dispatch(model, dispatch_messages, dispatch_tools)
             if observer is not None:
                 observer(
                     "model_exchange",
@@ -163,6 +214,10 @@ def run_react_loop(
             message = resp["message"]
             tool_calls = message.get("tool_calls") or []
             messages.append(message)
+            measured = (
+                prompt_tokens(usage).total + (usage.get("completion_tokens", 0) or 0),
+                len(messages),
+            )
             if not tool_calls:
                 return ReactLoopResult(
                     status="done",

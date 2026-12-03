@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass, field, fields
 from typing import Any, Callable, ClassVar
 
@@ -149,6 +150,21 @@ class llmconfig(confignamespace):
     # reasoning summaries (extra output tokens); None requests none.
     reasoning_summary: "str | None" = None
 
+    # Prompt-cache marker placement (llm/prompt_cache.py): "auto" (default)
+    # places breakpoints the way opencode does -- last tool definition, the
+    # system prompt, the conversation tail, within each provider's budget;
+    # "none" disables agency's own placement (harness markers still ride);
+    # a dict pins each part explicitly: {"tools": bool, "system": bool,
+    # "messages_tail": int, "ttl": "5m" | "1h" | "24h"}.
+    cache_policy: "str | dict | None" = None
+
+    # Session/cache affinity key agency attaches when the harness itself
+    # emits none (llm/prompt_cache.py): the skill-run conversation key, sent
+    # as provider-native cache-key fields and affinity headers. A harness's
+    # own key (native's prompt_cache_key, opencode's headers, Claude Code's
+    # metadata.user_id) always wins and is never overridden.
+    session_affinity: "str | None" = None
+
     # Mock/replay LLM backend (agency/llm/mock.py)
     replay_db_path: "str | None" = None
     timing_mode: str = "exact"
@@ -166,6 +182,51 @@ class llmconfig(confignamespace):
     _SENSITIVE_FIELDS: ClassVar[frozenset] = frozenset(
         {"api_key", "aws_access_key", "aws_secret_key", "aws_session_token"}
     )
+
+
+# A shell/environment variable name as passed through the sandbox env config.
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# Ports the system itself owns; the sandbox config may never claim them.
+DEFAULT_HARNESS_API_PORT: int = 8766
+DEFAULT_WEBUI_PORT: int = 7860
+RESERVED_PORTS: "frozenset[int]" = frozenset({DEFAULT_HARNESS_API_PORT, DEFAULT_WEBUI_PORT})
+
+# Environment variables the system sets for the sandbox and the harnesses;
+# sandbox.env_vars may never define them.
+RESERVED_ENV_VAR_NAMES: "frozenset[str]" = frozenset(
+    {
+        "PATH",
+        "PYTHONPATH",
+        "HOME",
+        "TERM",
+        "COLORTERM",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "CUDA_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "HF_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
+        "IS_SANDBOX",
+        "DISABLE_AUTOUPDATER",
+        "CODEX_HOME",
+        "GROK_HOME",
+        "KIMI_CODE_HOME",
+        "KIMI_CODE_NO_AUTO_UPDATE",
+        "OPENCODE_CONFIG",
+        "OPENCODE_DISABLE_AUTOUPDATE",
+        "OPENCODE_DISABLE_DEFAULT_PLUGINS",
+    }
+)
+RESERVED_ENV_VAR_PREFIXES: "tuple[str, ...]" = ("AGENCY_", "AGPOLICY_", "CLAUDE_CODE_")
+
+
+def is_reserved_env_var(name: str) -> bool:
+    return name in RESERVED_ENV_VAR_NAMES or name.startswith(RESERVED_ENV_VAR_PREFIXES)
 
 
 @dataclass(slots=True)
@@ -186,6 +247,14 @@ class sandboxconfig(confignamespace):
     gpu_passthrough: bool = True
     # Optional immutable interpreter supplied by a sandbox-specific read-only mount.
     harness_python_path: "str | None" = None
+    # Environment variables passed through to every sandbox command and to the
+    # harness process tree; fixed at config time, host environment not consulted.
+    env_vars: "dict[str, str]" = field(default_factory=dict)
+    # Candidate host ports, tried in order, for the harness-facing API when the
+    # sandbox shares the host network stack (the chroot backend); system-owned
+    # ports (RESERVED_PORTS) are rejected, and a port the caller passes
+    # explicitly takes precedence over this list.
+    harness_api_ports: "list[int]" = field(default_factory=list)
 
     backend: str = "auto"  # podman | docker | chroot | auto
     checkpoint_backend: str = "image_commit"  # image_commit | cow_zfs
@@ -206,12 +275,17 @@ class sandboxconfig(confignamespace):
     cpuset_cpus: "str | None" = None
     cpuset_mems: "str | None" = None
     inspect_timeout_s: float = 120
+    run_retry_attempts: int = 5
+    run_retry_base_backoff_s: float = 0.1
     exec_quick_timeout_s: float = 120
     docker_run_timeout_s: float = 120
     docker_rm_timeout_s: float = 120
     file_io_timeout_s: float = 120
     image_timeout_s: float = 120
-    commit_timeout_s: float = 120
+    commit_timeout_s: float = 600
+    # One-time build of the shared prepared sandbox image (system packages
+    # plus the harness daemon's Python packages installed on the base image).
+    prepared_image_build_timeout_s: float = 900
     keyring_wait_timeout_s: float = 120
     unkillable_child_grace_s: float = 10
     container_limit_floor: int = 4
@@ -243,6 +317,29 @@ class sandboxconfig(confignamespace):
     def remove_mount(self, name: str) -> "sandboxconfig":
         self.mounts.pop(name, None)
         return self
+
+    def validate_env_vars(self) -> None:
+        """Every env_vars key must be a valid shell variable name that the
+        system does not own, and every value a string; raise on the first bad
+        entry at construction."""
+        for key, value in self.env_vars.items():
+            if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
+                raise ValueError(f"sandbox.env_vars key {key!r} is not a valid variable name")
+            if is_reserved_env_var(key):
+                raise ValueError(f"sandbox.env_vars key {key!r} is reserved for the system")
+            if not isinstance(value, str):
+                raise TypeError(f"sandbox.env_vars[{key!r}] must be a string")
+
+    def validate_harness_api_ports(self) -> None:
+        """Every harness_api_ports entry must be a TCP port number the system
+        does not own; raise on the first bad entry."""
+        for port in self.harness_api_ports:
+            if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                raise ValueError(f"sandbox.harness_api_ports entry {port!r} is not a valid port")
+            if port in RESERVED_PORTS:
+                raise ValueError(
+                    f"sandbox.harness_api_ports entry {port} is reserved for the system"
+                )
 
 
 @dataclass(slots=True)

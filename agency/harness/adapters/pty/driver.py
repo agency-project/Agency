@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import sys
 import uuid
 from pathlib import Path
 
@@ -39,7 +40,14 @@ def run_pty_attempt(adapter, runtime, *, prompt, resume_session_id, prior_sessio
     )
 
     def factory():
-        root = materialize_config_home(runtime.engine_name)
+        home_options = {}
+        if getattr(adapter, "_CONFIG_HOME_IN_USER_DATA", False):
+            # Codex refuses executable helper aliases beneath the OS temp
+            # directory. The isolated home still has ordinary session cleanup.
+            from ...agharness import config_home_parents
+
+            home_options["parent"] = config_home_parents()[1]
+        root = materialize_config_home(runtime.engine_name, **home_options)
         bridge = BridgeClient(
             runtime.harness_base_url, runtime.token, timeout_s=_PROFILER_BRIDGE_TIMEOUT_S
         )
@@ -73,12 +81,22 @@ class PtyDriver:
     ATTEMPT_TIMEOUT = 300.0
     # Whether terminal output alone should extend the attempt deadline.
     activity_extends_deadline = False
+    # Whether idling out the attempt is a failure (the CLI promises a native
+    # completion signal) rather than evidence the CLI is done.
+    require_completion_signal = False
 
     def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
         self.root = root
         self.session_id = session_id
         self.cwd = "/workspace"
         self.transcript_path = None
+        # The context limit this launch was configured with (None when the
+        # host could not supply one) -- set by _configure, read by the
+        # uniform harness-contract tests and any introspecting caller.
+        self.context_limit = None
+        # The neutral Agency MCP server dict this launch installed, set by
+        # _configure; see installed_mcp_servers().
+        self._installed_mcp_servers = None
         self._restore(session_id, blob)
         self.env = {
             "PATH": HARNESS_PATH,
@@ -93,6 +111,11 @@ class PtyDriver:
             "XDG_DATA_HOME": str(root / "data"),
             "XDG_CACHE_HOME": str(root / "cache"),
             "XDG_STATE_HOME": str(root / "state"),
+            # Kimi's launcher runs an update preflight on every start that
+            # can install the newest CLI into its cache and re-exec it,
+            # replacing the pinned version mid-session. Harmless no-op for
+            # the harnesses without an updater.
+            "KIMI_CODE_NO_AUTO_UPDATE": "1",
         }
         self.argv = [adapter.binary()]
         self._configure(adapter, runtime, max_steps)
@@ -103,6 +126,19 @@ class PtyDriver:
 
     def _configure(self, adapter, runtime, max_steps):
         raise NotImplementedError
+
+    def installed_mcp_servers(self) -> "dict[str, dict] | None":
+        """The Agency MCP servers this launch installed, in the neutral
+        {name: {"type", "url", "headers"}} form -- or None when none were.
+        Dialect translation is this driver's private concern; this is the
+        uniform surface shared harness-contract tests introspect."""
+        return self._installed_mcp_servers
+
+    def configured_context_limit(self) -> "int | None":
+        """The context limit this launch was configured with, or None when
+        the host could not supply one. How the dialect consumes it (model
+        catalog, compaction window, provider limits) stays per-harness."""
+        return self.context_limit
 
     def prepare_launch(self):
         """Materialize any driver state that depends on the final working directory."""
@@ -117,6 +153,9 @@ class PtyDriver:
         # Unique content also fences two submissions with identical user text,
         # which is what a CLI-assigned turn identity is matched against.
         return f"[Agency {label} {uuid.uuid4().hex}]"
+
+    def pasted(self, handle, wait_until, previous_generation):
+        """Optional native composer acknowledgment before pressing Enter."""
 
     def begin_turn(self, prompt):
         """Return a turn identity this driver commits itself, else None."""
@@ -200,7 +239,11 @@ class _HookPtyDriver(PtyDriver):
 
         def command(script):
             return [
-                {"hooks": [{"type": "command", "command": "python3 " + shlex.quote(str(script))}]}
+                {
+                    "hooks": [
+                        {"type": "command", "command": shlex.join([sys.executable, str(script)])}
+                    ]
+                }
             ]
 
         hooks = {event: command(lifecycle) for event in self._HOOK_EVENTS}

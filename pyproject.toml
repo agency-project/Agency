@@ -29,6 +29,7 @@ dev = [
     "pytest",
     "pytest-mock",
     "pytest-timeout",
+    "pytest-xdist",
     "pre-commit",
     "ruff",
 ]
@@ -54,7 +55,7 @@ packages = ["agency"]
 [tool.agency.harnesses]
 antigravity = "1.5.9"
 claude_code = "2.1.311"
-codex = "0.147.0"
+codex = "0.172.0"
 grok = "1.0.77"
 kimi = "2.5.2"
 opencode = "1.19.5"
@@ -81,6 +82,19 @@ line-length = 100
 # returns consistent. Early exits in cleanup functions are checked by
 # scripts/check_cleanup_returns.py.
 select = ["F", "S110", "S112", "B012", "PLR0911", "PLR1711", "RET501", "RET502", "RET503"]
+
+[tool.ruff.lint.per-file-ignores]
+# The split tier-3 contract files import their `box`/`sb` fixtures from the
+# common harness module; pytest injects them by parameter name, so ruff
+# cannot see the use and would strip the imports (which silently drops the
+# backend parametrization). F811 is also ignored because test methods take
+# `sb`/`box` as parameters, which ruff's scope analysis misreads as
+# redefinitions of the imported fixtures.
+"tests/sandbox/test_all_backends.py" = ["F401", "F811"]
+"tests/sandbox/test_all_backends_checkpoints.py" = ["F401", "F811"]
+"tests/sandbox/test_all_backends_resources.py" = ["F401", "F811"]
+"tests/sandbox/test_all_backends_ptrace_ingest_daemons_sockets.py" = ["F401", "F811"]
+"tests/sandbox/test_all_backends_lifecycle.py" = ["F401", "F811"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

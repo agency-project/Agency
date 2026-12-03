@@ -61,9 +61,6 @@ for correlation rules and known limitations.
 
 ## Raw trace artifacts
 
-The embedded Perfetto viewer and its automatic build have been removed.
-Neither `agwebui.run(...)` nor the standalone server downloads or builds
-viewer assets, and the standalone CLI no longer accepts `--no-perfetto`.
 Exported Chrome trace JSON remains compatible with external trace viewers.
 
 Download the configured profile from `/api/profiler/trace`, or retrieve a

@@ -12,6 +12,13 @@ from agency.configs.agconfig import agconfig
 from agency.harness.adapters.native import NativeAdapter
 
 
+def _chat_of(agency_context):
+    """The chat messages, without the request_envelope message."""
+    from agency.llm.message_store import split_tool_schema
+
+    return split_tool_schema(agency_context["messages"])[0]
+
+
 def _backend() -> NativeAdapter:
     return NativeAdapter(agconfig())
 

@@ -67,7 +67,9 @@ def _fake_sandbox(tmp_path, *namespaces, stand_in_cli=True) -> _FakeSandbox:
 def test_ensure_harness_daemon_launches_module_with_gateway_socket_paths(monkeypatch, tmp_path):
     sandbox = _fake_sandbox(tmp_path, harnessadapterconfig(binary_path=str(FAKE_CLAUDE)))
     readiness = iter([False, True])
-    monkeypatch.setattr(launcher, "_is_ready", lambda _handle, timeout_s=0.5: next(readiness))
+    monkeypatch.setattr(
+        launcher, "_is_ready", lambda _handle, timeout_s=0.5, **_kw: next(readiness)
+    )
 
     handle = launcher.ensure_harness_daemon(
         sandbox,
@@ -89,6 +91,40 @@ def test_ensure_harness_daemon_launches_module_with_gateway_socket_paths(monkeyp
     assert f'"binary_path":"{FAKE_CLAUDE}"' in command
     assert f"> {launcher.AGENCY_LOGS_CONTAINER_MOUNT}/daemon-agent-1.log" in command
     assert workdir == "/workspace"
+
+
+def _launch_command(monkeypatch, tmp_path, backend_kind, *namespaces):
+    monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
+    sandbox = _fake_sandbox(tmp_path, *namespaces)
+    sandbox._backend = type("Backend", (), {"IMAGE_KIND": backend_kind})()
+    launcher.ensure_harness_daemon(
+        sandbox,
+        "/tmp/agency/gw/run/host-agent.sock",
+        "agent-1",
+        "claude_code",
+        agconfig=sandbox.agconfig,
+        timeout_s=1.0,
+    )
+    return sandbox.detached[0][0]
+
+
+def test_chroot_daemons_ask_the_kernel_for_their_own_api_port(monkeypatch, tmp_path):
+    command = _launch_command(monkeypatch, tmp_path, "chroot")
+    assert "--harness-api-port 0 " in command
+
+
+def test_container_daemons_keep_the_default_api_port(monkeypatch, tmp_path):
+    assert "--harness-api-port" not in _launch_command(monkeypatch, tmp_path, "container")
+
+
+def test_a_configured_port_list_replaces_the_kernel_chosen_chroot_port(monkeypatch, tmp_path):
+    from agency.configs.agconfig import sandboxconfig
+
+    command = _launch_command(
+        monkeypatch, tmp_path, "chroot", sandboxconfig(harness_api_ports=[9500, 9501])
+    )
+    assert "--harness-api-port" not in command
+    assert '"harness_api_ports":[9500,9501]' in command
 
 
 def test_pythonpath_is_exported_not_just_assigned(monkeypatch, tmp_path):
@@ -139,7 +175,7 @@ def test_package_bootstrap_runs_before_the_daemon_module_is_ever_imported(monkey
 
     command = sandbox.detached[0][0]
     bootstrap_index = command.index(
-        "import http.client, importlib, json, socket, subprocess, sys, time"
+        "import http.client, importlib, json, os, socket, subprocess, sys, sysconfig, time"
     )
     daemon_index = command.index("-m agency.harness.daemon")
     assert bootstrap_index < daemon_index
@@ -176,7 +212,7 @@ def test_pinned_harness_python_path_is_passed_through_for_the_daemon_to_check_it
         harnessadapterconfig(binary_path=str(FAKE_CLAUDE)),
         sandboxconfig(harness_python_path="/opt/e1a1-venv/bin/python"),
     )
-    monkeypatch.setattr(launcher, "_is_ready", lambda _handle, timeout_s=0.5: True)
+    monkeypatch.setattr(launcher, "_is_ready", lambda _handle, timeout_s=0.5, **_kw: True)
     launcher.ensure_harness_daemon(
         sandbox,
         "/tmp/agency/gw/run/host-agent.sock",
@@ -197,11 +233,12 @@ def test_ensure_harness_daemon_waits_for_readiness_before_returning(monkeypatch,
     sandbox = _fake_sandbox(tmp_path)
     probes = []
 
-    def ready(_handle, timeout_s=0.5):
+    def ready(_handle, timeout_s=0.5, **_kw):
         probes.append(timeout_s)
         return len(probes) == 3
 
     monkeypatch.setattr(launcher, "_is_ready", ready)
+    monkeypatch.setattr(launcher, "_READY_POLL_INTERVAL_S", 0.01)
 
     launcher.ensure_harness_daemon(
         sandbox,
@@ -214,6 +251,40 @@ def test_ensure_harness_daemon_waits_for_readiness_before_returning(monkeypatch,
     assert len(probes) == 3
 
 
+def test_readiness_polling_reuses_one_client_and_closes_it(monkeypatch, tmp_path):
+    sandbox = _fake_sandbox(tmp_path)
+    created, probes = [], []
+
+    class _PollClient:
+        closed = False
+
+        def is_ready(self):
+            probes.append(self)
+            return len(probes) == 4
+
+        def close(self):
+            self.closed = True
+
+    def client(self, timeout_s=300.0):
+        created.append(timeout_s)
+        return poll_client
+
+    poll_client = _PollClient()
+    monkeypatch.setattr(launcher.DaemonHandle, "client", client)
+    monkeypatch.setattr(launcher, "_READY_POLL_INTERVAL_S", 0.01)
+
+    launcher.ensure_harness_daemon(
+        sandbox, "/tmp/host.sock", "agent-1", "claude_code", timeout_s=5.0
+    )
+
+    assert len(probes) == 4 and set(probes) == {poll_client}
+    assert created.count(0.5) >= 1 and poll_client.closed
+
+
+def test_readiness_poll_interval_is_half_a_second():
+    assert launcher._READY_POLL_INTERVAL_S == 0.5
+
+
 def test_ensure_harness_daemon_resets_deadline_on_fresh_progress_ping(monkeypatch, tmp_path):
     """A slow-but-still-progressing bootstrap (still pinging /record_event)
     must not time out just because total elapsed time exceeds timeout_s --
@@ -223,35 +294,33 @@ def test_ensure_harness_daemon_resets_deadline_on_fresh_progress_ping(monkeypatc
     monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: False)
 
     progress = SimpleNamespace(last_bootstrap_ping_ts=None)
+    clock = SimpleNamespace(now=0.0)
 
-    def ping_after_a_bit():
-        time.sleep(0.15)
-        progress.last_bootstrap_ping_ts = time.monotonic()
+    def sleep(seconds):
+        clock.now += seconds
+        if clock.now >= 0.15 and progress.last_bootstrap_ping_ts is None:
+            progress.last_bootstrap_ping_ts = clock.now
 
-    thread = threading.Thread(target=ping_after_a_bit)
-    thread.start()
-    start = time.monotonic()
-    try:
-        with pytest.raises(RuntimeError):
-            launcher.ensure_harness_daemon(
-                sandbox,
-                "/tmp/host.sock",
-                "agent-1",
-                "claude_code",
-                timeout_s=0.2,
-                progress_source=progress,
-            )
-        elapsed = time.monotonic() - start
-    finally:
-        thread.join()
+    monkeypatch.setattr(launcher, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    monkeypatch.setattr(launcher, "_READY_POLL_INTERVAL_S", 0.05)
+    with pytest.raises(RuntimeError):
+        launcher.ensure_harness_daemon(
+            sandbox,
+            "/tmp/host.sock",
+            "agent-1",
+            "claude_code",
+            timeout_s=0.2,
+            progress_source=progress,
+        )
     # Without the reset this would time out at ~0.2s; the ping at ~0.15s
     # should push the deadline out to ~0.35s instead.
-    assert elapsed > 0.3
+    assert clock.now > 0.3
 
 
 def test_ensure_harness_daemon_ignores_progress_source_with_no_ping_yet(monkeypatch, tmp_path):
     sandbox = _fake_sandbox(tmp_path)
     monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: False)
+    monkeypatch.setattr(launcher, "_READY_POLL_INTERVAL_S", 0.05)
     progress = SimpleNamespace(last_bootstrap_ping_ts=None)
 
     start = time.monotonic()
@@ -271,7 +340,9 @@ def test_ensure_harness_daemon_ignores_progress_source_with_no_ping_yet(monkeypa
 def test_duplicate_ensure_reuses_ready_daemon_without_relaunching(monkeypatch, tmp_path):
     sandbox = _fake_sandbox(tmp_path)
     readiness = iter([True, True])
-    monkeypatch.setattr(launcher, "_is_ready", lambda _handle, timeout_s=0.5: next(readiness))
+    monkeypatch.setattr(
+        launcher, "_is_ready", lambda _handle, timeout_s=0.5, **_kw: next(readiness)
+    )
 
     first = launcher.ensure_harness_daemon(
         sandbox,
@@ -299,7 +370,7 @@ def test_daemon_log_is_preclaimed_host_side_before_container_can_write_it(monkey
     what keeps it out of root's hands regardless of which side writes to it
     first. See _preclaim_host_daemon_log's docstring for the full story."""
     sandbox = _fake_sandbox(tmp_path)
-    monkeypatch.setattr(launcher, "_is_ready", lambda _handle, timeout_s=0.5: True)
+    monkeypatch.setattr(launcher, "_is_ready", lambda _handle, timeout_s=0.5, **_kw: True)
 
     launcher.ensure_harness_daemon(
         sandbox,
@@ -321,7 +392,7 @@ def test_daemon_config_forwards_adapter_and_ptrace_settings_without_credentials(
         harnessadapterconfig(
             binary_path=str(FAKE_CLAUDE), stream_keepalive_s=7.5, allow_subagents=True
         ),
-        llmconfig(api_key="secret"),
+        llmconfig(provider="anthropic", api_key="secret"),
         agentconfig(harness="claude_code"),
     )
 
@@ -331,8 +402,8 @@ def test_daemon_config_forwards_adapter_and_ptrace_settings_without_credentials(
     assert result["sandbox"]["harness_python_path"] is None
     assert result["harness_adapter"]["allow_subagents"] is True
     assert result["ptrace"]["syscalls"] == list(config.ptrace.syscalls)
-    # llmconfig isn't one of the three namespaces this function forwards at
-    # all -- its secret never has a chance to leak through here.
+    assert result["llm_provider"] == "anthropic"
+    # Only the provider identifier crosses this boundary, never credentials.
     assert "llm" not in result
     assert not any("secret" in json.dumps(section) for section in result.values())
 
@@ -472,3 +543,34 @@ def test_ensure_harness_daemon_clears_a_bootstrap_failure_left_by_an_earlier_lau
 
     assert handle.engine_name == "agent-1"
     assert progress.bootstrap_failure is None
+
+
+def test_daemon_config_rejects_system_owned_env_vars_and_ports_on_the_host():
+    import pytest
+
+    from agency.configs.agconfig import RESERVED_PORTS, agconfig
+
+    config = agconfig()
+    config.sandbox.env_vars = {"ANTHROPIC_BASE_URL": "http://elsewhere"}
+    with pytest.raises(ValueError, match="reserved for the system"):
+        launcher._daemon_config(config)
+
+    config = agconfig()
+    config.sandbox.harness_api_ports = [min(RESERVED_PORTS)]
+    with pytest.raises(ValueError, match="reserved for the system"):
+        launcher._daemon_config(config)
+
+
+def test_bootstrap_install_carries_the_pep_668_override_when_the_marker_exists():
+    script = shlex.split(
+        launcher._package_bootstrap_command(
+            sys.executable,
+            ("fastapi",),
+            True,
+            engine_name="agent-1",
+            container_host_uds_path="/unused.sock",
+        )
+    )[2]
+    compile(script, "bootstrap", "exec")
+    assert "EXTERNALLY-MANAGED" in script and "--break-system-packages" in script
+    assert "*flags, *missing" in script

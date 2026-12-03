@@ -7,16 +7,19 @@ import json
 import os
 import uuid
 from functools import partial
+from pathlib import Path
 
 from fastapi import Request
 
 from ...llm.response_check import tool_arguments_complete
 from ...llm.message_store import with_tool_schema
+from ...native_harness.usage import prompt_tokens
+from .. import agharness
 from .base import AdapterRuntime, AttemptResult, HarnessAdapter, fetch_context_limit
 from ..pins import managed_binary
 from ..common import extract_bearer_token
 from .pty.driver import _HookPtyDriver, run_pty_attempt
-from .streaming import start_streaming_response, stream_response
+from .streaming import start_streaming_response, stream_response, upstream_error
 
 
 def codex_available() -> bool:
@@ -47,6 +50,28 @@ def _responses_content_to_blocks(content) -> "list[dict]":
                 {"type": _responses_native_block_type(itype), "index": len(blocks), "data": item}
             )
     return blocks
+
+
+def _tool_result_block(call_id: str, content) -> dict:
+    """One agency tool_result block from a Responses function_call_output.
+
+    Multipart output (image parts and other structured content) is kept as
+    raw_content the same way the Claude adapter keeps it, rather than
+    flattened to text alone."""
+    block = {
+        "type": "tool_result",
+        "index": 0,
+        "tool_call_id": call_id,
+        "text": _responses_content_to_text(content),
+    }
+    if isinstance(content, list):
+        has_non_text = any(
+            not (isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text"))
+            for c in content
+        )
+        if has_non_text:
+            block["raw_content"] = content
+    return block
 
 
 def _flatten_unknown_fragment(fragment) -> dict:
@@ -144,16 +169,24 @@ def _responses_tools_to_agency(routes) -> "list[dict] | None":
                 "required": ["input"],
                 "additionalProperties": False,
             }
-        converted.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": description,
-                    "parameters": parameters,
-                },
-            }
-        )
+        extra_fields = {
+            k: v
+            for k, v in t.items()
+            if k not in ("name", "description", "parameters", "type", "format")
+        }
+        converted_tool = {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            },
+        }
+        # A non-empty side dict rides so a future Responses tool field
+        # survives; an empty one adds nothing.
+        if extra_fields:
+            converted_tool["responses_tool_fields"] = extra_fields
+        converted.append(converted_tool)
     return converted or None
 
 
@@ -234,7 +267,7 @@ def _output_items(message: dict, tool_routes) -> "list[dict]":
                 "id": f"msg_{uuid.uuid4().hex}",
                 "status": "completed",
                 "role": "assistant",
-                "content": [{"type": "output_text", "text": b["text"], "annotations": []}],
+                "content": [{"type": "output_text", "text": b.get("text", ""), "annotations": []}],
             }
             if b.get("phase"):
                 item["phase"] = b["phase"]
@@ -248,17 +281,129 @@ def _output_items(message: dict, tool_routes) -> "list[dict]":
     return output
 
 
+# models-manager/src/model_info.rs: model_info_from_slug's max_context_window.
+CODEX_UNKNOWN_MODEL_MAX_WINDOW = 272_000
+# The instructions Codex gives a model it does not know
+# (codex-rs/models-manager/prompt.md, unchanged from rust-v0.147.0 through
+# rust-v0.172.0; Codex is Apache-2.0).
+_CODEX_PROMPT = Path(__file__).with_name("codex_prompt.md")
+
+
+def _without_update_plan_instructions(instructions: str) -> str:
+    """codex-rs/prompts/src/update_plan_instructions.rs at rust-v0.172.0.
+
+    Codex strips its update_plan guidance from its own prompt when that tool
+    is disabled (the default), but not when a model catalog is configured,
+    so a catalog entry must carry the already-stripped text."""
+    lines = instructions.splitlines(keepends=True)
+    rendered = []
+    index = 0
+    while index < len(lines):
+        line = lines[index].rstrip()
+        if line in (
+            "## Planning",
+            "## `update_plan`",
+            "## Plan tool",
+            "## Plan Mode vs update_plan tool",
+        ):
+            end = next(
+                (
+                    following
+                    for following in range(index + 1, len(lines))
+                    if lines[following].startswith("# ") or lines[following].startswith("## ")
+                ),
+                len(lines),
+            )
+            is_checklist_section = line != "## Planning" or any(
+                section_line.startswith("You have access to an `update_plan` tool")
+                or section_line.startswith("When `update_plan` is available, follow this section")
+                for section_line in lines[index:end]
+            )
+            if is_checklist_section:
+                index = end
+                continue
+        if (
+            line == "Progress visibility:"
+            and index + 1 < len(lines)
+            and lines[index + 1].startswith("If update_plan is available")
+        ):
+            index += 2
+            if index < len(lines) and not lines[index].strip():
+                index += 1
+            continue
+        if line.startswith("- Use the plan tool ") or line.startswith(
+            "- If you create a checklist or task list,"
+        ):
+            index += 1
+            while index < len(lines) and lines[index][:1] in (" ", "\t"):
+                index += 1
+            continue
+        rendered.append(lines[index])
+        index += 1
+    return "".join(rendered)
+
+
+def codex_model_catalog(model: str, context_window: int) -> dict:
+    """A one-model `model_catalog_json`: what Codex builds for a model it does
+    not know (model_info_from_slug), with the real context window.
+    tests/harness/test_context_window_live.py checks that Codex sends the same
+    request with it as without it."""
+    return {
+        "models": [
+            {
+                "slug": model,
+                "display_name": model,
+                "description": None,
+                "supported_reasoning_levels": [],
+                "shell_type": "default",
+                "visibility": "none",
+                "supported_in_api": True,
+                "priority": 99,
+                "additional_speed_tiers": [],
+                "service_tiers": [],
+                "availability_nux": None,
+                "upgrade": None,
+                "model_messages": {
+                    "instructions_template": _without_update_plan_instructions(
+                        _CODEX_PROMPT.read_text()
+                    )
+                },
+                "include_skills_usage_instructions": False,
+                "include_plugin_usage_instructions": False,
+                "include_apps_usage_instructions": False,
+                "default_reasoning_summary": "auto",
+                "support_verbosity": False,
+                "default_verbosity": None,
+                "apply_patch_tool_type": None,
+                "web_search_tool_type": "text",
+                "truncation_policy": {"mode": "bytes", "limit": 10_000},
+                "supports_parallel_tool_calls": False,
+                "supports_image_detail_original": False,
+                "context_window": context_window,
+                "max_context_window": context_window,
+                "effective_context_window_percent": 95,
+                "experimental_supported_tools": [],
+                "supports_search_tool": False,
+                "use_responses_lite": False,
+            }
+        ]
+    }
+
+
 def _responses_usage(usage: "dict | None") -> dict:
+    """Responses-format usage. Codex compacts on `total_tokens` and takes
+    `cached_tokens` as a part of `input_tokens` (OpenAI's convention), so
+    `input_tokens` is the whole prompt whichever way the backend counted."""
     usage = usage or {}
-    input_tokens = usage.get("prompt_tokens", 0)
+    prompt = prompt_tokens(usage)
     output_tokens = usage.get("completion_tokens", 0)
     result = {
-        "input_tokens": input_tokens,
+        "input_tokens": prompt.total,
         "output_tokens": output_tokens,
-        "total_tokens": input_tokens + output_tokens,
+        "total_tokens": prompt.total + output_tokens,
     }
-    if usage.get("cached_tokens") is not None:
-        result["input_tokens_details"] = {"cached_tokens": usage["cached_tokens"]}
+    if prompt.cache_read or usage.get("cached_tokens") is not None:
+        result["input_tokens_details"] = {"cached_tokens": prompt.cache_read}
     if usage.get("reasoning_tokens") is not None:
         result["output_tokens_details"] = {"reasoning_tokens": usage["reasoning_tokens"]}
     return result
@@ -304,13 +449,29 @@ def _sse(event_type: str, data: dict) -> str:
     return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
 
 
+def _provider_error_response(exc):
+    from fastapi.responses import JSONResponse, Response
+
+    body = getattr(exc, "provider_error", None)
+    _message, status, _transient = upstream_error(exc)
+    headers = getattr(exc, "provider_headers", None)
+    if isinstance(body, str):
+        return Response(body, status_code=status, headers=headers)
+    if isinstance(body, dict):
+        return JSONResponse(body, status_code=status, headers=headers)
+    return None
+
+
 class CodexDriver(_HookPtyDriver):
     name = "codex"
+    require_completion_signal = True
     _HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop")
     _HOOK_PATH = ("hooks.json",)
 
     def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
         self._trusted_directory = False
+        self._model_label = (runtime.model or "").lower()
+        self._reasoning_effort = adapter.agconfig.llm.reasoning_effort
         super().__init__(adapter, runtime, root, session_id, blob, max_steps)
 
     def prompt_matches(self, prompt, expected):
@@ -323,13 +484,19 @@ class CodexDriver(_HookPtyDriver):
         )
 
     def _configure(self, adapter, runtime, max_steps):
+        self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
         adapter._write_codex_config(
             self.root,
             runtime.harness_base_url,
             runtime.model or "default",
             has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
-            context_limit=fetch_context_limit(runtime.harness_base_url, runtime.token),
+            context_limit=self.context_limit,
         )
+        self._installed_mcp_servers = agharness.mcp_config_for(
+            runtime.harness_base_url,
+            runtime.token,
+            has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
+        )["mcpServers"]
         with (self.root / "config.toml").open("a") as config:
             config.write('\n[projects."/workspace"]\ntrust_level = "trusted"\n')
         self.env.update(CODEX_HOME=str(self.root), AGENCY_PROXY_API_KEY=runtime.token)
@@ -345,19 +512,37 @@ class CodexDriver(_HookPtyDriver):
 
     def ready(self, handle):
         lines, x, y, _generation = handle.terminal_screen()
-        if not self._trusted_directory and any(
-            "Do you trust the contents of this directory?" in line for line in lines
-        ):
-            # check both the real and symbolic path on where codex was launched
+        trust_prompt = any(
+            "Do you trust the contents of this directory?" in line or "Trust this folder?" in line
+            for line in lines
+        )
+        if not self._trusted_directory and trust_prompt:
             cwd_variants = {self.cwd, os.path.realpath(self.cwd)}
             if any(any(variant in line for variant in cwd_variants) for line in lines) and any(
-                "1. Yes, continue" in line for line in lines
+                "1. Yes, continue" in line or "1. Trust and continue" in line for line in lines
             ):
                 self._trusted_directory = True
                 handle.write_terminal(b"\r")
             return False
-        # Require the actual composer, never silence or an old message in history.
-        return lines[y].strip().startswith("›") and x <= 3
+        # The loading composer is painted before config initialization. New
+        # sessions defer SessionStart until submission, so wait for the native
+        # model/settings footer rather than a lifecycle event that needs input.
+        model = getattr(self, "_model_label", "")
+        effort = getattr(self, "_reasoning_effort", None)
+        configured = any(
+            model in line.lower() and "·" in line and (not effort or effort in line.lower())
+            for line in lines
+        )
+        return configured and lines[y].strip().startswith("›") and x <= 3
+
+    def pasted(self, handle, wait_until, previous_generation):
+        def rendered():
+            lines, _x, _y, generation = handle.terminal_screen()
+            return generation != previous_generation and any(
+                "[Pasted Content" in line or "[Agency " in line for line in lines
+            )
+
+        wait_until(rendered, "native pasted input")
 
     def _stop_event(self, event, payload):
         event = super()._stop_event(event, payload)
@@ -403,6 +588,7 @@ class CodexDriver(_HookPtyDriver):
 
 
 class CodexAdapter(HarnessAdapter):
+    _CONFIG_HOME_IN_USER_DATA = True
     _DEFAULT_BINARY = "codex"
     _HARNESS = "codex"
     _PTY_DRIVER = CodexDriver
@@ -437,12 +623,28 @@ class CodexAdapter(HarnessAdapter):
         context_limit: "int | None" = None,
     ) -> None:
         toml_text = f'model = "{model}"\nmodel_provider = "{self._PROVIDER_NAME}"\n'
+        for config_name, field in (
+            ("model_reasoning_effort", "reasoning_effort"),
+            ("model_reasoning_summary", "reasoning_summary"),
+        ):
+            value = getattr(self.agconfig.llm, field, None)
+            if value is not None:
+                toml_text += f"{config_name} = {json.dumps(value)}\n"
+        if not self.agconfig.harness_adapter.allow_subagents:
+            toml_text += "features.multi_agent = false\n"
         if context_limit is not None:
             # Codex only knows the context window for its own house models --
             # for a name it doesn't recognize (any model proxied behind
             # agency), it silently assumes some default that can be far off
             # from what the actual backend supports. This is the real number.
             toml_text += f"model_context_window = {int(context_limit)}\n"
+            if context_limit > CODEX_UNKNOWN_MODEL_MAX_WINDOW:
+                # ...which Codex 0.147.0 caps at the unknown model's
+                # max_context_window (272K). A catalog entry for the model
+                # lifts the cap; it is the same fallback metadata otherwise.
+                catalog = Path(config_home) / "model_catalog.json"
+                catalog.write_text(json.dumps(codex_model_catalog(model, int(context_limit))))
+                toml_text += f"model_catalog_json = {json.dumps(str(catalog.resolve()))}\n"
         retry_settings = ""
         for name in ("request_max_retries", "stream_max_retries"):
             value = getattr(self.agconfig.llm, "codex_" + name, None)
@@ -489,8 +691,12 @@ class CodexAdapter(HarnessAdapter):
                 return _auth_error()
             body = await request.json()
             model = router.resolve_model(token)
-            await self._report_untranslated_fields(router, token, body)
-            agency_context = self._format_context_harness_to_agency(body)
+            native = self.agconfig.llm.provider == "openai_responses"
+            if not native:
+                await self._report_untranslated_fields(router, token, body)
+            agency_context = self._format_context_harness_to_agency(
+                body, request.headers, request.query_params
+            )
             # Keep routing request-local: one adapter serves multiple tokens.
             tool_routes = _responses_tool_routes(body)
             if body.get("stream"):
@@ -505,8 +711,18 @@ class CodexAdapter(HarnessAdapter):
                 )
                 # This adapter already buffers through `done`; see
                 # start_streaming_response for why the first frame comes first.
-                return await start_streaming_response(request, frames)
-            agency_response = await anyio.to_thread.run_sync(router.dispatch, token, agency_context)
+                return await start_streaming_response(
+                    request, frames, error_response=_provider_error_response
+                )
+            try:
+                agency_response = await anyio.to_thread.run_sync(
+                    router.dispatch, token, agency_context
+                )
+            except Exception as exc:
+                response = _provider_error_response(exc)
+                if response is not None:
+                    return response
+                raise
             try:
                 payload = self._format_context_agency_to_harness(
                     agency_response, model, tool_routes=tool_routes
@@ -544,7 +760,15 @@ class CodexAdapter(HarnessAdapter):
         except Exception:  # noqa: S110 - a diagnostic must never fail a model request
             pass
 
-    def _format_context_harness_to_agency(self, raw_request: dict) -> dict:
+    def _format_context_harness_to_agency(
+        self, raw_request: dict, headers=None, query_params=None
+    ) -> dict:
+        if self.agconfig.llm.provider == "openai_responses":
+            from ...llm.responses_native import context_from_request
+
+            return context_from_request(raw_request, headers, query_params)
+        from ...llm.message_store import request_envelope_parts
+
         messages: "list[dict]" = []
 
         instructions = raw_request.get("instructions")
@@ -593,12 +817,7 @@ class CodexAdapter(HarnessAdapter):
                         {
                             "role": "tool",
                             "blocks": [
-                                {
-                                    "type": "tool_result",
-                                    "index": 0,
-                                    "tool_call_id": item.get("call_id", ""),
-                                    "text": _responses_content_to_text(item.get("output")),
-                                }
+                                _tool_result_block(item.get("call_id", ""), item.get("output"))
                             ],
                         }
                     )
@@ -656,23 +875,46 @@ class CodexAdapter(HarnessAdapter):
         for message in grouped:
             for index, block in enumerate(message["blocks"]):
                 block["index"] = index
+        # Whole-envelope carry: every body field the translation does not read
+        # rides as request_extra; consumed originals ride as request_consumed.
+        body_envelope = {
+            k: v
+            for k, v in raw_request.items()
+            if k not in ("instructions", "input", "tools", "tool_choice")
+        }
+        extra, consumed, fwd_headers, query = request_envelope_parts(
+            body_envelope, headers, query_params
+        )
         return {
             "messages": with_tool_schema(
                 grouped,
                 _responses_tools_to_agency(_responses_tool_routes(raw_request)),
                 _responses_tool_choice_to_agency(raw_request.get("tool_choice")),
+                extra or None,
+                consumed or None,
+                fwd_headers or None,
+                query or None,
             )
         }
 
     def _format_context_agency_to_harness(
         self, agency_response: dict, model: str, *, tool_routes=None
     ) -> dict:
+        from ...llm.responses_native import response_fields
+
+        native = response_fields(agency_response["message"])
+        if native is not None and "response" in native:
+            return native["response"]
         response = {
             "id": f"resp_{uuid.uuid4().hex}",
             "object": "response",
             "model": model,
             "usage": _responses_usage(agency_response.get("usage")),
         }
+        # Every other field of the agency response rides under its own name.
+        for key, value in agency_response.items():
+            if key not in ("message", "usage", "stop_reason", "structured_output_complete"):
+                response[key] = value
         reason = _incomplete_reason(agency_response.get("stop_reason"))
         if reason is not None:
             # A cut-off turn carries no output items: whatever was generated
@@ -694,6 +936,8 @@ class CodexAdapter(HarnessAdapter):
         return {**response, "status": "completed", "output": output}
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str, *, tool_routes=None):
+        from ...llm.responses_native import response_fields
+
         request_id = f"resp_{uuid.uuid4().hex}"
         for item in agency_stream:
             if item["type"] == "delta":
@@ -701,6 +945,15 @@ class CodexAdapter(HarnessAdapter):
                 # retract them, so wait for the authoritative host checkpoint.
                 continue
 
+            native = response_fields(item["message"])
+            if native is not None and "events" in native:
+                if not native["events"]:
+                    # Commit the original HTTP 200, then close the empty stream.
+                    # Otherwise first-frame validation synthesizes an HTTP 502.
+                    yield ""
+                for event in native["events"]:
+                    yield _sse(event.get("type", "message"), event)
+                return
             reason = _incomplete_reason(item.get("stop_reason"))
             # Built before the first frame: anything that cannot be sent to
             # Codex raises here, where it still becomes an HTTP error.

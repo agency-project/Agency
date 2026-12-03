@@ -1,6 +1,7 @@
 """Claude backend, via the first-party Anthropic API (api.anthropic.com)."""
 
 from __future__ import annotations
+import copy
 import json
 import os
 import re
@@ -8,8 +9,8 @@ from dataclasses import dataclass
 
 import httpx
 
+from . import portable_content, prompt_cache
 from .agllm import agllm
-from .message_store import split_tool_schema
 from .openai_responses import ENCRYPTED_REASONING_TAG
 
 try:
@@ -128,8 +129,6 @@ def _known_anthropic_context_window(model: str) -> "int | None":
     return info.context_window if info is not None else None
 
 
-_CACHE_CONTROL = {"type": "ephemeral"}  # prompt-caching breakpoint, default 5-minute TTL
-
 # Asks the API to drop a replayed thinking block whose conversation changed
 # since it was produced (and every thinking block after it), instead of
 # rejecting the request. Message patches (llm/message_store.py) and harnesses
@@ -141,8 +140,13 @@ _DROP_MISMATCHED_THINKING = {
 }
 
 
-def _serialize_sdk_object(obj):
+def _serialize_sdk_object(obj, *, exclude_unset=False):
     dump = getattr(obj, "model_dump", None)
+    if dump is not None and exclude_unset:
+        try:
+            return dump(exclude_unset=True)
+        except TypeError:
+            pass  # Older SDK/test objects need only the original dump API.
     return dump() if dump is not None else obj
 
 
@@ -205,24 +209,66 @@ def _flatten_unknown_fragment(fragment) -> dict:
 
 
 def _unknown_block_to_anthropic(b: dict) -> dict:
+    """An anthropic-prefixed block back on the Anthropic wire.
+
+    A list of stream fragments is merged (concatenating string fields) into
+    the block the provider originally sent; every other payload rides
+    nested under ``data`` so it reconstructs byte-identically and no payload
+    key can collide with the wire's field names."""
     data = b.get("data")
-    fragments = data if isinstance(data, list) else [data]
-    merged: dict = {}
-    for fragment in fragments:
-        flat = _flatten_unknown_fragment(fragment)
-        for k, v in flat.items():
-            if isinstance(v, str) and isinstance(merged.get(k), str):
-                merged[k] += v
-            else:
-                merged[k] = v
-    merged["type"] = b["type"][len(_ANTHROPIC_TYPE_PREFIX) :]
-    return merged
+    if (
+        isinstance(data, list)
+        and data
+        and all(
+            isinstance(fragment, dict) and ("start" in fragment or "deltas" in fragment)
+            for fragment in data
+        )
+    ):
+        merged: dict = {}
+        for fragment in data:
+            flat = _flatten_unknown_fragment(fragment)
+            for k, v in flat.items():
+                if isinstance(v, str) and isinstance(merged.get(k), str):
+                    merged[k] += v
+                else:
+                    merged[k] = v
+        merged["type"] = b["type"][len(_ANTHROPIC_TYPE_PREFIX) :]
+        return merged
+    if isinstance(data, dict):
+        # Own-dialect ingress stored the whole native block; spreading it
+        # back reconstructs it byte-identically.
+        native = dict(data)
+        original_type = native.get("type")
+        native["type"] = b["type"][len(_ANTHROPIC_TYPE_PREFIX) :]
+        if original_type is not None and original_type != native["type"]:
+            native["original_type"] = original_type
+        return native
+    return {"type": b["type"][len(_ANTHROPIC_TYPE_PREFIX) :], "data": data}
+
+
+def _foreign_block_to_anthropic(block: dict) -> dict:
+    """A foreign-dialect block on the Anthropic wire: its native form via the
+    catch-all. A provider that cannot accept it says so itself; agency never
+    silently decides what to drop."""
+
+    legacy = portable_content.portable_from_prefixed(block)
+    if legacy is not None:
+        converter = (
+            portable_content.image_to_anthropic
+            if legacy["type"] == "image"
+            else portable_content.document_to_anthropic
+        )
+        return converter(legacy)
+    return portable_content.native_replay(block)
 
 
 def _text_block_to_anthropic(b: dict) -> dict:
     block = {"type": "text", "text": b["text"]}
     if b.get("citations"):
         block["citations"] = b["citations"]
+    marker = prompt_cache.anthropic_marker(b)
+    if marker is not None:
+        block["cache_control"] = marker
     return block
 
 
@@ -247,8 +293,42 @@ def _flush_deferred_text(out: list[dict], deferred: "list[str]") -> None:
     deferred.clear()
 
 
-def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, list[dict]]":
-    system_parts: list[str] = []
+def _anthropic_content_blocks(blocks: "list[dict]") -> "list[dict]":
+    """Anthropic content blocks for a user-role message.
+
+    Structural, not a type list: text, thinking, tool_use and portable
+    content get their wire shapes, every other block rides the catch-all
+    as its native form. Nothing is dropped for lack of a table entry."""
+
+    content_blocks: "list[dict]" = []
+    for b in blocks:
+        if b["type"] == "metadata":
+            # Host bookkeeping, not model-visible content.
+            continue
+        if b["type"] == "text":
+            content_blocks.append(_text_block_to_anthropic(b))
+        elif b["type"] == "image":
+            content_blocks.append(portable_content.image_to_anthropic(b))
+        elif b["type"] == "document":
+            content_blocks.append(portable_content.document_to_anthropic(b))
+        elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
+            content_blocks.append(_unknown_block_to_anthropic(b))
+        else:
+            legacy = portable_content.portable_from_prefixed(b)
+            if legacy is not None:
+                converter = (
+                    portable_content.image_to_anthropic
+                    if legacy["type"] == "image"
+                    else portable_content.document_to_anthropic
+                )
+                content_blocks.append(converter(legacy))
+            else:
+                content_blocks.append(portable_content.native_replay(b))
+    return content_blocks
+
+
+def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None, list[dict]]":
+    system_parts: "list" = []
     out: list[dict] = []
     conversation_started = False
     # tool_use ids of the latest assistant turn still waiting for a result,
@@ -266,11 +346,17 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
                 pending_tool_ids.clear()
                 _flush_deferred_text(out, deferred_text)
         if role in _SYSTEM_CLASS_ROLES:
-            text = "".join(b["text"] for b in blocks if b["type"] == "text")
-            if not text:
+            text = portable_content.text_of(blocks)
+            non_text = [b for b in blocks if b["type"] != "text"]
+            if not text and not non_text:
                 continue
             if not conversation_started:
-                system_parts.append(text)
+                if non_text:
+                    # System blocks, not just system text: the whole message
+                    # rides; the provider decides what a system block means.
+                    system_parts.append(_anthropic_content_blocks(blocks))
+                else:
+                    system_parts.append(text)
             else:
                 print(
                     f"[anthropic] WARNING: harness emitted a mid-conversation "
@@ -284,22 +370,21 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
                 else:
                     out.append({"role": "user", "content": text})
         elif role == "user":
-            has_non_text = any(b["type"] != "text" for b in blocks)
+            has_non_text = not all(
+                b.get("type") == "text" and set(b) <= {"type", "index", "text"} for b in blocks
+            )
             if not has_non_text:
-                text = "".join(b["text"] for b in blocks if b["type"] == "text")
+                text = portable_content.text_of(blocks)
                 out.append({"role": "user", "content": text})
             else:
-                content_blocks = []
-                for b in blocks:
-                    if b["type"] == "text":
-                        content_blocks.append(_text_block_to_anthropic(b))
-                    elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
-                        content_blocks.append(_unknown_block_to_anthropic(b))
-                out.append({"role": "user", "content": content_blocks})
+                out.append({"role": "user", "content": _anthropic_content_blocks(blocks)})
         elif role == "assistant":
             anthropic_blocks: list[dict] = []
             dropped_thinking = 0
             for b in blocks:
+                if b["type"] == "metadata":
+                    # Host bookkeeping, not model-visible content.
+                    continue
                 if b["type"] == "text":
                     anthropic_blocks.append(_text_block_to_anthropic(b))
                 elif b["type"] == "thinking":
@@ -331,6 +416,8 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
                     )
                 elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
                     anthropic_blocks.append(_unknown_block_to_anthropic(b))
+                else:
+                    anthropic_blocks.append(_foreign_block_to_anthropic(b))
             if dropped_thinking:
                 _warn_once(
                     ("thinking", "unsigned"),
@@ -341,7 +428,7 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
                     # Nothing but foreign reasoning -- an empty assistant turn
                     # would itself be rejected.
                     continue
-            text_only = "".join(b["text"] for b in blocks if b["type"] == "text")
+            text_only = portable_content.text_of(blocks)
             out.append({"role": "assistant", "content": anthropic_blocks or text_only})
             pending_tool_ids = {b["id"] for b in anthropic_blocks if b["type"] == "tool_use"}
         elif role == "tool":
@@ -351,8 +438,22 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
             result = {
                 "type": "tool_result",
                 "tool_use_id": result_block.get("tool_call_id", "") if result_block else "",
-                "content": raw_content if raw_content is not None else content,
             }
+            if raw_content is not None:
+                # Structured content rides in the content slot, with the
+                # block's own text as a leading text part so neither is lost.
+                parts = raw_content if isinstance(raw_content, list) else [raw_content]
+                result["content"] = ([{"type": "text", "text": content}] if content else []) + list(
+                    parts
+                )
+            else:
+                result["content"] = content
+            if result_block:
+                # Every other field of the result block rides on the wire
+                # block: error flags and future fields alike.
+                for key, value in result_block.items():
+                    if key not in ("type", "index", "text", "tool_call_id", "raw_content"):
+                        result[key] = value
             prev_content = out[-1]["content"] if out and out[-1]["role"] == "user" else None
             if isinstance(prev_content, list):
                 prev_content.append(result)
@@ -362,7 +463,15 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[str | None, li
             if not pending_tool_ids:
                 _flush_deferred_text(out, deferred_text)
     _flush_deferred_text(out, deferred_text)
-    return ("\n\n".join(system_parts) or None), out
+    text_parts = [part for part in system_parts if isinstance(part, str)]
+    if len(text_parts) == len(system_parts):
+        return ("\n\n".join(system_parts) or None), out
+    # Mixed text and block system parts: the wire system field is a content
+    # block list, so text parts become text blocks and block parts ride.
+    system_blocks = [
+        {"type": "text", "text": part} if isinstance(part, str) else part for part in system_parts
+    ]
+    return (system_blocks or None), out
 
 
 def _agency_tools_to_anthropic(tools: "list[dict] | None") -> "list[dict] | None":
@@ -382,6 +491,22 @@ def _agency_tools_to_anthropic(tools: "list[dict] | None") -> "list[dict] | None
         # explicit True is forwarded.
         if fn.get("strict") is True:
             tool["strict"] = True
+        # A harness's extra tool fields ride back out, each under its own
+        # name; a future tool field survives the round trip.
+        for fields_key in (
+            "anthropic_tool_fields",
+            "responses_tool_fields",
+            "chatcompletions_tool_fields",
+        ):
+            for k, v in (t.get(fields_key) or {}).items():
+                tool.setdefault(k, copy.deepcopy(v))
+        # A Chat Completions harness's extras ride inside the function dict.
+        for k, v in fn.items():
+            if k not in ("name", "description", "parameters", "strict"):
+                tool.setdefault(k, copy.deepcopy(v))
+        # A harness's own tool-level cache marker rides the wire tool.
+        if t.get("cache_control") is not None:
+            tool.setdefault("cache_control", copy.deepcopy(t["cache_control"]))
         converted.append(tool)
     return converted
 
@@ -495,19 +620,8 @@ def _effort_for_model(effort: "str | None", model: str, info: "_AnthropicModelIn
     return None
 
 
-def _with_cache_control(content):
-    """Return `content` with cache_control on its last block, normalizing a
-    bare string into a single text block first (cache_control attaches to a
-    content block, not to a string). Caller must pass content it's safe to
-    mutate — _agency_messages_to_anthropic() always builds fresh lists/dicts,
-    never a reference into the caller's original messages."""
-    if isinstance(content, str):
-        content = [{"type": "text", "text": content}]
-    else:
-        content = list(content)
-    if content:
-        content[-1] = {**content[-1], "cache_control": _CACHE_CONTROL}
-    return content
+class _NativeBackendRequest(dict):
+    """Transport marker, kept out of the provider's JSON/keyword arguments."""
 
 
 class _AnthropicBackend(agllm):
@@ -524,6 +638,8 @@ class _AnthropicBackend(agllm):
             api_key=self.agconfig.llm.api_key or os.environ.get("ANTHROPIC_API_KEY"),
             timeout=_anthropic_sdk_timeout(timeout),
         )
+        if self.agconfig.llm.base_url:
+            kwargs["base_url"] = self.agconfig.llm.base_url
         workspace_id = self.agconfig.llm.workspace_id or os.environ.get("ANTHROPIC_WORKSPACE_ID")
         if workspace_id:
             kwargs["default_headers"] = {"anthropic-workspace-id": workspace_id}
@@ -572,9 +688,24 @@ class _AnthropicBackend(agllm):
             close()
 
     def _format_context_agency_to_backend(self, request: dict) -> dict:
+        from .message_store import split_request_envelope
+
         model = self.agconfig.llm.model or ""
         info = _anthropic_model_info(model)
-        messages, tools, tool_choice, _extra = split_tool_schema(request["messages"])
+        messages, envelope = split_request_envelope(request["messages"])
+        tools, tool_choice = envelope["tools"], envelope["tool_choice"]
+        from .anthropic_native import NATIVE_REQUEST, request_from_agency
+
+        if NATIVE_REQUEST in envelope["extra"]:
+            return _NativeBackendRequest(
+                request_from_agency(
+                    messages,
+                    tools,
+                    tool_choice,
+                    envelope["extra"][NATIVE_REQUEST],
+                    self.agconfig.llm,
+                )
+            )
         system, anthropic_messages = _agency_messages_to_anthropic(messages)
         kwargs: dict = dict(
             model=model,
@@ -583,12 +714,10 @@ class _AnthropicBackend(agllm):
             or self.agconfig.llm.max_tokens
             or self.agconfig.llm.default_max_tokens,
         )
-        if system:
-            # Breakpoint on the system prompt: it's the largest, most static
-            # part of every request (agent instructions), and tools render
-            # before system in Anthropic's prefix order, so this one
-            # breakpoint caches tools + system together.
-            kwargs["system"] = [{"type": "text", "text": system, "cache_control": _CACHE_CONTROL}]
+        if isinstance(system, str):
+            system_blocks = [{"type": "text", "text": system}]
+        else:
+            system_blocks = list(system or [])
         sampling: dict = {}
         if self.agconfig.llm.temperature is not None:
             sampling["temperature"] = self.agconfig.llm.temperature
@@ -629,20 +758,47 @@ class _AnthropicBackend(agllm):
             # the header into the body's anthropic_beta.
             kwargs["extra_headers"] = {"anthropic-beta": _THINKING_BINDING_BETA}
             kwargs["extra_body"] = {"thinking": _DROP_MISMATCHED_THINKING}
-        if anthropic_messages:
-            # Second breakpoint on the latest turn. messages grows across
-            # calls in an agent loop, so this lets the *next* call read
-            # everything up to (not including) this turn from cache — the
-            # standard multi-turn caching pattern. Earlier breakpoints don't
-            # need to be resent; they remain valid read points.
-            anthropic_messages[-1] = dict(anthropic_messages[-1])
-            anthropic_messages[-1]["content"] = _with_cache_control(
-                anthropic_messages[-1]["content"]
+        # Agency's own cache markers (llmconfig.cache_policy, default auto):
+        # last tool definition, system prompt, conversation tail, within the
+        # 4-breakpoint budget. Harness-placed markers already lowered onto
+        # the wire above count against the budget and are never duplicated.
+        prompt_cache.mark_anthropic_request(
+            system_blocks, anthropic_messages, anthropic_tools, self._cache_placement()
+        )
+        if system_blocks:
+            kwargs["system"] = system_blocks
+        # Agency's fallback session-affinity key, when the harness emitted
+        # none of its own (prompt_cache.py): the Anthropic Messages wire has
+        # no cache-key body field, so the key rides metadata.user_id (the
+        # same slot Claude Code uses for its session identity).
+        affinity = prompt_cache.resolved_affinity_key(envelope, self._session_affinity_key())
+        if affinity:
+            kwargs.setdefault("extra_body", {}).setdefault("metadata", {})["user_id"] = (
+                prompt_cache.clamp_cache_key(affinity)
             )
+        # The riding envelope: every harness request field Agency did not
+        # consume reaches the provider under its own name, plus the harness's
+        # non-credential headers and query params. Dialect request fields
+        # (cache key, output cap, stream/toolcall/reasoning spellings) are
+        # translated, not replayed -- this backend emits its own form of
+        # each; the originals stay recorded in the store.
+        extra = prompt_cache.strip_dialect_request_fields(envelope["extra"])
+        if extra:
+            kwargs.setdefault("extra_body", {}).update(copy.deepcopy(extra))
+        headers = envelope["headers"]
+        if headers:
+            kwargs.setdefault("extra_headers", {}).update(copy.deepcopy(headers))
+        query = envelope["query"]
+        if query:
+            kwargs.setdefault("extra_query", {}).update(copy.deepcopy(query))
         return kwargs
 
     def _call_backend(self, backend_request: dict):
         client = self.make_client(self._client_timeout())
+        if isinstance(backend_request, _NativeBackendRequest):
+            # The CLI already owns retries. An SDK retry here multiplies its
+            # attempts and hides upstream errors from its own backoff policy.
+            client.max_retries = 0
         try:
             return client.messages.create(**backend_request)
         finally:
@@ -693,7 +849,7 @@ class _AnthropicBackend(agllm):
                 "index": len(blocks),
                 "usage": usage_dict,
                 "stop_reason": stop_reason,
-                "data": _serialize_sdk_object(raw_result),
+                "data": _serialize_sdk_object(raw_result, exclude_unset=True),
             }
         )
         return {
@@ -704,6 +860,8 @@ class _AnthropicBackend(agllm):
 
     def _call_backend_stream(self, backend_request: dict, on_client=None):
         client = self.make_client(self._client_timeout())
+        if isinstance(backend_request, _NativeBackendRequest):
+            client.max_retries = 0
         if on_client is not None:
             on_client(client)
         raw_stream = client.messages.create(stream=True, **backend_request)
@@ -725,11 +883,16 @@ class _AnthropicBackend(agllm):
         for event in raw_stream:
             etype = getattr(event, "type", None)
             if etype == "message_start":
+                metadata_events.append(
+                    {
+                        "event": "message_start",
+                        "data": _serialize_sdk_object(event, exclude_unset=True),
+                    }
+                )
                 usage = getattr(event.message, "usage", None)
                 if usage is not None:
                     usage_dump = _usage_to_dict(usage)
                     _merge_usage(usage_acc, usage_dump)
-                    metadata_events.append({"event": "message_start", "usage": usage_dump})
             elif etype == "content_block_start":
                 block = event.content_block
                 if block.type == "tool_use":
@@ -809,7 +972,10 @@ class _AnthropicBackend(agllm):
                 if delta_stop_reason is not None:
                     stop_reason = delta_stop_reason
                 metadata_events.append(
-                    {"event": "message_delta", "data": _serialize_sdk_object(event)}
+                    {
+                        "event": "message_delta",
+                        "data": _serialize_sdk_object(event, exclude_unset=True),
+                    }
                 )
 
         # If the stream ended (e.g. stop_reason="max_tokens") while a tool_use

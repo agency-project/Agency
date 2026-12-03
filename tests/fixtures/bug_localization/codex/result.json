@@ -1,0 +1,13 @@
+{
+ "instance_id": "django__django-11066",
+ "harness": "codex",
+ "backend": "litellm",
+ "model": "GLM-5.3",
+ "max_steps": 60,
+ "agname": "agent_alex_0000",
+ "status": "ok",
+ "reasoning": "RenameContentType._rename() derives `db` from the migration schema editor and uses it correctly for both router validation and ContentType retrieval: `ContentType.objects.db_manager(db).get_by_natural_key(...)`. However, the retrieved instance is saved with `content_type.save(update_fields={'model'})`. Django's Model.save() does not inherit the manager's database; without an explicit `using` argument, it calls `router.db_for_write()` and writes to the router-selected (commonly default) database. This is inconsistent with the surrounding `transaction.atomic(using=db)` block and causes the reported attempt to update `django_content_types` on the wrong database. The minimal correction is to save on the same alias used by the migration: `content_type.save(using=db, update_fields={'model'})`. The injection and operation classes otherwise route the relevant behavior correctly, so only `django/contrib/contenttypes/management/__init__.py` needs modification.",
+ "reported_files": [
+  "django/contrib/contenttypes/management/__init__.py"
+ ]
+}

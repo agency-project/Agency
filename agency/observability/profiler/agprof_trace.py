@@ -1,4 +1,4 @@
-"""Perfetto-compatible Chrome trace output for :mod:`agency.observability.profiler.agprof`.
+"""Chrome trace output for :mod:`agency.observability.profiler.agprof`.
 
 The emitter deliberately has no dependency on torch or the OpenTelemetry SDK.
 agprof's spans, resource samples, and GPU lease intervals all use
@@ -310,7 +310,7 @@ def _raw_trace_events(
         )
     # Explicit semantic parentage takes precedence. For Python/legacy slices,
     # connect the nearest enclosing slice on the same track, matching the
-    # nesting visible in Perfetto. Never infer causality across tracks.
+    # nesting visible in a trace viewer. Never infer causality across tracks.
     enclosing = {}
     stacks = {}
     for event in sorted(slices, key=lambda e: (e["ts"], -e["dur"])):
@@ -432,7 +432,7 @@ def build_trace(
     thread_labels=None,
     profile_root_pid: "int | None" = None,
 ) -> dict:
-    """Build a Chrome-trace document consumable by ``ui.perfetto.dev``."""
+    """Build a Chrome-trace document for external trace viewers."""
     prepared = _prepare_trace(
         records,
         samples,

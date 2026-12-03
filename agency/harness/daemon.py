@@ -14,10 +14,12 @@ import concurrent.futures
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Callable
@@ -28,9 +30,11 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from ..configs.agconfig import (
+    DEFAULT_HARNESS_API_PORT,
     agconfig as agconfig_cls,
     agentconfig,
     harnessadapterconfig,
+    llmconfig,
     ptraceconfig,
     sandboxconfig,
 )
@@ -43,7 +47,11 @@ from .executable import prepare_harness_executable_local
 from .protocol import HarnessAttemptRequest, HarnessAttemptResult
 from .servers import HarnessInteractionServer
 
-_HARNESS_API_PORT = 8766
+_HARNESS_API_PORT = DEFAULT_HARNESS_API_PORT
+
+# How long a redirect for the running attempt waits for that attempt to accept
+# redirects (its CLI acknowledged the prompt) before falling back to the queue.
+_REDIRECT_REGISTRATION_TIMEOUT_S = 60.0
 
 # Checked (and installed, if the harness Python isn't pinned) by a
 # dependency-free pre-exec step *before* this module is ever imported -- see
@@ -69,6 +77,11 @@ _REQUIRED_HARNESS_PACKAGES = (
 _SYSCALL_LOG_POOL = concurrent.futures.ThreadPoolExecutor(
     max_workers=4, thread_name_prefix="syscall-admission-log"
 )
+
+# The tracer thread blocks on these calls, so a lost host connection is
+# retried a few times and then fails the one syscall instead of the tracer.
+_HOST_CALL_RETRY_DELAYS_S = (0.05, 0.2, 0.8)
+_retry_wait = time.sleep
 
 
 class _HostSyscallPolicy:
@@ -116,15 +129,38 @@ class _HostSyscallPolicy:
 
     def check(self, _agent, syscall):
         if syscall.syscall in self._hooked_syscalls or syscall.syscall in self._ALWAYS_SYNCHRONOUS:
-            try:
-                return self._host_services.check_syscall_policy(self._attempt_token, syscall)
-            except Exception:
-                if self._host_services.validate_token(self._attempt_token):
-                    raise
-                # A retained CLI can reach another exec stop as its completed
-                # attempt is revoked. Deny it without killing the tracer that
-                # must still quiesce the tree for checkpointing.
-                return False, "inactive harness attempt", None, None, None
+            # One key for every attempt: the host admits the syscall once even
+            # when a retry follows a response that was lost in transit.
+            idempotency_key = uuid.uuid4().hex
+            transport_error = None
+            for delay in (*_HOST_CALL_RETRY_DELAYS_S, None):
+                try:
+                    return self._host_services.check_syscall_policy(
+                        self._attempt_token, syscall, idempotency_key
+                    )
+                except Exception as exc:
+                    if not self._host_services.validate_token(self._attempt_token):
+                        # A retained CLI can reach another exec stop as its
+                        # completed attempt is revoked. Deny it without killing
+                        # the tracer that must still quiesce the tree for
+                        # checkpointing.
+                        return False, "inactive harness attempt", None, None, None
+                    if not isinstance(exc, httpx.TransportError):
+                        raise
+                    transport_error = exc
+                if delay is not None:
+                    _retry_wait(delay)
+            # The host could not be reached: this one syscall fails, the tracer
+            # and the rest of the attempt carry on.
+            reason = (
+                f"host unreachable after {len(_HOST_CALL_RETRY_DELAYS_S) + 1} attempts: "
+                f"{transport_error!r}"
+            )
+            print(
+                f"[harness_daemon] WARNING: denying {syscall.syscall} (pid {syscall.pid}): {reason}",
+                file=sys.stderr,
+            )
+            return False, reason, None, None, None
         _SYSCALL_LOG_POOL.submit(self._log_admission_best_effort, syscall)
         return (not self._default_to_deny, None, None, None, None)
 
@@ -156,13 +192,28 @@ class _HostSyscallPolicy:
         # _tracer_loop.py), but stay defensive here too.
         if not call_id:
             return
-        try:
-            self._host_services.complete_syscall_policy(self._attempt_token, call_id, return_value)
-        except Exception:
-            if self._host_services.validate_token(self._attempt_token):
-                raise
-            # The syscall was already admitted. Its late completion cannot
-            # report into a retired host attempt or fail the retained tracer.
+        for delay in (*_HOST_CALL_RETRY_DELAYS_S, None):
+            try:
+                self._host_services.complete_syscall_policy(
+                    self._attempt_token, call_id, return_value
+                )
+                return
+            except Exception as exc:
+                if not self._host_services.validate_token(self._attempt_token):
+                    # The syscall was already admitted. Its late completion
+                    # cannot report into a retired host attempt or fail the
+                    # retained tracer.
+                    return
+                if not isinstance(exc, httpx.TransportError):
+                    raise
+                transport_error = exc
+            if delay is not None:
+                _retry_wait(delay)
+        # The syscall already ran; an unreported completion only loses telemetry.
+        print(
+            f"[harness_daemon] WARNING: dropping completion of call {call_id}: {transport_error!r}",
+            file=sys.stderr,
+        )
 
 
 class _LocalSandboxBackend:
@@ -211,9 +262,13 @@ class _HarnessApiServer:
         harness_backend: HarnessAdapter,
         *,
         live_session: bool = False,
+        ports: "list[int] | None" = None,
     ) -> None:
         self._bridge = HostServicesClient(host_uds_path)
         self._port = port
+        # Candidate ports for the harness-facing API, tried in order; a
+        # single candidate keeps the old bind-or-fail behavior.
+        self._ports = list(ports) if ports else [port]
         self._harness_backend = harness_backend
         self._server: "uvicorn.Server | None" = None
         self._thread: "threading.Thread | None" = None
@@ -242,12 +297,14 @@ class _HarnessApiServer:
         app.include_router(interaction_router.build_router(self._bridge))
         app.include_router(mcp_proxy.build_router(self._bridge))
         app.mount("/sandbox", self._sandbox_mcp_endpoint)
-        server = uvicorn.Server(
-            uvicorn.Config(app, host="127.0.0.1", port=self._port, log_level="warning")
-        )
+        sock = self._bind_harness_api_socket()
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
         self._server = server
+        # Bound here, not inside uvicorn, so a taken candidate port is
+        # skipped instead of exiting the daemon on the bind failure.
         self._thread = threading.Thread(
             target=server.run,
+            kwargs={"sockets": [sock]},
             daemon=True,
             name="harness-facing-api",
         )
@@ -256,9 +313,26 @@ class _HarnessApiServer:
         while time.monotonic() < deadline and not server.started:
             time.sleep(0.01)
         if not server.started:
+            sock.close()
             self.stop()
             raise RuntimeError("harness-facing API did not start within timeout")
-        self._port = server.servers[0].sockets[0].getsockname()[1]
+        self._port = sock.getsockname()[1]
+
+    def _bind_harness_api_socket(self) -> socket.socket:
+        """Bind the first free candidate port and return the socket.
+        SO_REUSEADDR re-binds over TIME_WAIT, never over a live listener."""
+        errors: "list[str]" = []
+        for port in self._ports:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", port))
+            except OSError as exc:
+                errors.append(f"port {port}: {exc}")
+                sock.close()
+            else:
+                return sock
+        raise RuntimeError("no harness-facing API port could be bound: " + "; ".join(errors))
 
     async def _sandbox_mcp_endpoint(self, scope, receive, send) -> None:
         token = extract_bearer_token(Request(scope))
@@ -437,7 +511,8 @@ class HarnessManager:
         *,
         agconfig: "agconfig_cls | None" = None,
         attempt_handler: "Callable[[HarnessAttemptRequest], HarnessAttemptResult] | None" = None,
-        harness_api_port: int = _HARNESS_API_PORT,
+        harness_api_port: "int | None" = None,
+        harness_api_ports: "list[int] | None" = None,
     ) -> None:
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
         self._host_uds_path = host_uds_path
@@ -446,8 +521,23 @@ class HarnessManager:
         self._bootstrapped = False
         self._persistent = bool(self._agconfig.sandbox.checkpoint_fast_resume)
         harness_backend = HarnessAdapter.for_config(harness, self._agconfig)
+        # A port the caller passes explicitly (0 = system-chosen) always wins;
+        # else the candidate list, else the fixed default port.
+        self._agconfig.sandbox.validate_harness_api_ports()
+        if harness_api_port is not None:
+            ports = [harness_api_port]
+        elif harness_api_ports:
+            ports = list(harness_api_ports)
+        elif self._agconfig.sandbox.harness_api_ports:
+            ports = list(self._agconfig.sandbox.harness_api_ports)
+        else:
+            ports = [_HARNESS_API_PORT]
         self._harness_api = _HarnessApiServer(
-            host_uds_path, harness_api_port, harness_backend, live_session=self._persistent
+            host_uds_path,
+            ports[0],
+            harness_backend,
+            live_session=self._persistent,
+            ports=ports,
         )
         self._attempt_handler = (
             attempt_handler if attempt_handler is not None else self._run_adapter_request
@@ -458,6 +548,12 @@ class HarnessManager:
         # duration (see _dispatch_attempt()) -- a /control/* request must be
         # served concurrently with an in-flight attempt, not block behind it.
         self._control_lock = threading.Lock()
+        # Signalled whenever the redirect handler or the current request changes.
+        self._redirect_changed = threading.Condition(self._control_lock)
+        # Only PTY adapters register a redirect handler; for the rest a
+        # redirect falls back to the queue at once.
+        self._accepts_redirects = getattr(harness_backend, "_PTY_DRIVER", None) is not None
+        self._redirect_registration_pending = False
         self._current_control_handle: object = None
         self._current_request_cancelled = False
         self._current_cancel_force = True
@@ -576,16 +672,37 @@ class HarnessManager:
             self._current_control_handle = None
             self._current_request_id = None
             self._redirect_handler = None
+            self._redirect_registration_pending = False
+            self._notify_redirect_changed()
+
+    def _notify_redirect_changed(self) -> None:
+        """Caller holds _control_lock."""
+        changed = getattr(self, "_redirect_changed", None)
+        if changed is not None:
+            changed.notify_all()
 
     def _register_redirect(self, handler: "Callable[[str], bool]") -> None:
         with self._control_lock:
             self._redirect_handler = handler
+            self._redirect_registration_pending = False
+            self._notify_redirect_changed()
 
     def redirect(self, request_id: str, message: str) -> bool:
         # Hold the existing control lock through delivery and terminal cleanup.
         # _attempt_lock keeps the next attempt from starting before that cleanup.
         # The adapter also fences its native completion against prompt acceptance.
         with self._control_lock:
+            changed = getattr(self, "_redirect_changed", None)
+            if changed is not None and request_id == self._current_request_id:
+                # The attempt is running but its CLI has not acknowledged the
+                # prompt yet. Waiting releases the lock, so control stays live.
+                changed.wait_for(
+                    lambda: (
+                        request_id != self._current_request_id
+                        or not getattr(self, "_redirect_registration_pending", False)
+                    ),
+                    timeout=_REDIRECT_REGISTRATION_TIMEOUT_S,
+                )
             if request_id != self._current_request_id or self._redirect_handler is None:
                 return False
             try:
@@ -684,6 +801,8 @@ class HarnessManager:
                 self._current_request_cancelled = False
                 self._current_cancel_force = True
                 self._redirect_handler = None
+                self._redirect_registration_pending = getattr(self, "_accepts_redirects", False)
+                self._notify_redirect_changed()
             _ping_daemon_lifecycle(
                 getattr(self, "_host_uds_path", ""),
                 "harness_daemon_dispatching_attempt",
@@ -789,7 +908,7 @@ def _parse_args(argv: "list[str] | None" = None) -> argparse.Namespace:
     parser.add_argument("--engine-name", required=True)
     parser.add_argument("--harness", required=True)
     parser.add_argument("--config-json", default="{}")
-    parser.add_argument("--harness-api-port", type=int, default=_HARNESS_API_PORT)
+    parser.add_argument("--harness-api-port", type=int, default=None)
     return parser.parse_args(argv)
 
 
@@ -855,6 +974,7 @@ def main(argv: "list[str] | None" = None) -> None:
         args.engine_name,
         args.harness,
         agconfig=agconfig_cls(
+            llmconfig(provider=payload.get("llm_provider")),
             agentconfig(**payload.get("agent", {})),
             harnessadapterconfig(**payload.get("harness_adapter", {})),
             ptraceconfig(**payload.get("ptrace", {})),

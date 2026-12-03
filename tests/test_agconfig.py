@@ -336,6 +336,105 @@ def test_remove_mount_missing_name_is_a_no_op():
 
 
 # ---------------------------------------------------------------------------
+# env_vars / harness_api_ports on the sandbox namespace
+# ---------------------------------------------------------------------------
+
+
+def test_env_vars_and_harness_api_ports_default_empty():
+    cfg = agconfig()
+    assert cfg.sandbox.env_vars == {}
+    assert cfg.sandbox.harness_api_ports == []
+
+
+def test_env_vars_validates_valid_keys():
+    cfg = agconfig()
+    cfg.sandbox.env_vars = {"VLLM_BASE_URL": "http://127.0.0.1:9211", "_under_score": "1"}
+    cfg.sandbox.validate_env_vars()  # no raise
+
+
+@pytest.mark.parametrize(
+    "bad_key", ["", "has space", "starts-with-digit", "dashes-are-bad", "no$dot", "UPPER=eq"]
+)
+def test_env_vars_rejects_invalid_keys(bad_key):
+    cfg = agconfig()
+    cfg.sandbox.env_vars = {bad_key: "x"}
+    with pytest.raises(ValueError, match="not a valid variable name"):
+        cfg.sandbox.validate_env_vars()
+
+
+def test_env_vars_rejects_non_string_values():
+    cfg = agconfig()
+    cfg.sandbox.env_vars = {"GOOD_KEY": 123}
+    with pytest.raises(TypeError, match="must be a string"):
+        cfg.sandbox.validate_env_vars()
+
+
+@pytest.mark.parametrize(
+    "reserved_key",
+    [
+        "PATH",
+        "PYTHONPATH",
+        "HOME",
+        "CUDA_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "ANTHROPIC_BASE_URL",
+        "AGPOLICY_BASE_URL",
+        "AGPOLICY_TOKEN",
+        "AGENCY_PROXY_API_KEY",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "XDG_CONFIG_HOME",
+    ],
+)
+def test_env_vars_rejects_system_owned_names(reserved_key):
+    cfg = agconfig()
+    cfg.sandbox.env_vars = {"VLLM_BASE_URL": "x", reserved_key: "x"}
+    with pytest.raises(ValueError, match="reserved for the system"):
+        cfg.sandbox.validate_env_vars()
+
+
+def test_every_reserved_env_var_name_is_rejected():
+    for name in agconfig_module.RESERVED_ENV_VAR_NAMES:
+        cfg = agconfig()
+        cfg.sandbox.env_vars = {name: "x"}
+        with pytest.raises(ValueError, match="reserved for the system"):
+            cfg.sandbox.validate_env_vars()
+
+
+def test_harness_api_ports_accepts_user_ports():
+    cfg = agconfig()
+    cfg.sandbox.harness_api_ports = [9500, 9501]
+    cfg.sandbox.validate_harness_api_ports()  # no raise
+
+
+@pytest.mark.parametrize("reserved_port", sorted(agconfig_module.RESERVED_PORTS))
+def test_harness_api_ports_rejects_system_owned_ports(reserved_port):
+    cfg = agconfig()
+    cfg.sandbox.harness_api_ports = [9500, reserved_port]
+    with pytest.raises(ValueError, match="reserved for the system"):
+        cfg.sandbox.validate_harness_api_ports()
+
+
+@pytest.mark.parametrize("bad_port", [0, -1, 65536, "9500", 9500.0, True])
+def test_harness_api_ports_rejects_values_that_are_not_valid_ports(bad_port):
+    cfg = agconfig()
+    cfg.sandbox.harness_api_ports = [bad_port]
+    with pytest.raises(ValueError, match="not a valid port"):
+        cfg.sandbox.validate_harness_api_ports()
+
+
+def test_harness_api_ports_round_trips_through_json():
+    cfg = agconfig()
+    cfg.sandbox.env_vars = {"A": "1"}
+    cfg.sandbox.harness_api_ports = [9500, 9501]
+    serialized = json.dumps(
+        {"env_vars": cfg.sandbox.env_vars, "harness_api_ports": cfg.sandbox.harness_api_ports}
+    )
+    restored = sandboxconfig(**json.loads(serialized))
+    assert restored.env_vars == {"A": "1"}
+    assert restored.harness_api_ports == [9500, 9501]
+
+
+# ---------------------------------------------------------------------------
 # confignamespace base class: shared, not redefined per-namespace
 # ---------------------------------------------------------------------------
 

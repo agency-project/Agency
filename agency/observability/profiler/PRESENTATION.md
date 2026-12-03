@@ -1,10 +1,9 @@
 # Trace presentation schema, version 1
 
 The exporter retains ordinary Chrome slices, counters, details and flow events
-with ownership metadata. The embedded Perfetto viewer has been removed; the
-layout and viewer behavior below document its historical interpretation of
-that metadata. The current execution investigator is described in
-[profiling guide](../../../docs/guides/profiling.md).
+with ownership metadata. The layout and grouping behavior below document the
+schema's interpretation of that metadata. The current execution investigator is
+described in [profiling guide](../../../docs/guides/profiling.md).
 
 ```text
 Workflow / Main
@@ -97,25 +96,20 @@ because their names have a common prefix. Unrelated runtime helper processes
 remain excluded; explicitly owned remote samples and sandbox process counters
 are included.
 
-## Transport and viewer
+## Transport and format
 
 Each slice carries `args.agency_presentation`, a JSON string containing
 `{"version":1,"path":[["stable-id","Display name"],...]}`. Every lane has one
 path. Group IDs are scoped to their complete ancestor path; display labels
 are never used as identity. Counters encode the same descriptor plus `label`
 in their name after `agency-counter-v1:` because Chrome counter import does
-not preserve arbitrary per-counter arguments. The viewer decodes this into
-ordinary readable track labels. Original source IDs remain in slice details.
-Shared sandbox descriptors also carry `shared_with`, a list of agent IDs used
-to construct the navigation shortcuts without copying their data.
+not preserve arbitrary per-counter arguments. Original source IDs remain in
+slice details. Shared sandbox descriptors also carry `shared_with`, a list of
+agent IDs used to construct the navigation shortcuts without copying their
+data.
 
-The embedded plugin reparents existing Perfetto tracks, retaining their IDs,
-selection, search, details and causal arrows. Explicit parent edges connect
-the starts of their slices across ownership groups. Inferred nesting edges
-never cross ownership paths. Legacy traces with no ownership annotations use
-the original layout. Standard Perfetto can still open exported JSON, but the
-object hierarchy and decoded counter labels require the embedded extension.
-
-The embedded plugin and its build tooling are no longer shipped. Web UI
-startup does not download or build Perfetto assets; the trace export format
-and its ownership metadata remain supported.
+Explicit parent edges connect the starts of their slices across ownership
+groups. Inferred nesting edges never cross ownership paths. Legacy traces with
+no ownership annotations use the original layout. External Chrome-trace
+viewers can open exported JSON; the object hierarchy and decoded counter
+labels follow this schema.

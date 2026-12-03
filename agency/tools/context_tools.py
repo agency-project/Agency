@@ -22,7 +22,7 @@ from ..agdata import agdata, agerror
 from ..agtool import agtool
 from ..llm.message_store import (
     MODEL_ORIGIN,
-    TOOL_SCHEMA_ROLE,
+    REQUEST_ENVELOPE_ROLE,
     MessageBlock,
     block_of,
 )
@@ -113,7 +113,7 @@ class ContextView:
 
     def entries(self, *, allow_self_edit: bool = False) -> "list[_Entry]":
         """The blocks of the latest request, with edits shown, in order. Blocks of
-        the ``tool_schema`` message are left out."""
+        the ``request_envelope`` message are left out."""
         latest = self._server.latest_request()
         if latest is None:
             return []
@@ -124,7 +124,7 @@ class ContextView:
             for message_hash in latest["harness_message_hashes"]:
                 record = store.message_structure_lookup[message_hash]
                 role = record.get("role")
-                if "opaque" in record or role == TOOL_SCHEMA_ROLE:
+                if "opaque" in record or role == REQUEST_ENVELOPE_ROLE:
                     continue
                 # Count surviving block identities per message occurrence. A
                 # deletion replaces every copy of its target, and earlier edits

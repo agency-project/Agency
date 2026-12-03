@@ -13,6 +13,13 @@ from agency.configs.agconfig import agconfig
 from agency.harness.adapters.claude_code import ClaudeCodeAdapter
 
 
+def _chat_of(agency_context):
+    """The chat messages, without the request_envelope message."""
+    from agency.llm.message_store import split_tool_schema
+
+    return split_tool_schema(agency_context["messages"])[0]
+
+
 def _backend() -> ClaudeCodeAdapter:
     return ClaudeCodeAdapter(agconfig())
 
@@ -29,8 +36,8 @@ def test_harness_to_agency_basic_text():
         "messages": [{"role": "user", "content": "hello"}],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"][0] == {"role": "system", "blocks": [_text_block("be helpful")]}
-    assert agency["messages"][1] == {"role": "user", "blocks": [_text_block("hello")]}
+    assert _chat_of(agency)[0] == {"role": "system", "blocks": [_text_block("be helpful")]}
+    assert _chat_of(agency)[1] == {"role": "user", "blocks": [_text_block("hello")]}
 
 
 def test_harness_to_agency_text_citations_preserved():
@@ -46,7 +53,7 @@ def test_harness_to_agency_text_citations_preserved():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {"type": "text", "index": 0, "text": "see source", "citations": [{"url": "http://x"}]}
     ]
 
@@ -58,7 +65,7 @@ def test_harness_to_agency_system_as_block_list():
         "messages": [{"role": "user", "content": "hi"}],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"][0] == {"role": "system", "blocks": [_text_block("part one part two")]}
+    assert _chat_of(agency)[0] == {"role": "system", "blocks": [_text_block("part one part two")]}
 
 
 def test_harness_to_agency_assistant_tool_use():
@@ -80,7 +87,7 @@ def test_harness_to_agency_assistant_tool_use():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    msg = agency["messages"][0]
+    msg = _chat_of(agency)[0]
     assert msg["role"] == "assistant"
     assert msg["blocks"] == [
         _text_block("let me check"),
@@ -105,7 +112,7 @@ def test_harness_to_agency_assistant_thinking_preserved_with_signature():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {"type": "thinking", "index": 0, "text": "pondering", "signature": "sig123"}
     ]
 
@@ -123,7 +130,7 @@ def test_harness_to_agency_tool_result_becomes_tool_role():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"][0] == {
+    assert _chat_of(agency)[0] == {
         "role": "tool",
         "blocks": [
             {"type": "tool_result", "index": 0, "tool_call_id": "tu1", "text": "72F and sunny"}
@@ -148,7 +155,7 @@ def test_harness_to_agency_tool_result_with_block_list_content():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"][0]["text"] == "result text"
+    assert _chat_of(agency)[0]["blocks"][0]["text"] == "result text"
 
 
 def test_harness_to_agency_text_flushed_before_tool_result():
@@ -165,8 +172,8 @@ def test_harness_to_agency_text_flushed_before_tool_result():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"][0] == {"role": "user", "blocks": [_text_block("here you go")]}
-    assert agency["messages"][1]["role"] == "tool"
+    assert _chat_of(agency)[0] == {"role": "user", "blocks": [_text_block("here you go")]}
+    assert _chat_of(agency)[1]["role"] == "tool"
 
 
 def test_harness_to_agency_tools_and_tool_choice():
@@ -304,7 +311,7 @@ def test_harness_to_agency_unrecognized_user_content_block_preserved():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {
             "type": "anthropic_image",
             "index": 0,
@@ -324,7 +331,7 @@ def test_harness_to_agency_unrecognized_assistant_content_block_preserved():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"][0]["blocks"] == [
+    assert _chat_of(agency)[0]["blocks"] == [
         {
             "type": "anthropic_redacted_thinking",
             "index": 0,
@@ -350,7 +357,7 @@ def test_harness_to_agency_tool_result_with_image_content_preserves_raw():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    tool_result_block = agency["messages"][0]["blocks"][0]
+    tool_result_block = _chat_of(agency)[0]["blocks"][0]
     assert tool_result_block["text"] == ""
     assert tool_result_block["raw_content"] == [
         {"type": "image", "source": {"type": "base64", "data": "abc"}}
@@ -377,7 +384,7 @@ def test_harness_to_agency_mid_array_system_message_kept_in_place():
         ],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert agency["messages"] == [
+    assert _chat_of(agency) == [
         {"role": "system", "blocks": [_text_block("top level")]},
         {"role": "system", "blocks": [_text_block("mid array")]},
         {"role": "user", "blocks": [_text_block("hi")]},
@@ -815,6 +822,58 @@ def test_messages_stream_transient_upstream_error_keeps_503():
     response = _post_messages_stream(router)
     assert response.status_code == 503
     assert response.json()["error"]["transient"] is True
+
+
+def test_native_delayed_rejection_preserves_http_status_and_provider_body():
+    import asyncio
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from agency.configs.agconfig import harnessadapterconfig, llmconfig
+    from agency.harness.clients.host_services_client import HostDispatchError
+
+    body = {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "messages.1.output_config: unsupported",
+        },
+    }
+
+    class Router(_StreamRouter):
+        async def dispatch_stream_async(self, token, request):
+            await asyncio.sleep(0.05)
+            raise HostDispatchError(
+                {
+                    "message": "wrapped",
+                    "status_code": 400,
+                    "transient": False,
+                    "provider_error": body,
+                    "provider_headers": {"retry-after": "2", "x-should-retry": "false"},
+                }
+            )
+            yield
+
+    router = Router([])
+    app = FastAPI()
+    adapter = ClaudeCodeAdapter(
+        agconfig(llmconfig(provider="anthropic"), harnessadapterconfig(stream_keepalive_s=0.005))
+    )
+    adapter.register(app, router)
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/messages",
+            headers={"Authorization": "Bearer fake"},
+            json={
+                "model": "claude-sonnet-5-5",
+                "max_tokens": 16,
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert response.status_code == 400
+    assert response.json() == body
+    assert response.headers["retry-after"] == "2"
+    assert response.headers["x-should-retry"] == "false"
 
 
 def test_messages_stream_success_is_unchanged_sse():

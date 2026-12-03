@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import socket
 import threading
 import uuid
 from pathlib import Path
@@ -8,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agency.configs.agconfig import agconfig
+from agency.configs.agconfig import DEFAULT_HARNESS_API_PORT, RESERVED_PORTS, agconfig
 from agency.engine.clients import HarnessInteractionClient
 from agency.harness import daemon
 from agency.harness.adapters.base import (
@@ -16,7 +17,7 @@ from agency.harness.adapters.base import (
     AttemptResult,
     HarnessAdapter,
 )
-from agency.harness.daemon import HarnessManager
+from agency.harness.daemon import _HarnessApiServer, HarnessManager
 from agency.harness.protocol import HarnessAttemptRequest, HarnessAttemptResult, PromptPayload
 
 
@@ -611,7 +612,7 @@ def test_host_syscall_policy_check_forwards_hooked_syscalls_to_host_services():
             self.check_calls = []
             self.complete_calls = []
 
-        def check_syscall_policy(self, token, syscall):
+        def check_syscall_policy(self, token, syscall, idempotency_key=None):
             self.check_calls.append((token, syscall))
             return (True, None, "call-1")
 
@@ -689,6 +690,116 @@ def test_syscall_racing_attempt_retirement_preserves_the_tracer(monkeypatch, com
         bridge.close()
 
 
+def _connection_reset():
+    import httpx
+
+    return httpx.ReadError("[Errno 104] Connection reset by peer")
+
+
+def _policy_with_scripted_host(monkeypatch, outcomes, *, token_valid=True):
+    from types import SimpleNamespace
+
+    from agency.harness import daemon as daemon_module
+    from agency.harness.daemon import _HostSyscallPolicy
+
+    waits = []
+    monkeypatch.setattr(daemon_module, "_retry_wait", waits.append)
+
+    class _ScriptedHost:
+        def __init__(self):
+            self.check_keys = []
+            self.complete_calls = 0
+
+        def validate_token(self, token):
+            return token_valid
+
+        def check_syscall_policy(self, token, syscall, idempotency_key=None):
+            self.check_keys.append(idempotency_key)
+            outcome = outcomes[len(self.check_keys) - 1]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        def complete_syscall_policy(self, token, call_id, return_value):
+            self.complete_calls += 1
+            outcome = outcomes[self.complete_calls - 1]
+            if isinstance(outcome, BaseException):
+                raise outcome
+
+    host = _ScriptedHost()
+    policy = _HostSyscallPolicy(host, "attempt-token", hooked_syscalls=frozenset({"openat"}))
+    return policy, host, waits, SimpleNamespace(syscall="openat", pid=7)
+
+
+def test_host_syscall_policy_retries_a_reset_connection_with_one_idempotency_key(monkeypatch):
+    admitted = (True, None, "call-1", None, None)
+    policy, host, waits, event = _policy_with_scripted_host(
+        monkeypatch, [_connection_reset(), _connection_reset(), admitted]
+    )
+
+    assert policy.check(None, event) == admitted
+    assert len(host.check_keys) == 3
+    assert len(set(host.check_keys)) == 1 and host.check_keys[0]
+    assert waits == [0.05, 0.2]
+
+
+def test_host_syscall_policy_uses_a_fresh_idempotency_key_per_syscall(monkeypatch):
+    admitted = (True, None, "call-1", None, None)
+    policy, host, _waits, event = _policy_with_scripted_host(monkeypatch, [admitted, admitted])
+
+    policy.check(None, event)
+    policy.check(None, event)
+
+    assert len(set(host.check_keys)) == 2
+
+
+def test_host_syscall_policy_denies_one_syscall_when_the_host_stays_unreachable(
+    monkeypatch, capsys
+):
+    policy, host, waits, event = _policy_with_scripted_host(monkeypatch, [_connection_reset()] * 4)
+
+    allowed, reason, call_id, env_overrides, gpu_state = policy.check(None, event)
+
+    assert (allowed, call_id, env_overrides, gpu_state) == (False, None, None, None)
+    assert "host unreachable after 4 attempts" in reason and "Connection reset" in reason
+    assert len(host.check_keys) == 4
+    assert waits == [0.05, 0.2, 0.8]
+    assert "denying openat (pid 7)" in capsys.readouterr().err
+
+
+def test_host_syscall_policy_keeps_serving_after_a_denied_syscall(monkeypatch):
+    admitted = (True, None, "call-1", None, None)
+    policy, _host, _waits, event = _policy_with_scripted_host(
+        monkeypatch, [_connection_reset()] * 4 + [admitted]
+    )
+
+    assert policy.check(None, event)[0] is False
+    assert policy.check(None, event) == admitted
+
+
+def test_host_syscall_policy_does_not_retry_an_error_that_is_not_a_lost_connection(monkeypatch):
+    policy, host, waits, event = _policy_with_scripted_host(
+        monkeypatch, [RuntimeError("host rejected the request")]
+    )
+
+    with pytest.raises(RuntimeError, match="host rejected the request"):
+        policy.check(None, event)
+    assert len(host.check_keys) == 1 and waits == []
+
+
+def test_host_syscall_policy_completion_retries_then_drops_without_raising(monkeypatch, capsys):
+    policy, host, waits, _event = _policy_with_scripted_host(
+        monkeypatch, [_connection_reset(), None]
+    )
+    policy.check_completion(None, "call-1", 0)
+    assert host.complete_calls == 2 and waits == [0.05]
+
+    policy, host, waits, _event = _policy_with_scripted_host(monkeypatch, [_connection_reset()] * 4)
+    policy.check_completion(None, "call-1", 0)
+    assert host.complete_calls == 4 and waits == [0.05, 0.2, 0.8]
+    assert "dropping completion of call call-1" in capsys.readouterr().err
+
+
 def test_pause_finishes_before_a_concurrent_redirect_can_start():
     from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
@@ -727,6 +838,52 @@ def test_pause_finishes_before_a_concurrent_redirect_can_start():
         paused.result(timeout=2)
         assert redirected.result(timeout=2)
     assert order == ["paused", "redirect"]
+
+
+def _attempt_started(manager, request_id):
+    """What _dispatch_attempt does when an attempt begins, before its CLI runs."""
+    with manager._control_lock:
+        manager._current_request_id = request_id
+        manager._redirect_handler = None
+        manager._redirect_registration_pending = manager._accepts_redirects
+        manager._notify_redirect_changed()
+
+
+def test_redirect_during_startup_waits_for_the_attempt_to_accept_it():
+    from concurrent.futures import ThreadPoolExecutor
+
+    manager = HarnessManager("/unused/sandbox", "/unused/host", "agent", "claude_code")
+    _attempt_started(manager, "run")
+    delivered = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        redirected = pool.submit(manager.redirect, "run", "early message")
+        # Control stays deliverable while the redirect waits.
+        pool.submit(manager.control, "pause").result(timeout=2)
+        assert not redirected.done()
+        manager._register_redirect(lambda message: delivered.append(message) or True)
+        assert redirected.result(timeout=2) is True
+    assert delivered == ["early message"]
+
+
+def test_redirect_during_startup_falls_back_when_the_attempt_ends_first():
+    from concurrent.futures import ThreadPoolExecutor
+
+    manager = HarnessManager("/unused/sandbox", "/unused/host", "agent", "claude_code")
+    _attempt_started(manager, "run")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        redirected = pool.submit(manager.redirect, "run", "early message")
+        assert not redirected.done()
+        manager._clear_control_handle()
+        assert redirected.result(timeout=2) is False
+
+
+def test_redirect_for_another_request_or_native_harness_does_not_wait():
+    manager = HarnessManager("/unused/sandbox", "/unused/host", "agent", "claude_code")
+    _attempt_started(manager, "run")
+    assert manager.redirect("other", "message") is False
+    native = HarnessManager("/unused/sandbox", "/unused/host", "agent", "native")
+    _attempt_started(native, "run")
+    assert native.redirect("run", "message") is False
 
 
 def test_host_syscall_policy_short_circuits_unhooked_syscalls_by_default():
@@ -869,3 +1026,143 @@ def test_graceful_cancel_can_escalate_and_never_targets_a_different_request(late
     assert called == ["term", "kill"]
     manager.control("cancel", request_id="r", force=False)
     assert called[-1] == "kill"
+
+
+# ---------------------------------------------------------------------------
+# harness-facing API port selection
+# ---------------------------------------------------------------------------
+
+
+class _NoopBackend:
+    def register(self, app, bridge):
+        pass
+
+
+class _NoopBridge:
+    def close(self):
+        pass
+
+
+def _start_api_server(port, ports=None):
+    server = _HarnessApiServer("/nonexistent/uds", port, _NoopBackend(), ports=ports)
+    server._bridge = _NoopBridge()
+    server.start()
+    return server
+
+
+def _hold_port(port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", port))
+    sock.listen(1)
+    return sock
+
+
+def test_harness_api_server_binds_a_free_port_from_a_candidate_list():
+    held = _hold_port(19400)
+    try:
+        server = _start_api_server(19400, ports=[19400, 19401, 19402])
+    finally:
+        held.close()
+    try:
+        assert server._port == 19401
+        assert server.base_url == "http://127.0.0.1:19401"
+    finally:
+        server.stop()
+
+
+def test_harness_api_server_raises_when_every_candidate_port_is_taken():
+    held_a = _hold_port(19410)
+    held_b = _hold_port(19411)
+    try:
+        with pytest.raises(RuntimeError, match="no harness-facing API port could be bound"):
+            _start_api_server(19410, ports=[19410, 19411])
+    finally:
+        held_a.close()
+        held_b.close()
+
+
+def test_harness_api_server_single_candidate_keeps_bind_or_fail():
+    held = _hold_port(19420)
+    try:
+        with pytest.raises(RuntimeError, match="no harness-facing API port could be bound"):
+            _start_api_server(19420, ports=[19420])
+    finally:
+        held.close()
+
+
+def test_harness_manager_prefers_an_explicit_port_argument_over_the_config_port_list():
+    held = _hold_port(19430)
+    config = agconfig()
+    config.sandbox.harness_api_ports = [19430, 19431]
+    try:
+        manager = HarnessManager(
+            "/unused/sandbox",
+            "/unused/host",
+            "agent",
+            "claude_code",
+            agconfig=config,
+            harness_api_port=0,
+        )
+        manager._harness_api._bridge = _NoopBridge()
+        manager._harness_api.start()
+    finally:
+        held.close()
+    try:
+        assert manager._harness_api._port not in (19430, 19431)
+    finally:
+        manager._harness_api.stop()
+
+
+def test_harness_manager_prefers_an_explicit_port_list_argument_over_the_config_port_list():
+    held = _hold_port(19450)
+    config = agconfig()
+    config.sandbox.harness_api_ports = [19452]
+    try:
+        manager = HarnessManager(
+            "/unused/sandbox",
+            "/unused/host",
+            "agent",
+            "claude_code",
+            agconfig=config,
+            harness_api_ports=[19450, 19451],
+        )
+        manager._harness_api._bridge = _NoopBridge()
+        manager._harness_api.start()
+    finally:
+        held.close()
+    try:
+        assert manager._harness_api._port == 19451
+    finally:
+        manager._harness_api.stop()
+
+
+@pytest.mark.parametrize("reserved_port", sorted(RESERVED_PORTS))
+def test_harness_manager_rejects_a_system_owned_port_in_the_config_port_list(reserved_port):
+    config = agconfig()
+    config.sandbox.harness_api_ports = [19460, reserved_port]
+    with pytest.raises(ValueError, match="reserved for the system"):
+        HarnessManager("/unused/sandbox", "/unused/host", "agent", "claude_code", agconfig=config)
+
+
+def test_harness_manager_without_any_port_setting_uses_the_default_harness_api_port():
+    manager = HarnessManager("/unused/sandbox", "/unused/host", "agent", "claude_code")
+    assert manager._harness_api._ports == [DEFAULT_HARNESS_API_PORT]
+
+
+def test_harness_manager_reads_the_config_port_list_when_no_argument_is_given():
+    held = _hold_port(19440)
+    config = agconfig()
+    config.sandbox.harness_api_ports = [19440, 19441]
+    try:
+        manager = HarnessManager(
+            "/unused/sandbox", "/unused/host", "agent", "claude_code", agconfig=config
+        )
+        manager._harness_api._bridge = _NoopBridge()
+        manager._harness_api.start()
+    finally:
+        held.close()
+    try:
+        assert manager._harness_api._port == 19441
+    finally:
+        manager._harness_api.stop()

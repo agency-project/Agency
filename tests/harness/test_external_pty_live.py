@@ -1,9 +1,9 @@
-"""Opt-in real external TUI + ptrace + HTTP/UDS, with a synthetic model only."""
+"""Real external TUI + ptrace + HTTP/UDS, with a synthetic model only."""
 
 import base64
 import copy
 import json
-import os
+import re
 import threading
 import time
 import uuid
@@ -19,12 +19,14 @@ from agency.engine.host_servers.host_server_manager import HostServerManager
 from agency.harness.daemon import HarnessManager
 from tests.harness_installs import require_harness
 from agency.harness.protocol import HarnessAttemptRequest, PromptPayload
+from agency.harness.ptrace.supervisor import ptrace_available
+from agency.llm.message_store import split_request_envelope
 from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.agdatalogger import agDataLogger
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("AGENCY_TEST_EXTERNAL_PTY") != "1",
-    reason="opt-in real Linux external PTY test",
+    not ptrace_available(),
+    reason="requires Linux x86_64 ptrace",
 )
 
 
@@ -38,18 +40,68 @@ class SyntheticBackend:
     def __init__(self, mode):
         self.mode = mode
         self.requests = []
+        # (kind, current turn text) per request, in arrival order.
+        self.classified = []
         self.started = threading.Event()
-        self.interrupted = threading.Event()
+        self._lock = threading.Lock()
+        # Only ever incremented: a later request can never erase the evidence
+        # that an earlier one was cancelled.
+        self.cancellations = 0
+        self.uncancelled = []
 
     def build_kwargs(self, messages, tools):
         return {"messages": messages, "tools": tools}
 
+    @staticmethod
+    def _current_turn_text(request) -> str:
+        """Classify only by the current turn's own text. Every past turn
+        (skill input, redirect) is quoted in resumed-session history, so a
+        whole-request substring match would misclassify later turns. Grok
+        wraps submissions in <user_query> tags and codex embeds them after
+        other text, so the marker is matched anywhere in the block, not
+        just at the start."""
+        texts = []
+        for message in request["messages"]:
+            if not (isinstance(message, dict) and message.get("role") == "user"):
+                continue
+            blocks = message.get("blocks") or (
+                message.get("content") if isinstance(message.get("content"), list) else []
+            )
+            for block in blocks:
+                if (
+                    isinstance(block, dict)
+                    and isinstance(block.get("text"), str)
+                    and re.search(r"\[Agency (run|redirect)\b", block["text"])
+                ):
+                    texts.append(block["text"])
+        if not texts:
+            return str(request.get("prompt") or "")
+        return texts[-1]
+
+    def _cancelled(self, event):
+        with self._lock:
+            self.cancellations += 1
+        event.set()
+
+    def describe_requests(self) -> str:
+        return "\n".join(
+            f"  request {index}: {kind} {text[:160]!r}"
+            for index, (kind, text) in enumerate(self.classified)
+        )
+
     def dispatch_stream(self, request, *, on_client=None):
         self.requests.append(copy.deepcopy(request))
-        text = json.dumps(request["messages"])
-        if "SLOW_GENERATION" in text and "REDIRECT_EVIDENCE" not in text:
+        turn = self._current_turn_text(request)
+        # The CLIs' own metadata calls (thread titles, dashboard summaries)
+        # quote the turn's prompt but carry no tool definitions; only a real
+        # turn request may block.
+        is_turn = split_request_envelope(request["messages"])[1]["tools"] is not None
+        slow = is_turn and "SLOW_GENERATION" in turn and "REDIRECT_EVIDENCE" not in turn
+        self.classified.append(("slow" if slow else "turn" if is_turn else "metadata", turn))
+        if slow:
             if self.mode == "tool":
-                names = [tool.get("function", tool).get("name") for tool in request["tools"]]
+                _messages, envelope = split_request_envelope(request["messages"])
+                names = [tool.get("function", tool).get("name") for tool in envelope["tools"] or []]
                 name = next(
                     (
                         name
@@ -78,10 +130,16 @@ class SyntheticBackend:
                 }
                 yield {"type": "usage", "usage": None, "stop_reason": "tool_use"}
                 return
+            # One event per request, so no request can consume or reset
+            # another's cancellation.
+            cancelled = threading.Event()
             if on_client:
-                on_client(SimpleNamespace(close=self.interrupted.set))
+                on_client(SimpleNamespace(close=lambda: self._cancelled(cancelled)))
             self.started.set()
-            assert self.interrupted.wait(30), "TUI disconnect did not cancel the host model request"
+            # This runs on the server's thread, where an assert would only be
+            # logged; the test asserts on uncancelled instead.
+            if not cancelled.wait(30):
+                self.uncancelled.append(turn)
             return
         yield {"type": "content", "index": 0, "block_type": "text", "text": "NATIVE_REPLY"}
         yield {
@@ -121,7 +179,7 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
 
     monkeypatch.setattr(PtyDriver, "__init__", init)
 
-    def config_home(*args):
+    def config_home(*args, **kwargs):
         path = tmp_path / ("state-" + uuid.uuid4().hex[:8])
         path.mkdir()
         return path
@@ -150,7 +208,7 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
     from agency.agpolicy import agpolicy
 
     def syscall(event):
-        if event.argv and event.argv[0].endswith("sleep"):
+        if mode == "tool" and event.argv and event.argv[0].endswith("sleep"):
             backend.started.set()
         return True
 
@@ -177,6 +235,14 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
             host.llm_handler_server._backend = backend
             host.bind_attempt_token(token)
             host.start()
+            # The interaction server gates execve on GPU state; the synthetic
+            # sandbox must answer those queries like an unGPU'd real one.
+            host._interaction_server._sandbox = SimpleNamespace(
+                _virtual_gpu_count_requested=0,
+                current_real_gpu_ids=lambda: [],
+                acquire_real_gpus_for=lambda *a, **kw: [],
+                release_real_gpu_holder=lambda *a, **kw: None,
+            )
             request = HarnessAttemptRequest(
                 harness=harness,
                 prompt=PromptPayload("", prompt),
@@ -198,16 +264,13 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
             worker = threading.Thread(target=run, daemon=True)
             worker.start()
             if index == 1:
-                assert backend.started.wait(40), (results, errors, backend.requests)
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline:
-                    handler = daemon._redirect_handler
-                    if handler is not None and handler.__self__._active:
-                        break
-                    time.sleep(0.01)
-                with HarnessInteractionClient(str(root / "sandbox.sock"), timeout_s=50) as client:
+                assert backend.started.wait(40), (results, errors, backend.describe_requests())
+                # The daemon holds a redirect until the attempt accepts one.
+                with HarnessInteractionClient(str(root / "sandbox.sock"), timeout_s=90) as client:
                     assert client.redirect_harness("0", "MUST_NOT_REACH_SECOND_RUN") is False
-                    assert client.redirect_harness("1", "REDIRECT_EVIDENCE") is True
+                    delivered = client.redirect_harness("1", "REDIRECT_EVIDENCE")
+                    worker.join(0 if delivered else 65)
+                    assert delivered is True, (results, errors, backend.describe_requests())
             worker.join(65)
             assert not worker.is_alive(), "TUI attempt did not finish"
             assert not errors, errors
@@ -229,11 +292,23 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
             host.stop()
             host = None
         assert any("REDIRECT_EVIDENCE" in json.dumps(r) for r in backend.requests)
-        assert "FIRST_RUN" in json.dumps(backend.requests[-1])
-        assert "REDIRECT_EVIDENCE" in json.dumps(backend.requests[-1])
+        # Codex and Grok issue their own metadata model requests after each
+        # turn (a thread-title or dashboard-line summary), quoting the turn's
+        # prompt but not the conversation. Turn requests carry tool
+        # definitions in their request envelope; the metadata calls do not.
+        turn_requests = [
+            r
+            for r in backend.requests
+            if split_request_envelope(r["messages"])[1]["tools"] is not None
+        ]
+        last_turn = turn_requests[-1] if turn_requests else backend.requests[-1]
+        assert "FIRST_RUN" in json.dumps(last_turn)
+        assert "REDIRECT_EVIDENCE" in json.dumps(last_turn)
         if mode == "generation":
-            assert backend.interrupted.is_set()
+            assert backend.cancellations >= 1, backend.describe_requests()
+        assert not backend.uncancelled, (backend.uncancelled, backend.describe_requests())
     finally:
+        print("MODEL REQUESTS\n" + backend.describe_requests())
         daemon.control("cancel", request_id=daemon._current_request_id)
         if worker is not None:
             worker.join(5)
@@ -263,7 +338,7 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
                 )
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(1200)
 def test_opencode_terminal_process_tree_is_reaped_repeatedly(tmp_path):
     from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
     from agency.harness.adapters.pty.driver import driver_for
@@ -294,7 +369,10 @@ def test_opencode_terminal_process_tree_is_reaped_repeatedly(tmp_path):
             ag=None,
         )
         try:
-            deadline = time.monotonic() + 15
+            # OpenCode's TUI can take ~20s to paint its composer on an idle
+            # host and far longer under a loaded runner; 90s leaves headroom
+            # while still bounding a hung launch.
+            deadline = time.monotonic() + 90
             while not driver.ready(handle) and time.monotonic() < deadline:
                 time.sleep(0.025)
             assert driver.ready(handle)

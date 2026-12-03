@@ -18,6 +18,7 @@ from agency.llm.anthropic import (
     _agency_messages_to_anthropic,
     _agency_tool_choice_to_anthropic,
     _agency_tools_to_anthropic,
+    _anthropic_sdk_timeout,
     _known_anthropic_context_window,
 )
 
@@ -80,7 +81,7 @@ class TestAnthropicBackend:
         with patch("agency.llm.anthropic._anthropic_sdk", mock_sdk):
             client = backend.make_client(httpx.Timeout(30.0))
         mock_sdk.Anthropic.assert_called_once_with(
-            api_key="sk-ant-from-config", timeout=httpx.Timeout(30.0)
+            api_key="sk-ant-from-config", timeout=_anthropic_sdk_timeout(httpx.Timeout(30.0))
         )
         assert client is mock_sdk.Anthropic.return_value
 
@@ -92,7 +93,7 @@ class TestAnthropicBackend:
         with patch("agency.llm.anthropic._anthropic_sdk", mock_sdk):
             backend.make_client(httpx.Timeout(5.0))
         mock_sdk.Anthropic.assert_called_once_with(
-            api_key="sk-ant-from-env", timeout=httpx.Timeout(5.0)
+            api_key="sk-ant-from-env", timeout=_anthropic_sdk_timeout(httpx.Timeout(5.0))
         )
 
     def test_config_api_key_takes_priority_over_env_var(self, monkeypatch):
@@ -617,11 +618,16 @@ class TestAgencyMessagesToAnthropic:
                 },
             ]
         )
+        # The structured content rides in the content slot; the block's own
+        # text rides as a leading text part so neither form is lost.
         assert msgs[1]["content"] == [
             {
                 "type": "tool_result",
                 "tool_use_id": "c1",
-                "content": [{"type": "image", "source": {"data": "abc"}}],
+                "content": [
+                    {"type": "text", "text": "a photo"},
+                    {"type": "image", "source": {"data": "abc"}},
+                ],
             }
         ]
 
@@ -664,7 +670,7 @@ class TestAgencyMessagesToAnthropic:
         )
         assert msgs[1]["content"] == [{"type": "redacted_thinking", "data": "encrypted-blob"}]
 
-    def test_foreign_origin_unknown_block_dropped_not_sent_to_anthropic(self):
+    def test_foreign_origin_unknown_block_rides_the_catch_all(self):
         _, msgs = _agency_messages_to_anthropic(
             [
                 _text_msg("user", "x"),
@@ -680,7 +686,9 @@ class TestAgencyMessagesToAnthropic:
                 },
             ]
         )
-        assert msgs[1]["content"] == ""
+        # Zero dropped information: the foreign block rides as its native
+        # form; the provider decides what it accepts.
+        assert msgs[1]["content"] == [{"call_id": "c1", "type": "local_shell_call"}]
 
     def test_streaming_origin_unknown_block_flattened_on_reconstruction(self):
         _, msgs = _agency_messages_to_anthropic(
@@ -862,6 +870,9 @@ class TestFormatContextAgencyToBackend:
                     "name": "f",
                     "description": "",
                     "input_schema": {"type": "object", "properties": {}},
+                    # The auto cache policy's tools breakpoint: the last
+                    # tool definition (opencode's auto shape).
+                    "cache_control": {"type": "ephemeral"},
                 }
             ],
         }

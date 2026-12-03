@@ -1,4 +1,4 @@
-"""Linux Docker checks with the real installed external CLIs.
+"""Linux docker and podman checks with the real installed external CLIs.
 
 The CLIs under test are the pinned ones `agency install-harnesses` installs; a
 missing install, docker, or sandbox image skips the test locally and fails it
@@ -22,6 +22,7 @@ from agency.configs.agconfig import (
 from agency.engine.harness_daemon_launcher import ensure_harness_daemon
 from agency.harness.executable import (
     HARNESS_PATH,
+    _VERSION_PROBE_ENV,
     harness_installation_mounts,
     resolve_harness_binary,
 )
@@ -34,11 +35,13 @@ from tests.harness_installs import container_image_problem, require_harness, ski
 IMAGE = os.environ.get("AGENCY_TEST_HARNESS_IMAGE", "docker.io/library/python:3.12-slim")
 
 
-@pytest.fixture(autouse=True)
-def _docker_and_image():
-    problem = container_image_problem("docker", IMAGE)
+@pytest.fixture(autouse=True, params=["docker", "podman"])
+def runtime(request):
+    """Both container runtimes; one that is unusable skips (fails in CI)."""
+    problem = container_image_problem(request.param, IMAGE)
     if problem:
         skip_or_fail(problem)
+    return request.param
 
 
 def _prepare_local_probe(harness: str, binary_path: str) -> str:
@@ -58,7 +61,7 @@ class StartupPolicy:
         return True
 
 handle = agProxyPtrace(agconfig(), allow_initial_exec=True).launch(
-    [prepared, "--version"], {{"PATH": {HARNESS_PATH!r}}},
+    [prepared, "--version"], {{"PATH": {HARNESS_PATH!r}, **{_VERSION_PROBE_ENV!r}}},
     cwd="/workspace", policy=StartupPolicy(), ag=None,
 )
 stdout, stderr, rc = handle.wait(timeout=30)
@@ -70,19 +73,21 @@ raise SystemExit(rc)
 
 @pytest.mark.parametrize("harness", ["claude_code", "codex", "grok", "kimi", "opencode"])
 @pytest.mark.parametrize("explicit_path", [False, True])
-def test_real_installed_cli_launches_from_read_only_installation(harness, explicit_path):
+def test_real_installed_cli_launches_from_read_only_installation(harness, explicit_path, runtime):
     host_binary = str(require_harness(harness))
     config = agconfig(
         agentconfig(harness=harness),
         harnessadapterconfig(binary_path=host_binary if explicit_path else None),
         sandboxconfig(
-            backend="docker",
+            backend=runtime,
             base_image=IMAGE,
         ),
     )
     resolved = resolve_harness_binary(harness, config)
     assert resolved == str(Path(host_binary).resolve())
-    host_version = subprocess.check_output([host_binary, "--version"], text=True).strip()
+    host_version = subprocess.check_output(
+        [host_binary, "--version"], text=True, env={**os.environ, **_VERSION_PROBE_ENV}
+    ).strip()
 
     sandbox = agSandbox(f"external-{harness}", agconfig=config)
     try:
@@ -109,7 +114,7 @@ def test_real_installed_cli_launches_from_read_only_installation(harness, explic
         print(f"{harness}: {host_version}; executable={resolved}", flush=True)
 
         # Use the real launcher and real daemon too, rather than checking a
-        # hand-constructed docker run with mounts different from Agency's.
+        # hand-constructed container run with mounts different from Agency's.
         host_socket = str(agharness_llm_gateway_dir() / f"host-{sandbox._agname}.sock")
         handle = ensure_harness_daemon(
             sandbox, host_socket, sandbox._agname, harness, agconfig=config, timeout_s=45
@@ -121,14 +126,14 @@ def test_real_installed_cli_launches_from_read_only_installation(harness, explic
 
 
 @pytest.mark.parametrize("harness", ["claude_code", "codex", "grok", "kimi", "opencode"])
-def test_real_agent_harness_override_prepares_installation(harness):
+def test_real_agent_harness_override_prepares_installation(harness, runtime):
     from agency import Agent
 
     require_harness(harness)
     config = agconfig(
         llmconfig(provider="openai", model="unused-startup-test", api_key="unused"),
         sandboxconfig(
-            backend="docker",
+            backend=runtime,
             base_image=IMAGE,
         ),
     )

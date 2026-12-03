@@ -83,7 +83,13 @@ def _block(value):
 
 
 def _texts(messages):
-    return [m["blocks"][0]["text"] for m in messages if m["blocks"]]
+    # request_envelope messages are bookkeeping (tools, riding request
+    # fields, agency's injected affinity headers), not conversation content.
+    return [
+        m["blocks"][0]["text"]
+        for m in messages
+        if m["blocks"] and m.get("role") != "request_envelope"
+    ]
 
 
 def _server(context=None, logger=None):
@@ -140,8 +146,14 @@ def test_without_patches_the_two_lists_are_one():
     server, backend = _server(agcontext())
     server.dispatch({"messages": [_text("user", "task")]})
     call = _call(server)
+    # The two lists share the conversation's messages. A request with no
+    # request_envelope message gets none fabricated: agency's affinity injection
+    # rides only the envelope the harness actually sent (every real harness
+    # ingress builds one; a raw dispatch has none, so nothing is added).
     assert call["harness_message_hashes"] == call["patched_message_hashes"]
-    assert backend.requests[0]["messages"] == [_text("user", "task")]
+    texts = _texts(backend.requests[0]["messages"])
+    assert texts == ["task"]
+    assert backend.requests[0]["messages"][0]["role"] == "user"
 
 
 def test_a_server_without_a_context_still_hashes_and_never_patches():
@@ -391,8 +403,13 @@ def test_flat_exchange_readers_still_see_the_block_chains(tmp_path):
     (exchange,) = reconstruct_llm_exchanges(connection, "llm_block")
     connection.close()
     logger.stop()
-    assert [b["text"] for b in exchange["prompt"]] == ["task"]
-    assert exchange["prompt"][0]["role"] == "user"
+    # The prompt chain carries exactly what the backend was sent: the user's
+    # message. No request_envelope message is fabricated for a raw dispatch (the
+    # affinity injection rides only an envelope the harness actually sent).
+    texts = [b["text"] for b in exchange["prompt"] if b.get("type") == "text"]
+    assert texts == ["task"]
+    roles = [b["role"] for b in exchange["prompt"]]
+    assert roles == ["user"]
     assert exchange["response"][0]["text"] == "reply 1"
 
 
@@ -480,8 +497,17 @@ def test_a_patch_lands_although_the_harness_put_a_block_in_front_of_the_original
     }
     server.dispatch({"messages": [_text("user", "task"), shifted]})
 
-    sent = backend.requests[0]["messages"][1]["blocks"]
-    assert [b["text"] for b in sent] == ["<system-reminder>r</system-reminder>", "[x]"]
+    sent = [
+        b
+        for m in backend.requests[0]["messages"]
+        if m.get("role") != "request_envelope"
+        for b in m["blocks"]
+    ]
+    assert [b["text"] for b in sent] == [
+        "task",
+        "<system-reminder>r</system-reminder>",
+        "[x]",
+    ]
     assert server.latest_request()["applied_patch_keys"] == {key}
 
 
@@ -525,7 +551,8 @@ def test_latest_request_is_the_harness_s_own_not_an_internal_one():
     server.dispatch(
         {
             "messages": with_tool_schema(
-                [_text("user", "policy check")], extra={"agency_internal_kind": "check_tool_policy"}
+                [_text("user", "policy check")],
+                consumed={"agency_internal_kind": "check_tool_policy"},
             )
         }
     )

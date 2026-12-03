@@ -29,10 +29,16 @@ from ...llm.agllm import agllm, dispatch_attempt
 from ...llm.response_check import (
     EMPTY,
     TRUNCATED,
+    ResponseVerdict,
     inspect_response,
     mark_incomplete_tool_calls,
 )
-from ...llm.message_store import MessageStore, split_tool_schema
+from ...llm.message_store import (
+    MessageStore,
+    replace_envelope_headers,
+    split_request_envelope,
+    split_tool_schema,
+)
 from ...llm.usage_tracker import LlmUsageTracker
 
 if TYPE_CHECKING:
@@ -55,7 +61,10 @@ def _annotate(span, **metadata) -> None:
 
 
 def _blocks_to_message(blocks: "dict[int, dict]") -> dict:
-    return {"role": "assistant", "blocks": [blocks[i] for i in sorted(blocks)]}
+    return {
+        "role": "assistant",
+        "blocks": [{**blocks[i], "index": i} for i in sorted(blocks)],
+    }
 
 
 def _response_profile_metadata(message: dict, usage: "dict | None", stop_reason) -> dict:
@@ -112,9 +121,15 @@ def _tag_response_message_for_display(response_message: "dict | None", tag: str)
     return tagged
 
 
-def _classify_dispatch_exception(error: BaseException) -> "tuple[int, bool] | None":
+def _classify_dispatch_exception(
+    error: BaseException, *, native: bool = False
+) -> "tuple[int, bool] | None":
     """(status_code, transient) for a known LLM-backend failure category, or
     None if *error* isn't one of them (caller re-raises it unmodified)."""
+    if native:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        if isinstance(status, int) and 400 <= status <= 599:
+            return status, status in {408, 409, 425, 429} or status >= 500
     if isinstance(error, BAD_REQUEST_EXCS):
         return 400, False
     if isinstance(error, UnusableResponseError):
@@ -143,13 +158,28 @@ def _retry_in_place(error: BaseException) -> bool:
 class _ResponsePolicy:
     """llmconfig's handling of unusable responses, read once per request."""
 
-    def __init__(self, llm) -> None:
+    def __init__(self, llm, *, native: bool = False) -> None:
+        self.native = native
         self.unusable_retries = max(0, int(getattr(llm, "unusable_response_retries", 0) or 0))
         self.backoff_s = max(0.0, float(getattr(llm, "unusable_response_backoff_s", 0.0) or 0.0))
         self.fail_on_empty = bool(getattr(llm, "fail_on_empty_response", True))
         self.truncation_retries = max(0, int(getattr(llm, "truncation_retries", 0) or 0))
         self.multiplier = float(getattr(llm, "truncation_output_multiplier", 2.0) or 2.0)
         self.ceiling = getattr(llm, "truncation_max_output_tokens", None)
+        if native:
+            # A native CLI must see the original response and decide whether
+            # to retry. Host regeneration would silently change its attempt
+            # count, output budget, and handling of empty responses.
+            self.unusable_retries = 0
+            self.truncation_retries = 0
+            self.fail_on_empty = False
+
+    def inspect(self, message, stop_reason, *, empty_is_unusable=True):
+        # The native CLI owns malformed/truncated output handling too. Never
+        # turn the provider's original response into a host-generated error.
+        if self.native:
+            return ResponseVerdict(True)
+        return inspect_response(message, stop_reason, empty_is_unusable=empty_is_unusable)
 
     def next_output_cap(self, current: int) -> "int | None":
         """The larger limit to re-ask with after a cut-off response, or None
@@ -191,14 +221,76 @@ def _response_ids_of(message: "dict | None") -> dict:
     return {}
 
 
+# Headers never forwarded with a provider error: credentials and
+# transport-internal hop headers. Everything else rides; a provider that
+# adds a diagnostic header keeps it.
+_CREDENTIAL_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "openai-organization",
+        "openai-project",
+        "anthropic-api-key",
+        "x-amz-security-token",
+        "x-amz-date",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+    }
+)
+
+
+def _forwardable_headers(headers) -> dict:
+    return {
+        key: value
+        for key, value in (headers or {}).items()
+        if key.lower() not in _CREDENTIAL_HEADERS
+    }
+
+
+def _provider_error_fields(error: BaseException) -> dict:
+    body = getattr(error, "provider_error", None)
+    if body is None:
+        response = getattr(error, "response", None)
+        if response is not None:
+            try:
+                body = response.json()
+            except (ValueError, AttributeError):
+                body = getattr(response, "text", None)
+        if body is None:
+            body = getattr(error, "body", None)
+    fields = {"provider_error": copy.deepcopy(body)} if isinstance(body, (dict, str)) else {}
+    headers = getattr(error, "provider_headers", None)
+    if headers is None:
+        headers = getattr(getattr(error, "response", None), "headers", {})
+    safe = _forwardable_headers(headers)
+    if safe:
+        fields["provider_headers"] = safe
+    return fields
+
+
 class _DispatchError(Exception):
     """Raised by the non-streaming path; carries what build_app()'s route
     needs to translate this into an HTTP response."""
 
-    def __init__(self, message: str, *, status_code: int, transient: bool) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        transient: bool,
+        provider_error=None,
+        provider_headers=None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.transient = transient
+        self.provider_error = provider_error
+        self.provider_headers = provider_headers
 
 
 class _RequestAborted(Exception):
@@ -544,7 +636,7 @@ class LlmHandlerServer:
     ) -> dict:
         from ...observability.profiler import agprof
 
-        internal_kind = split_tool_schema(request.get("messages") or [])[3].get(
+        internal_kind = split_request_envelope(request.get("messages") or [])[1]["consumed"].get(
             "agency_internal_kind"
         )
         call_label = uuid.uuid4().hex[:12]
@@ -587,7 +679,13 @@ class LlmHandlerServer:
         def aborted() -> bool:
             return abort_event is not None and abort_event.is_set()
 
-        policy = _ResponsePolicy(self._agconfig.llm)
+        policy = _ResponsePolicy(
+            self._agconfig.llm,
+            native=bool(
+                {"anthropic_native_request", "openai_responses_native_request"}
+                & split_tool_schema(request.get("messages") or [])[3].keys()
+            ),
+        )
         backend = self._backend
         unusable_left = policy.unusable_retries
         truncation_left = policy.truncation_retries
@@ -637,19 +735,22 @@ class LlmHandlerServer:
                             retry = (error.reason, f"{type(error).__name__}: {error}")
                         else:
                             complete_failure(error)
-                            classified = _classify_dispatch_exception(error)
+                            classified = _classify_dispatch_exception(error, native=policy.native)
                             if classified is None:
                                 raise
                             status_code, transient = classified
                             raise _DispatchError(
-                                str(error), status_code=status_code, transient=transient
+                                str(error),
+                                status_code=status_code,
+                                transient=transient,
+                                **_provider_error_fields(error),
                             ) from error
                     else:
                         ttft_ms = round((time.perf_counter() - t0) * 1000, 3)
                         output_complete = self._can_finish_empty(
                             result["stop_reason"], internal_kind
                         )
-                        verdict = inspect_response(
+                        verdict = policy.inspect(
                             result["message"],
                             result["stop_reason"],
                             empty_is_unusable=policy.fail_on_empty and not output_complete,
@@ -764,7 +865,7 @@ class LlmHandlerServer:
         handle = _handle if _handle is not None else self._new_stream_handle(abort_event)
         if abort_event is not None and handle._cancel_event is not abort_event:
             raise ValueError("stream handle and abort event must use the same event")
-        internal_kind = split_tool_schema(request.get("messages") or [])[3].get(
+        internal_kind = split_request_envelope(request.get("messages") or [])[1]["consumed"].get(
             "agency_internal_kind"
         )
         call_label = handle.call_label
@@ -976,6 +1077,11 @@ class LlmHandlerServer:
                                 "error": {
                                     "message": item["message"],
                                     "transient": item["transient"],
+                                    **{
+                                        key: item[key]
+                                        for key in ("provider_error", "provider_headers")
+                                        if key in item
+                                    },
                                 }
                             },
                             status_code=item["status_code"],
@@ -1000,7 +1106,13 @@ class LlmHandlerServer:
                 return JSONResponse(result.result())
             except _DispatchError as e:
                 return JSONResponse(
-                    {"error": {"message": str(e), "transient": e.transient}},
+                    {
+                        "error": {
+                            "message": str(e),
+                            "transient": e.transient,
+                            **_provider_error_fields(e),
+                        }
+                    },
                     status_code=e.status_code,
                 )
             except _RequestAborted as error:
@@ -1039,6 +1151,42 @@ class LlmHandlerServer:
             self._stage_request(prepared, call_label, internal_kind=internal_kind)
         return prepared
 
+    def _inject_session_affinity_messages(self, messages: "list[dict]") -> None:
+        """Attach the resolved cache-affinity key when the harness emitted none.
+
+        The harness's own key (a prompt_cache_key body field or an
+        x-session-affinity header) already rides the envelope untouched and
+        wins. Otherwise the resolved key -- llmconfig.session_affinity, else
+        the conversation's minted key -- rides as agency affinity headers on
+        the request_envelope message's request_headers block, and each backend
+        lowers it to its wire's native form. Called on the patched copy the
+        backend is dispatched with, after the harness's messages were hashed
+        for the record. A request with no request_envelope message gets none
+        fabricated: agency's additions ride only the envelope the harness
+        actually sent."""
+        from ...llm import prompt_cache
+        from ...llm.message_store import REQUEST_ENVELOPE_ROLE
+
+        if not any(message.get("role") == REQUEST_ENVELOPE_ROLE for message in messages):
+            return
+        envelope = split_request_envelope(messages)[1]
+        if prompt_cache.harness_cache_key(envelope) or prompt_cache.header_affinity_key(envelope):
+            # The harness owns this request's affinity; agency adds nothing.
+            return
+        key = self._agconfig.llm.session_affinity
+        if key is None and self._context is not None:
+            key = self._context.resolved_session_affinity_key()
+        if not key:
+            return
+        headers = {
+            name: key
+            for name in prompt_cache.AGENCY_AFFINITY_HEADER_NAMES
+            if envelope["headers"].get(name) is None
+        }
+        if not headers:
+            return
+        replace_envelope_headers(messages, {**envelope["headers"], **headers})
+
     # ------------------------------------------------------------------
     # Message hashing and the persistent message_patch_lookup (llm/message_store.py)
     # ------------------------------------------------------------------
@@ -1057,6 +1205,11 @@ class LlmHandlerServer:
             patched_messages = self._message_store.materialize(
                 harness_message_hashes, applied_patch_keys
             )
+            # Affinity injection on the patched copy, after the harness-side
+            # hashing: the headers are agency's addition, not the harness's
+            # emission, so the harness's recorded messages stay exactly what
+            # it sent and the patched hashes match what the backend sees.
+            self._inject_session_affinity_messages(patched_messages)
             patched_message_hashes = self._message_store.add_messages(patched_messages)
         prepared["messages"] = patched_messages
         with self._call_messages_lock:
@@ -1098,7 +1251,7 @@ class LlmHandlerServer:
         """The messages the usage tracker should match branches by: what the
         harness sent, not what ``message_patch_lookup`` turned it into, or a patched
         prefix would break the match with the harness's next, unpatched request. The
-        ``tool_schema`` message is left out as well: the tools a harness sends can
+        ``request_envelope`` message is left out as well: the tools a harness sends can
         change between the calls of one conversation."""
         call = self._call_messages_of(call_label)
         messages = call["harness_messages"] if call is not None else request["messages"]
@@ -1163,7 +1316,7 @@ class LlmHandlerServer:
     @staticmethod
     def _prompt_payloads(request: dict) -> "list[dict]":
         """This exchange's prompt as ordered ``{role, **block}`` payloads; the
-        tool schema travels as its own ``tool_schema`` message."""
+        request envelope travels as its own ``request_envelope`` message."""
         return [
             {"role": message.get("role"), **block}
             for message in request.get("messages") or []
@@ -1255,6 +1408,7 @@ class LlmHandlerServer:
                     "message": str(exception),
                     "transient": getattr(exception, "transient", transient),
                     "status_code": getattr(exception, "status_code", status_code),
+                    **_provider_error_fields(exception),
                 },
                 **entry_fields,
             )
@@ -1264,7 +1418,13 @@ class LlmHandlerServer:
                 finalize_cancelled()
             return enqueued
 
-        policy = _ResponsePolicy(self._agconfig.llm)
+        policy = _ResponsePolicy(
+            self._agconfig.llm,
+            native=bool(
+                {"anthropic_native_request", "openai_responses_native_request"}
+                & split_tool_schema(request.get("messages") or [])[3].keys()
+            ),
+        )
         retries: "list[dict]" = []
 
         def run_attempt(attempt: int, backend) -> tuple:
@@ -1334,7 +1494,7 @@ class LlmHandlerServer:
                         # SDK's own retries and to the harness.
                         output = ("retry", e.reason, f"{type(e).__name__}: {e}", e)
                     else:
-                        classified = _classify_dispatch_exception(e)
+                        classified = _classify_dispatch_exception(e, native=policy.native)
                         status_code, transient = (
                             classified if classified is not None else (500, False)
                         )
@@ -1373,41 +1533,37 @@ class LlmHandlerServer:
                                 idx,
                                 {
                                     "type": stream_item["block_type"],
-                                    "text": "",
-                                    "signature": "",
-                                    "id": "",
-                                    "name": "",
-                                    "arguments": "",
-                                    "data": None,
-                                    "citations": None,
                                     "ts_start": now,
                                 },
                             )
-                            text_piece = stream_item.get("text") or ""
-                            if text_piece:
-                                block["text"] += text_piece
-                            citations_piece = stream_item.get("citations")
-                            if citations_piece:
-                                if block["citations"] is None:
-                                    block["citations"] = []
-                                block["citations"].extend(citations_piece)
-                            sig_piece = stream_item.get("signature") or ""
-                            if sig_piece:
-                                block["signature"] += sig_piece
-                            if stream_item.get("id"):
-                                block["id"] = stream_item["id"]
-                            name_piece = stream_item.get("name") or ""
-                            if name_piece:
-                                block["name"] += name_piece
-                            args_piece = stream_item.get("arguments") or ""
-                            if args_piece:
-                                block["arguments"] += args_piece
-                            if stream_item.get("data") is not None:
-                                if block["data"] is None:
-                                    block["data"] = []
-                                block["data"].append(stream_item["data"])
-                            if stream_item.get("phase"):
-                                block["phase"] = stream_item["phase"]
+                            # Every field the stream item carries rides onto
+                            # the block: a backend that adds a field keeps it,
+                            # with no list here to rot. String fragments
+                            # concatenate; lists extend; every other whole
+                            # value (a metadata dict, a tool id) accumulates
+                            # as a fragment list so later fragments never
+                            # clobber earlier ones.
+                            for key, value in stream_item.items():
+                                if key in ("type", "index", "block_type"):
+                                    continue
+                                existing = block.get(key)
+                                if isinstance(value, str) and isinstance(existing, str):
+                                    block[key] = existing + value
+                                elif isinstance(value, list) and isinstance(existing, list):
+                                    block[key] = existing + value
+                                else:
+                                    # `data` is the stream protocol's fragment
+                                    # slot (backends emit whole dicts/strings
+                                    # per delta); every other whole value
+                                    # replaces, as the backends define.
+                                    if key == "data":
+                                        fragments = existing
+                                        if not isinstance(fragments, list):
+                                            fragments = [] if fragments is None else [fragments]
+                                        fragments.append(value)
+                                        block[key] = fragments
+                                    else:
+                                        block[key] = value
                             block["ts_end"] = now
                             message = _blocks_to_message(blocks)
                             handle.register_stream_exchange(response=message)
@@ -1433,7 +1589,7 @@ class LlmHandlerServer:
                                 e,
                             )
                         else:
-                            classified = _classify_dispatch_exception(e)
+                            classified = _classify_dispatch_exception(e, native=policy.native)
                             status_code, transient = (
                                 classified if classified is not None else (500, False)
                             )
@@ -1452,7 +1608,7 @@ class LlmHandlerServer:
                             output = ("stop",)
                         else:
                             message = _blocks_to_message(blocks)
-                            verdict = inspect_response(
+                            verdict = policy.inspect(
                                 message,
                                 stop_reason,
                                 empty_is_unusable=(

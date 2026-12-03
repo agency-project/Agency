@@ -38,7 +38,7 @@ import tempfile
 import threading
 import time
 import uuid as _uuid
-from contextlib import contextmanager as _contextmanager
+from contextlib import contextmanager as _contextmanager, contextmanager
 from pathlib import Path
 
 from ..observability.profiler import agprof
@@ -50,7 +50,13 @@ from ..utils.agutil import (
     detect_gpus,
 )
 from .base import AgSandboxBackendFields, agsandbox_backend, run_with_unkillable_child_grace
-from ._layer_squash import merge_layer_tars, overlay_diff_to_tar, sha256_file, build_save_archive
+from ._layer_squash import (
+    merge_layer_tars,
+    overlay_diff_to_tar,
+    sha256_file,
+    build_save_archive,
+    build_save_archive_from_base_save,
+)
 
 # _RUN_ID is never read within this module itself -- it's defined here and
 # imported by sandbox/__init__.py (which re-exports it for
@@ -76,6 +82,34 @@ _CGROUP_V2_CONTROLLERS = "/sys/fs/cgroup/cgroup.controllers"
 # collisions and prevents stale lifecycle images from crashed runs being
 # accidentally picked up by a new run that happens to get the same PID.
 _RUN_ID = agency_run_id()
+
+# Read-only daemon queries are retried (exponential backoff) only on an
+# AMBIGUOUS daemon failure; only idempotent verbs — a failed exec may still
+# be running. Definitive failures (no such container, daemon unreachable)
+# return immediately.
+_RETRYABLE_READ_ONLY_VERBS = frozenset({"inspect", "ps", "top"})
+
+# The daemon's definitive "no such container" messages: a failed inspect
+# failing with one of these is a proven absence (no retry, immediate
+# answer), unlike an ambiguous daemon error. Docker says "No such object:
+# foo"; podman says 'inspecting object: no such object: "foo"' and
+# "no such container" (containers/podman#19027 — podman never capitalizes).
+_NO_SUCH_CONTAINER_MARKERS = (
+    "no such object",
+    "no such container",
+    "no container with name or id",
+)
+
+
+def _classify_inspect_failure(returncode: int, stderr: bytes) -> str:
+    """Classify a failed read-only daemon query: 'absent' (the daemon
+    definitively reports no such container), or 'ambiguous' (anything else
+    -- a transient error, or the runtime unreachable, a retry might fix)."""
+    err = (stderr or b"").decode("utf-8", errors="replace").lower()
+    if any(marker in err for marker in _NO_SUCH_CONTAINER_MARKERS):
+        return "absent"
+    return "ambiguous"
+
 
 # Limit the number of containers starting simultaneously.  Each concrete
 # container backend construction acquires one slot for the duration of its
@@ -514,6 +548,37 @@ _container_semaphore: "multiprocessing.BoundedSemaphore" = multiprocessing.Bound
     _keyring_container_limit()
 )
 
+# Serializes the prepared-image build within this process; the host lock
+# below extends the exclusion across processes.
+_prepared_image_build_lock = threading.Lock()
+
+# Short-lived container that performs the prepared image build and is
+# committed to the prepared tag, then removed.
+_PREPARED_IMAGE_BUILD_CONTAINER = "agency-sandbox-prepared-builder"
+
+
+@contextmanager
+def _prepared_image_host_lock(image_tag: str):
+    """Cross-process exclusive lock for building *image_tag*.
+
+    Keyed by the prepared image's own name, so different base images never
+    serialize against each other. One holder builds; the rest wake up, and
+    the tag-existence re-check inside the lock hands them the result.
+    """
+    import fcntl
+
+    from ..utils.agutil import agency_tmp_dir
+
+    lock_dir = agency_tmp_dir() / "prepared_image_locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / f"{image_tag.replace('/', '_')}.lock"
+    with open(lock_path, "w") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+
 
 class _ContainerBackendBase(agsandbox_backend):
     """Manages a single container for one agent via docker or podman.
@@ -547,6 +612,207 @@ class _ContainerBackendBase(agsandbox_backend):
         """Identity by default (Docker accepts bare image names fine).
         Overridden by _PodmanBackend, which requires a fully-qualified name."""
         return name
+
+    def _prepared_image_name(self) -> str:
+        """Deterministic image tag for this backend's prepared base image.
+
+        Derived from the configured base image so different bases get
+        different prepared images, and identical bases share one. Two
+        suffixes record what the prepared image actually contains:
+
+        * the base image's local ID -- the runtime's content identity of
+          the exact base layers the prepared image was built on. A
+          re-pulled base (upstream republished the tag with new layers)
+          gets a new ID and therefore a new prepared image, instead of
+          silently reusing one whose layer chain descends from the old
+          base. The squash accumulator's prefix check compares the
+          lifecycle chain against the CURRENT base's chain; a stale
+          prepared image breaks that prefix forever (observed: a base
+          tag republished upstream left every sandbox's fast squash
+          falling back to export/import).
+        * the tool-set definition's content digest, so changing the
+          required packages produces a new tag and a rebuild.
+
+        Returns None when the base image's ID cannot be read (not
+        pulled, or the runtime is unreachable) -- the caller falls back
+        to the unprepared base image rather than caching a prepared
+        image of unknown parentage.
+        """
+        import hashlib
+
+        from .sandbox_tools import SANDBOX_PYTHON_PACKAGES, SANDBOX_SYSTEM_PACKAGES
+
+        base_id = self._image_id(self._resolve_image(self._base_image))
+        if base_id is None:
+            return ""
+        content = ";".join(SANDBOX_SYSTEM_PACKAGES + SANDBOX_PYTHON_PACKAGES)
+        content_digest = hashlib.sha256(content.encode()).hexdigest()[:12]
+        base = self._base_image.replace("/", "_").replace(":", "_")
+        return f"agency-sandbox-prepared-{base}-{base_id[:16]}-{content_digest}"
+
+    def _image_exists(self, image: str) -> bool:
+        """Whether *image* exists in the local runtime's store."""
+        probe = self._run(
+            [
+                self._runtime,
+                "image",
+                "inspect",
+                self._resolve_image(image),
+            ],
+            check=False,
+            timeout=self._agconfig.sandbox.inspect_timeout_s,
+        )
+        return probe.returncode == 0
+
+    def _image_id(self, image_ref: str) -> "str | None":
+        """The image's local ID (content identity of its config+layers), or
+        None when it cannot be read (not pulled, runtime unreachable)."""
+        probe = self._run(
+            [self._runtime, "image", "inspect", "--format", "{{.Id}}", image_ref],
+            check=False,
+            timeout=self._agconfig.sandbox.inspect_timeout_s,
+        )
+        if probe.returncode != 0:
+            return None
+        return probe.stdout.decode("utf-8", errors="replace").strip() or None
+
+    def _prepared_base_image(self) -> str:
+        """The image every fresh container starts from: the configured base
+        image with the shared sandbox tool set baked in.
+
+        Built once per host by whichever sandbox gets there first, then
+        reused by every later sandbox. The tag is deterministic and the
+        build is guarded by a host-wide file lock plus an existence
+        re-check inside it, so concurrent starts -- in this process or any
+        other -- cannot double-build. A build failure falls back to the
+        unprepared base image rather than making sandboxes impossible.
+        """
+        prepared = self._prepared_image_name()
+        if not prepared:
+            # The base image's ID is unreadable (not pulled, runtime down);
+            # do not cache a prepared image of unknown parentage.
+            base_resolved = self._resolve_image(self._base_image)
+            print(
+                "[agsandbox_backend] WARNING: could not read the base image's "
+                f"ID for {base_resolved}; starting from the unprepared base "
+                "image (no prepared-image cache this run)",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+            return base_resolved
+        if self._image_exists(prepared):
+            return prepared
+
+        with _prepared_image_build_lock, _prepared_image_host_lock(prepared):
+            if self._image_exists(prepared):
+                return prepared
+
+            from .sandbox_tools import SANDBOX_PYTHON_PACKAGES, SANDBOX_SYSTEM_PACKAGES
+
+            base_resolved = self._resolve_image(self._base_image)
+            print(
+                f"[agsandbox] First sandbox on this host: preparing the shared sandbox "
+                f"image from {base_resolved} (installing basic tools and Python "
+                f"packages; one-time, a few minutes, cached for all later "
+                f"sandboxes)...",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+            self._run(
+                [
+                    self._runtime,
+                    "pull",
+                    base_resolved,
+                ],
+                check=False,
+                timeout=self._agconfig.sandbox.prepared_image_build_timeout_s,
+            )
+            self._run(
+                [
+                    self._runtime,
+                    "rm",
+                    "-f",
+                    _PREPARED_IMAGE_BUILD_CONTAINER,
+                ],
+                check=False,
+                timeout=self._agconfig.sandbox.docker_rm_timeout_s,
+            )
+            packages_line = " ".join(SANDBOX_SYSTEM_PACKAGES)
+            python_packages_line = " ".join(SANDBOX_PYTHON_PACKAGES)
+            build_script = (
+                f"set -e; apt-get update -qq; "
+                f"DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "
+                f"{packages_line}; rm -rf /var/lib/apt/lists/*; "
+                f"python3 -m pip install --quiet --no-cache-dir {python_packages_line}"
+            )
+            build = self._run(
+                [
+                    self._runtime,
+                    "run",
+                    "--name",
+                    _PREPARED_IMAGE_BUILD_CONTAINER,
+                    base_resolved,
+                    "bash",
+                    "-c",
+                    build_script,
+                ],
+                check=False,
+                timeout=self._agconfig.sandbox.prepared_image_build_timeout_s,
+            )
+            print(
+                "[agsandbox] Sandbox image tool installation finished; saving the "
+                "prepared image...",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+            if build.returncode != 0:
+                print(
+                    "[agsandbox_backend] WARNING: prepared sandbox image build failed, "
+                    "falling back to the unprepared base image "
+                    f"(exit {build.returncode}): "
+                    f"{build.stderr.decode('utf-8', errors='replace')[-2000:]}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+                return base_resolved
+
+            commit = self._run(
+                [
+                    self._runtime,
+                    "commit",
+                    "--change",
+                    "LABEL org.agency-project.sandbox-prepared=true",
+                    _PREPARED_IMAGE_BUILD_CONTAINER,
+                    self._resolve_image(prepared),
+                ],
+                check=False,
+                timeout=self._agconfig.sandbox.inspect_timeout_s,
+            )
+            if commit.returncode != 0:
+                print(
+                    "[agsandbox_backend] WARNING: could not tag the prepared sandbox "
+                    "image, falling back to the unprepared base image: "
+                    f"{commit.stderr.decode('utf-8', errors='replace')[-2000:]}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+                return base_resolved
+            print(
+                f"[agsandbox] Shared sandbox image ready: {prepared}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+            self._run(
+                [
+                    self._runtime,
+                    "rm",
+                    "-f",
+                    _PREPARED_IMAGE_BUILD_CONTAINER,
+                ],
+                check=False,
+                timeout=self._agconfig.sandbox.docker_rm_timeout_s,
+            )
+            return prepared
 
     def _acquire_runtime_slot(self) -> None:
         """Acquire the session-keyring-derived container-concurrency
@@ -675,16 +941,28 @@ class _ContainerBackendBase(agsandbox_backend):
         )
         return result.returncode == 0 and result.stdout.strip() == b"true"
 
-    def _container_status(self) -> str:
-        """Return the container state string: 'running', 'exited', 'created', etc., or '' if not found."""
+    def _container_status(self) -> "tuple[str, str]":
+        """Return (status, error_detail) for the named container.
+        status is 'running'/'exited'/'created'/... when the container exists,
+        '' when the daemon definitively reports no such container, or None
+        when the read itself failed (daemon unreachable or a transient
+        error); error_detail carries the daemon's stderr in the latter cases.
+        Callers must handle None as 'unknown' -- never as absent."""
         result = self._run(
             [self._runtime, "inspect", "--format", "{{.State.Status}}", self._name],
             check=False,
             timeout=self._agconfig.sandbox.inspect_timeout_s,
         )
-        if result.returncode != 0:
-            return ""
-        return result.stdout.decode("utf-8", errors="replace").strip()
+        if result.returncode == 0:
+            return (
+                result.stdout.decode("utf-8", errors="replace").strip(),
+                "",
+            )
+        detail = (result.stderr or b"").decode("utf-8", errors="replace").strip()
+        kind = _classify_inspect_failure(result.returncode, result.stderr)
+        if kind == "absent":
+            return ("", "")
+        return (None, detail or f"exit {result.returncode}")
 
     def _own_host_pids(self) -> "set[int]":
         """Return the host PIDs of every process currently running inside
@@ -715,15 +993,17 @@ class _ContainerBackendBase(agsandbox_backend):
                 pids.add(int(line))
         return pids
 
-    def _inspect_container_state(self) -> "tuple[bool, str]":
+    def _inspect_container_state(self) -> "tuple[bool | None, str | None]":
         """Return (running, status) from a SINGLE docker/podman inspect call
         -- merges what _container_running()/_container_status() would
         otherwise need two separate inspect round-trips for, since
         _ensure_started() (its only caller that needs both) always wants to
-        know both facts together. status is '' if the container doesn't
-        exist at all, same convention as _container_status(). Ground truth,
-        same as those two -- no caching across calls (see _ensure_started()'s
-        docstring for why)."""
+        know both facts together. (False, '') means the daemon definitively
+        reports no such container; (None, None) means the read itself failed
+        and the caller must treat the state as UNKNOWN, never as absent (the
+        same convention as _container_status()'s (None, detail) return).
+        Ground truth, same as those two -- no caching across calls (see
+        _ensure_started()'s docstring for why)."""
         result = self._run(
             [
                 self._runtime,
@@ -735,12 +1015,14 @@ class _ContainerBackendBase(agsandbox_backend):
             check=False,
             timeout=self._agconfig.sandbox.inspect_timeout_s,
         )
-        if result.returncode != 0:
+        if result.returncode == 0:
+            running_str, _, status = (
+                result.stdout.decode("utf-8", errors="replace").strip().partition("|")
+            )
+            return (running_str == "true", status)
+        if _classify_inspect_failure(result.returncode, result.stderr) == "absent":
             return (False, "")
-        running_str, _, status = (
-            result.stdout.decode("utf-8", errors="replace").strip().partition("|")
-        )
-        return (running_str == "true", status)
+        return (None, None)
 
     def _ensure_workspace_dir(self) -> None:
         """Guarantee /workspace exists in a container that is about to be used."""
@@ -770,6 +1052,11 @@ class _ContainerBackendBase(agsandbox_backend):
         name = self._name
         storage = getattr(self, "_checkpoint_storage", None)
         running, status = self._inspect_container_state()
+        if running is None:
+            raise RuntimeError(
+                f"cannot determine the state of container {name}: its daemon "
+                f"inspect kept failing; refusing to treat it as absent"
+            )
         if running:
             # Reuse an already-running container — it already holds whatever
             # slot _acquire_runtime_slot() would take, so we must NOT acquire
@@ -796,12 +1083,15 @@ class _ContainerBackendBase(agsandbox_backend):
         if self._virtual_gpu_count_requested > 0 and not self._agconfig.sandbox.gpu_passthrough:
             raise RuntimeError("GPU reservation is forbidden by this sandbox's CPU-only policy")
         gpu_flags = _gpu_flags(self._runtime) if self._agconfig.sandbox.gpu_passthrough else []
+        # Native harness supervision must also follow children that change UID
+        # (for example apt's _apt download worker). Parent/child ptrace alone
+        # does not permit reading their memory after the credential change.
+        gpu_flags += ["--cap-add=SYS_PTRACE"]
         if (
             storage is not None
             and self._agconfig.sandbox.checkpoint_fast_resume
             and storage.criu_ready
         ):
-            gpu_flags += ["--cap-add=SYS_PTRACE"]
             if self._runtime == "podman":
                 gpu_flags += [f"--init-path={storage.init_path}"]
             gpu_flags += ["--annotation", f"org.criu.config={storage.criu_config}"]
@@ -816,15 +1106,13 @@ class _ContainerBackendBase(agsandbox_backend):
             limit_flags = []
             if self._agconfig.resources.idle_memory is not None:
                 limit_flags.append(f"--memory={self._agconfig.resources.idle_memory}")
-            if self._cfs_supported() and self._agconfig.resources.idle_cpus is not None:
-                # The daemon rejects a quota above the host's CPU count.
-                limit_flags.append(
-                    f"--cpus={min(self._agconfig.resources.idle_cpus, os.cpu_count())}"
-                )
+            if self._cfs_supported():
+                limit_flags.extend(self._cpu_limit_flags(self._agconfig.resources.idle_cpus))
             if self._agconfig.sandbox.cpuset_cpus is not None:
                 limit_flags.append(f"--cpuset-cpus={self._agconfig.sandbox.cpuset_cpus}")
             if self._agconfig.sandbox.cpuset_mems is not None:
                 limit_flags.append(f"--cpuset-mems={self._agconfig.sandbox.cpuset_mems}")
+            env_flags = self._env_flags()
             if self._checkpoint_image is not None:
                 # Restart from last committed checkpoint (set by commit()).
                 # /workspace and all state from the previous tool call are preserved.
@@ -835,6 +1123,7 @@ class _ContainerBackendBase(agsandbox_backend):
                     + limit_flags
                     + cgroup_flags
                     + gpu_flags
+                    + env_flags
                     + self._vol_flags
                     + list(self._agconfig.sandbox.flags)
                     + [image, "tail", "-f", "/dev/null"]
@@ -843,13 +1132,19 @@ class _ContainerBackendBase(agsandbox_backend):
                 self._ensure_workspace_dir()
                 # Keep _checkpoint_image — not a one-shot restore, needed for future restarts.
             else:
-                image = self._resolve_image(self._base_image)
+                image = self._prepared_base_image()
+                print(
+                    f"[agsandbox] Starting container {name} from image {image}...",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
                 run_cmd = (
                     [self._runtime, "run", "-d", "--init", "--name", name]
                     + ["--label", f"{_AGENCY_OWNER_PID_LABEL}={self._owner_pid}"]
                     + limit_flags
                     + cgroup_flags
                     + gpu_flags
+                    + env_flags
                     + self._vol_flags
                     + list(self._agconfig.sandbox.flags)
                     + [image, "tail", "-f", "/dev/null"]
@@ -1013,8 +1308,11 @@ class _ContainerBackendBase(agsandbox_backend):
                 # run can partially succeed before failing on quota: it creates
                 # the container object (reserving the name) but fails before
                 # starting processes.  Remove any such "Created" artifact so
-                # the next attempt does not see a spurious name conflict.
-                if self._container_status():
+                # the next attempt does not see a spurious name conflict. A
+                # state read that failed (None) must not be treated as
+                # "nothing to clean up" -- the leftover would block the retry.
+                _status, _ = self._container_status()
+                if _status is not None and _status:
                     self._rm_container(name)
             elif conflict:
                 if self._container_running():
@@ -1024,7 +1322,8 @@ class _ContainerBackendBase(agsandbox_backend):
                 self._rm_container(name)
                 deadline = time.monotonic() + self._agconfig.sandbox.container_removal_wait_s
                 while time.monotonic() < deadline:
-                    if not self._container_status():
+                    _status, _ = self._container_status()
+                    if _status is not None and _status == "":
                         break
                     time.sleep(self._agconfig.sandbox.container_removal_poll_interval_s)
                 # If a quota is also exhausted (e.g. the object got created
@@ -1090,15 +1389,37 @@ class _ContainerBackendBase(agsandbox_backend):
         return self._name
 
     @staticmethod
+    def _cpu_limit_flags(cpus: float | None) -> list[str]:
+        if cpus is None:
+            return []
+        # Docker rejects --cpus above the daemon's CPU count, even though a
+        # CFS quota above physical capacity is valid (and simply nonbinding).
+        # Express the same cap directly so the default 8-CPU resting limit
+        # also works on smaller hosts. Use this for creation and live updates.
+        period = 100_000
+        return [f"--cpu-period={period}", f"--cpu-quota={int(cpus * period)}"]
+
+    @staticmethod
     def _cfs_supported() -> bool:
         """Return True if the kernel can enforce a CPU quota (cgroup v1 CFS or the cgroup v2 cpu controller)."""
         if os.path.exists(_CGROUP_V1_CFS_QUOTA):
             return True
+        # Unified cgroup hosts expose CPU quotas through their cpu controller,
+        # without the legacy cpu.cfs_quota_us path.
         try:
-            with open(_CGROUP_V2_CONTROLLERS, encoding="utf-8") as controllers:
-                return "cpu" in controllers.read().split()
+            return "cpu" in Path(_CGROUP_V2_CONTROLLERS).read_text().split()
         except OSError:
             return False
+
+    def _env_flags(self) -> list[str]:
+        """Flat `--env KEY=VALUE` argv pairs for the config env_vars,
+        concatenated onto the container run command."""
+        self._agconfig.sandbox.validate_env_vars()
+        return [
+            arg
+            for key, value in self._agconfig.sandbox.env_vars.items()
+            for arg in ("--env", f"{key}={value}")
+        ]
 
     def _run(
         self,
@@ -1118,6 +1439,13 @@ class _ContainerBackendBase(agsandbox_backend):
         starve every OTHER sandbox's ability to make a docker/podman call
         (see this module's docstring for the semaphore's shared-pool
         rationale).
+
+        For _RETRYABLE_READ_ONLY_VERBS, an ambiguous non-zero daemon exit is
+        retried with exponential backoff before propagating; a definitive
+        failure (the daemon reports no such container) returns immediately;
+        every other verb runs once. A timeout is never retried -- it
+        propagates immediately, because a wedged daemon does not recover
+        from being queried again.
         """
         operation = args[1] if len(args) > 1 else "unknown"
         storage = getattr(self, "_checkpoint_storage", None)
@@ -1128,29 +1456,56 @@ class _ContainerBackendBase(agsandbox_backend):
                 return subprocess.CompletedProcess(args, 1, b"", b"Private storage not provisioned")
             args = storage.prefix + args[1:]
         sem = _get_docker_semaphore()
+        held_slots = 1
+
+        def _give_up_release() -> None:
+            nonlocal held_slots
+            if held_slots > 0:
+                sem.release()
+                held_slots -= 1
+
         with agprof.span("sync:container"):
             sem.acquire()
-        released = False
-
-        def _release_once() -> None:
-            nonlocal released
-            if not released:
-                released = True
-                sem.release()
-
         try:
             # Excludes semaphore acquisition; includes CLI/daemon response time.
             # Record only the operation verb, never command payloads or credentials.
-            with agprof.span(f"runtime:container_call:{operation}"):
-                return run_with_unkillable_child_grace(
-                    lambda: subprocess.run(
-                        args, input=input, capture_output=True, timeout=timeout, check=check
-                    ),
-                    args=args,
-                    timeout=timeout,
-                    grace_s=self._agconfig.sandbox.unkillable_child_grace_s,
-                    on_give_up=_release_once,
-                )
+            attempts = (
+                self._agconfig.sandbox.run_retry_attempts
+                if operation in _RETRYABLE_READ_ONLY_VERBS
+                else 1
+            )
+            backoff = self._agconfig.sandbox.run_retry_base_backoff_s
+            for attempt in range(attempts):
+                with agprof.span(f"runtime:container_call:{operation}"):
+                    proc = run_with_unkillable_child_grace(
+                        lambda: subprocess.run(
+                            args, input=input, capture_output=True, timeout=timeout, check=check
+                        ),
+                        args=args,
+                        timeout=timeout,
+                        grace_s=self._agconfig.sandbox.unkillable_child_grace_s,
+                        on_give_up=_give_up_release,
+                    )
+                # A check=False non-zero exit is retried only when it is
+                # AMBIGUOUS (a transient daemon failure a retry might fix),
+                # and only for read-only queries: a definitive failure --
+                # the daemon reporting "no such container" -- returns
+                # immediately. Exit 125 alone is NOT definitive: podman uses
+                # it for absence too (containers/podman#19027), so the
+                # message text decides. check=True already converted a
+                # non-zero exit to CalledProcessError. A timeout propagates
+                # immediately -- a wedged daemon does not recover from being
+                # queried again.
+                if attempt < attempts - 1 and proc.returncode != 0:
+                    if _classify_inspect_failure(proc.returncode, proc.stderr) != "ambiguous":
+                        return proc
+                    _give_up_release()  # free the slot while we back off
+                    time.sleep(backoff * (2**attempt))
+                    with agprof.span("sync:container"):
+                        sem.acquire()
+                    held_slots += 1
+                    continue
+                return proc
         except subprocess.CalledProcessError as e:
             err = (e.stderr or b"").decode("utf-8", errors="replace").strip()
             msg = f"{' '.join(args)} failed (exit {e.returncode})"
@@ -1158,7 +1513,9 @@ class _ContainerBackendBase(agsandbox_backend):
                 msg += f": {err}"
             raise RuntimeError(msg) from e
         finally:
-            _release_once()
+            for _ in range(held_slots):  # slots still held by in-flight retries
+                sem.release()
+            held_slots = 0
 
     def _rm_container(self, name: str) -> None:
         """Force-remove a container by name. Raises on failure."""
@@ -1279,7 +1636,7 @@ class _ContainerBackendBase(agsandbox_backend):
             return
         cmd = [self._runtime, "update"]
         if cpus is not None and self._cfs_supported():
-            cmd.append(f"--cpus={min(cpus, os.cpu_count())}")
+            cmd.extend(self._cpu_limit_flags(cpus))
         if memory is not None:
             cmd.append(f"--memory={memory}")
             if self._runtime == "docker":
@@ -1407,10 +1764,11 @@ class _ContainerBackendBase(agsandbox_backend):
 
     def _accumulator_squash_commit(self, tag: str) -> None:
         """Fast path: apply the lazily-built accumulator diff-tar
-        directly onto the reference chain's own layers (referenced by
-        digest only -- see `_layer_squash.build_save_archive()`, never
-        touched) to produce the new squashed HEAD image. Confirmed
-        empirically to complete in well under a second regardless of base
+        directly onto the reference chain's own layers (Docker: referenced
+        by digest only, never touched; Podman: streamed from a local save
+        of the base image -- see `_layer_squash.build_save_archive*()`)
+        to produce the new squashed HEAD image. Confirmed
+        empirically to complete in a few seconds regardless of base
         image size.
 
         The accumulator must already have been built by
@@ -1486,15 +1844,41 @@ class _ContainerBackendBase(agsandbox_backend):
         tmp_dir = Path(tempfile.mkdtemp(prefix="agency-squash-", dir=str(agency_run_scratch_dir())))
         try:
             out_tar_path = tmp_dir / "out.tar"
-            build_save_archive(
-                out_tar_path,
-                base_layer_digests=base_diff_ids,
-                merged_blob_path=self._accumulated_diff_path,
-                merged_blob_digest=merged_digest,
-                config_bytes=new_config_bytes,
-                config_digest=new_config_digest,
-                tag=tag,
-            )
+            if self._runtime == "podman":
+                # Podman's loader requires every layer blob in the archive
+                # to carry real content; stream the base image's own blobs
+                # through a local save.
+                base_save_path = tmp_dir / "base.tar"
+                self._run(
+                    [
+                        self._runtime,
+                        "save",
+                        "-o",
+                        str(base_save_path),
+                        self._resolve_image(self._base_image),
+                    ],
+                    check=True,
+                    timeout=self._agconfig.sandbox.squash_timeout_s,
+                )
+                build_save_archive_from_base_save(
+                    out_tar_path,
+                    base_save_archive=base_save_path,
+                    merged_blob_path=self._accumulated_diff_path,
+                    merged_blob_digest=merged_digest,
+                    config_bytes=new_config_bytes,
+                    config_digest=new_config_digest,
+                    tag=tag,
+                )
+            else:
+                build_save_archive(
+                    out_tar_path,
+                    base_layer_digests=base_diff_ids,
+                    merged_blob_path=self._accumulated_diff_path,
+                    merged_blob_digest=merged_digest,
+                    config_bytes=new_config_bytes,
+                    config_digest=new_config_digest,
+                    tag=tag,
+                )
             self._run(
                 [self._runtime, "load", "-i", str(out_tar_path)],
                 check=True,
@@ -1642,6 +2026,13 @@ class _ContainerBackendBase(agsandbox_backend):
             self._real_gpu_ids = []
             self._real_gpu_holders.clear()
 
+    def _provably_no_container(self) -> bool:
+        """True only when the daemon definitively reports this container is
+        gone. An unknown state (a failed read) is False: teardown must not
+        be skipped just because the status read itself failed."""
+        status, _ = self._container_status()
+        return status is not None and status == ""
+
     def rm_container(self) -> None:
         """Force-remove the container outright, discarding all of its
         current state and releasing both the runtime slot and the GPU (see
@@ -1678,7 +2069,7 @@ class _ContainerBackendBase(agsandbox_backend):
             if self._container_running():
                 self._stop_image()
             checkpointer.hibernated = True
-        elif not self._container_status():
+        elif self._provably_no_container():
             agprof.container_stopped(self._prof_container_label())
             if gpu_ids_to_release and self._real_gpu_release_fn is not None:
                 self._real_gpu_release_fn(gpu_ids_to_release)
@@ -1795,14 +2186,23 @@ class _ContainerBackendBase(agsandbox_backend):
         an ordinary plain commit. `_image_diff_ids()` is a cheap inspect
         (cost independent of image size), not a second commit.
 
-        Returns False if there's no container to commit at all (e.g. a
-        skill that never touched the sandbox) -- otherwise True once the
-        plain commit (step 1 below) has succeeded, regardless of whether a
-        squash was due or how it went. Raises if the plain commit itself
-        fails after retrying; a squash failure only warns, since the
+        Returns False if there's provably no container to commit at all (e.g. a
+        skill that never touched the sandbox) -- otherwise True once the plain
+        commit (step 1 below) has succeeded, regardless of whether a squash
+        was due or how it went. Raises if the plain commit itself fails after
+        retrying, if the container's state cannot be determined (an ambiguous
+        read is raised, never reported as "nothing to commit"), or if the
+        status read times out; a squash failure only warns, since the
         checkpoint from step 1 already succeeded either way.
         """
-        if not self._container_status():
+        status, detail = self._container_status()
+        if status is None:
+            raise RuntimeError(
+                f"cannot commit {self._name}: its state is unknown "
+                f"(inspect failed: {detail}) -- refusing to report "
+                f'"nothing to commit" on an ambiguous read'
+            )
+        if status == "":
             return False
         tag = tag if tag is not None else self._lifecycle_tag()
 
@@ -2163,10 +2563,16 @@ class _ContainerBackendBase(agsandbox_backend):
     # a backend instance.
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def tag_image(source: str, dest: str) -> None:
+    @classmethod
+    def _image_runtime(cls) -> str:
+        """The runtime this backend class drives; the process-wide detected one
+        only for the runtime-agnostic base class (e.g. ``agent.load()``)."""
+        return cls._runtime or get_container_runtime()
+
+    @classmethod
+    def tag_image(cls, source: str, dest: str) -> None:
         """Retag an image from *source* to *dest* (docker/podman tag)."""
-        runtime = get_container_runtime()
+        runtime = cls._image_runtime()
         with _docker_semaphore_slot():
             subprocess.run(
                 [runtime, "tag", source, dest],
@@ -2174,10 +2580,10 @@ class _ContainerBackendBase(agsandbox_backend):
                 check=True,
             )
 
-    @staticmethod
-    def delete_image(tag: str, *, force: bool = False) -> None:
+    @classmethod
+    def delete_image(cls, tag: str, *, force: bool = False) -> None:
         """Remove an image by tag (docker/podman rmi).  Never raises."""
-        runtime = get_container_runtime()
+        runtime = cls._image_runtime()
         cmd = [runtime, "rmi"]
         if force:
             cmd.append("-f")
@@ -2185,15 +2591,15 @@ class _ContainerBackendBase(agsandbox_backend):
         with _docker_semaphore_slot():
             subprocess.run(cmd, capture_output=True)
 
-    @staticmethod
-    def export_image(tag: str, timeout: int) -> bytes:
+    @classmethod
+    def export_image(cls, tag: str, timeout: int) -> bytes:
         """Export an image to a tar byte-string (docker/podman save).
 
         The image must already exist.  Returns the raw tar bytes suitable
         for writing to a file or embedding in a larger archive.
         Raises ``subprocess.CalledProcessError`` on failure.
         """
-        runtime = get_container_runtime()
+        runtime = cls._image_runtime()
         with _docker_semaphore_slot():
             result = subprocess.run(
                 [runtime, "save", tag],
@@ -2203,13 +2609,13 @@ class _ContainerBackendBase(agsandbox_backend):
             )
         return result.stdout
 
-    @staticmethod
-    def import_image(image_bytes: bytes, timeout: int) -> None:
+    @classmethod
+    def import_image(cls, image_bytes: bytes, timeout: int) -> None:
         """Load an image from a tar byte-string (docker/podman load).
 
         Raises ``subprocess.CalledProcessError`` on failure.
         """
-        runtime = get_container_runtime()
+        runtime = cls._image_runtime()
         with _docker_semaphore_slot():
             subprocess.run(
                 [runtime, "load"],
@@ -2219,8 +2625,8 @@ class _ContainerBackendBase(agsandbox_backend):
                 timeout=timeout,
             )
 
-    @staticmethod
-    def relabel_owner_pid(tag: str, owner_pid: "int | None", timeout: int) -> None:
+    @classmethod
+    def relabel_owner_pid(cls, tag: str, owner_pid: "int | None", timeout: int) -> None:
         """Overwrite *tag*'s _AGENCY_OWNER_PID_LABEL (clearing it if
         *owner_pid* is None).
 
@@ -2246,7 +2652,7 @@ class _ContainerBackendBase(agsandbox_backend):
         anything that requires the image to actually run. The temporary
         container is always removed, even on failure.
         """
-        runtime = get_container_runtime()
+        runtime = cls._image_runtime()
         value = "" if owner_pid is None else str(owner_pid)
         with _docker_semaphore_slot():
             created = subprocess.run(

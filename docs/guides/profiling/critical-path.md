@@ -2,12 +2,12 @@
 
 Open `/critical-path` on an Agency Web UI server and select a saved execution.
 This view analyzes finalized historical trace files. It does not subscribe to
-the live trajectory stream. Existing logs and Perfetto-compatible exports remain
+the live trajectory stream. Existing logs and Chrome-trace exports remain
 the source of the evidence.
 
 Agency already collected model attempts and canonical exchanges, permission-hook
 tool timing, orchestration envelopes, ptrace supervision, process/cgroup
-measurements, OpenTelemetry, and SQLite/Perfetto history. The earlier causal
+measurements, OpenTelemetry, and SQLite/trace history. The earlier causal
 projection scoped tool IDs and prompt fingerprints correctly, but its historical
 normalizer omitted orchestration/process spans, its global view could not follow
 cross-agent producer IDs, and saved process measurements often lacked tool
@@ -38,8 +38,8 @@ tool's wall duration. Recorded agent-owned processes without a known owning tool
 remain independently inspectable.
 
 Detailed evidence links open the existing historical trajectory and Systems,
-LLM, or Tools profiler. Download the original trace and open it in external
-Perfetto for deeper investigation. Agency does not upload the trace to Perfetto.
+LLM, or Tools profiler. Download the original trace and open it in an external
+trace viewer for deeper investigation. Agency does not upload the trace.
 
 Missing fields remain unavailable. Read **Coverage and limitations** before
 treating a partial or candidate path as an explanation of the entire workload.

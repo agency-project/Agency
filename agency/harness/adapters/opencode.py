@@ -8,6 +8,7 @@ import sqlite3
 from .pty.execution import MAX_SESSION_BYTES
 
 from .base import AdapterRuntime, AttemptResult, HarnessAdapter, fetch_context_limit
+from .. import agharness
 from ..pins import managed_binary
 from .openai_chat_completions import ChatCompletionsProtocol
 from .pty.driver import PtyDriver, run_pty_attempt
@@ -22,7 +23,9 @@ class OpencodeDriver(PtyDriver):
     confirm_interrupt = True
 
     def _configure(self, adapter, runtime, max_steps):
+        self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
         plugin = adapter._write_agpolicy_plugin(self.root)
+        adapter._seed_config_dependencies(self.env["XDG_CONFIG_HOME"])
         adapter._write_opencode_config(
             self.root,
             runtime.harness_base_url,
@@ -30,8 +33,14 @@ class OpencodeDriver(PtyDriver):
             runtime.model or "default",
             plugin,
             max_steps,
-            context_limit=fetch_context_limit(runtime.harness_base_url, runtime.token),
+            has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
+            context_limit=self.context_limit,
         )
+        self._installed_mcp_servers = agharness.mcp_config_for(
+            runtime.harness_base_url,
+            runtime.token,
+            has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
+        )["mcpServers"]
         self.env.update(
             OPENCODE_CONFIG=str(self.root / "opencode.json"),
             OPENCODE_DISABLE_AUTOUPDATE="true",
@@ -96,6 +105,11 @@ class OpencodeDriver(PtyDriver):
             temporary.unlink()
 
 
+# OpenCode's OUTPUT_TOKEN_MAX (provider/transform.ts): the most of limit.output
+# it keeps free.
+OPENCODE_MAX_RESERVE = 32_000
+
+
 class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
     _DEFAULT_BINARY = "opencode"
     _HARNESS = "opencode"
@@ -129,27 +143,23 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
         plugin_path,
         max_steps: "int | None",
         *,
+        has_sandbox_mcp_tools: bool = False,
         context_limit: "int | None" = None,
     ) -> None:
         model_entry = {"name": model}
         if context_limit is not None:
             # Without this, OpenCode has no idea how much context an
-            # unrecognized (agency-proxied) model actually has -- per
-            # opencode.ai/docs/providers, `limit.context` is exactly the
-            # field its own compaction reasons about "how much context you
-            # have left" against. `limit.output` is a separate concept
-            # (max generated tokens, not context window) that OpenCode
-            # nonetheless requires alongside `limit.context` -- config
-            # validation rejects one without the other and the CLI refuses
-            # to start at all. A flat default_max_tokens reservation is too
-            # small a share of a genuinely large context window (leaves
-            # compaction too little headroom relative to how much history
-            # such a model can actually hold), so scale it with the window,
-            # floored at the same default agllm.py falls back to elsewhere.
-            output_reservation = max(self.agconfig.llm.default_max_tokens, int(0.1 * context_limit))
+            # unrecognized (agency-proxied) model actually has. OpenCode 1.18.15
+            # compacts once a step's tokens reach
+            #   limit.context - min(limit.output, 32_000)
+            # (session/overflow.ts) and requires limit.output alongside
+            # limit.context. Both are set so that this lands on 90% of the
+            # real limit, as in the native harness: limit.output is OpenCode's
+            # reserve, not what Agency asks the backend for.
+            reserve = max(1, min(int(context_limit * 0.1), OPENCODE_MAX_RESERVE))
             model_entry["limit"] = {
-                "context": int(context_limit),
-                "output": output_reservation,
+                "context": int(context_limit * 0.9) + reserve,
+                "output": reserve,
             }
         config = {
             "provider": {
@@ -171,6 +181,20 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
         }
         if max_steps is not None:
             config["agent"]["build"] = {"steps": max_steps}
+        # The Agency MCP servers, in OpenCode's own dialect (1.19.x maps
+        # server names directly under `mcp`, each discriminated on `type`).
+        # oauth: false keeps its OAuth auto-detection off the bearer header.
+        config["mcp"] = {
+            name: {
+                "type": "remote",
+                "url": server["url"],
+                "headers": server["headers"],
+                "oauth": False,
+            }
+            for name, server in agharness.mcp_config_for(
+                base_url, token, has_sandbox_mcp_tools=has_sandbox_mcp_tools
+            )["mcpServers"].items()
+        }
         (config_home / "opencode.json").write_text(json.dumps(config))
 
     def _write_agpolicy_plugin(self, config_home):
@@ -184,6 +208,28 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
             (Path(__file__).parent / "pty" / "_opencode_pty_plugin.js").read_bytes()
         )
         return plugin_path
+
+    def _seed_config_dependencies(self, xdg_config_home) -> None:
+        """Mark opencode's config-dir plugin SDK install as already done.
+
+        With any plugin configured, opencode npm-installs @opencode-ai/plugin
+        into its config directory before the TUI first paints, and every
+        launch here gets a fresh config directory -- so every launch paid a
+        full registry install (minutes on a loaded host). The agpolicy plugin
+        imports only Node built-ins and never needs the SDK. opencode skips
+        the install when node_modules exists and package-lock.json already
+        lists every package.json dependency."""
+        from pathlib import Path
+
+        from ..pins import harness_pins
+
+        dependencies = {"@opencode-ai/plugin": harness_pins()["opencode"]}
+        directory = Path(xdg_config_home) / "opencode"
+        (directory / "node_modules").mkdir(parents=True, exist_ok=True)
+        (directory / "package.json").write_text(json.dumps({"dependencies": dependencies}))
+        (directory / "package-lock.json").write_text(
+            json.dumps({"packages": {"": {"dependencies": dependencies}}})
+        )
 
 
 __all__ = ["OpenCodeAdapter", "opencode_available"]

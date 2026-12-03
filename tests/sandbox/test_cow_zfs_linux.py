@@ -10,6 +10,9 @@ from agency.configs.agconfig import agconfig
 from agency.sandbox.agsandbox import agSandbox
 
 
+from ._rootful_zfs_detect import zfs_parent
+
+
 def _runtime_cases():
     raw = os.environ.get("AGENCY_TEST_COW_RUNTIMES", "podman")
     return [value.strip() for value in raw.split(",") if value.strip()]
@@ -17,9 +20,9 @@ def _runtime_cases():
 
 @pytest.fixture(params=_runtime_cases())
 def sandbox(request):
-    parent = os.environ.get("AGENCY_TEST_ZFS_PARENT")
+    parent = zfs_parent()
     if platform.system() != "Linux" or os.geteuid() != 0 or not parent:
-        pytest.skip("requires root Linux and AGENCY_TEST_ZFS_PARENT")
+        pytest.skip("requires root Linux and a ZFS dataset (see _rootful_zfs_detect.py)")
     cfg = agconfig()
     cfg.sandbox.backend = request.param
     cfg.sandbox.checkpoint_backend = "cow_zfs"

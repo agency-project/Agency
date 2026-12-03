@@ -1,30 +1,55 @@
-"""Opt-in destructive tests confined to a freshly created private ZFS dataset.
+"""Destructive tests confined to a freshly created private ZFS dataset.
 
-Run as root on Linux with AGENCY_COW_CRIU_TEST=1 and AGENCY_TEST_ZFS_PARENT
-pointing to an existing test dataset. Select Podman (the default) or Docker
-with AGENCY_TEST_RUNTIME. The configured base image must already be loaded in
-that rootful runtime. Enabled tests fail, rather than skip, on missing
-capabilities. PTY tests use Agency's actual manager/controller/supervisor.
+These run automatically on a host that has the prerequisites -- root Linux,
+an existing ZFS dataset (discovered via agency setup-host's pool or the
+setup ownership tag, see _rootful_zfs_detect.py), a rootful container
+runtime and CRIU -- and skip with a clear reason
+anywhere else (e.g. GitHub runners, which have no ZFS). Select Podman (the
+default) or Docker by which rootful runtime is usable. Enabled tests fail,
+rather than skip, on missing capabilities. PTY tests use Agency's actual
+manager/controller/supervisor.
 """
 
 import json
 import os
 import shlex
 import time
+from pathlib import Path
 
 import pytest
 
 from agency.configs.agconfig import agconfig
 from agency.sandbox.agsandbox import agSandbox
 from agency.utils.agutil import AGENCY_PACKAGE_CONTAINER_MOUNT
+from ._rootful_zfs_detect import criu_available, rootful_linux, zfs_parent
+
+_RUNTIMES = ("podman", "docker")
+
+
+def _select_runtime() -> "str | None":
+    for runtime in _RUNTIMES:
+        if criu_available(runtime):
+            return runtime
+    return None
+
+
+def _skip_reason() -> str:
+    if not rootful_linux():
+        return "requires root Linux"
+    if zfs_parent() is None:
+        return "no ZFS dataset found (agency setup-host pool or an agency-owned dataset)"
+    runtime = _select_runtime()
+    if runtime is None:
+        return "no rootful container runtime with CRIU (podman+criu or experimental docker)"
+    return ""
 
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("AGENCY_COW_CRIU_TEST") != "1",
-    reason="requires opt-in rootful Linux Docker/Podman + ZFS + CRIU host",
+    bool(_skip_reason()),
+    reason=_skip_reason() or "rootful ZFS/CRIU host",
 )
 
-RUNTIME = os.environ.get("AGENCY_TEST_RUNTIME", "podman")
+RUNTIME = _select_runtime() or "podman"
 
 
 @pytest.fixture
@@ -33,8 +58,7 @@ def sandbox(request, tmp_path):
     cfg.sandbox.backend = RUNTIME
     cfg.sandbox.checkpoint_backend = "cow_zfs"
     cfg.sandbox.checkpoint_fast_resume = True
-    cfg.sandbox.checkpoint_zfs_parent = os.environ["AGENCY_TEST_ZFS_PARENT"]
-    cfg.sandbox.base_image = os.environ.get("AGENCY_TEST_IMAGE", "agency-sandbox:latest")
+    cfg.sandbox.checkpoint_zfs_parent = zfs_parent()
     if RUNTIME == "docker":
         # Moby's experimental restore cannot currently recreate its managed
         # network namespace. Host networking keeps this opt-in test focused on
@@ -51,9 +75,7 @@ def sandbox(request, tmp_path):
         if storage.path is not None and storage.path.exists():
             from pathlib import Path
 
-            destination = (
-                Path(os.environ.get("AGENCY_TEST_ARTIFACT_DIR", str(tmp_path))) / request.node.name
-            )
+            destination = tmp_path / request.node.name
             destination.mkdir(parents=True, exist_ok=True)
             if sb._backend._container_running():
                 for source in ("/workspace/pty-log", "/var/log/agency-daemon.log"):
@@ -286,7 +308,7 @@ def test_actual_agency_pty_accepts_commands_after_three_restores(sandbox, tmp_pa
         return result.final_text.split("|"), result.session_id
 
     prior, session = command(
-        "exec 9<>/dev/tty; printf agency-pty >/proc/$$/comm; SESSION_RAM=$RANDOM$RANDOM; COUNT=0; RAM_TTY=$(readlink /proc/$$/fd/0); cd /etc; printf 0 >/workspace/pty-count",
+        "exec 9<&0; printf agency-pty >/proc/$$/comm; SESSION_RAM=$RANDOM$RANDOM; COUNT=0; RAM_TTY=$(readlink /proc/$$/fd/0); cd /etc; printf 0 >/workspace/pty-count",
         0,
     )
     assert prior[3] == "/etc" and prior[4].startswith("/dev/pts/")
@@ -299,16 +321,14 @@ def test_actual_agency_pty_accepts_commands_after_three_restores(sandbox, tmp_pa
         sandbox.restore(checkpoint)
         assert sandbox.read_file("/workspace/pty-count") == str(number - 1)
         current, current_session = command(
-            "[[ $(readlink /proc/$$/fd/9) == /dev/tty ]] && COUNT=$((COUNT+1)); printf %s $COUNT >/workspace/pty-count",
+            "[[ $(readlink /proc/$$/fd/9) == $RAM_TTY ]] && COUNT=$((COUNT+1)); printf %s $COUNT >/workspace/pty-count",
             number,
         )
         assert current_session == session
         assert current == [prior[0], prior[1], str(number), prior[3], prior[4]]
         prior = current
         states.append(current)
-    destination = (
-        Path(os.environ.get("AGENCY_TEST_ARTIFACT_DIR", str(tmp_path))) / "pty-continuity.json"
-    )
+    destination = tmp_path / "pty-continuity.json"
     destination.write_text(
         json.dumps(
             {
@@ -321,13 +341,21 @@ def test_actual_agency_pty_accepts_commands_after_three_restores(sandbox, tmp_pa
     )
 
 
+def _api_key_file() -> "Path | None":
+    """The live-LLM key file for the CRIU continuity run, or None (skip)."""
+    configured = os.environ.get("AGENCY_TEST_API_KEY_FILE")
+    if configured and Path(configured).is_file():
+        return Path(configured)
+    return None
+
+
 @pytest.mark.skipif(
-    os.environ.get("AGENCY_COW_CRIU_LLM_TEST") != "1",
-    reason="requires opt-in model calls and the pinned SWE-bench image",
+    _api_key_file() is None or zfs_parent() is None or _select_runtime() is None,
+    reason="requires a live-LLM key file (AGENCY_TEST_API_KEY_FILE), a ZFS "
+    "dataset, and a rootful CRIU runtime; benchmark sources from outside the repo",
 )
 def test_codex_agent_run_continues_same_cli_after_restore(tmp_path):
     """Actual Codex adapter + host LLM/MCP + engine run/commit/restore, no test dialect."""
-    from pathlib import Path
     import agency
 
     runner = pytest.importorskip(
@@ -342,13 +370,13 @@ def test_codex_agent_run_continues_same_cli_after_restore(tmp_path):
     cfg.sandbox.backend = RUNTIME
     cfg.sandbox.checkpoint_backend = "cow_zfs"
     cfg.sandbox.checkpoint_fast_resume = True
-    cfg.sandbox.checkpoint_zfs_parent = os.environ["AGENCY_TEST_ZFS_PARENT"]
+    cfg.sandbox.checkpoint_zfs_parent = zfs_parent()
     cfg.sandbox.base_image = CREATION_CONFIG_IMAGE
     if RUNTIME == "docker":
         cfg.sandbox.flags.append("--network=host")
     cfg.agent.harness = "codex"
     cfg.agent.log_dir = str(tmp_path / "logs")
-    cfg.llm.api_key = Path(os.environ["AGENCY_TEST_API_KEY_FILE"]).read_text().strip()
+    cfg.llm.api_key = _api_key_file().read_text().strip()
     cfg.llm.provider = "openai"
     cfg.llm.model = "gpt-5.6-luna"
     cfg.llm.temperature = 0

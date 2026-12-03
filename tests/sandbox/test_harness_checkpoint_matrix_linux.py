@@ -6,9 +6,7 @@ synthetic so session and filesystem continuity do not depend on model behavior.
 
 import copy
 import json
-import os
 import uuid
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,10 +22,36 @@ from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.agdatalogger import agDataLogger
 from agency.sandbox.agsandbox import agSandbox
 from agency.utils.agutil import new_uds_path
+from ._rootful_zfs_detect import criu_available, rootful_linux, zfs_parent
+
+MATRIX_TURNS = 3
+
+
+def _matrix_skip_reason() -> str:
+    if not rootful_linux():
+        return "requires root Linux"
+    if zfs_parent() is None:
+        return "no ZFS dataset found (agency setup-host pool or an agency-owned dataset)"
+    if not (criu_available("podman") or criu_available("docker")):
+        return "no rootful container runtime with CRIU"
+    from tests.harness_installs import require_harness
+
+    try:
+        missing = [
+            harness
+            for harness in ("claude_code", "codex", "grok", "opencode", "kimi")
+            if require_harness(harness) is None
+        ]
+    except Exception:
+        missing = ["claude_code", "codex", "grok", "opencode", "kimi"]
+    if missing:
+        return f"harness CLIs not installed: {missing}"
+    return ""
+
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("AGENCY_CHECKPOINT_HARNESS_MATRIX") != "1",
-    reason="requires opt-in rootful EC2 ZFS/CRIU and installed harnesses",
+    bool(_matrix_skip_reason()),
+    reason=_matrix_skip_reason() or "rootful ZFS/CRIU host with installed harnesses",
 )
 
 
@@ -73,11 +97,13 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
     cfg = agconfig()
     cfg.agent.harness = harness
     cfg.llm.model = ReplyBackend.model
+    # The gateway's backend is replaced by ReplyBackend; construction still
+    # needs a (never contacted) base_url.
+    cfg.llm.base_url = "http://127.0.0.1:9/v1"
     cfg.sandbox.backend = runtime
-    cfg.sandbox.base_image = os.environ["AGENCY_MATRIX_IMAGE"]
     cfg.sandbox.checkpoint_backend = "cow_zfs"
     cfg.sandbox.checkpoint_fast_resume = fast
-    cfg.sandbox.checkpoint_zfs_parent = os.environ[f"AGENCY_MATRIX_{runtime.upper()}_PARENT"]
+    cfg.sandbox.checkpoint_zfs_parent = zfs_parent(runtime)
     cfg.resources.idle_cpus = 2
     cfg.ptrace.file_access = True
     cfg.data_logger.db_path = str(tmp_path / "agent.db")
@@ -97,7 +123,7 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
     identities, checkpoints = [], []
     host = None
     try:
-        turns = int(os.environ.get("AGENCY_MATRIX_TURNS", "3"))
+        turns = MATRIX_TURNS
         assert turns >= 3
         for turn in range(turns):
             if turn:
@@ -117,6 +143,7 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
                 harness,
                 agconfig=cfg,
             )
+            requests_before_turn = len(backend.requests)
             with daemon.client(timeout_s=150) as client:
                 identities.append(client.daemon_identity())
                 result = client.run_harness_attempt(
@@ -134,7 +161,12 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
             assert result.final_text == "MATRIX_REPLY"
             if prior:
                 assert result.session_id == prior.session_id
-                assert "CHECKPOINT_TURN_0" in json.dumps(backend.requests[-1])
+                # Grok and Codex also send a small title request that can
+                # arrive after the turn's main request.
+                assert any(
+                    "CHECKPOINT_TURN_0" in json.dumps(request)
+                    for request in backend.requests[requests_before_turn:]
+                )
             prior = result
             host.clear_attempt_token(token)
             host.stop()
@@ -155,7 +187,7 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
         else:
             assert len({tuple(identity) for identity in identities}) == turns
     finally:
-        destination = Path(os.environ.get("AGENCY_MATRIX_RESULTS", str(tmp_path)))
+        destination = tmp_path
         destination.mkdir(parents=True, exist_ok=True)
         (destination / f"{harness}-{runtime}.json").write_text(
             json.dumps(

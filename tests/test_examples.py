@@ -1,11 +1,9 @@
-"""Static and opt-in end-to-end checks for the numbered tutorial suite."""
+"""Static checks for the numbered tutorial suite (live runs: tests/live/live_examples.py)."""
 
 from __future__ import annotations
 
 import ast
 import importlib.util
-import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -51,17 +49,3 @@ def test_tutorial_root_imports_are_public_api() -> None:
                 imported.update(alias.name for alias in node.names)
     assert imported
     assert imported <= set(agency.__all__)
-
-
-@pytest.mark.skipif(
-    os.environ.get("AGENCY_RUN_EXAMPLES_LIVE") != "1",
-    reason="set AGENCY_RUN_EXAMPLES_LIVE=1 and configure a live LLM to run the tutorial suite",
-)
-@pytest.mark.timeout(3600)
-def test_example_suite_live() -> None:
-    subprocess.run(
-        [sys.executable, str(EXAMPLES_DIR / "run_all.py")],
-        cwd=EXAMPLES_DIR.parent,
-        env=os.environ.copy(),
-        check=True,
-    )

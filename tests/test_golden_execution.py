@@ -46,11 +46,14 @@ from agency.harness.executable import harness_installation_mounts, resolve_harne
 from agency.harness.pins import HarnessNotInstalled
 from agency.llm.mock import _MockBackend
 from tests.exchange_helpers import record_exchange
-from tests.harness_installs import container_image_problem, skip_or_fail
+from tests.harness_installs import skip_or_fail
 
+# golden_image is a conftest.py fixture (shared with tests/integration/); CONTAINER_BACKEND
+# is a plain constant, so it still needs a normal import.
+from .conftest import CONTAINER_BACKEND
 
 # for_config() currently uses these strings; there is no harness enum/registry.
-HARNESSES = ("native", "claude_code", "codex", "opencode", "grok")
+HARNESSES = ("native", "claude_code", "codex", "opencode", "grok", "kimi")
 INPUT = "golden invocation input"
 QUEUED = "golden queued message"
 REDIRECT = "golden redirect"
@@ -59,22 +62,6 @@ LATE = "golden completed-execution redirect"
 ANSWER = "GOLDEN_OK"
 WAIT_SECONDS = 90
 ARTIFACT_ROOT = Path(__file__).resolve().parents[1] / "artifacts" / "golden-execution"
-
-
-CONTAINER_BACKEND = os.environ.get("AGENCY_TEST_CONTAINER_BACKEND", "docker")
-
-
-@pytest.fixture(scope="module")
-def golden_image():
-    image = os.environ.get("AGENCY_TEST_HARNESS_IMAGE", "docker.io/library/python:3.12-slim")
-    problem = None
-    if not sys.platform.startswith("linux"):
-        problem = "golden profiling and real external harnesses require Linux"
-    else:
-        problem = container_image_problem(CONTAINER_BACKEND, image)
-    if problem:
-        skip_or_fail(problem)
-    return image
 
 
 def _harness_problem(harness: str, image: str) -> "str | None":
@@ -92,7 +79,17 @@ def _harness_problem(harness: str, image: str) -> "str | None":
     volumes = [arg for src, dst, mode in mounts.values() for arg in ("-v", f"{src}:{dst}:{mode}")]
     try:
         proc = subprocess.run(
-            [CONTAINER_BACKEND, "run", "--rm", *volumes, image, binary, "--version"],
+            [
+                CONTAINER_BACKEND,
+                "run",
+                "--rm",
+                "-e",
+                "KIMI_CODE_NO_AUTO_UPDATE=1",
+                *volumes,
+                image,
+                binary,
+                "--version",
+            ],
             capture_output=True,
             text=True,
             timeout=120,
@@ -220,7 +217,22 @@ class _GoldenReplay(_MockBackend):
 
 
 @pytest.mark.timeout(420)
-@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(
+    "harness",
+    [
+        pytest.param(
+            "kimi",
+            marks=pytest.mark.xfail(
+                reason="Kimi's interrupt handling ends the whole session (StopFailure: "
+                "session ended) instead of just the current turn, so the golden "
+                "redirect phase cannot complete. Tracked for a driver fix; all "
+                "other lifecycle phases pass up to that point.",
+                strict=True,
+            ),
+        ),
+        *(name for name in HARNESSES if name != "kimi"),
+    ],
+)
 def test_golden_execution(harness, golden_image, harness_ready, golden_profile, monkeypatch):
     # Keep the span in the call: pytest does not throw failures into yield fixtures.
     with agprof.span(f"golden-execution:{harness}"):

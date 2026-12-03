@@ -14,7 +14,7 @@
 | [bedrock.py](../../agency/llm/bedrock.py) | AWS model routes selected according to provider and model. |
 | [mock.py](../../agency/llm/mock.py) | Replay recorded successful model exchanges with configurable timing. |
 
-The common representation carries text, tool calls/results, reasoning and metadata blocks. Provider-specific conversion remains in the backend because APIs differ in supported parameters and message semantics. A common interface does not make every model accept every option.
+The common representation carries text, tool calls/results, reasoning and metadata blocks. Provider-specific conversion remains in the backend because APIs differ in supported parameters and message semantics. A common interface does not make every model accept every option. Which information families may be lost in each direction — the per-dialect preservation policy, shared with the harness adapters — is stated executably in [tests/preservation_policy.py](../../tests/preservation_policy.py) and enforced by the shared contract tests (`tests/llm/test_all_backends_contract.py`, `tests/harness/adapters/test_translation_contract.py`).
 
 ## Connection to execution
 

@@ -22,6 +22,26 @@ if TYPE_CHECKING:
     from .._syscall_event import agsyscallevent
 
 
+# Pooled host connections are dropped well before uvicorn's 5 s keep-alive
+# closes them, and before the last retry's 0.8 s backoff (daemon.py) ends.
+_HOST_CONNECTION_KEEPALIVE_EXPIRY_S = 0.5
+
+
+def _host_http_client(uds_path: str, timeout_s: "float | None") -> httpx.Client:
+    return httpx.Client(
+        transport=httpx.HTTPTransport(
+            uds=uds_path,
+            limits=httpx.Limits(
+                max_connections=100,
+                max_keepalive_connections=20,
+                keepalive_expiry=_HOST_CONNECTION_KEEPALIVE_EXPIRY_S,
+            ),
+        ),
+        base_url="http://agmanager-host",
+        timeout=timeout_s,
+    )
+
+
 class HostDispatchError(RuntimeError):
     """Preserve retryability across the host/daemon protocol boundary."""
 
@@ -29,6 +49,8 @@ class HostDispatchError(RuntimeError):
         super().__init__(item["message"])
         self.status_code = item.get("status_code", 500)
         self.transient = item.get("transient", False)
+        self.provider_error = item.get("provider_error")
+        self.provider_headers = item.get("provider_headers")
 
 
 class HostServicesClient:
@@ -40,10 +62,7 @@ class HostServicesClient:
         self._uds_path = uds_path
         # 0 = wait indefinitely: the host sends nothing until a response is final.
         self._timeout_s = None if timeout_s == 0 else timeout_s
-        transport = httpx.HTTPTransport(uds=uds_path)
-        self.client = httpx.Client(
-            transport=transport, base_url="http://agmanager-host", timeout=self._timeout_s
-        )
+        self.client = _host_http_client(uds_path, self._timeout_s)
         self._attempt_token_lock = threading.Lock()
         self._active_attempt_token: "str | None" = None
         self._upstream_attempt_token: "str | None" = None
@@ -107,11 +126,7 @@ class HostServicesClient:
     def quiesce_connections(self) -> None:
         """Remove host-external sockets before a container-level CRIU dump."""
         self.client.close()
-        self.client = httpx.Client(
-            transport=httpx.HTTPTransport(uds=self._uds_path),
-            base_url="http://agmanager-host",
-            timeout=self._timeout_s,
-        )
+        self.client = _host_http_client(self._uds_path, self._timeout_s)
 
     def resolve_model(self, token: str, *, mount: str = "llm") -> str:
         resp = self.client.get(f"/{mount}/resolve_model", headers=self._attempt_headers(token))
@@ -200,11 +215,14 @@ class HostServicesClient:
         response.raise_for_status()
 
     def check_syscall_policy(
-        self, token: str, syscall: "agsyscallevent"
+        self, token: str, syscall: "agsyscallevent", idempotency_key: "str | None" = None
     ) -> "tuple[bool, str | None, str | None, dict[str, str] | None, str | None]":
         response = self.client.post(
             "/interaction/check_syscall",
-            json=asdict(syscall),
+            json={
+                **asdict(syscall),
+                **({"idempotency_key": idempotency_key} if idempotency_key else {}),
+            },
             headers=self._attempt_headers(token),
             timeout=None,
         )
@@ -258,7 +276,23 @@ class HostServicesClient:
             headers=self._dispatch_headers(token),
         )
         if resp.status_code != 200:
-            raise RuntimeError(f"host dispatch failed: {resp.status_code} {resp.text}")
+            try:
+                error = resp.json()["error"]
+            except (ValueError, KeyError, TypeError):
+                error = {}
+            if not isinstance(error, dict):
+                error = {}
+            raise HostDispatchError(
+                {
+                    "message": error.get(
+                        "message", f"host dispatch failed: {resp.status_code} {resp.text}"
+                    ),
+                    "status_code": resp.status_code,
+                    "transient": error.get("transient", resp.status_code >= 500),
+                    "provider_error": error.get("provider_error"),
+                    "provider_headers": error.get("provider_headers"),
+                }
+            )
         return resp.json()
 
     def dispatch_stream(self, token: str, agency_context: dict, *, mount: str = "llm"):
@@ -304,6 +338,8 @@ class HostServicesClient:
                             "message": error.get("message", "host dispatch failed"),
                             "status_code": response.status_code,
                             "transient": error.get("transient", response.status_code >= 500),
+                            "provider_error": error.get("provider_error"),
+                            "provider_headers": error.get("provider_headers"),
                         }
                     )
                 async for line in response.aiter_lines():

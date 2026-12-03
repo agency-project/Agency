@@ -16,9 +16,59 @@ from agency.harness.mcp_proxy import build_router as build_mcp_router
 from agency.harness.protocol import ATTEMPT_TOKEN_HEADER
 
 
+def test_check_syscall_sends_the_idempotency_key_only_when_given():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"allowed": True})
+
+    syscall = agsyscallevent(
+        syscall="execve",
+        pid=12,
+        tid=12,
+        argv=["/bin/true"],
+        envp=None,
+        path="/bin/true",
+        timestamp=1.0,
+    )
+    bridge = _bridge(handler)
+    try:
+        bridge.check_syscall_policy("token", syscall)
+        bridge.check_syscall_policy("token", syscall, "key-1")
+    finally:
+        bridge.close()
+
+    assert "idempotency_key" not in bodies[0]
+    assert bodies[1]["idempotency_key"] == "key-1"
+
+
+def test_pooled_host_connections_expire_before_the_servers_keep_alive(monkeypatch):
+    created = []
+    real_transport = httpx.HTTPTransport
+    monkeypatch.setattr(
+        httpx, "HTTPTransport", lambda **kwargs: created.append(kwargs) or real_transport(**kwargs)
+    )
+
+    bridge = HostServicesClient("/unused/host.sock")
+    try:
+        bridge.quiesce_connections()
+    finally:
+        bridge.close()
+
+    assert len(created) == 2
+    assert [kwargs["limits"].keepalive_expiry for kwargs in created] == [0.5, 0.5]
+    assert all(kwargs["uds"] == "/unused/host.sock" for kwargs in created)
+
+
 @pytest.mark.parametrize("streamed", [False, True])
 def test_async_dispatch_preserves_permanent_error(monkeypatch, streamed):
     from agency.harness.clients.host_services_client import HostDispatchError
+
+    provider_error = {
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": "native error"},
+    }
 
     def handler(request):
         if streamed:
@@ -30,11 +80,23 @@ def test_async_dispatch_preserves_permanent_error(monkeypatch, streamed):
                         "message": "synthetic",
                         "status_code": 400,
                         "transient": False,
+                        "provider_error": provider_error,
+                        "provider_headers": {"retry-after": "2"},
                     }
                 )
                 + "\n",
             )
-        return httpx.Response(400, json={"error": {"message": "synthetic", "transient": False}})
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "synthetic",
+                    "transient": False,
+                    "provider_error": provider_error,
+                    "provider_headers": {"retry-after": "2"},
+                }
+            },
+        )
 
     transport = httpx.MockTransport(handler)
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: transport)
@@ -46,6 +108,8 @@ def test_async_dispatch_preserves_permanent_error(monkeypatch, streamed):
                 pass
         assert caught.value.status_code == 400
         assert caught.value.transient is False
+        assert caught.value.provider_error == provider_error
+        assert caught.value.provider_headers == {"retry-after": "2"}
 
     try:
         asyncio.run(consume())

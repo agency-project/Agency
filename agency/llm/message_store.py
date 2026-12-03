@@ -37,9 +37,22 @@ from typing import Any, Iterable, Mapping
 # message role without one overwriting the other, so it is nested instead.
 _NESTED = "agency_nested_block"
 
-# The role of the one message that carries a request's tool definitions, its
-# tool_choice and its other non-message fields (see with_tool_schema).
-TOOL_SCHEMA_ROLE = "tool_schema"
+# The role of the one message that carries a request's whole envelope (see
+# with_request_envelope): tool definitions, tool_choice, and the request's
+# non-message fields (extra body fields, consumed originals, headers, query
+# params) as one block per item.
+REQUEST_ENVELOPE_ROLE = "request_envelope"
+
+# Agency's own message roles, beyond the conversation roles a harness's wire
+# dialect already carries (system, developer, user, assistant, tool). A role
+# is a claim about what the message IS, not how to render it: translation
+# seams dispatch on block types, never on roles, so a role nobody recognizes
+# rides as an ordinary conversation message.
+#
+# * "request_envelope" -- the request's transport/identity layer as one
+#   message: tool_definition, tool_choice, request_extra, request_consumed,
+#   request_headers, request_query blocks (with_request_envelope).
+AGENCY_MESSAGE_ROLES = (REQUEST_ENVELOPE_ROLE,)
 
 
 def content_hash(payload) -> str:
@@ -73,29 +86,46 @@ def with_tool_schema(
     tools: "list | None" = None,
     tool_choice: Any = None,
     extra: "dict | None" = None,
+    consumed: "dict | None" = None,
+    headers: "dict | None" = None,
+    query: "dict | None" = None,
 ) -> "list[dict]":
-    """*messages* with the ``tool_schema`` message in front: the harness's *tools*,
-    its *tool_choice* and its *extra* fields. Nothing to carry adds no message.
+    """*messages* with the ``request_envelope`` message in front: the harness's
+    *tools*, its *tool_choice* and the whole request envelope. Nothing to
+    carry adds no message.
 
     A message is any data exchanged between a harness and an LLM backend, so a
     request's tools, ``tool_choice`` and other fields are messages too. A harness
     adapter writes them into the request's ``messages`` with this function and an
     LLM backend reads them back with ``split_tool_schema`` just before building its
     own wire format; hashing, patching and recording see only the message list.
-    The message has ``role: "tool_schema"`` and one block per item, holding every
-    key it was given:
+
+    The message has ``role: "request_envelope"`` and one block per item, holding
+    every key it was given:
 
     * ``{"type": "tool_definition", "tool": <the whole tool dict>}`` per tool;
     * ``{"type": "tool_choice", "value": <tool_choice>}``;
-    * ``{"type": "request_extra", "value": {<every other field>}}``."""
+    * ``{"type": "request_extra", "value": {<every non-consumed field>}}`` --
+      these ride onto the backend wire;
+    * ``{"type": "request_consumed", "value": {<every consumed field, with its
+      original value>}}`` -- Agency replaces these (model, stream, ...); the
+      original is kept for the record and never replayed;
+    * ``{"type": "request_headers", "value": {<non-credential headers>}}``;
+    * ``{"type": "request_query", "value": {<query parameters>}}``."""
     blocks: "list[dict]" = [{"type": "tool_definition", "tool": tool} for tool in tools or ()]
     if tool_choice is not None:
         blocks.append({"type": "tool_choice", "value": tool_choice})
     if extra:
         blocks.append({"type": "request_extra", "value": dict(extra)})
+    if consumed:
+        blocks.append({"type": "request_consumed", "value": dict(consumed)})
+    if headers:
+        blocks.append({"type": "request_headers", "value": dict(headers)})
+    if query:
+        blocks.append({"type": "request_query", "value": dict(query)})
     if not blocks:
         return list(messages)
-    return [{"role": TOOL_SCHEMA_ROLE, "blocks": blocks}, *messages]
+    return [{"role": REQUEST_ENVELOPE_ROLE, "blocks": blocks}, *messages]
 
 
 def split_tool_schema(messages: "list[dict]") -> "tuple[list[dict], list | None, Any, dict]":
@@ -106,7 +136,7 @@ def split_tool_schema(messages: "list[dict]") -> "tuple[list[dict], list | None,
     tool_choice = None
     extra: dict = {}
     for message in messages:
-        if message.get("role") != TOOL_SCHEMA_ROLE:
+        if message.get("role") != REQUEST_ENVELOPE_ROLE:
             chat.append(message)
             continue
         for block in message.get("blocks") or ():
@@ -118,6 +148,132 @@ def split_tool_schema(messages: "list[dict]") -> "tuple[list[dict], list | None,
             elif kind == "request_extra":
                 extra.update(block["value"])
     return chat, tools or None, tool_choice, extra
+
+
+def split_request_envelope(messages: "list[dict]") -> "tuple[list[dict], dict]":
+    """``(chat messages, envelope)`` where *envelope* holds every block of the
+    ``request_envelope`` message: ``tools``, ``tool_choice``, ``extra`` (rides the
+    wire), ``consumed`` (replaced by Agency, kept for the record), ``headers``
+    and ``query``. The chat messages are returned unchanged."""
+    chat: "list[dict]" = []
+    envelope: dict = {
+        "tools": None,
+        "tool_choice": None,
+        "extra": {},
+        "consumed": {},
+        "headers": {},
+        "query": {},
+    }
+    for message in messages:
+        if message.get("role") != REQUEST_ENVELOPE_ROLE:
+            chat.append(message)
+            continue
+        for block in message.get("blocks") or ():
+            kind = block.get("type")
+            if kind == "tool_definition":
+                if envelope["tools"] is None:
+                    envelope["tools"] = []
+                envelope["tools"].append(block["tool"])
+            elif kind == "tool_choice":
+                envelope["tool_choice"] = block["value"]
+            elif kind == "request_extra":
+                envelope["extra"].update(block["value"])
+            elif kind == "request_consumed":
+                envelope["consumed"].update(block["value"])
+            elif kind == "request_headers":
+                envelope["headers"].update(block["value"])
+            elif kind == "request_query":
+                envelope["query"].update(block["value"])
+    return chat, envelope
+
+
+# Request fields Agency itself consumes and replaces: routing, transport and
+# bookkeeping. Their original values ride in a request_consumed block (kept
+# for the record in the data collector) and never replay to the provider.
+CONSUMED_REQUEST_FIELDS = frozenset(
+    {
+        "model",  # Agency resolves the real model behind the harness's alias
+        "stream",  # transport property of the proxy connection, not content
+        "agency_internal_kind",  # host bookkeeping
+    }
+)
+
+# Credential and transport-internal hop headers: never stored, never replayed.
+_CREDENTIAL_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "anthropic-api-key",
+        "openai-organization",
+        "openai-project",
+        "x-amz-security-token",
+        "x-amz-date",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        # Content framing describes the hop, not the payload: the backend's
+        # own client sets it for its connection. Replaying an inbound
+        # content-type alongside the client's merges into e.g.
+        # "application/json, application/json" and the provider 400s.
+        "content-type",
+        "content-encoding",
+    }
+)
+
+
+def forwardable_headers(headers) -> "dict":
+    """Every non-credential, non-transport header, keyed lowercase."""
+    if not headers:
+        return {}
+    if not isinstance(headers, dict):
+        headers = dict(headers.items())
+    return {
+        key.lower(): value
+        for key, value in headers.items()
+        if key.lower() not in _CREDENTIAL_HEADER_NAMES
+    }
+
+
+def request_envelope_parts(
+    body: dict, headers=None, query_params=None
+) -> "tuple[dict, dict, dict, dict]":
+    """``(extra, consumed, headers, query)`` for a raw harness request body.
+
+    Total carry by denial: every body field that Agency does not itself consume
+    rides in *extra*; the consumed originals ride in *consumed* (recorded, then
+    replaced); non-credential headers and query params ride whole."""
+    consumed = {key: body[key] for key in CONSUMED_REQUEST_FIELDS if key in body}
+    extra = {key: value for key, value in body.items() if key not in CONSUMED_REQUEST_FIELDS}
+    return extra, consumed, forwardable_headers(headers), dict(query_params or {})
+
+
+def replace_envelope_headers(messages: "list[dict]", headers: dict) -> None:
+    """Replace the request_headers block's value in the request_envelope
+    message, in place. A message list with no request_envelope message gains
+    one when *headers* is non-empty (the LLM handler server's affinity
+    injection is the caller)."""
+    if not headers:
+        return
+    for message in messages:
+        if message.get("role") != REQUEST_ENVELOPE_ROLE:
+            continue
+        for block in message.get("blocks") or ():
+            if block.get("type") == "request_headers":
+                block["value"] = dict(headers)
+                return
+        message.setdefault("blocks", []).append({"type": "request_headers", "value": dict(headers)})
+        return
+    messages.insert(
+        0,
+        {
+            "role": REQUEST_ENVELOPE_ROLE,
+            "blocks": [{"type": "request_headers", "value": dict(headers)}],
+        },
+    )
 
 
 class MessageBlock:

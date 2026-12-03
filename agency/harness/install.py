@@ -181,7 +181,15 @@ def install_harness(harness: str, home: "Path | None" = None, *, force: bool = F
 
 def _reports_pinned_version(binary: Path, version: str) -> bool:
     try:
-        run = subprocess.run([str(binary), "--version"], capture_output=True, text=True, timeout=60)
+        from .executable import _VERSION_PROBE_ENV
+
+        run = subprocess.run(
+            [str(binary), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, **_VERSION_PROBE_ENV},
+        )
     except (OSError, subprocess.SubprocessError):
         return False
     return run.returncode == 0 and reports_version(run.stdout + run.stderr, version)

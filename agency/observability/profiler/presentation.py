@@ -1,4 +1,4 @@
-"""Version 1 of the object-owned timeline, independent of Perfetto's UI.
+"""Version 1 of the object-owned timeline.
 
 Ownership comes from instrumentation or the explicit parent graph. Physical
 thread identity and causal edges remain separate from the presentation lane.

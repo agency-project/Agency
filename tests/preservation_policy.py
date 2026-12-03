@@ -1,0 +1,292 @@
+"""The preservation policy that governs information crossing Agency.
+
+Agency is the pivot: every LLM backend and harness adapter translates
+between its own wire dialect and Agency's block format. This module is the
+executable statement of what each information family may lose in each
+direction, consumed by the shared contract tests (tests/llm/
+test_all_backends_contract.py and tests/harness/adapters/
+test_translation_contract.py) so equal coverage is enforced by iteration
+rather than by hand-written per-dialect copies.
+
+Dialect keys:
+    A -- Anthropic Messages (claude_code harness; anthropic,
+         bedrock-anthropic, anthropicAWS backends)
+    R -- OpenAI Responses (codex harness; openai_responses backend)
+    C -- OpenAI Chat Completions (native/grok/kimi/opencode harnesses;
+         openai, vllm, bedrock-openai backends)
+    B -- Bedrock Converse (backend only)
+
+Policy values per (family, dialect, direction):
+    PRESERVED     round-trips losslessly
+    TRANSLATED    carried into the dialect's equivalent shape (lossy in a
+                  defined way)
+    DROPPED       not sent on that dialect (the wire format has no slot)
+    NATIVE        bypasses translation entirely (native request path)
+"""
+
+from __future__ import annotations
+
+from agency.llm.agllm import _UNKNOWN_FIELD_PREFIXES
+from agency.llm.anthropic import _ANTHROPIC_TYPE_PREFIX
+from agency.llm.openai_responses import _RESPONSES_TYPE_PREFIX
+
+CHATCOMPLETIONS_TYPE_PREFIX = _UNKNOWN_FIELD_PREFIXES[0]
+
+# Every wire dialect, in canonical order.
+DIALECTS = ("A", "R", "C", "B")
+
+PRESERVED = "preserved"
+TRANSLATED = "translated"
+DROPPED = "dropped"
+NATIVE = "native"
+
+# The block-type prefix each dialect's unknown-content blocks carry. Blocks
+# whose prefix is not the egress dialect's own are foreign and never sent.
+DIALECT_PREFIXES = {
+    "A": _ANTHROPIC_TYPE_PREFIX,
+    "R": _RESPONSES_TYPE_PREFIX,
+    "C": CHATCOMPLETIONS_TYPE_PREFIX,
+    "B": "bedrock_converse_",
+}
+
+# (family, ingress policy per dialect, egress policy per dialect). Ingress is
+# dialect wire -> Agency; egress is Agency -> dialect wire. A value of
+# NATIVE in egress marks the untranslated native-request path.
+POLICY: "dict[tuple[str, str], str]" = {
+    # --- text -------------------------------------------------------------
+    ("plain text", "egress"): {d: PRESERVED for d in DIALECTS},
+    ("plain text", "ingress"): {d: PRESERVED for d in DIALECTS},
+    ("text citations", "ingress"): {"A": PRESERVED, "R": DROPPED, "C": DROPPED, "B": DROPPED},
+    ("text citations", "egress"): {"A": PRESERVED, "R": DROPPED, "C": DROPPED, "B": DROPPED},
+    # --- reasoning --------------------------------------------------------
+    ("signed thinking (own dialect)", "ingress"): {
+        "A": PRESERVED,
+        "R": TRANSLATED,
+        "C": TRANSLATED,
+        "B": TRANSLATED,
+    },
+    ("signed thinking (own dialect)", "egress"): {
+        "A": PRESERVED,
+        "R": TRANSLATED,
+        "C": TRANSLATED,
+        "B": TRANSLATED,
+    },
+    ("unsigned thinking", "egress"): {"A": DROPPED, "R": DROPPED, "C": TRANSLATED, "B": TRANSLATED},
+    ("foreign reasoning state", "egress"): {d: DROPPED for d in DIALECTS},
+    ("redacted thinking", "ingress"): {"A": PRESERVED, "R": DROPPED, "C": DROPPED, "B": DROPPED},
+    ("redacted thinking", "egress"): {"A": PRESERVED, "R": DROPPED, "C": DROPPED, "B": DROPPED},
+    # --- refusal ----------------------------------------------------------
+    # Every dialect carries a foreign refusal through the catch-all now;
+    # the provider decides what it accepts.
+    ("refusal", "ingress"): {"A": TRANSLATED, "R": PRESERVED, "C": PRESERVED, "B": DROPPED},
+    ("refusal", "egress"): {
+        "A": PRESERVED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": PRESERVED,
+    },  # --- tools ------------------------------------------------------------
+    ("tool call identity", "egress"): {d: PRESERVED for d in DIALECTS},
+    ("tool call identity", "ingress"): {d: PRESERVED for d in DIALECTS},
+    ("tool result text", "egress"): {d: PRESERVED for d in DIALECTS},
+    ("tool result text", "ingress"): {d: PRESERVED for d in DIALECTS},
+    ("tool result raw content", "egress"): {
+        "A": PRESERVED,
+        "R": PRESERVED,
+        "C": TRANSLATED,
+        "B": TRANSLATED,
+    },
+    ("tool result raw content", "ingress"): {
+        "A": PRESERVED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": DROPPED,
+    },
+    ("tool result error flag", "egress"): {
+        "A": PRESERVED,
+        "R": DROPPED,
+        "C": DROPPED,
+        "B": TRANSLATED,
+    },
+    ("tool result error flag", "ingress"): {
+        "A": PRESERVED,
+        "R": DROPPED,
+        "C": DROPPED,
+        "B": DROPPED,
+    },
+    # --- unknown content --------------------------------------------------
+    ("own-dialect unknown block", "egress"): {
+        "A": PRESERVED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": PRESERVED,
+    },
+    ("own-dialect unknown block", "ingress"): {
+        "A": PRESERVED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": PRESERVED,
+    },
+    # Foreign blocks ride every wire through the catch-all: the provider,
+    # not agency, decides what it accepts. Zero dropped information.
+    ("foreign-dialect block", "egress"): {d: PRESERVED for d in DIALECTS},
+    # --- portable modality content ------------------------------------------
+    # First-class in the agency format: every dialect translates the payload
+    # into its own wire shape (lossy in the encoding, total in the content).
+    ("image (base64)", "egress"): {d: TRANSLATED for d in DIALECTS},
+    ("image (base64)", "ingress"): {d: TRANSLATED for d in DIALECTS},
+    ("image (url)", "egress"): {d: TRANSLATED for d in DIALECTS},
+    ("image (url)", "ingress"): {d: TRANSLATED for d in DIALECTS},
+    ("document (base64)", "egress"): {d: TRANSLATED for d in DIALECTS},
+    ("document (base64)", "ingress"): {d: TRANSLATED for d in DIALECTS},
+    ("document (url)", "egress"): {d: TRANSLATED for d in DIALECTS},
+    ("document (url)", "ingress"): {d: TRANSLATED for d in DIALECTS},
+    # A modality no dialect knows (audio, video, future) rides the same
+    # catch-all as any unknown block: native form, provider decides.
+    ("unknown modality block", "egress"): {d: PRESERVED for d in DIALECTS},
+    ("unknown modality block", "ingress"): {d: PRESERVED for d in DIALECTS},
+    # --- non-message request content -----------------------------------------
+    # Tool definitions ride whole: every field of every tool dict, including
+    # fields no dialect models and native tools without schemas.
+    ("tool definition fields (unknown)", "harness_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("tool definition fields (unknown)", "backend_egress"): {d: PRESERVED for d in DIALECTS},
+    ("tool choice", "harness_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("tool choice", "backend_egress"): {d: TRANSLATED for d in DIALECTS},
+    # Generation and routing parameters a harness sets ride unless the
+    # backend's own config replaces them (consumed-and-replaced originals
+    # recorded through the envelope).
+    ("generation parameters", "harness_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("generation parameters", "backend_egress"): {d: PRESERVED for d in DIALECTS},
+    # --- system -----------------------------------------------------------
+    ("system (string)", "egress"): {d: TRANSLATED for d in DIALECTS},
+    ("system (string)", "ingress"): {d: TRANSLATED for d in DIALECTS},
+    ("mid-conversation system", "ingress"): {
+        "A": TRANSLATED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": TRANSLATED,
+    },
+    ("mid-conversation system", "egress"): {
+        "A": TRANSLATED,
+        "R": PRESERVED,
+        "C": TRANSLATED,
+        "B": TRANSLATED,
+    },
+    # --- usage and metadata -------------------------------------------------
+    ("usage prompt/completion", "ingress"): {d: PRESERVED for d in DIALECTS},
+    ("usage absent fields", "ingress"): {d: PRESERVED for d in DIALECTS},
+    ("stop reason", "egress"): {"A": PRESERVED, "R": TRANSLATED, "C": TRANSLATED, "B": TRANSLATED},
+    ("response ids", "ingress"): {d: PRESERVED for d in DIALECTS},
+    # --- errors -------------------------------------------------------------
+    ("provider error status/body", "egress"): {d: PRESERVED for d in DIALECTS},
+    # --- native passthrough ---------------------------------------------------
+    ("native request/response", "egress"): {"A": NATIVE, "R": NATIVE, "C": NATIVE, "B": DROPPED},
+    # --- request envelope (the whole harness body, not just messages) --------
+    # Total carry by denial: every body field either rides to the provider
+    # (request_extra) or is consumed-and-replaced by Agency with its original
+    # recorded (request_consumed -> data collector). Headers ride minus
+    # credentials; query params ride whole.
+    ("request body fields (unknown)", "harness_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("request body fields (unknown)", "backend_egress"): {d: PRESERVED for d in DIALECTS},
+    ("request body fields (consumed originals)", "harness_ingress"): {
+        d: PRESERVED for d in DIALECTS
+    },
+    ("request body fields (consumed originals)", "backend_egress"): {d: DROPPED for d in DIALECTS},
+    ("request headers (non-credential)", "harness_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("request headers (non-credential)", "backend_egress"): {
+        "A": PRESERVED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": DROPPED,
+    },
+    ("request query params", "harness_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("request query params", "backend_egress"): {
+        "A": PRESERVED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": DROPPED,
+    },
+    # --- response envelope (the whole provider result, not just the message) --
+    ("response envelope fields (unknown)", "backend_ingress"): {d: PRESERVED for d in DIALECTS},
+    ("response envelope fields (unknown)", "harness_egress"): {d: PRESERVED for d in DIALECTS},
+    # --- prompt-cache markers and session affinity ------------------------------
+    # A harness-placed cache_control marker rides the agency block and lowers
+    # to each wire's native form: cache_control on the Anthropic Messages
+    # family, a positional cachePoint on Converse. The OpenAI family has no
+    # inline-marker slot (implicit prefix caching); the marker stays recorded
+    # in the message store, like citations on wires without a slot.
+    ("cache marker (text block)", "egress"): {
+        "A": PRESERVED,
+        "R": DROPPED,
+        "C": DROPPED,
+        "B": TRANSLATED,
+    },
+    ("cache marker (tool definition)", "egress"): {
+        "A": PRESERVED,
+        "R": DROPPED,
+        "C": DROPPED,
+        "B": TRANSLATED,
+    },
+    ("cache marker (tool result)", "egress"): {
+        "A": PRESERVED,
+        "R": DROPPED,
+        "C": DROPPED,
+        "B": TRANSLATED,
+    },
+    # The session-affinity key a harness emits rides the envelope: body
+    # fields are translated to each wire's native form (prompt_cache_key on
+    # the OpenAI family, metadata.user_id on the Anthropic Messages wire);
+    # Converse's client takes no extra fields, so the key stays recorded
+    # only there. Headers ride minus credentials on every wire that has a
+    # header slot.
+    ("session affinity key (body field)", "egress"): {
+        "A": TRANSLATED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": DROPPED,
+    },
+    ("session affinity key (header)", "egress"): {
+        "A": PRESERVED,
+        "R": PRESERVED,
+        "C": PRESERVED,
+        "B": DROPPED,
+    },
+}
+
+
+def policy(family: str, direction: str, dialect: str) -> str:
+    """The policy cell for one (family, direction, dialect)."""
+    try:
+        return POLICY[(family, direction)][dialect]
+    except KeyError:
+        raise ValueError(f"no policy for family={family!r} direction={direction!r}") from None
+
+
+def dialect_of(backend_class) -> str:
+    """The wire dialect a backend class speaks, from its module."""
+    from agency.llm.anthropic import _AnthropicBackend
+    from agency.llm.bedrock import (
+        _AnthropicAWSBackend,
+        _AnthropicBedrockBackend,
+        _BedrockConverseBackend,
+        _BedrockResponsesBackend,
+        _OpenAICompatibleBedrockBackend,
+    )
+    from agency.llm.gemini import _GeminiBackend
+    from agency.llm.openai import _OpenAICompatibleBackend
+    from agency.llm.openai_responses import _OpenAIResponsesBackend
+    from agency.llm.zai import _ZaiBackend
+
+    if backend_class in (_AnthropicBackend, _AnthropicBedrockBackend, _AnthropicAWSBackend):
+        return "A"
+    if backend_class is _OpenAIResponsesBackend or backend_class is _BedrockResponsesBackend:
+        return "R"
+    if backend_class is _BedrockConverseBackend:
+        return "B"
+    if backend_class in (
+        _OpenAICompatibleBackend,
+        _OpenAICompatibleBedrockBackend,
+        _GeminiBackend,
+        _ZaiBackend,
+    ):
+        return "C"
+    raise ValueError(f"unknown backend class {backend_class!r}")
