@@ -1,4 +1,4 @@
-"""What each adapter launches for an attended session."""
+"""What each adapter launches in CLI mode."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import pytest
 from agency.configs.agconfig import agconfig
 from agency.harness.adapters import base as base_module
 from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
-from agency.harness.protocol import AttachedLaunch
 
 from .helpers import write_fake_cli
 
@@ -22,6 +21,10 @@ BASE_URL = "http://127.0.0.1:4321"
 
 
 def _runtime(config, workspace, cli_args=("--resume",)):
+    # The CLI runs in the daemon's own working directory.
+    os.chdir(workspace)
+    config.agent.cli_mode = True
+    config.agent.cli_arguments = list(cli_args)
     return AdapterRuntime(
         agconfig=config,
         model="my-model",
@@ -29,7 +32,6 @@ def _runtime(config, workspace, cli_args=("--resume",)):
         harness_base_url=BASE_URL,
         token=TOKEN,
         syscall_policy=None,
-        attached=AttachedLaunch(workspace_dir=str(workspace), cli_args=list(cli_args)),
     )
 
 
@@ -43,6 +45,7 @@ def _adapter(harness, tmp_path, **kwargs):
 
 @pytest.fixture(autouse=True)
 def _agency_home(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "home").mkdir()
 
@@ -59,7 +62,7 @@ def test_claude_runs_in_the_workspace_with_the_callers_own_settings(tmp_path, mo
     workspace = tmp_path / "project"
     workspace.mkdir()
 
-    launch = adapter.prepare_attached(_runtime(config, workspace))
+    launch = adapter.prepare_cli_mode(_runtime(config, workspace))
     try:
         assert launch.cwd == str(workspace)
         assert launch.argv[0] == str(binary)
@@ -104,7 +107,7 @@ def test_claude_runs_in_the_workspace_with_the_callers_own_settings(tmp_path, mo
 def test_claude_is_told_the_real_context_window(tmp_path, monkeypatch):
     monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: 400_000)
     adapter, config, _ = _adapter("claude_code", tmp_path)
-    launch = adapter.prepare_attached(_runtime(config, tmp_path))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     try:
         assert "--autocompact" in launch.argv
         assert launch.env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
@@ -131,7 +134,7 @@ def test_claude_merges_inline_user_settings_and_strips_duplicate_flag(tmp_path, 
         else ("--verbose", f"--settings={raw}", "--resume")
     )
 
-    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=cli_args))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=cli_args))
     try:
         assert launch.argv.count("--settings") == 1
         assert not any(arg.startswith("--settings=") for arg in launch.argv)
@@ -168,7 +171,7 @@ def test_claude_merges_user_settings_from_file_path(tmp_path, relative):
     flag_val = "custom-settings.json" if relative else str(settings_file)
     cli_args = ("--settings", flag_val) if not relative else (f"--settings={flag_val}",)
 
-    launch = adapter.prepare_attached(_runtime(config, workspace, cli_args=cli_args))
+    launch = adapter.prepare_cli_mode(_runtime(config, workspace, cli_args=cli_args))
     try:
         assert launch.argv.count("--settings") == 1
         assert not any(arg.startswith("--settings=") for arg in launch.argv)
@@ -186,7 +189,7 @@ def test_claude_merges_user_settings_from_file_path(tmp_path, relative):
 
 def test_claude_ignores_settings_flag_after_double_dash(tmp_path):
     adapter, config, _ = _adapter("claude_code", tmp_path)
-    launch = adapter.prepare_attached(
+    launch = adapter.prepare_cli_mode(
         _runtime(config, tmp_path, cli_args=("--", "--settings", "not-a-file"))
     )
     try:
@@ -212,7 +215,7 @@ def test_claude_ignores_settings_flag_after_double_dash(tmp_path):
 def test_claude_rejects_unreadable_or_invalid_user_settings(tmp_path, bad_value):
     adapter, config, _ = _adapter("claude_code", tmp_path)
     with pytest.raises(ValueError, match="--settings"):
-        adapter.prepare_attached(_runtime(config, tmp_path, cli_args=("--settings", bad_value)))
+        adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=("--settings", bad_value)))
 
 
 def _overrides(argv):
@@ -222,7 +225,7 @@ def _overrides(argv):
 def test_codex_keeps_the_callers_home_and_passes_agency_as_overrides(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "user-codex"))
     adapter, config, binary = _adapter("codex", tmp_path)
-    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=("resume", "--last")))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=("resume", "--last")))
     try:
         assert launch.argv[0] == str(binary)
         assert launch.argv[-2:] == ["resume", "--last"]
@@ -258,7 +261,7 @@ def test_codex_keeps_the_callers_home_and_passes_agency_as_overrides(tmp_path, m
 
 def test_codex_without_a_shared_daemon_gets_no_daemon_option(tmp_path):
     adapter, config, _ = _adapter("codex", tmp_path, daemon_option=False)
-    launch = adapter.prepare_attached(_runtime(config, tmp_path))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     try:
         assert "--no-daemon" not in launch.argv
     finally:
@@ -279,7 +282,7 @@ def test_codex_without_a_shared_daemon_gets_no_daemon_option(tmp_path):
 )
 def test_codex_hook_trust_bypass_only_for_noninteractive_exec(tmp_path, cli_args, expected_bypass):
     adapter, config, _ = _adapter("codex", tmp_path)
-    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=cli_args))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=cli_args))
     try:
         assert ("--dangerously-bypass-hook-trust" in launch.argv) is expected_bypass
     finally:
@@ -297,7 +300,7 @@ def test_codex_hook_trust_bypass_only_for_noninteractive_exec(tmp_path, cli_args
 def test_codex_always_gets_a_model_catalog(tmp_path, monkeypatch, context_limit, expected_window):
     monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: context_limit)
     adapter, config, _ = _adapter("codex", tmp_path)
-    launch = adapter.prepare_attached(_runtime(config, tmp_path))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     try:
         overrides = _overrides(launch.argv)
         if context_limit is not None:
@@ -320,7 +323,7 @@ def test_reasoning_settings_reach_codex(tmp_path):
     adapter, config, _ = _adapter("codex", tmp_path)
     config.llm.reasoning_effort = "high"
     adapter.change_config(config)
-    launch = adapter.prepare_attached(_runtime(config, tmp_path))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     try:
         assert 'model_reasoning_effort="high"' in _overrides(launch.argv)
     finally:
@@ -350,7 +353,7 @@ def test_grok_runs_from_a_home_linking_the_callers_with_agency_merged_into_confi
     (real_home / "config.toml").write_text('theme = "dark"\n[models]\nweb_search = "x"\n')
     monkeypatch.setenv("GROK_HOME", str(real_home))
     adapter, config = _unpinned_adapter("grok", tmp_path)
-    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=("--continue",)))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=("--continue",)))
     try:
         socket = launch.state_dir / "leader.sock"
         assert launch.argv == [str(tmp_path / "cli"), "--leader-socket", str(socket), "--continue"]
@@ -382,7 +385,7 @@ def test_kimi_model_comes_from_the_environment_and_hooks_from_a_linked_home(tmp_
     (real_home / "config.toml").write_text('theme = "dark"\n')
     monkeypatch.setenv("KIMI_CODE_HOME", str(real_home))
     adapter, config = _unpinned_adapter("kimi", tmp_path)
-    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=("--continue",)))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=("--continue",)))
     try:
         assert launch.argv == [str(tmp_path / "cli"), "--continue"]
         assert launch.env["KIMI_MODEL_NAME"] == "my-model"
@@ -413,7 +416,7 @@ def test_kimi_keeps_hooks_the_caller_already_configured(tmp_path, monkeypatch):
     (real_home / "config.toml").write_text('hooks = [{event = "Stop", command = "mine"}]\n')
     monkeypatch.setenv("KIMI_CODE_HOME", str(real_home))
     adapter, config = _unpinned_adapter("kimi", tmp_path)
-    launch = adapter.prepare_attached(_runtime(config, tmp_path))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     try:
         merged = tomllib.loads(
             (tmp_path / "home" / ".local/share/agency/cli_homes/kimi/config.toml").read_text()
@@ -427,7 +430,7 @@ def test_kimi_keeps_hooks_the_caller_already_configured(tmp_path, monkeypatch):
 def test_kimi_without_an_existing_home_still_gets_its_own(tmp_path, monkeypatch):
     monkeypatch.setenv("KIMI_CODE_HOME", str(tmp_path / "missing"))
     adapter, config = _unpinned_adapter("kimi", tmp_path)
-    launch = adapter.prepare_attached(_runtime(config, tmp_path))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     try:
         merged = tomllib.loads(
             (tmp_path / "home" / ".local/share/agency/cli_homes/kimi/config.toml").read_text()
@@ -441,7 +444,7 @@ def test_kimi_without_an_existing_home_still_gets_its_own(tmp_path, monkeypatch)
 def test_opencode_provider_and_plugin_are_inline_config_over_the_callers(tmp_path, monkeypatch):
     monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: 200_000)
     adapter, config = _unpinned_adapter("opencode", tmp_path)
-    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=("--continue",)))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=("--continue",)))
     try:
         assert launch.argv == [str(tmp_path / "cli"), "--continue"]
         inline = json.loads(launch.env["OPENCODE_CONFIG_CONTENT"])
@@ -462,18 +465,48 @@ def test_opencode_provider_and_plugin_are_inline_config_over_the_callers(tmp_pat
         launch.cleanup()
 
 
-def test_every_harness_with_a_command_has_an_attended_launch(tmp_path):
+def test_opencode_private_config_directory_links_the_callers_own(tmp_path, monkeypatch):
+    monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: 200_000)
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    real = tmp_path / "home" / ".config" / "opencode"
+    (real / "plugin").mkdir(parents=True)
+    (real / "node_modules").mkdir()
+    (real / "AGENTS.md").write_text("caller instructions")
+    (real / "opencode.json").write_text("{}")
+    (real / "package.json").write_text("{}")
+    (real / "plugin" / "caller_plugin.js").write_text("// caller")
+    (real / "plugin" / "agpolicy_plugin.js").write_text("// caller copy that must not be written")
+    adapter, config = _unpinned_adapter("opencode", tmp_path)
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
+    try:
+        private = launch.state_dir / "config"
+        assert (private / "AGENTS.md").is_symlink()
+        assert (private / "AGENTS.md").read_text() == "caller instructions"
+        assert (private / "opencode.json").is_symlink()
+        assert (private / "plugin" / "caller_plugin.js").is_symlink()
+        # Agency's own entries are its own files, not the caller's.
+        assert not (private / "plugin" / "agpolicy_plugin.js").is_symlink()
+        assert not (private / "package.json").is_symlink()
+        assert not (private / "node_modules").is_symlink()
+        assert (real / "plugin" / "agpolicy_plugin.js").read_text().startswith("// caller copy")
+    finally:
+        launch.cleanup()
+    assert (real / "AGENTS.md").read_text() == "caller instructions"
+
+
+def test_every_harness_with_a_command_has_a_cli_mode_launch(tmp_path):
     from agency.interactive.commands import HARNESSES
 
     for harness, _name in HARNESSES.values():
         adapter, config = _unpinned_adapter(harness, tmp_path)
-        assert type(adapter).attached_overlay is not HarnessAdapter.attached_overlay, harness
+        assert type(adapter).cli_mode_overlay is not HarnessAdapter.cli_mode_overlay, harness
 
 
-def test_a_harness_without_an_attended_launch_says_so(tmp_path):
+def test_a_harness_without_a_cli_mode_launch_says_so(tmp_path):
     adapter, config = _unpinned_adapter("native", tmp_path)
-    with pytest.raises(NotImplementedError, match="no attended launch"):
-        adapter.attached_overlay(_runtime(config, tmp_path), tmp_path, "cli", None)
+    with pytest.raises(NotImplementedError, match="no CLI mode launch"):
+        adapter.cli_mode_overlay(_runtime(config, tmp_path), tmp_path, "cli", None)
 
 
 def test_what_grok_keeps_in_agencys_home_survives_to_the_next_session(tmp_path, monkeypatch):
@@ -483,14 +516,14 @@ def test_what_grok_keeps_in_agencys_home_survives_to_the_next_session(tmp_path, 
     adapter, config = _unpinned_adapter("grok", tmp_path)
     agency_home = tmp_path / "home" / ".local/share/agency/cli_homes/grok"
 
-    first = adapter.prepare_attached(_runtime(config, tmp_path))
+    first = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     (agency_home / "remembered.json").write_text("kept")
     first.cleanup()
     assert agency_home.is_dir()
 
     (real_home / "added_later").mkdir()
     (real_home / "sessions").rmdir()
-    second = adapter.prepare_attached(_runtime(config, tmp_path))
+    second = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     try:
         assert (agency_home / "remembered.json").read_text() == "kept"
         assert (agency_home / "added_later").resolve() == (real_home / "added_later").resolve()
@@ -504,8 +537,8 @@ def test_a_second_session_at_the_same_time_gets_a_throwaway_home(tmp_path, monke
     adapter, config = _unpinned_adapter("grok", tmp_path)
     agency_home = tmp_path / "home" / ".local/share/agency/cli_homes/grok"
 
-    first = adapter.prepare_attached(_runtime(config, tmp_path))
-    second = adapter.prepare_attached(_runtime(config, tmp_path))
+    first = adapter.prepare_cli_mode(_runtime(config, tmp_path))
+    second = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     try:
         assert first.env["GROK_HOME"] == str(agency_home)
         assert second.env["GROK_HOME"] == str(second.state_dir / "grok-home")
@@ -514,7 +547,7 @@ def test_a_second_session_at_the_same_time_gets_a_throwaway_home(tmp_path, monke
     finally:
         second.cleanup()
         first.cleanup()
-    third = adapter.prepare_attached(_runtime(config, tmp_path))
+    third = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     try:
         assert third.env["GROK_HOME"] == str(agency_home)
     finally:

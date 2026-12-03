@@ -679,14 +679,14 @@ class CodexAdapter(HarnessAdapter):
             max_steps=max_steps,
         )
 
-    def attached_overlay(self, runtime, state_dir, binary, context_limit):
+    def cli_mode_overlay(self, runtime, state_dir, binary, context_limit):
         """Codex in the caller's own project and terminal.
 
         Everything Agency adds is passed as ``-c`` overrides, so the caller's
         Codex home (config, instructions, history) is used unchanged and
         Codex's own approval prompts decide whether a tool runs.
         """
-        from .pty.attached import AttachedOverlay, permission_hook_command
+        from .pty.cli_mode import CliModeOverlay, permission_hook_command
 
         model = runtime.model or "default"
         provider = f"model_providers.{self._PROVIDER_NAME}"
@@ -729,8 +729,8 @@ class CodexAdapter(HarnessAdapter):
                 "-c",
                 f'hooks.{event}=[{{hooks=[{{type="command",command={command}}}]}}]',
             ]
-        cli_args = runtime.attached.cli_args if runtime.attached is not None else ()
-        return AttachedOverlay(
+        cli_args = runtime.agconfig.agent.cli_arguments
+        return CliModeOverlay(
             argv=[
                 *(["--no-daemon"] if _supports_no_daemon(binary) else []),
                 *(["--dangerously-bypass-hook-trust"] if _is_codex_exec(cli_args) else []),

@@ -122,12 +122,18 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
             "harness_api_ports": list(agconfig.sandbox.harness_api_ports),
         },
     }
-    if agconfig.agent.annotation_arm != "baseline" or agconfig.agent.native_trace_file:
+    if (
+        agconfig.agent.annotation_arm != "baseline"
+        or agconfig.agent.native_trace_file
+        or agconfig.agent.cli_mode
+    ):
         config["agent"] = {
             "annotation_arm": agconfig.agent.annotation_arm,
             "native_trace_file": agconfig.agent.native_trace_file,
             "experiment_run_id": agconfig.agent.experiment_run_id,
             "experiment_agent_id": agconfig.agent.experiment_agent_id,
+            "cli_mode": agconfig.agent.cli_mode,
+            "cli_arguments": list(agconfig.agent.cli_arguments),
         }
     return config
 
@@ -306,7 +312,7 @@ def _launch_host_daemon(
 ) -> DaemonHandle:
     """Start the daemon as a child of this process on the host.
 
-    It keeps this process's terminal and job, so an attended CLI it launches
+    It keeps this process's terminal and job, so a CLI it launches in CLI mode
     can use that terminal; its own prints go to *log_path*. It runs this
     process's interpreter and package, so nothing is installed.
     """
@@ -322,7 +328,7 @@ def _launch_host_daemon(
         f"exec env AGENCY_DAEMON_LOG={shlex.quote(log_path)} "
         f"PYTHONPATH={shlex.quote(str(agency_package_dir()))} "
         # runpy warns before the daemon can move its output to the log, and
-        # that stderr is the terminal an attended CLI is about to use.
+        # that stderr is the terminal a CLI is about to use in CLI mode.
         f"{shlex.quote(sys.executable)} -W ignore::RuntimeWarning -m agency.harness.daemon "
         f"--sandbox-uds {shlex.quote(handle.container_sandbox_uds_path)} "
         f"--host-uds {shlex.quote(handle.container_host_uds_path)} "

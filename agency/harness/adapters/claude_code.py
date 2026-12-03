@@ -720,24 +720,22 @@ class ClaudeCodeAdapter(HarnessAdapter):
             max_steps=max_steps,
         )
 
-    def prepare_attached(self, runtime: AdapterRuntime):
-        """Prepare an attended Claude Code launch, merging any caller-supplied
+    def prepare_cli_mode(self, runtime: AdapterRuntime):
+        """Prepare a Claude Code launch in CLI mode, merging any caller-supplied
         ``--settings`` JSON or file with Agency's tool hooks instead of passing
         a duplicate ``--settings`` flag."""
         from dataclasses import replace
 
-        from .pty.attached import _merge_settings
+        from .pty.cli_mode import _merge_settings
 
-        remaining_args, raw_settings = _extract_cli_settings(runtime.attached.cli_args)
+        remaining_args, raw_settings = _extract_cli_settings(runtime.agconfig.agent.cli_arguments)
         if raw_settings is None:
-            return super().prepare_attached(runtime)
+            return super().prepare_cli_mode(runtime)
 
-        user_settings = _load_claude_settings(raw_settings, runtime.attached.workspace_dir)
-        stripped_runtime = replace(
-            runtime,
-            attached=replace(runtime.attached, cli_args=remaining_args),
-        )
-        launch = super().prepare_attached(stripped_runtime)
+        user_settings = _load_claude_settings(raw_settings, os.getcwd())
+        stripped_config = runtime.agconfig.clone()
+        stripped_config.agent.cli_arguments = remaining_args
+        launch = super().prepare_cli_mode(replace(runtime, agconfig=stripped_config))
         try:
             idx = launch.argv.index("--settings")
             agency_settings = json.loads(launch.argv[idx + 1])
@@ -748,7 +746,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             raise
         return launch
 
-    def attached_overlay(self, runtime, state_dir, binary, context_limit):
+    def cli_mode_overlay(self, runtime, state_dir, binary, context_limit):
         """Claude Code in the caller's own project and terminal.
 
         The caller's Claude settings, memory files, MCP servers and history
@@ -756,7 +754,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         reports to the host, and the context window, and the CLI's own
         approval prompts decide whether a tool runs.
         """
-        from .pty.attached import AttachedOverlay, tool_hooks
+        from .pty.cli_mode import CliModeOverlay, tool_hooks
 
         settings = json.dumps(
             {
@@ -778,7 +776,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         if context_limit is not None:
             model, argv_extra, window_env = claude_code_window_settings(model, context_limit)
             env.update(window_env)
-        return AttachedOverlay(
+        return CliModeOverlay(
             argv=["--model", model, "--settings", settings, *argv_extra],
             env=env,
             removed_env=("ANTHROPIC_API_KEY",),

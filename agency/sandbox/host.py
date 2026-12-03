@@ -3,8 +3,8 @@ calling user, with no isolation.
 
 Every sandbox operation runs directly on the host, so a path inside this
 "sandbox" is the same path outside it and nothing is mounted, copied or
-rolled back. It exists so the engine and harness daemon can run an attended
-coding CLI in the user's own project, through the same boot sequence as an
+rolled back. It exists so the engine and harness daemon can run a coding
+CLI in CLI mode in the user's own project, through the same boot sequence as an
 isolated run. `checkpoint`, `commit` and `restore` do not snapshot anything.
 """
 

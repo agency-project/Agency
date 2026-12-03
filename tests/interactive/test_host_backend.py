@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from agency.configs.agconfig import agconfig, sandboxconfig
+from agency.configs.agconfig import agconfig, agentconfig, sandboxconfig
 from agency.sandbox.base import agsandbox_backend, backend_for_image_kind
 from agency.sandbox.host import _HostBackend
 
@@ -117,6 +117,36 @@ def test_no_gpu_environment_is_imposed_on_the_callers_processes():
         assert sandbox.current_real_gpu_ids() is None
     finally:
         sandbox.destroy()
+
+
+def _selected_backend(config):
+    return agsandbox_backend.for_config(
+        config, agname="a", name="sandbox-a", checkpoint_image=None, base_image="x", mounts={}
+    )
+
+
+def test_cli_mode_selects_the_host_sandbox_when_none_is_chosen():
+    config = agconfig(agentconfig(cli_mode=True))
+    assert config.sandbox.backend == "auto"
+    assert isinstance(_selected_backend(config), _HostBackend)
+
+
+def test_cli_mode_accepts_the_host_sandbox_chosen_explicitly():
+    config = agconfig(agentconfig(cli_mode=True), sandboxconfig(backend="host"))
+    assert isinstance(_selected_backend(config), _HostBackend)
+
+
+@pytest.mark.parametrize("backend", ["docker", "podman", "chroot"])
+def test_cli_mode_rejects_every_sandbox_but_the_host(backend):
+    config = agconfig(agentconfig(cli_mode=True), sandboxconfig(backend=backend))
+    with pytest.raises(AssertionError, match="CLI mode runs on the host sandbox"):
+        _selected_backend(config)
+
+
+def test_the_host_sandbox_can_be_chosen_without_cli_mode():
+    config = agconfig(sandboxconfig(backend="host"))
+    assert config.agent.cli_mode is False
+    assert isinstance(_selected_backend(config), _HostBackend)
 
 
 def test_exec_and_detached_receive_config_env_vars(tmp_path):

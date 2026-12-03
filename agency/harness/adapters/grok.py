@@ -212,7 +212,7 @@ class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
             max_steps=max_steps,
         )
 
-    def attached_overlay(self, runtime, state_dir, binary, context_limit):
+    def cli_mode_overlay(self, runtime, state_dir, binary, context_limit):
         """Grok in the caller's own project and terminal.
 
         Grok skips its own sign-in only for a model defined in config.toml, so
@@ -220,8 +220,8 @@ class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
         their config.toml with Agency's model and tool hooks merged in. Grok's
         own approval prompts still decide whether a tool runs.
         """
-        from .pty.attached import (
-            AttachedOverlay,
+        from .pty.cli_mode import (
+            CliModeOverlay,
             cli_home,
             home_with_replaced_files,
             merged_toml_text,
@@ -247,7 +247,7 @@ class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
         config_file = real_home / "config.toml"
         existing = config_file.read_text() if config_file.is_file() else ""
         text = merged_toml_text(existing, additions)
-        overlay = AttachedOverlay(argv=["--leader-socket", str(state_dir / "leader.sock")])
+        overlay = CliModeOverlay(argv=["--leader-socket", str(state_dir / "leader.sock")])
         home = home_with_replaced_files(
             real_home,
             cli_home("grok", state_dir, overlay.cleanups),

@@ -220,6 +220,12 @@ class agsandbox_backend(AgSandboxBackendFields):
         from .container import _runtime_works
 
         requested = (agconfig.sandbox.backend if agconfig else None) or "auto"
+        if agconfig is not None and agconfig.agent.cli_mode:
+            if requested == "auto":
+                requested = "host"
+            assert requested == "host", (
+                f"CLI mode runs on the host sandbox; sandbox.backend={requested!r} is not supported"
+            )
 
         if requested == "host":
             from .host import _HostBackend

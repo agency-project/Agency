@@ -1,7 +1,7 @@
 # Interactive CLI runtime
 
 `agency [options] claude|codex|grok|kimi|opencode [CLI arguments]` boots one agent through the
-same path as a managed run, on the host instead of in a sandbox:
+same path as a managed run, in CLI mode on the host sandbox:
 
 ```text
 agency (launching process)
@@ -18,7 +18,7 @@ agency (launching process)
 
 ## What differs from a managed run
 
-| Area | Managed run | Interactive session |
+| Area | Managed run | CLI mode |
 | --- | --- | --- |
 | Sandbox | Docker, Podman or chroot | `host` backend: your filesystem and processes, nothing mounted or rolled back |
 | Daemon start | Detached inside the sandbox; installs missing packages | Child of the launching process, using its interpreter; no installs |
@@ -33,18 +33,22 @@ The model calls are the same as in a managed run: the CLI is pointed at the
 harness daemon's gateway, which forwards to the model handler, so the backend,
 translation and request settings are Agency's. The CLI's own login is not used.
 
-## Attended launch
+## CLI mode
 
-The engine sends one attempt marked attended. The daemon asks the adapter for
-the launch (`prepare_attached`), starts the CLI under the tracer with the
+CLI mode is one setting, `agconfig.agent.cli_mode`; `agent.cli_arguments` holds the
+arguments for the CLI. With it on, the sandbox is the host: leaving the sandbox unset
+selects it, and choosing Docker, Podman or chroot is rejected. The engine runs
+one attempt that lasts until the CLI exits. The daemon asks the adapter for
+the launch (`prepare_cli_mode`), starts the CLI under the tracer with the
 terminal it inherited, and registers the tracer handle for pause and cancel.
-Every harness shares that method; each adapter only supplies an
-`attached_overlay`, the arguments and environment that point its model traffic
-and tool hook at Agency. A harness without one cannot run attended.
+Every harness shares that method; each adapter only supplies a
+`cli_mode_overlay`, the arguments and environment that point its model traffic
+and tool hook at Agency. A harness without one cannot run in CLI mode.
 
 - **Claude Code** gets `--model`, a `--settings` JSON with the tool hooks, the
   context-window flags, and `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` for the
-  gateway. `ANTHROPIC_API_KEY` is removed from its environment.
+  gateway. `ANTHROPIC_API_KEY` is removed from its environment. A `--settings` in
+  the CLI arguments, as JSON or a file, is merged with Agency's hook settings.
 - **Codex** keeps its own home. Provider, model, hooks and context window are
   passed as `-c` overrides, with `--no-daemon` when the build has a shared
   daemon. Interactive sessions rely on Codex's own hook trust review;
@@ -89,4 +93,3 @@ the CLI as a hook denial; an allow leaves the CLI's own prompt in charge.
 - No CPU or memory profiling of the CLI's processes (the host sandbox has no
   resource scope), and no pause/resume from the dashboard beyond the tracer's.
 - The orchestrator runs in the launching process; sessions do not share one.
-- Your own `--settings` in the CLI arguments replaces Agency's hook settings.

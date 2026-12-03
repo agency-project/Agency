@@ -1,4 +1,4 @@
-"""An attended CLI session: the real CLI on the caller's own terminal.
+"""CLI mode: the real CLI on the caller's own terminal.
 
 Unlike a managed attempt, nothing here drives the CLI: no prompt is
 submitted, no completion is awaited and no PTY is allocated. The daemon
@@ -26,7 +26,7 @@ from ..base import AttemptResult
 
 
 @dataclass
-class AttachedCommand:
+class CliModeCommand:
     argv: "list[str]"
     env: "dict[str, str]"
     cwd: str
@@ -42,7 +42,7 @@ class AttachedCommand:
 
 
 @dataclass
-class AttachedOverlay:
+class CliModeOverlay:
     """What one harness adds to the caller's own CLI setup: arguments placed
     before the caller's, environment variables, and variables to drop."""
 
@@ -175,10 +175,10 @@ def policy_environment(runtime, state_dir: Path) -> "dict[str, str]":
     }
 
 
-def run_attached_attempt(adapter, runtime) -> AttemptResult:
+def run_cli_mode_attempt(adapter, runtime) -> AttemptResult:
     from ...ptrace.supervisor import agProxyPtrace
 
-    launch = adapter.prepare_attached(runtime)
+    launch = adapter.prepare_cli_mode(runtime)
     handle = None
     try:
         handle = agProxyPtrace(runtime.agconfig, allow_initial_exec=True).launch(

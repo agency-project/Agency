@@ -238,6 +238,8 @@ def test_native_daemon_config_transports_annotation_and_trace_settings_without_c
         "native_trace_file": "/tmp/events.jsonl",
         "experiment_run_id": "run",
         "experiment_agent_id": "worker",
+        "cli_mode": False,
+        "cli_arguments": [],
     }
     assert "private-secret-key" not in json.dumps(payload)
     assert "agent" not in _daemon_config(agconfig())
