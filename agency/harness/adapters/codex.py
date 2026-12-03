@@ -42,6 +42,52 @@ def _supports_no_daemon(binary: str) -> bool:
     return "--no-daemon" in help_text
 
 
+# Top-level Codex CLI options that consume the following argv token as a value,
+# so we can locate the subcommand (if any) in caller-supplied `cli_args`.
+_CODEX_VALUE_OPTIONS = frozenset(
+    {
+        "-c",
+        "--config",
+        "--enable",
+        "--disable",
+        "--remote",
+        "--remote-auth-token-env",
+        "-i",
+        "--image",
+        "-m",
+        "--model",
+        "--local-provider",
+        "-p",
+        "--profile",
+        "-s",
+        "--sandbox",
+        "-C",
+        "--cd",
+        "--add-dir",
+        "-a",
+        "--ask-for-approval",
+    }
+)
+
+
+def _is_codex_exec(cli_args) -> bool:
+    """Whether *cli_args* invokes Codex's non-interactive `exec` subcommand."""
+    i = 0
+    args = list(cli_args or ())
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return False
+        if arg in _CODEX_VALUE_OPTIONS:
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        return arg in ("exec", "e")
+    return False
+
+
 def codex_available() -> bool:
     return managed_binary("codex") is not None
 
@@ -678,10 +724,11 @@ class CodexAdapter(HarnessAdapter):
                 "-c",
                 f'hooks.{event}=[{{hooks=[{{type="command",command={command}}}]}}]',
             ]
+        cli_args = runtime.attached.cli_args if runtime.attached is not None else ()
         return AttachedOverlay(
             argv=[
                 *(["--no-daemon"] if _supports_no_daemon(binary) else []),
-                "--dangerously-bypass-hook-trust",
+                *(["--dangerously-bypass-hook-trust"] if _is_codex_exec(cli_args) else []),
                 *overrides,
             ],
             env={self._ENV_KEY_NAME: runtime.token},
