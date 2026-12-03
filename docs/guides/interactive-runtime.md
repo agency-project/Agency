@@ -1,6 +1,6 @@
 # Interactive CLI runtime
 
-`agency [options] claude|codex [CLI arguments]` boots one agent through the
+`agency [options] claude|codex|grok|kimi|opencode [CLI arguments]` boots one agent through the
 same path as a managed run, on the host instead of in a sandbox:
 
 ```text
@@ -38,6 +38,9 @@ translation and request settings are Agency's. The CLI's own login is not used.
 The engine sends one attempt marked attended. The daemon asks the adapter for
 the launch (`prepare_attached`), starts the CLI under the tracer with the
 terminal it inherited, and registers the tracer handle for pause and cancel.
+Every harness shares that method; each adapter only supplies an
+`attached_overlay`, the arguments and environment that point its model traffic
+and tool hook at Agency. A harness without one cannot run attended.
 
 - **Claude Code** gets `--model`, a `--settings` JSON with the tool hooks, the
   context-window flags, and `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` for the
@@ -45,6 +48,20 @@ terminal it inherited, and registers the tracer handle for pause and cancel.
 - **Codex** keeps its own home. Provider, model, hooks and context window are
   passed as `-c` overrides, with `--no-daemon` when the build has a shared
   daemon and `--dangerously-bypass-hook-trust` for Agency's hooks only.
+- **Grok** reads its settings, and skips its own sign-in, only from
+  `config.toml`. It runs from Agency's own home,
+  `~/.local/share/agency/cli_homes/grok`, which links every entry of yours
+  except the leader socket and holds your `config.toml` merged with Agency's
+  model and hooks, plus a private `--leader-socket`.
+- **Kimi** takes the model from `KIMI_MODEL_*` variables. Its hooks exist only
+  in `config.toml`, so it runs from `~/.local/share/agency/cli_homes/kimi`,
+  which links your entries and holds your `config.toml` with the hooks added.
+  Anything either CLI creates in its Agency home outlives the session. The
+  `config.toml` there names one session's gateway, so a lock lets one session
+  use the home at a time; a second concurrent session gets a throwaway home.
+- **OpenCode** gets the provider as inline config merged over yours
+  (`OPENCODE_CONFIG_CONTENT`) and its tool plugin in a private
+  `OPENCODE_CONFIG_DIR`.
 
 ## Job control
 

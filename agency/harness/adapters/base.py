@@ -15,7 +15,10 @@ Every concrete adapter implements the sandbox-daemon
 
 from __future__ import annotations
 
+import os
+import shutil
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable, ClassVar, Protocol
 
 if TYPE_CHECKING:
@@ -183,6 +186,46 @@ class HarnessAdapter:
     ) -> AttemptResult:
         """Run one CLI attempt through the narrow sandbox-daemon seam."""
         raise NotImplementedError
+
+    def prepare_attached(self, runtime: AdapterRuntime):
+        """The command that runs this harness's real CLI in the caller's own
+        project and terminal, with the caller's CLI settings still in effect.
+
+        The caller's environment is kept. Each harness contributes only its
+        ``attached_overlay``: how its model traffic and tool hook reach Agency.
+        """
+        from .pty.attached import AttachedCommand, new_state_dir, policy_environment
+
+        binary = self.binary()
+        state_dir = new_state_dir(f"agency-{self._HARNESS}-attached-")
+        try:
+            overlay = self.attached_overlay(
+                runtime,
+                state_dir,
+                binary,
+                fetch_context_limit(runtime.harness_base_url, runtime.token),
+            )
+            env = dict(os.environ)
+            for name in overlay.removed_env:
+                env.pop(name, None)
+            env.update(policy_environment(runtime, state_dir))
+            env.update(overlay.env)
+            argv = [binary, *overlay.argv, *runtime.attached.cli_args]
+            return AttachedCommand(
+                argv, env, runtime.attached.workspace_dir, state_dir, overlay.cleanups
+            )
+        except BaseException:
+            shutil.rmtree(state_dir, ignore_errors=True)
+            raise
+
+    def attached_overlay(
+        self,
+        runtime: AdapterRuntime,
+        state_dir: Path,
+        binary: str,
+        context_limit: "int | None",
+    ):
+        raise NotImplementedError(f"{self._HARNESS} has no attended launch")
 
     def register(self, app, router) -> None:
         raise NotImplementedError

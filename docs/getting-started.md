@@ -90,7 +90,7 @@ For project mounts and other providers, see [configuration](guides/configuration
 | Image pull or daemon dependency setup fails | Verify registry and PyPI access from the host/container. Inspect the run's `logs/` directory, including per-agent daemon logs. |
 | Execution fails after startup | Preserve the run directory and read the logged error. Check the provider response and model settings before retrying. |
 
-## Claude Code or Codex in your terminal
+## A coding CLI in your terminal
 
 To use a coding CLI interactively in your own project, without a sandbox,
 follow the [interactive CLI tutorial](guides/interactive-quickstart.md):

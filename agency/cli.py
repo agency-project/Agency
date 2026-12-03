@@ -6,10 +6,11 @@ import subprocess
 import sys
 
 from agency.host.profile import DEFAULT_PROFILE, read_profile
+from agency.interactive.commands import HARNESSES
 
 
 def _is_interactive_command(argv) -> bool:
-    """Whether *argv* is ``[agency options] claude|codex ...``; those options
+    """Whether *argv* is ``[agency options] COMMAND ...`` for a CLI Agency runs; those options
     may include ``--namespace.field=value`` overrides argparse does not know."""
     from agency.utils.agutil import launched_as_interactive_command
 
@@ -38,7 +39,7 @@ def main(argv=None):
     run.add_argument(
         "python_args", nargs=argparse.REMAINDER, help="Python script or -m module and args"
     )
-    for name, label in (("claude", "Claude Code"), ("codex", "Codex")):
+    for name, (_harness, label) in HARNESSES.items():
         commands.add_parser(
             name,
             add_help=False,

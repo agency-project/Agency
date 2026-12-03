@@ -77,7 +77,7 @@ Agency provides a sandboxed execution environment, Python API, supported agent h
 
 Compatibility depends on model capabilities, configuration, and external CLI versions. The external harness CLIs are installed at their pinned versions with **`agency install-harnesses`** (see [Configuration](docs/guides/configuration.md#agent-harnesses)).
 
-**Experimental:** Integration with existing Claude Code and Codex CLI sessions on Linux is experimental. Profiling, interception, and execution controls may be limited. Python-orchestrated workflows currently provide the most complete experience.
+**Experimental:** Integration with existing Claude Code, Codex, Grok, Kimi and OpenCode CLI sessions on Linux is experimental. Profiling, interception, and execution controls may be limited. Python-orchestrated workflows currently provide the most complete experience.
 
 See [configuration and requirements](docs/guides/configuration.md).
 
@@ -119,15 +119,16 @@ Open [localhost:7860](http://localhost:7860/) for live execution and [localhost:
 
 The dashboard binds to `0.0.0.0` by default; don't expose it to untrusted networks without appropriate access controls.
 
-### Use Claude Code or Codex in your terminal
+### Use a coding CLI in your terminal
 
-`agency claude` and `agency codex` run the real CLI in your terminal and
+`agency claude`, `agency codex`, `agency grok`, `agency kimi` and
+`agency opencode` run the real CLI in your terminal and
 project through the same agent, orchestrator, engine and harness daemon as a
 managed run, on the host. Pick the model backend with agconfig options before
 the command; everything after the command is the CLI's.
 
 ```bash
-uv run agency install-harnesses claude_code codex
+uv run agency install-harnesses claude_code codex grok kimi opencode
 uv run agency --llmconfig.provider=openai --llmconfig.model=gpt-6-luna \
   --llmconfig.base_url=https://router.example/v1 --llmconfig.api_key=$KEY \
   claude --resume
@@ -141,7 +142,7 @@ For Python integration, see [`examples/quickstart.py`](examples/quickstart.py). 
 ## Documentation
 
 - [Getting Started](docs/getting-started.md) — Installation and first run
-- [Interactive CLI](docs/guides/interactive-quickstart.md) — Claude Code and Codex in your own terminal
+- [Interactive CLI](docs/guides/interactive-quickstart.md) — Claude Code, Codex, Grok, Kimi and OpenCode in your own terminal
 - [Configuration](docs/guides/configuration.md) — Harnesses, models, and environments
 - [Profiling](docs/guides/profiling.md) — Recording and interpreting execution
 - [Examples](examples/README.md) — Agent workflows and integrations

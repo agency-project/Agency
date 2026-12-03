@@ -5,10 +5,7 @@ from __future__ import annotations
 import anyio
 import json
 import os
-import shlex
-import shutil
 import subprocess
-import sys
 import uuid
 from functools import partial
 from pathlib import Path
@@ -671,70 +668,59 @@ class CodexAdapter(HarnessAdapter):
             max_steps=max_steps,
         )
 
-    def prepare_attached(self, runtime):
-        """Launch Codex in the caller's own project and terminal.
+    def attached_overlay(self, runtime, state_dir, binary, context_limit):
+        """Codex in the caller's own project and terminal.
 
         Everything Agency adds is passed as ``-c`` overrides, so the caller's
         Codex home (config, instructions, history) is used unchanged and
         Codex's own approval prompts decide whether a tool runs.
         """
-        from .pty.attached import AttachedCommand, new_state_dir, policy_environment
+        from .pty.attached import AttachedOverlay, permission_hook_command
 
-        resolved = self.binary()
-        state_dir = new_state_dir("agency-codex-attached-")
-        try:
-            model = runtime.model or "default"
-            provider = f"model_providers.{self._PROVIDER_NAME}"
-            settings: "list[tuple[str, object]]" = [
-                ("model", model),
-                ("model_provider", self._PROVIDER_NAME),
-                (f"{provider}.name", "Agency Proxy"),
-                (f"{provider}.base_url", f"{runtime.harness_base_url}/v1"),
-                (f"{provider}.env_key", self._ENV_KEY_NAME),
-                (f"{provider}.wire_api", "responses"),
+        model = runtime.model or "default"
+        provider = f"model_providers.{self._PROVIDER_NAME}"
+        settings: "list[tuple[str, object]]" = [
+            ("model", model),
+            ("model_provider", self._PROVIDER_NAME),
+            (f"{provider}.name", "Agency Proxy"),
+            (f"{provider}.base_url", f"{runtime.harness_base_url}/v1"),
+            (f"{provider}.env_key", self._ENV_KEY_NAME),
+            (f"{provider}.wire_api", "responses"),
+        ]
+        for config_name, field in (
+            ("model_reasoning_effort", "reasoning_effort"),
+            ("model_reasoning_summary", "reasoning_summary"),
+        ):
+            value = getattr(self.agconfig.llm, field, None)
+            if value is not None:
+                settings.append((config_name, value))
+        for name in ("request_max_retries", "stream_max_retries"):
+            value = getattr(self.agconfig.llm, "codex_" + name, None)
+            if value is not None:
+                settings.append((f"{provider}.{name}", int(value)))
+        if context_limit is not None:
+            settings.append(("model_context_window", int(context_limit)))
+            if context_limit > CODEX_UNKNOWN_MODEL_MAX_WINDOW:
+                catalog = state_dir / "model_catalog.json"
+                catalog.write_text(json.dumps(codex_model_catalog(model, int(context_limit))))
+                settings.append(("model_catalog_json", str(catalog)))
+        overrides: "list[str]" = []
+        for key, value in settings:
+            overrides += ["-c", f"{key}={json.dumps(value)}"]
+        command = json.dumps(permission_hook_command())
+        for event in ("PreToolUse", "PostToolUse"):
+            overrides += [
+                "-c",
+                f'hooks.{event}=[{{hooks=[{{type="command",command={command}}}]}}]',
             ]
-            for config_name, field in (
-                ("model_reasoning_effort", "reasoning_effort"),
-                ("model_reasoning_summary", "reasoning_summary"),
-            ):
-                value = getattr(self.agconfig.llm, field, None)
-                if value is not None:
-                    settings.append((config_name, value))
-            for name in ("request_max_retries", "stream_max_retries"):
-                value = getattr(self.agconfig.llm, "codex_" + name, None)
-                if value is not None:
-                    settings.append((f"{provider}.{name}", int(value)))
-            context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
-            if context_limit is not None:
-                settings.append(("model_context_window", int(context_limit)))
-                if context_limit > CODEX_UNKNOWN_MODEL_MAX_WINDOW:
-                    catalog = state_dir / "model_catalog.json"
-                    catalog.write_text(json.dumps(codex_model_catalog(model, int(context_limit))))
-                    settings.append(("model_catalog_json", str(catalog)))
-            overrides: "list[str]" = []
-            for key, value in settings:
-                overrides += ["-c", f"{key}={json.dumps(value)}"]
-            hook_path = Path(__file__).parent.parent / "_harness_permission_hook.py"
-            command = json.dumps(shlex.join([sys.executable, str(hook_path)]))
-            for event in ("PreToolUse", "PostToolUse"):
-                overrides += [
-                    "-c",
-                    f'hooks.{event}=[{{hooks=[{{type="command",command={command}}}]}}]',
-                ]
-            env = dict(os.environ)
-            env.update(policy_environment(runtime, state_dir))
-            env[self._ENV_KEY_NAME] = runtime.token
-            argv = [
-                resolved,
-                *(["--no-daemon"] if _supports_no_daemon(resolved) else []),
+        return AttachedOverlay(
+            argv=[
+                *(["--no-daemon"] if _supports_no_daemon(binary) else []),
                 "--dangerously-bypass-hook-trust",
                 *overrides,
-                *runtime.attached.cli_args,
-            ]
-            return AttachedCommand(argv, env, runtime.attached.workspace_dir, state_dir)
-        except BaseException:
-            shutil.rmtree(state_dir, ignore_errors=True)
-            raise
+            ],
+            env={self._ENV_KEY_NAME: runtime.token},
+        )
 
     def _write_codex_config(
         self,

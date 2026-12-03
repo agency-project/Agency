@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import sys
+import tomllib
 
 import pytest
 
 from agency.configs.agconfig import agconfig
-from agency.harness.adapters import claude_code as claude_module
-from agency.harness.adapters import codex as codex_module
+from agency.harness.adapters import base as base_module
 from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
 from agency.harness.protocol import AttachedLaunch
 
@@ -41,9 +42,14 @@ def _adapter(harness, tmp_path, **kwargs):
 
 
 @pytest.fixture(autouse=True)
+def _agency_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+
+
+@pytest.fixture(autouse=True)
 def _no_context_limit_lookup(monkeypatch):
-    monkeypatch.setattr(claude_module, "fetch_context_limit", lambda *a, **k: None)
-    monkeypatch.setattr(codex_module, "fetch_context_limit", lambda *a, **k: None)
+    monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: None)
 
 
 def test_claude_runs_in_the_workspace_with_the_callers_own_settings(tmp_path, monkeypatch):
@@ -91,7 +97,7 @@ def test_claude_runs_in_the_workspace_with_the_callers_own_settings(tmp_path, mo
 
 
 def test_claude_is_told_the_real_context_window(tmp_path, monkeypatch):
-    monkeypatch.setattr(claude_module, "fetch_context_limit", lambda *a, **k: 400_000)
+    monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: 400_000)
     adapter, config, _ = _adapter("claude_code", tmp_path)
     launch = adapter.prepare_attached(_runtime(config, tmp_path))
     try:
@@ -144,7 +150,7 @@ def test_codex_without_a_shared_daemon_gets_no_daemon_option(tmp_path):
 
 
 def test_codex_context_window_beyond_its_default_gets_a_model_catalog(tmp_path, monkeypatch):
-    monkeypatch.setattr(codex_module, "fetch_context_limit", lambda *a, **k: 1_000_000)
+    monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: 1_000_000)
     adapter, config, _ = _adapter("codex", tmp_path)
     launch = adapter.prepare_attached(_runtime(config, tmp_path))
     try:
@@ -166,3 +172,197 @@ def test_reasoning_settings_reach_codex(tmp_path):
         assert 'model_reasoning_effort="high"' in _overrides(launch.argv)
     finally:
         launch.cleanup()
+
+
+def _unpinned_adapter(harness, tmp_path):
+    config = agconfig()
+    config.agent.harness = harness
+    config.harness_adapter.binary_path = str(tmp_path / "cli")
+    return HarnessAdapter.for_config(harness, config), config
+
+
+def _assert_permission_hook(entry):
+    command = entry["hooks"][0]["command"]
+    assert shlex.split(command)[0] == sys.executable
+    assert shlex.split(command)[1].endswith("_harness_permission_hook.py")
+
+
+def test_grok_runs_from_a_home_linking_the_callers_with_agency_merged_into_config(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: 300_000)
+    real_home = tmp_path / "user-grok"
+    (real_home / "sessions").mkdir(parents=True)
+    (real_home / "leader.sock").write_text("")
+    (real_home / "config.toml").write_text('theme = "dark"\n[models]\nweb_search = "x"\n')
+    monkeypatch.setenv("GROK_HOME", str(real_home))
+    adapter, config = _unpinned_adapter("grok", tmp_path)
+    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=("--continue",)))
+    try:
+        socket = launch.state_dir / "leader.sock"
+        assert launch.argv == [str(tmp_path / "cli"), "--leader-socket", str(socket), "--continue"]
+        home = tmp_path / "home" / ".local/share/agency/cli_homes/grok"
+        assert launch.env["GROK_HOME"] == str(home)
+        assert launch.env["AGPOLICY_NATIVE_APPROVALS"] == "1"
+        assert (home / "sessions").resolve() == (real_home / "sessions").resolve()
+        assert not (home / "leader.sock").exists()
+        merged = tomllib.loads((home / "config.toml").read_text())
+        assert merged["theme"] == "dark"
+        assert merged["models"] == {"web_search": "x", "default": "agency-proxy"}
+        entry = merged["model"]["agency-proxy"]
+        assert entry["model"] == "my-model"
+        assert entry["base_url"] == f"{BASE_URL}/v1"
+        assert entry["api_key"] == TOKEN
+        assert entry["api_backend"] == "chat_completions"
+        assert entry["context_window"] == 300_000
+        assert set(merged["hooks"]) == {"PreToolUse", "PostToolUse"}
+        _assert_permission_hook(merged["hooks"]["PreToolUse"][0])
+        assert (real_home / "config.toml").read_text().startswith('theme = "dark"')
+    finally:
+        launch.cleanup()
+
+
+def test_kimi_model_comes_from_the_environment_and_hooks_from_a_linked_home(tmp_path, monkeypatch):
+    monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: 250_000)
+    real_home = tmp_path / "user-kimi"
+    (real_home / "sessions").mkdir(parents=True)
+    (real_home / "config.toml").write_text('theme = "dark"\n')
+    monkeypatch.setenv("KIMI_CODE_HOME", str(real_home))
+    adapter, config = _unpinned_adapter("kimi", tmp_path)
+    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=("--continue",)))
+    try:
+        assert launch.argv == [str(tmp_path / "cli"), "--continue"]
+        assert launch.env["KIMI_MODEL_NAME"] == "my-model"
+        assert launch.env["KIMI_MODEL_API_KEY"] == TOKEN
+        assert launch.env["KIMI_MODEL_BASE_URL"] == f"{BASE_URL}/v1"
+        assert launch.env["KIMI_MODEL_PROVIDER_TYPE"] == "openai"
+        assert launch.env["KIMI_MODEL_MAX_CONTEXT_SIZE"] == "250000"
+        home = tmp_path / "home" / ".local/share/agency/cli_homes/kimi"
+        assert launch.env["KIMI_CODE_HOME"] == str(home)
+        # The caller's sessions stay theirs; only config.toml is replaced.
+        assert (home / "sessions").resolve() == (real_home / "sessions").resolve()
+        merged = tomllib.loads((home / "config.toml").read_text())
+        assert merged["theme"] == "dark"
+        assert [hook["event"] for hook in merged["hooks"]] == [
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+        ]
+        assert "_harness_permission_hook.py" in merged["hooks"][0]["command"]
+        assert (real_home / "config.toml").read_text() == 'theme = "dark"\n'
+    finally:
+        launch.cleanup()
+
+
+def test_kimi_keeps_hooks_the_caller_already_configured(tmp_path, monkeypatch):
+    real_home = tmp_path / "user-kimi"
+    real_home.mkdir()
+    (real_home / "config.toml").write_text('hooks = [{event = "Stop", command = "mine"}]\n')
+    monkeypatch.setenv("KIMI_CODE_HOME", str(real_home))
+    adapter, config = _unpinned_adapter("kimi", tmp_path)
+    launch = adapter.prepare_attached(_runtime(config, tmp_path))
+    try:
+        merged = tomllib.loads(
+            (tmp_path / "home" / ".local/share/agency/cli_homes/kimi/config.toml").read_text()
+        )
+        assert merged["hooks"][0] == {"event": "Stop", "command": "mine"}
+        assert len(merged["hooks"]) == 4
+    finally:
+        launch.cleanup()
+
+
+def test_kimi_without_an_existing_home_still_gets_its_own(tmp_path, monkeypatch):
+    monkeypatch.setenv("KIMI_CODE_HOME", str(tmp_path / "missing"))
+    adapter, config = _unpinned_adapter("kimi", tmp_path)
+    launch = adapter.prepare_attached(_runtime(config, tmp_path))
+    try:
+        merged = tomllib.loads(
+            (tmp_path / "home" / ".local/share/agency/cli_homes/kimi/config.toml").read_text()
+        )
+        assert len(merged["hooks"]) == 3
+        assert not (tmp_path / "missing").exists()
+    finally:
+        launch.cleanup()
+
+
+def test_opencode_provider_and_plugin_are_inline_config_over_the_callers(tmp_path, monkeypatch):
+    monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: 200_000)
+    adapter, config = _unpinned_adapter("opencode", tmp_path)
+    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=("--continue",)))
+    try:
+        assert launch.argv == [str(tmp_path / "cli"), "--continue"]
+        inline = json.loads(launch.env["OPENCODE_CONFIG_CONTENT"])
+        provider = inline["provider"]["agency-proxy"]
+        assert provider["options"] == {"baseURL": f"{BASE_URL}/v1", "apiKey": TOKEN}
+        assert inline["model"] == "agency-proxy/my-model"
+        assert provider["models"]["my-model"]["limit"]["context"] > 180_000
+        # Titles, subagents and the caller's own agents are left alone.
+        assert "agent" not in inline and "mcp" not in inline
+        assert "plugin" not in inline
+        assert launch.env["AGENCY_PTY_STATE"] == str(launch.state_dir)
+        # The plugin's package install lands in a private directory.
+        config_directory = launch.state_dir / "config"
+        assert launch.env["OPENCODE_CONFIG_DIR"] == str(config_directory)
+        assert (config_directory / "package-lock.json").is_file()
+        assert (config_directory / "plugin" / "agpolicy_plugin.js").is_file()
+    finally:
+        launch.cleanup()
+
+
+def test_every_harness_with_a_command_has_an_attended_launch(tmp_path):
+    from agency.interactive.commands import HARNESSES
+
+    for harness, _name in HARNESSES.values():
+        adapter, config = _unpinned_adapter(harness, tmp_path)
+        assert type(adapter).attached_overlay is not HarnessAdapter.attached_overlay, harness
+
+
+def test_a_harness_without_an_attended_launch_says_so(tmp_path):
+    adapter, config = _unpinned_adapter("native", tmp_path)
+    with pytest.raises(NotImplementedError, match="no attended launch"):
+        adapter.attached_overlay(_runtime(config, tmp_path), tmp_path, "cli", None)
+
+
+def test_what_grok_keeps_in_agencys_home_survives_to_the_next_session(tmp_path, monkeypatch):
+    real_home = tmp_path / "user-grok"
+    (real_home / "sessions").mkdir(parents=True)
+    monkeypatch.setenv("GROK_HOME", str(real_home))
+    adapter, config = _unpinned_adapter("grok", tmp_path)
+    agency_home = tmp_path / "home" / ".local/share/agency/cli_homes/grok"
+
+    first = adapter.prepare_attached(_runtime(config, tmp_path))
+    (agency_home / "remembered.json").write_text("kept")
+    first.cleanup()
+    assert agency_home.is_dir()
+
+    (real_home / "added_later").mkdir()
+    (real_home / "sessions").rmdir()
+    second = adapter.prepare_attached(_runtime(config, tmp_path))
+    try:
+        assert (agency_home / "remembered.json").read_text() == "kept"
+        assert (agency_home / "added_later").resolve() == (real_home / "added_later").resolve()
+        assert not os.path.lexists(agency_home / "sessions")
+    finally:
+        second.cleanup()
+
+
+def test_a_second_session_at_the_same_time_gets_a_throwaway_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / "user-grok"))
+    adapter, config = _unpinned_adapter("grok", tmp_path)
+    agency_home = tmp_path / "home" / ".local/share/agency/cli_homes/grok"
+
+    first = adapter.prepare_attached(_runtime(config, tmp_path))
+    second = adapter.prepare_attached(_runtime(config, tmp_path))
+    try:
+        assert first.env["GROK_HOME"] == str(agency_home)
+        assert second.env["GROK_HOME"] == str(second.state_dir / "grok-home")
+        # Each session's config names its own gateway.
+        assert "api_key" in (second.state_dir / "grok-home" / "config.toml").read_text()
+    finally:
+        second.cleanup()
+        first.cleanup()
+    third = adapter.prepare_attached(_runtime(config, tmp_path))
+    try:
+        assert third.env["GROK_HOME"] == str(agency_home)
+    finally:
+        third.cleanup()
