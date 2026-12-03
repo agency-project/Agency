@@ -637,6 +637,66 @@ class ClaudeDriver(PtyDriver):
         return self._snapshot
 
 
+def _extract_cli_settings(
+    cli_args: "list[str] | tuple[str, ...]",
+) -> "tuple[list[str], str | None]":
+    """Strip ``--settings <val>`` / ``--settings=<val>`` before ``--`` from *cli_args*.
+
+    Returns ``(remaining_args, raw_settings)`` where ``raw_settings`` is the
+    last value provided (matching CLI last-flag-wins semantics), or ``None`` if
+    no ``--settings`` option was present.
+    """
+    remaining: list[str] = []
+    settings_val: str | None = None
+    args = list(cli_args)
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            remaining.extend(args[i:])
+            break
+        if arg == "--settings":
+            if i + 1 < len(args):
+                settings_val = args[i + 1]
+                i += 2
+                continue
+            remaining.append(arg)
+            i += 1
+            continue
+        if arg.startswith("--settings="):
+            settings_val = arg.split("=", 1)[1]
+            i += 1
+            continue
+        remaining.append(arg)
+        i += 1
+    return remaining, settings_val
+
+
+def _load_claude_settings(raw: str, workspace_dir: str) -> dict:
+    """Load a Claude Code ``--settings`` value (inline JSON object or file path)."""
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid --settings JSON: {exc}") from exc
+    else:
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = Path(workspace_dir) / path
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"Could not read --settings file {path}: {exc}") from exc
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in --settings file {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"--settings must be a JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
 class ClaudeCodeAdapter(HarnessAdapter):
     _DEFAULT_BINARY = "claude"
     _HARNESS = "claude_code"
@@ -659,6 +719,34 @@ class ClaudeCodeAdapter(HarnessAdapter):
             prior_session_blob=prior_session_blob,
             max_steps=max_steps,
         )
+
+    def prepare_attached(self, runtime: AdapterRuntime):
+        """Prepare an attended Claude Code launch, merging any caller-supplied
+        ``--settings`` JSON or file with Agency's tool hooks instead of passing
+        a duplicate ``--settings`` flag."""
+        from dataclasses import replace
+
+        from .pty.attached import _merge_settings
+
+        remaining_args, raw_settings = _extract_cli_settings(runtime.attached.cli_args)
+        if raw_settings is None:
+            return super().prepare_attached(runtime)
+
+        user_settings = _load_claude_settings(raw_settings, runtime.attached.workspace_dir)
+        stripped_runtime = replace(
+            runtime,
+            attached=replace(runtime.attached, cli_args=remaining_args),
+        )
+        launch = super().prepare_attached(stripped_runtime)
+        try:
+            idx = launch.argv.index("--settings")
+            agency_settings = json.loads(launch.argv[idx + 1])
+            merged = _merge_settings(user_settings, agency_settings)
+            launch.argv[idx + 1] = json.dumps(merged)
+        except BaseException:
+            launch.cleanup()
+            raise
+        return launch
 
     def attached_overlay(self, runtime, state_dir, binary, context_limit):
         """Claude Code in the caller's own project and terminal.

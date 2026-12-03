@@ -107,6 +107,104 @@ def test_claude_is_told_the_real_context_window(tmp_path, monkeypatch):
         launch.cleanup()
 
 
+@pytest.mark.parametrize("flag_style", ["separate", "equals"])
+def test_claude_merges_inline_user_settings_and_strips_duplicate_flag(tmp_path, flag_style):
+    adapter, config, _ = _adapter("claude_code", tmp_path)
+    user_hook = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo check"}]}
+    stop_hook = {"hooks": [{"type": "command", "command": "echo done"}]}
+    user_settings = {
+        "permissions": {"allow": ["Read"]},
+        "hooks": {
+            "PreToolUse": [user_hook],
+            "Stop": [stop_hook],
+        },
+    }
+    raw = json.dumps(user_settings)
+    cli_args = (
+        ("--verbose", "--settings", raw, "--resume")
+        if flag_style == "separate"
+        else ("--verbose", f"--settings={raw}", "--resume")
+    )
+
+    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=cli_args))
+    try:
+        assert launch.argv.count("--settings") == 1
+        assert not any(arg.startswith("--settings=") for arg in launch.argv)
+        assert "--verbose" in launch.argv
+        assert launch.argv[-1] == "--resume"
+
+        merged = json.loads(launch.argv[launch.argv.index("--settings") + 1])
+        assert merged["permissions"] == {"allow": ["Read"]}
+        assert merged["hooks"]["Stop"] == [stop_hook]
+        assert merged["hooks"]["PreToolUse"][0] == user_hook
+        assert len(merged["hooks"]["PreToolUse"]) == 2
+        _assert_permission_hook(merged["hooks"]["PreToolUse"][1])
+        _assert_permission_hook(merged["hooks"]["PostToolUse"][0])
+        _assert_permission_hook(merged["hooks"]["PostToolUseFailure"][0])
+    finally:
+        launch.cleanup()
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_claude_merges_user_settings_from_file_path(tmp_path, relative):
+    adapter, config, _ = _adapter("claude_code", tmp_path)
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    settings_file = workspace / "custom-settings.json"
+    user_post_hook = {"hooks": [{"type": "command", "command": "echo post"}]}
+    settings_file.write_text(
+        json.dumps(
+            {
+                "theme": "light",
+                "hooks": {"PostToolUse": [user_post_hook]},
+            }
+        )
+    )
+    flag_val = "custom-settings.json" if relative else str(settings_file)
+    cli_args = ("--settings", flag_val) if not relative else (f"--settings={flag_val}",)
+
+    launch = adapter.prepare_attached(_runtime(config, workspace, cli_args=cli_args))
+    try:
+        assert launch.argv.count("--settings") == 1
+        assert not any(arg.startswith("--settings=") for arg in launch.argv)
+
+        merged = json.loads(launch.argv[launch.argv.index("--settings") + 1])
+        assert merged["theme"] == "light"
+        assert merged["hooks"]["PostToolUse"][0] == user_post_hook
+        assert len(merged["hooks"]["PostToolUse"]) == 2
+        _assert_permission_hook(merged["hooks"]["PostToolUse"][1])
+        _assert_permission_hook(merged["hooks"]["PreToolUse"][0])
+        _assert_permission_hook(merged["hooks"]["PostToolUseFailure"][0])
+    finally:
+        launch.cleanup()
+
+
+def test_claude_ignores_settings_flag_after_double_dash(tmp_path):
+    adapter, config, _ = _adapter("claude_code", tmp_path)
+    launch = adapter.prepare_attached(
+        _runtime(config, tmp_path, cli_args=("--", "--settings", "not-a-file"))
+    )
+    try:
+        assert launch.argv[-3:] == ["--", "--settings", "not-a-file"]
+        settings = json.loads(launch.argv[launch.argv.index("--settings") + 1])
+        assert set(settings["hooks"]) == {"PreToolUse", "PostToolUse", "PostToolUseFailure"}
+    finally:
+        launch.cleanup()
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "{not valid json",
+        "nonexistent-settings.json",
+    ],
+)
+def test_claude_rejects_unreadable_or_invalid_user_settings(tmp_path, bad_value):
+    adapter, config, _ = _adapter("claude_code", tmp_path)
+    with pytest.raises(ValueError, match="--settings"):
+        adapter.prepare_attached(_runtime(config, tmp_path, cli_args=("--settings", bad_value)))
+
+
 def _overrides(argv):
     return [argv[i + 1] for i, token in enumerate(argv) if token == "-c"]
 
