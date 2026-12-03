@@ -59,6 +59,7 @@ def native_result(body, events=None):
     }
     for field, details, key in (
         ("cached_tokens", "input_tokens_details", "cached_tokens"),
+        ("cache_write_tokens", "input_tokens_details", "cache_write_tokens"),
         ("reasoning_tokens", "output_tokens_details", "reasoning_tokens"),
     ):
         value = (raw_usage.get(details) or {}).get(key)
@@ -159,7 +160,12 @@ def context_from_request(body, headers=None, query_params=None):
 def request_from_agency(messages, tools, tool_choice, native, config):
     body = copy.deepcopy(native["options"])
     body.setdefault("model", config.model or "")
-    locations = {key: [] for key in native["present"] if key in {"input", "instructions"}}
+    present = set(native["present"])
+    locations = {}
+    if "instructions" in present:
+        locations["instructions"] = []
+    if "input" in present:
+        locations["input"] = []
     strings = set(native.get("strings", []))
     for message in messages:
         location = message.get("responses_location", "input")

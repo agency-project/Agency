@@ -174,8 +174,7 @@ def check_falsy_skips(tree: ast.Module, path: Path) -> None:
 # content selection: the same fields are carried wholesale by a companion
 # full-copy path, so nothing outside the literal is lost.
 _STRUCTURAL_DISPATCH_SITES = {
-    ("agency/llm/responses_native.py", 131),
-    ("agency/llm/responses_native.py", 188),
+    ("agency/llm/responses_native.py", 132),
 }
 
 

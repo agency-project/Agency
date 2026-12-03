@@ -264,13 +264,12 @@ class _AnthropicRawSseStream:
                     yield event_name or parsed.get("type"), parsed
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self._owner.__exit__(None, None, None)
-        finally:
-            self._client.close()
+        if not self._closed:
+            self._closed = True
+            try:
+                self._owner.__exit__(None, None, None)
+            finally:
+                self._client.close()
 
 
 class _ResponsesRawSseStream(NativeStream):
@@ -282,13 +281,12 @@ class _ResponsesRawSseStream(NativeStream):
         self._closed = False
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            super().close()
-        finally:
-            self._client.close()
+        if not self._closed:
+            self._closed = True
+            try:
+                super().close()
+            finally:
+                self._client.close()
 
 
 class _NativeAnthropicPassthroughBackend(agllm):

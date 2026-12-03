@@ -36,6 +36,10 @@ _BARE_THREAD_ALLOWLIST = {
         "agency/harness/servers/harness_interaction_server.py",
         "HarnessInteractionServer.start",
     ): (1, "sandbox interaction server"),
+    (
+        "agency/harness/native_proxy.py",
+        "ClaudeNativeProxy.start",
+    ): (1, "Claude native TLS proxy server"),
     # ptrace supervision and subprocess pipe plumbing.
     (
         "agency/harness/ptrace/_tracer_loop.py",

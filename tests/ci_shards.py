@@ -98,6 +98,8 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_agharness.py",
         "tests/harness/test_ptrace_read_edge_linux.py",
         "tests/harness/test_native_env_passthrough.py",
+        "tests/harness/test_native_proxy.py",
+        "tests/harness/test_codex_native.py",
     ],
     "harness_pty_adapters": [
         "tests/harness/test_external_pty.py",
