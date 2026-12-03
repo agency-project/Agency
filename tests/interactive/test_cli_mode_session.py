@@ -98,14 +98,89 @@ def test_the_cli_runs_in_the_project_and_agency_leaves_no_files_there(session):
     assert any(runs.glob("*/logs/interactive-claude-*.log"))
 
 
-def test_a_session_with_no_model_is_refused_before_anything_starts(session, tmp_path):
-    argv = agency_command("--cwd", str(session.project), "claude")
+def test_a_session_with_no_model_is_refused_for_non_native_harnesses(session, tmp_path):
+    argv = agency_command("--cwd", str(session.project), "grok")
     shown, status = run_on_terminal(
         argv, cwd=session.project, env=agency_environment(session.home), timeout=60
     )
     assert status == 2
     assert b"--llmconfig.model" in shown
     assert list(session.project.iterdir()) == []
+
+
+def test_claude_native_login_session_runs_end_to_end_without_model_flag(tmp_path):
+    """`agency claude` with no --llmconfig.* starts the daemon's TLS proxy,
+    passes HTTPS_PROXY/NODE_EXTRA_CA_CERTS without forcing --model or
+    ANTHROPIC_BASE_URL, and removes the ephemeral CA directory on exit."""
+    from pathlib import Path
+
+    project = tmp_path / "project"
+    project.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    record = tmp_path / "launch.json"
+    binary = write_fake_cli(tmp_path / "fake-claude", "claude_code")
+    argv = agency_command(
+        "--cwd",
+        str(project),
+        "--port",
+        str(free_port()),
+        f"--harnessadapterconfig.binary_path={binary}",
+        "claude",
+        "--resume",
+    )
+    env = agency_environment(home, FAKE_OUT=str(record))
+    shown, status = run_on_terminal(argv, cwd=project, env=env, answer=b"hello\r")
+    assert status == 7
+    assert b"GOT:hello" in shown
+    launched = json.loads(record.read_text())
+    assert "--model" not in launched["argv"]
+    assert launched["argv"][-1] == "--resume"
+    assert "ANTHROPIC_BASE_URL" not in launched["env"]
+    assert "ANTHROPIC_AUTH_TOKEN" not in launched["env"]
+    assert launched["env"]["HTTPS_PROXY"].startswith("http://agency:")
+    trust_path = Path(launched["env"]["NODE_EXTRA_CA_CERTS"])
+    # Ephemeral 0700 CA directory must be cleaned up when the session exits.
+    assert not trust_path.exists()
+    assert not trust_path.parent.exists()
+
+
+def test_codex_native_login_session_runs_end_to_end_without_model_flag(tmp_path):
+    """`agency codex` with no --llmconfig.* configures requires_openai_auth=true,
+    supports_websockets=true, and env_http_headers without forcing a model."""
+    import tomllib
+
+    project = tmp_path / "project"
+    project.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    record = tmp_path / "launch.json"
+    binary = write_fake_cli(tmp_path / "fake-codex", "codex")
+    argv = agency_command(
+        "--cwd",
+        str(project),
+        "--port",
+        str(free_port()),
+        f"--harnessadapterconfig.binary_path={binary}",
+        "codex",
+        "resume",
+        "--last",
+    )
+    env = agency_environment(home, FAKE_OUT=str(record))
+    shown, status = run_on_terminal(argv, cwd=project, env=env, answer=b"hello\r")
+    assert status == 7
+    assert b"GOT:hello" in shown
+    launched = json.loads(record.read_text())
+    assert launched["argv"][-2:] == ["resume", "--last"]
+    overrides = [launched["argv"][i + 1] for i, t in enumerate(launched["argv"]) if t == "-c"]
+    parsed = tomllib.loads("\n".join(overrides))
+    assert "model" not in parsed
+    assert parsed["model_provider"] == "agency_native"
+    provider = parsed["model_providers"]["agency_native"]
+    assert provider["requires_openai_auth"] is True
+    assert provider["supports_websockets"] is True
+    assert provider["env_http_headers"] == {"x-agency-token": "AGENCY_PROXY_API_KEY"}
+    assert launched["env"]["AGENCY_PROXY_API_KEY"] == launched["env"]["AGPOLICY_TOKEN"]
 
 
 def test_ctrl_z_stops_the_whole_job_and_continuing_it_returns_the_terminal_to_the_cli(tmp_path):

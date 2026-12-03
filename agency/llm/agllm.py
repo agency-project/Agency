@@ -55,21 +55,13 @@ _VLLM_EXTRA_GEN_FIELDS = frozenset(
 
 _METADATA_BLOCK_INDEX = 2**31 - 1  # reserved index, sorts after any real content-block index
 
+from .message_store import CREDENTIAL_HEADER_NAMES
+
 # Headers never attached to response metadata: credentials and
 # transport-internal hop headers. Everything else rides, so a provider's
 # future diagnostic headers are traceable too.
-_NON_METADATA_HEADERS = frozenset(
+_NON_METADATA_HEADERS = CREDENTIAL_HEADER_NAMES | frozenset(
     {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "anthropic-api-key",
-        "openai-organization",
-        "openai-project",
-        "x-amz-security-token",
-        "x-amz-date",
         "host",
         "content-length",
         "transfer-encoding",
@@ -246,6 +238,21 @@ class agllm:
         )
         from .anthropic import _AnthropicBackend
         from .openai import _OpenAICompatibleBackend
+
+        if agconfig.llm.auth_mode == "native":
+            from .native_passthrough import (
+                _NativeAnthropicPassthroughBackend,
+                _NativeResponsesPassthroughBackend,
+            )
+
+            harness = agconfig.agent.harness
+            if harness == "claude_code":
+                return _NativeAnthropicPassthroughBackend(agconfig)
+            if harness == "codex":
+                return _NativeResponsesPassthroughBackend(agconfig)
+            raise ValueError(
+                f"native auth_mode is only supported for claude_code and codex, not {harness!r}"
+            )
 
         provider = agconfig.llm.provider
         model = agconfig.llm.model or ""

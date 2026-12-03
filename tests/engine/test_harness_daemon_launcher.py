@@ -403,6 +403,7 @@ def test_daemon_config_forwards_adapter_and_ptrace_settings_without_credentials(
     assert result["harness_adapter"]["allow_subagents"] is True
     assert result["ptrace"]["syscalls"] == list(config.ptrace.syscalls)
     assert result["llm_provider"] == "anthropic"
+    assert result["llm_auth_mode"] == "managed"
     # Only the provider identifier crosses this boundary, never credentials.
     assert "llm" not in result
     assert not any("secret" in json.dumps(section) for section in result.values())

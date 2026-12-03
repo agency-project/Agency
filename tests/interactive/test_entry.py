@@ -75,9 +75,141 @@ def test_the_cli_arguments_reach_the_config_unchanged():
     assert config.agent.cli_arguments == ["exec", "--flag", "value"]
 
 
-def test_a_model_is_required():
-    with pytest.raises(entry.UsageError, match="--llmconfig.model"):
-        entry.build_config(entry.parse_arguments(["claude"]))
+def test_claude_and_codex_default_to_native_auth_when_model_is_omitted():
+    for command, harness in (("claude", "claude_code"), ("codex", "codex")):
+        config = entry.build_config(entry.parse_arguments([command]))
+        assert config.agent.harness == harness
+        assert config.llm.auth_mode == "native"
+        assert config.llm.model == ""
+        assert config.llm.provider is None
+
+
+def test_explicit_model_selects_managed_auth_mode():
+    config = entry.build_config(entry.parse_arguments(["--llmconfig.model=m", "claude"]))
+    assert config.llm.auth_mode == "managed"
+    assert config.llm.model == "m"
+
+
+def test_other_harnesses_still_require_a_model():
+    for command in ("grok", "kimi", "opencode"):
+        with pytest.raises(entry.UsageError, match="--llmconfig.model"):
+            entry.build_config(entry.parse_arguments([command]))
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--llmconfig.auth_mode=native", "--llmconfig.model=m", "claude"], "cannot combine"),
+        (
+            ["--llmconfig.auth_mode=native", "--llmconfig.provider=anthropic", "claude"],
+            "cannot combine",
+        ),
+        (
+            ["--llmconfig.auth_mode=native", "--llmconfig.base_url=http://h/v1", "codex"],
+            "cannot combine",
+        ),
+        (["--llmconfig.auth_mode=native", "grok"], "only supported for claude and codex"),
+        (["--llmconfig.auth_mode=managed", "claude"], "--llmconfig.model"),
+        (["--llmconfig.provider=anthropic", "claude"], "--llmconfig.model"),
+        (["--llmconfig.base_url=http://h/v1", "codex"], "--llmconfig.model"),
+        (["--llmconfig.api_key=secret", "claude"], "--llmconfig.model"),
+        (["--llmconfig.auth_mode=bogus", "claude"], "unknown --llmconfig.auth_mode"),
+    ],
+)
+def test_ambiguous_or_contradictory_auth_options_are_rejected(argv, message):
+    with pytest.raises(entry.UsageError, match=message):
+        entry.build_config(entry.parse_arguments(argv))
+
+
+def test_claude_native_preflight_rejects_bedrock_and_custom_base_url(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_USE_BEDROCK", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_USE_VERTEX", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_USE_FOUNDRY", raising=False)
+    monkeypatch.delenv("NODE_TLS_REJECT_UNAUTHORIZED", raising=False)
+
+    config = entry.build_config(entry.parse_arguments(["claude"]))
+    entry._validate_native_preflight(config, tmp_path)
+
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    with pytest.raises(entry.UsageError, match="CLAUDE_CODE_USE_BEDROCK"):
+        entry._validate_native_preflight(config, tmp_path)
+    monkeypatch.delenv("CLAUDE_CODE_USE_BEDROCK")
+
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://proxy.example.com")
+    with pytest.raises(entry.UsageError, match="ANTHROPIC_BASE_URL"):
+        entry._validate_native_preflight(config, tmp_path)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL")
+
+    monkeypatch.setenv("NODE_TLS_REJECT_UNAUTHORIZED", "0")
+    with pytest.raises(entry.UsageError, match="TLS certificate verification"):
+        entry._validate_native_preflight(config, tmp_path)
+
+
+def test_codex_native_preflight_validates_routing_without_reading_auth_json(tmp_path, monkeypatch):
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    # Unreadable auth.json proves Agency never opens it.
+    auth_json = codex_home / "auth.json"
+    auth_json.write_text('{"tokens": {"access_token": "secret"}}')
+    auth_json.chmod(0o000)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    try:
+        config = entry.build_config(entry.parse_arguments(["codex"]))
+        entry._validate_native_preflight(config, tmp_path)
+
+        oss_config = entry.build_config(entry.parse_arguments(["codex", "--oss"]))
+        with pytest.raises(entry.UsageError, match="--oss"):
+            entry._validate_native_preflight(oss_config, tmp_path)
+
+        other_provider = entry.build_config(
+            entry.parse_arguments(["codex", "-c", 'model_provider="ollama"'])
+        )
+        with pytest.raises(entry.UsageError, match="model_provider='openai'"):
+            entry._validate_native_preflight(other_provider, tmp_path)
+
+        bad_url = entry.build_config(
+            entry.parse_arguments(["codex", "-c", 'openai_base_url="http://remote.example/v1"'])
+        )
+        with pytest.raises(entry.UsageError, match="HTTPS"):
+            entry._validate_native_preflight(bad_url, tmp_path)
+
+        loopback_url = entry.build_config(
+            entry.parse_arguments(["codex", "-c", 'openai_base_url="http://127.0.0.1:9999/v1"'])
+        )
+        entry._validate_native_preflight(loopback_url, tmp_path)
+    finally:
+        auth_json.chmod(0o600)
+
+
+def test_agent_accepts_native_auth_config_for_supported_harnesses():
+    from agency.agent import agent
+    from agency.configs.agconfig import agconfig, agentconfig, llmconfig
+
+    ag = agent(
+        "native-claude",
+        agconfig=agconfig(llmconfig(auth_mode="native"), agentconfig(harness="claude_code")),
+    )
+    assert ag.agconfig.llm.auth_mode == "native"
+    assert ag.harness == "claude_code"
+
+    with pytest.raises(ValueError, match="only supported"):
+        agent(
+            "native-grok",
+            agconfig=agconfig(llmconfig(auth_mode="native"), agentconfig(harness="grok")),
+        )
+
+    with pytest.raises(ValueError, match="cannot combine"):
+        agent(
+            "native-conflict",
+            agconfig=agconfig(
+                llmconfig(auth_mode="native", model="claude-sonnet-4-6"),
+                agentconfig(harness="claude_code"),
+            ),
+        )
 
 
 def test_the_command_chooses_the_harness():

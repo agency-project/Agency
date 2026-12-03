@@ -14,9 +14,10 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Callable
 
 import httpx
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import FastAPI, Request, WebSocket
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
+from starlette.websockets import WebSocketDisconnect
 
 from ...llm import (
     API_CONN_EXCS,
@@ -26,6 +27,7 @@ from ...llm import (
     UnusableResponseError,
 )
 from ...llm.agllm import agllm, dispatch_attempt
+from ...llm.native_passthrough import NativeUpstreamError, native_auth_context
 from ...llm.response_check import (
     EMPTY,
     TRUNCATED,
@@ -34,6 +36,7 @@ from ...llm.response_check import (
     mark_incomplete_tool_calls,
 )
 from ...llm.message_store import (
+    CREDENTIAL_HEADER_NAMES,
     MessageStore,
     replace_envelope_headers,
     split_request_envelope,
@@ -126,6 +129,8 @@ def _classify_dispatch_exception(
 ) -> "tuple[int, bool] | None":
     """(status_code, transient) for a known LLM-backend failure category, or
     None if *error* isn't one of them (caller re-raises it unmodified)."""
+    if isinstance(error, NativeUpstreamError):
+        return error.status_code, error.transient
     if native:
         status = getattr(getattr(error, "response", None), "status_code", None)
         if isinstance(status, int) and 400 <= status <= 599:
@@ -224,22 +229,15 @@ def _response_ids_of(message: "dict | None") -> dict:
 # Headers never forwarded with a provider error: credentials and
 # transport-internal hop headers. Everything else rides; a provider that
 # adds a diagnostic header keeps it.
-_CREDENTIAL_HEADERS = frozenset(
+_CREDENTIAL_HEADERS = CREDENTIAL_HEADER_NAMES | frozenset(
     {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "openai-organization",
-        "openai-project",
-        "anthropic-api-key",
-        "x-amz-security-token",
-        "x-amz-date",
         "host",
         "content-length",
         "transfer-encoding",
         "connection",
+        # The error body has already been decoded by httpx; forwarding
+        # content-encoding makes the CLI try to decompress plain JSON/text.
+        "content-encoding",
     }
 )
 
@@ -610,7 +608,22 @@ class LlmHandlerServer:
     def resolve_model(self) -> str:
         return self._backend.model or ""
 
-    def context_limit(self) -> int:
+    def _request_model(self, request: dict) -> str:
+        resolved = self.resolve_model()
+        if resolved:
+            return resolved
+        extra = split_tool_schema(request.get("messages") or [])[3]
+        for key in ("anthropic_native_request", "openai_responses_native_request"):
+            native = extra.get(key)
+            if isinstance(native, dict):
+                options = native.get("options")
+                if isinstance(options, dict) and options.get("model"):
+                    return str(options["model"])
+        return ""
+
+    def context_limit(self) -> "int | None":
+        if self._agconfig.llm.auth_mode == "native":
+            return None
         return self._backend.fetch_context_limit()
 
     def _record_retry(self, call_label, attempt: int, reason: str, detail: str, **extra) -> dict:
@@ -633,6 +646,7 @@ class LlmHandlerServer:
         request: dict,
         *,
         abort_event: "threading.Event | None" = None,
+        native_auth_headers: "dict[str, str] | None" = None,
     ) -> dict:
         from ...observability.profiler import agprof
 
@@ -646,13 +660,14 @@ class LlmHandlerServer:
             call_label=call_label,
             internal_kind=internal_kind,
         )
+        model_label = self._request_model(request)
         self._data_logger.record_event(
             type="agent_state",
             payload={
                 "state": "waiting_llm",
                 "causal_evidence": self._request_evidence(request),
                 "request_id": self._request_id,
-                "model": self.resolve_model(),
+                "model": model_label,
             },
             update_latest_snapshot=True,
             flush=True,
@@ -706,17 +721,20 @@ class LlmHandlerServer:
                     _annotate(
                         attempt_span,
                         **self._profile_attributes,
-                        model=backend.model,
+                        model=model_label or backend.model,
                         provider=type(backend).__name__,
                         call_label=call_label,
                         **agprof.detail_metadata("llm.messages", request.get("messages", [])),
                     )
                     t0 = time.perf_counter()
                     try:
-                        with dispatch_attempt(
-                            attempt=attempt,
-                            retry_reason=retries[-1]["reason"] if retries else None,
-                            call_label=call_label,
+                        with (
+                            dispatch_attempt(
+                                attempt=attempt,
+                                retry_reason=retries[-1]["reason"] if retries else None,
+                                call_label=call_label,
+                            ),
+                            native_auth_context(native_auth_headers),
                         ):
                             result = backend.dispatch(request)
                     except BaseException as error:
@@ -859,6 +877,7 @@ class LlmHandlerServer:
         *,
         abort_event: "threading.Event | None" = None,
         _handle: "_StreamHandle | None" = None,
+        native_auth_headers: "dict[str, str] | None" = None,
     ) -> "_StreamHandle":
         from ...observability.profiler import agprof
 
@@ -875,25 +894,32 @@ class LlmHandlerServer:
             call_label=call_label,
             internal_kind=internal_kind,
         )
+        model_label = self._request_model(request)
         self._data_logger.record_event(
             type="agent_state",
             payload={
                 "state": "waiting_llm",
                 "causal_evidence": self._request_evidence(request),
                 "request_id": self._request_id,
-                "model": self.resolve_model(),
+                "model": model_label,
             },
             update_latest_snapshot=True,
             flush=True,
             call_label=call_label,
         )
         try:
+            extra_kwargs = (
+                {"native_auth_headers": native_auth_headers}
+                if native_auth_headers is not None
+                else {}
+            )
             thread = agprof.spawn_traced(
                 self._run_stream_producer,
                 request,
                 handle,
                 internal_kind=internal_kind,
                 daemon=True,
+                **extra_kwargs,
             )
             with self._handles_lock:
                 if self._stopping:
@@ -1048,6 +1074,14 @@ class LlmHandlerServer:
         async def _dispatch(http_request: Request):
             server = http_request.app.state.llm_handler_server
             request = await http_request.json()
+            # Pop native auth headers before any staging, hashing, logging, or
+            # transcript capture so credentials remain strictly in memory.
+            raw_auth = request.pop("native_auth_headers", None)
+            native_auth_headers = (
+                {str(k): str(v) for k, v in raw_auth.items()}
+                if isinstance(raw_auth, dict)
+                else None
+            )
             try:
                 if request.pop("stream", False):
                     abort_event = threading.Event()
@@ -1057,6 +1091,7 @@ class LlmHandlerServer:
                         request,
                         abort_event=abort_event,
                         _handle=handle,
+                        native_auth_headers=native_auth_headers,
                     )
                     disconnected = await server._wait_for_http_worker(
                         http_request,
@@ -1094,6 +1129,7 @@ class LlmHandlerServer:
                     server.dispatch,
                     request,
                     abort_event=abort_event,
+                    native_auth_headers=native_auth_headers,
                 )
                 disconnected = await server._wait_for_http_worker(
                     http_request,
@@ -1118,6 +1154,67 @@ class LlmHandlerServer:
             except _RequestAborted as error:
                 raise ClientDisconnect from error
 
+        @app.post("/native_passthrough")
+        async def _native_passthrough(http_request: Request):
+            import base64
+
+            server = http_request.app.state.llm_handler_server
+            if server._agconfig.llm.auth_mode != "native" or not hasattr(
+                server._backend, "passthrough_http"
+            ):
+                return JSONResponse(
+                    {"error": {"message": "native passthrough is not enabled"}}, status_code=404
+                )
+            payload = await http_request.json()
+            raw_auth = payload.pop("native_auth_headers", None)
+            native_auth_headers = (
+                {str(k): str(v) for k, v in raw_auth.items()}
+                if isinstance(raw_auth, dict)
+                else None
+            )
+            method = str(payload.get("method", "POST")).upper()
+            path = str(payload.get("path", ""))
+            query = str(payload.get("query", ""))
+            headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+            body_b64 = payload.get("body_b64") or ""
+            try:
+                content = base64.b64decode(body_b64) if body_b64 else b""
+            except ValueError:
+                return JSONResponse(
+                    {"error": {"message": "invalid body encoding"}}, status_code=400
+                )
+
+            abort_event = threading.Event()
+            worker, result = server._spawn_http_worker(
+                server._backend.passthrough_http,
+                method,
+                path,
+                query=query,
+                headers=headers,
+                content=content,
+                native_auth_headers=native_auth_headers,
+            )
+            disconnected = await server._wait_for_http_worker(
+                http_request,
+                worker,
+                result,
+                abort_event.set,
+            )
+            if disconnected:
+                raise ClientDisconnect
+            try:
+                status_code, resp_headers, body_bytes = result.result()
+            except httpx.HTTPError:
+                return JSONResponse(
+                    {"error": {"message": "native upstream connection failed"}}, status_code=502
+                )
+            return Response(content=body_bytes, status_code=status_code, headers=resp_headers)
+
+        @app.websocket("/ws/responses")
+        async def _ws_responses(websocket: WebSocket):
+            server = websocket.app.state.llm_handler_server
+            await server._handle_native_responses_ws(websocket)
+
         @app.get("/resolve_model")
         def _resolve_model(http_request: Request) -> JSONResponse:
             server = http_request.app.state.llm_handler_server
@@ -1129,6 +1226,333 @@ class LlmHandlerServer:
             return JSONResponse({"context_limit": server.context_limit()})
 
         return app
+
+    async def _handle_native_responses_ws(self, downstream: WebSocket) -> None:
+        """Relay native Codex Responses WebSocket turns through MessageStore + agDataLogger."""
+        from dataclasses import dataclass, field
+        from urllib.parse import urlsplit
+
+        import anyio
+        from websockets.asyncio.client import connect as websocket_connect
+        from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
+
+        from ...harness.native_auth import AGENCY_NATIVE_TOKEN_HEADER
+        from ...harness.protocol import ATTEMPT_TOKEN_HEADER
+        from ...llm.message_store import forwardable_headers
+        from ...llm.native_passthrough import _safe_response_headers
+        from ...llm.responses_native import (
+            NATIVE_REQUEST as RESPONSES_NATIVE_REQUEST,
+            context_from_request as responses_context_from_request,
+            native_result as responses_native_result,
+            request_from_agency as responses_request_from_agency,
+        )
+        from ...observability.profiler import agprof
+
+        if self._agconfig.llm.auth_mode != "native" or not hasattr(
+            self._backend, "ws_upstream_target"
+        ):
+            await downstream.send_denial_response(Response(status_code=404))
+            return
+
+        hop_skip = {
+            ATTEMPT_TOKEN_HEADER.lower(),
+            AGENCY_NATIVE_TOKEN_HEADER.lower(),
+            "host",
+            "connection",
+            "upgrade",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "content-length",
+        }
+        outbound_headers = [
+            (k, v)
+            for k, v in downstream.headers.items()
+            if k.lower() not in hop_skip and not k.lower().startswith("sec-websocket-")
+        ]
+        # Safe headers (zero credentials) used only for MessageStore projection.
+        safe_headers = forwardable_headers(downstream.headers)
+        query_params = dict(downstream.query_params)
+        ws_url, ssl_ctx = self._backend.ws_upstream_target(
+            downstream.headers, "v1/responses", downstream.url.query
+        )
+        ws_host = urlsplit(ws_url).hostname
+        proxy_arg = None if ws_host in {"127.0.0.1", "::1", "localhost"} else True
+
+        @dataclass
+        class _WsTurn:
+            call_label: str
+            request: dict
+            model: str
+            started_perf: float
+            ttft_ms: "float | None" = None
+            events: "list[dict]" = field(default_factory=list)
+            finished: bool = False
+
+        active_turns: "list[_WsTurn]" = []
+        turns_by_id: "dict[str, _WsTurn]" = {}
+        client_left = False
+
+        def _parse_json_obj(data) -> "dict | None":
+            try:
+                parsed = json.loads(data)
+            except (ValueError, UnicodeError):
+                return None
+            return parsed if isinstance(parsed, dict) else None
+
+        def _prepare_ws_turn(raw_data, body: dict):
+            call_label = uuid.uuid4().hex[:12]
+            agency_ctx = responses_context_from_request(body, safe_headers, query_params)
+            prepared = self._prepare_request(agency_ctx, call_label=call_label)
+            model_label = self._request_model(prepared)
+            self._data_logger.record_event(
+                type="agent_state",
+                payload={
+                    "state": "waiting_llm",
+                    "causal_evidence": self._request_evidence(prepared),
+                    "request_id": self._request_id,
+                    "model": model_label,
+                },
+                update_latest_snapshot=True,
+                flush=True,
+                call_label=call_label,
+            )
+            call = self._call_messages_of(call_label)
+            outbound_data = raw_data
+            if call and call.get("applied_patch_keys"):
+                # Reconstruct the patched Responses frame only when a patch modified blocks.
+                msgs, env = split_request_envelope(prepared["messages"])
+                native = env["extra"][RESPONSES_NATIVE_REQUEST]
+                rebuilt = responses_request_from_agency(
+                    msgs, env["tools"], env["tool_choice"], native, self._agconfig.llm
+                )
+                patched_body = dict(rebuilt.get("extra_body") or {})
+                if rebuilt.get("model"):
+                    patched_body["model"] = rebuilt["model"]
+                patched_body.setdefault("type", body.get("type", "response.create"))
+                outbound_data = json.dumps(patched_body)
+            turn = _WsTurn(
+                call_label=call_label,
+                request=prepared,
+                model=model_label,
+                started_perf=time.perf_counter(),
+            )
+            active_turns.append(turn)
+            return outbound_data
+
+        def _finalize_ws_turn(
+            turn: _WsTurn,
+            *,
+            terminal_event: "dict | None" = None,
+            cancelled: bool = False,
+            error: "BaseException | None" = None,
+        ) -> None:
+            if turn.finished:
+                return
+            turn.finished = True
+            for key in [k for k, t in turns_by_id.items() if t is turn]:
+                del turns_by_id[key]
+            if turn in active_turns:
+                active_turns.remove(turn)
+            with agprof.span(
+                "llm:attempt[0]",
+                parent_context=(
+                    self._profile_context_provider()
+                    if self._profile_context_provider
+                    else self._parent_context
+                ),
+            ) as span:
+                _annotate(
+                    span,
+                    **self._profile_attributes,
+                    model=turn.model,
+                    provider=type(self._backend).__name__,
+                    call_label=turn.call_label,
+                    transport="websocket",
+                    **agprof.detail_metadata("llm.messages", turn.request.get("messages", [])),
+                )
+                if cancelled:
+                    _annotate(span, outcome="cancelled")
+                    self._finalize_terminal(turn.call_label, kind="cancelled", request=turn.request)
+                    return
+                if error is not None:
+                    _annotate(span, outcome="failure", error_type=type(error).__name__)
+                    self._finalize_terminal(
+                        turn.call_label, kind="error", request=turn.request, error=error
+                    )
+                    return
+                response_body = (
+                    terminal_event.get("response")
+                    if isinstance(terminal_event, dict)
+                    and isinstance(terminal_event.get("response"), dict)
+                    else {}
+                )
+                result = responses_native_result(response_body, turn.events)
+                self._tag_metadata_block(
+                    self._tracked_messages(turn.call_label, turn.request),
+                    result["message"],
+                    ttft_ms=turn.ttft_ms,
+                )
+                with self._transcript_lock:
+                    self._transcript.append(
+                        {
+                            "request": turn.request,
+                            "response": result["message"],
+                            "usage": result["usage"],
+                            "finish_reason": result["stop_reason"],
+                            "streaming": False,
+                            "ts": time.time(),
+                            **self._transcript_fields(turn.call_label),
+                        }
+                    )
+                etype = terminal_event.get("type") if isinstance(terminal_event, dict) else None
+                if etype == "response.cancelled":
+                    _annotate(span, outcome="cancelled")
+                    self._finalize_terminal(turn.call_label, kind="cancelled", request=turn.request)
+                elif etype in {"response.failed", "error"}:
+                    _annotate(span, outcome="failure")
+                    self._finalize_terminal(
+                        turn.call_label,
+                        kind="error",
+                        request=turn.request,
+                        error=RuntimeError(f"upstream websocket {etype}"),
+                    )
+                else:
+                    _annotate(
+                        span,
+                        outcome="success",
+                        ttft_ms=turn.ttft_ms,
+                        **_response_profile_metadata(
+                            result["message"], result["usage"], result["stop_reason"]
+                        ),
+                    )
+                    self._finalize_success(turn.call_label, turn.request, result["message"])
+
+        try:
+            async with websocket_connect(
+                ws_url,
+                additional_headers=outbound_headers,
+                proxy=proxy_arg,
+                max_size=None,
+                subprotocols=downstream.scope.get("subprotocols") or None,
+                user_agent_header=None,
+                **({"ssl": ssl_ctx} if ssl_ctx is not None else {}),
+            ) as upstream:
+                resp_headers = _safe_response_headers(list(upstream.response.headers.raw_items()))
+                accept_headers = [
+                    (k.lower().encode("latin-1"), v.encode("latin-1"))
+                    for k, v in resp_headers.items()
+                    if not k.lower().startswith("sec-websocket-")
+                    and k.lower() not in {"date", "server"}
+                ]
+                await downstream.accept(subprotocol=upstream.subprotocol, headers=accept_headers)
+
+                async with anyio.create_task_group() as group:
+
+                    async def client_messages() -> None:
+                        nonlocal client_left
+                        try:
+                            while True:
+                                message = await downstream.receive()
+                                if message["type"] == "websocket.disconnect":
+                                    client_left = True
+                                    break
+                                data = message.get("text")
+                                if data is None:
+                                    data = message.get("bytes", b"")
+                                body = _parse_json_obj(data)
+                                outbound_data = data
+                                if (
+                                    body is not None
+                                    and body.get("type") == "response.create"
+                                    and body.get("generate") is not False
+                                ):
+                                    outbound_data = await asyncio.to_thread(
+                                        _prepare_ws_turn, data, body
+                                    )
+                                await upstream.send(outbound_data)
+                        except (WebSocketDisconnect, ConnectionClosed, OSError):
+                            client_left = True
+                        finally:
+                            group.cancel_scope.cancel()
+
+                    async def provider_messages() -> None:
+                        nonlocal client_left
+                        try:
+                            async for data in upstream:
+                                if isinstance(data, str):
+                                    await downstream.send_text(data)
+                                else:
+                                    await downstream.send_bytes(data)
+                                value = _parse_json_obj(data)
+                                if value is None:
+                                    continue
+                                response_obj = value.get("response")
+                                response_id = (
+                                    response_obj.get("id")
+                                    if isinstance(response_obj, dict)
+                                    else None
+                                ) or value.get("response_id")
+                                turn = turns_by_id.get(response_id) if response_id else None
+                                if turn is None:
+                                    turn = next((t for t in active_turns if not t.finished), None)
+                                if turn is None:
+                                    continue
+                                if response_id:
+                                    turns_by_id[response_id] = turn
+                                if turn.ttft_ms is None:
+                                    turn.ttft_ms = round(
+                                        (time.perf_counter() - turn.started_perf) * 1000, 3
+                                    )
+                                turn.events.append(value)
+                                if value.get("type") in {
+                                    "response.completed",
+                                    "response.incomplete",
+                                    "response.failed",
+                                    "response.cancelled",
+                                    "error",
+                                }:
+                                    await asyncio.to_thread(
+                                        _finalize_ws_turn, turn, terminal_event=value
+                                    )
+                            await downstream.close(code=upstream.close_code or 1000)
+                        except ConnectionClosed as exc:
+                            code = exc.rcvd.code if exc.rcvd else 1006
+                            with suppress(Exception):
+                                await downstream.close(
+                                    code=code if code not in (1005, 1006, 1015) else 1011
+                                )
+                        except (WebSocketDisconnect, OSError):
+                            client_left = True
+                        finally:
+                            group.cancel_scope.cancel()
+
+                    group.start_soon(client_messages)
+                    group.start_soon(provider_messages)
+        except InvalidStatus as exc:
+            response = exc.response
+            safe_err_headers = _safe_response_headers(list(response.headers.raw_items()))
+            await downstream.send_denial_response(
+                Response(
+                    content=bytes(response.body or b""),
+                    status_code=response.status_code,
+                    headers=safe_err_headers,
+                )
+            )
+        except (OSError, TimeoutError, InvalidHandshake):
+            await downstream.send_denial_response(Response(status_code=502))
+        finally:
+            for turn in list(active_turns):
+                if not turn.finished:
+                    if client_left:
+                        _finalize_ws_turn(turn, cancelled=True)
+                    else:
+                        _finalize_ws_turn(
+                            turn, error=RuntimeError("upstream websocket closed mid-response")
+                        )
 
     # ------------------------------------------------------------------
     # internal
@@ -1209,7 +1633,8 @@ class LlmHandlerServer:
             # hashing: the headers are agency's addition, not the harness's
             # emission, so the harness's recorded messages stay exactly what
             # it sent and the patched hashes match what the backend sees.
-            self._inject_session_affinity_messages(patched_messages)
+            if self._agconfig.llm.auth_mode != "native":
+                self._inject_session_affinity_messages(patched_messages)
             patched_message_hashes = self._message_store.add_messages(patched_messages)
         prepared["messages"] = patched_messages
         with self._call_messages_lock:
@@ -1363,8 +1788,11 @@ class LlmHandlerServer:
         request: dict,
         handle: "_StreamHandle",
         internal_kind: "str | None" = None,
+        native_auth_headers: "dict[str, str] | None" = None,
     ) -> None:
         from ...observability.profiler import agprof
+
+        model_label = self._request_model(request)
 
         finalized = False
         entry_fields = self._transcript_fields(handle.call_label)
@@ -1443,7 +1871,7 @@ class LlmHandlerServer:
                 _annotate(
                     attempt_span,
                     **self._profile_attributes,
-                    model=backend.model,
+                    model=model_label or backend.model,
                     provider=type(backend).__name__,
                     call_label=handle.call_label,
                     **agprof.detail_metadata("llm.messages", request.get("messages", [])),
@@ -1451,10 +1879,11 @@ class LlmHandlerServer:
                 t0 = time.perf_counter()
                 output = None
                 try:
-                    stream_iter = iter(
-                        backend.dispatch_stream(request, on_client=handle._set_stream_ref)
-                    )
-                    first_item = next(stream_iter)
+                    with native_auth_context(native_auth_headers):
+                        stream_iter = iter(
+                            backend.dispatch_stream(request, on_client=handle._set_stream_ref)
+                        )
+                        first_item = next(stream_iter)
                 except StopIteration:
                     empty_message = {"role": "assistant", "blocks": []}
                     _annotate(attempt_span, **_response_profile_metadata(empty_message, None, None))

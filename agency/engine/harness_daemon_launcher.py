@@ -102,6 +102,7 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
     # of the detached process command line.
     config = {
         "llm_provider": agconfig.llm.provider,
+        "llm_auth_mode": agconfig.llm.auth_mode,
         "harness_adapter": agconfig.harness_adapter.safe_snapshot(),
         "ptrace": {
             "syscalls": list(agconfig.ptrace.syscalls),

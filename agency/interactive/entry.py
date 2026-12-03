@@ -26,6 +26,8 @@ usage: agency [--cwd DIR] [--port PORT] [--policy FILE] [--NAMESPACE.FIELD=VALUE
               {claude,codex,grok,kimi,opencode} [CLI arguments ...]
 
 Options before the command are Agency's; everything after it goes to the CLI.
+By default, `agency claude` and `agency codex` use each CLI's own native login.
+Pass `--llmconfig.model=NAME` to route through a managed Agency LLM backend.
   --cwd DIR                 directory the CLI works in (default: current)
   --port PORT               dashboard port on 127.0.0.1 (default: 7860, or next free)
   --policy FILE             Python file exporting policy = agpolicy(...)
@@ -86,26 +88,110 @@ def parse_arguments(argv: "list[str]") -> Arguments:
     raise UsageError(f"expected a command: {', '.join(HARNESSES)}")
 
 
+def _llm_override_fields(overrides: "list[str]") -> "set[str]":
+    """Field names in the ``llm`` namespace explicitly touched by *overrides*."""
+    from .config_args import _namespace_name
+
+    touched: "set[str]" = set()
+    for assignment in overrides:
+        key = assignment.removeprefix("--").partition("=")[0]
+        namespace_name, dot, field_name = key.partition(".")
+        if dot and _namespace_name(namespace_name) == "llm":
+            touched.add(field_name)
+    return touched
+
+
 def build_config(arguments: Arguments):
     """The agconfig for this session: the caller's overrides with CLI mode on,
     which brings the host sandbox with it."""
     from ..configs.agconfig import agconfig
+    from ..harness.native_auth import (
+        MANAGED_BACKEND_FIELDS,
+        NATIVE_AUTH_HARNESSES,
+        VALID_AUTH_MODES,
+        validate_llm_auth_config,
+    )
 
     config = agconfig()
     for override in arguments.overrides:
         apply_override(config, override)
-    config.agent.harness = HARNESSES[arguments.command][0]
+    harness = HARNESSES[arguments.command][0]
+    config.agent.harness = harness
     config.agent.cli_mode = True
     config.agent.cli_arguments = list(arguments.cli_args)
     # Pausing freezes clocks only when asked to; CLI mode never pays for
     # trapping every clock read in the CLI.
     config.ptrace.time_control = False
-    if not config.llm.model:
+
+    llm_overrides = _llm_override_fields(arguments.overrides)
+    if config.llm.auth_mode not in VALID_AUTH_MODES:
+        raise UsageError(
+            f"unknown --llmconfig.auth_mode={config.llm.auth_mode!r}; "
+            f"expected one of {', '.join(sorted(VALID_AUTH_MODES))}"
+        )
+
+    managed_overrides = sorted(llm_overrides & MANAGED_BACKEND_FIELDS)
+    explicit_auth_mode = "auth_mode" in llm_overrides
+
+    if explicit_auth_mode and config.llm.auth_mode == "native":
+        if harness not in NATIVE_AUTH_HARNESSES:
+            raise UsageError(
+                f"native login mode is only supported for claude and codex, "
+                f"not {arguments.command!r}"
+            )
+        if managed_overrides:
+            joined = ", ".join(f"--llmconfig.{name}" for name in managed_overrides)
+            raise UsageError(
+                f"cannot combine --llmconfig.auth_mode=native with managed backend "
+                f"option(s): {joined}"
+            )
+    elif explicit_auth_mode and config.llm.auth_mode == "managed":
+        if not config.llm.model:
+            raise UsageError(
+                "--llmconfig.auth_mode=managed requires --llmconfig.model=NAME "
+                "(and --llmconfig.base_url, --llmconfig.provider, --llmconfig.api_key "
+                "as the backend needs)"
+            )
+    elif managed_overrides:
+        # Any managed backend flag selects managed mode; model is required.
+        config.llm.auth_mode = "managed"
+        if not config.llm.model:
+            joined = ", ".join(f"--llmconfig.{name}" for name in managed_overrides)
+            raise UsageError(
+                f"managed LLM backend option(s) ({joined}) require --llmconfig.model=NAME"
+            )
+    elif harness in NATIVE_AUTH_HARNESSES:
+        config.llm.auth_mode = "native"
+    else:
         raise UsageError(
             "no model: pass --llmconfig.model=NAME (and --llmconfig.base_url, "
-            "--llmconfig.provider, --llmconfig.api_key as the backend needs)"
+            "--llmconfig.provider, --llmconfig.api_key as the backend needs); "
+            "native login without --llmconfig.model is currently supported for claude and codex"
         )
+
+    try:
+        validate_llm_auth_config(config, harness=harness)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from None
     return config
+
+
+def _validate_native_preflight(config, cwd: Path) -> None:
+    """Validate native CLI routing/TLS settings before starting the daemon or UI."""
+    if config.llm.auth_mode != "native":
+        return
+    from ..harness.native_auth import (
+        resolve_codex_native_routing,
+        validate_claude_native_environment,
+    )
+
+    try:
+        if config.agent.harness == "claude_code":
+            validate_claude_native_environment(cwd, config.agent.cli_arguments)
+        elif config.agent.harness == "codex":
+            resolve_codex_native_routing(config.agent.cli_arguments)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from None
 
 
 def _load_policy(path: "str | None"):
@@ -163,6 +249,7 @@ def main(argv: "list[str] | None" = None) -> int:
         if not cwd.is_dir():
             raise UsageError(f"{cwd} is not a directory")
         config = build_config(arguments)
+        _validate_native_preflight(config, cwd)
         policy = _load_policy(arguments.policy)
         from ..harness.executable import external_binary
         from ..harness.pins import HarnessNotInstalled

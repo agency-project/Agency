@@ -170,6 +170,7 @@ class HostServicesClient:
         tool_input: dict,
         annotation: dict | None = None,
         model_tool_call_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict:
         # Admission is policy-only: GPU waits happen at exec (see wait_for_gpus), not here.
         # No client timeout, as for engine.py's run_harness_attempt.
@@ -180,6 +181,7 @@ class HostServicesClient:
                 "tool_input": tool_input,
                 **({"annotation": annotation} if annotation is not None else {}),
                 **({"model_tool_call_id": model_tool_call_id} if model_tool_call_id else {}),
+                **({"session_id": session_id} if session_id else {}),
             },
             headers=self._attempt_headers(token),
             timeout=None,
@@ -191,6 +193,17 @@ class HostServicesClient:
             "reason": result.get("reason"),
             "call_id": result.get("call_id"),
         }
+
+    def bind_harness_session(
+        self, token: str, session_id: str, source: "str | None" = None
+    ) -> None:
+        response = self.client.post(
+            "/interaction/bind_session",
+            json={"session_id": session_id, **({"source": source} if source else {})},
+            headers=self._attempt_headers(token),
+            timeout=2,
+        )
+        response.raise_for_status()
 
     def complete_tool_policy(
         self,
@@ -269,10 +282,22 @@ class HostServicesClient:
         )
         response.raise_for_status()
 
-    def dispatch(self, token: str, agency_context: dict, *, mount: str = "llm") -> dict:
+    def dispatch(
+        self,
+        token: str,
+        agency_context: dict,
+        *,
+        mount: str = "llm",
+        native_auth_headers: "dict[str, str] | None" = None,
+    ) -> dict:
+        payload = (
+            {**agency_context, "native_auth_headers": dict(native_auth_headers)}
+            if native_auth_headers
+            else agency_context
+        )
         resp = self.client.post(
             f"/{mount}/dispatch",
-            json=agency_context,
+            json=payload,
             headers=self._dispatch_headers(token),
         )
         if resp.status_code != 200:
@@ -315,7 +340,17 @@ class HostServicesClient:
                 if item["type"] == "done":
                     return
 
-    async def dispatch_stream_async(self, token: str, agency_context: dict, *, mount: str = "llm"):
+    async def dispatch_stream_async(
+        self,
+        token: str,
+        agency_context: dict,
+        *,
+        mount: str = "llm",
+        native_auth_headers: "dict[str, str] | None" = None,
+    ):
+        payload = {**agency_context, "stream": True}
+        if native_auth_headers:
+            payload["native_auth_headers"] = dict(native_auth_headers)
         async with httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(uds=self._uds_path),
             base_url="http://agency-host",
@@ -324,7 +359,7 @@ class HostServicesClient:
             async with client.stream(
                 "POST",
                 f"/{mount}/dispatch",
-                json={**agency_context, "stream": True},
+                json=payload,
                 headers=self._dispatch_headers(token),
             ) as response:
                 if response.is_error:
@@ -384,6 +419,90 @@ class HostServicesClient:
                 params=params,
             ) as response:
                 yield response
+
+    async def native_passthrough_http(
+        self,
+        token: str,
+        method: str,
+        path: str,
+        *,
+        query: str = "",
+        headers: "dict[str, str] | None" = None,
+        content: bytes = b"",
+        native_auth_headers: "dict[str, str] | None" = None,
+        mount: str = "llm",
+    ) -> "tuple[int, dict[str, str], bytes]":
+        """Forward an auxiliary native API request through the host without recording credentials."""
+        import base64
+
+        payload = {
+            "method": method,
+            "path": path,
+            "query": query,
+            "headers": dict(headers or {}),
+            "body_b64": base64.b64encode(content).decode("ascii") if content else "",
+        }
+        if native_auth_headers:
+            payload["native_auth_headers"] = dict(native_auth_headers)
+        async with httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(uds=self._uds_path),
+            base_url="http://agmanager-host",
+            timeout=self._timeout_s,
+        ) as client:
+            response = await client.post(
+                f"/{mount}/native_passthrough",
+                json=payload,
+                headers=self._attempt_headers(token),
+            )
+            return response.status_code, dict(response.headers), response.content
+
+    @asynccontextmanager
+    async def open_native_websocket(
+        self,
+        token: str,
+        path: str,
+        *,
+        query: str = "",
+        headers=None,
+        subprotocols=None,
+        mount: str = "llm",
+    ):
+        """Open a host-side native Responses WebSocket over ``host.sock``."""
+        from websockets.asyncio.client import unix_connect
+
+        from ..native_auth import AGENCY_NATIVE_TOKEN_HEADER
+
+        skip = {
+            ATTEMPT_TOKEN_HEADER.lower(),
+            AGENCY_NATIVE_TOKEN_HEADER.lower(),
+            "host",
+            "connection",
+            "upgrade",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "content-length",
+        }
+        items = headers.items() if hasattr(headers, "items") else (headers or ())
+        outbound = [
+            (k, v)
+            for k, v in items
+            if k.lower() not in skip and not k.lower().startswith("sec-websocket-")
+        ]
+        outbound.extend(self._attempt_headers(token).items())
+        uri = f"ws://agmanager-host/{mount}/{path.lstrip('/')}" + (f"?{query}" if query else "")
+        async with unix_connect(
+            self._uds_path,
+            uri=uri,
+            additional_headers=outbound,
+            subprotocols=list(subprotocols) if subprotocols else None,
+            max_size=None,
+            user_agent_header=None,
+        ) as ws:
+            yield ws
 
     def _new_mcp_async_client(self) -> httpx.AsyncClient:
         transport = httpx.AsyncHTTPTransport(uds=self._uds_path)

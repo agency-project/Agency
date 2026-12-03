@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import anyio
 import copy
+import gzip
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import shlex
 import sys
 import time
 import uuid
+import zlib
 from pathlib import Path
 
 from fastapi import Request
@@ -58,14 +60,31 @@ def _anthropic_error_frame(exc: BaseException) -> str:
 
 
 def _anthropic_error_response(exc: BaseException):
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse, Response
     from ...engine.host_servers.llm_handler_server import _forwardable_headers
 
     body = getattr(exc, "provider_error", None)
+    headers = _forwardable_headers(getattr(exc, "provider_headers", None))
+    status = upstream_error(exc)[1]
     if isinstance(body, dict):
-        headers = _forwardable_headers(getattr(exc, "provider_headers", None))
-        return JSONResponse(body, status_code=upstream_error(exc)[1], headers=headers)
+        return JSONResponse(body, status_code=status, headers=headers)
+    if isinstance(body, str):
+        return Response(body, status_code=status, headers=headers)
     return None
+
+
+def _decode_json_body(raw: bytes, encoding: str) -> dict:
+    enc = (encoding or "").strip().lower()
+    if enc == "gzip":
+        raw = gzip.decompress(raw)
+    elif enc == "deflate":
+        raw = zlib.decompress(raw)
+    elif enc and enc != "identity":
+        raise ValueError(f"unsupported content-encoding: {encoding!r}")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("request body must be a JSON object")
+    return parsed
 
 
 # How Claude Code 2.1.251 sizes auto-compaction (read from its bundle and
@@ -757,8 +776,20 @@ class ClaudeCodeAdapter(HarnessAdapter):
         from .pty.cli_mode import CliModeOverlay, tool_hooks
 
         settings = json.dumps(
-            {"hooks": tool_hooks(("PreToolUse", "PostToolUse", "PostToolUseFailure"))}
+            {
+                "hooks": tool_hooks(
+                    ("SessionStart", "PreToolUse", "PostToolUse", "PostToolUseFailure")
+                )
+            }
         )
+        if runtime.agconfig.llm.auth_mode == "native":
+            # Native login keeps Claude Code's own authentication, model
+            # selection, context window, and API hostname; Agency adds only
+            # its tool hooks and the loopback HTTPS proxy / trust bundle.
+            return CliModeOverlay(
+                argv=["--settings", settings],
+                env=dict(runtime.native_proxy_env or {}),
+            )
         model = runtime.model
         argv_extra: "list[str]" = []
         env = {
@@ -901,7 +932,10 @@ class ClaudeCodeAdapter(HarnessAdapter):
             raise
 
     def register(self, app, router) -> None:
-        from fastapi.responses import JSONResponse, StreamingResponse
+        from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+        from ...llm.message_store import extract_native_auth_headers
+        from ..native_auth import AGENCY_NATIVE_TOKEN_HEADER
 
         def _auth_error():
             return JSONResponse(
@@ -915,35 +949,63 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 status_code=401,
             )
 
+        def _request_token(request: Request) -> "str | None":
+            if self.agconfig.llm.auth_mode == "native":
+                return request.headers.get(AGENCY_NATIVE_TOKEN_HEADER)
+            return extract_bearer_token(request)
+
+        def _title_response(body: dict, model: str):
+            title_text = '{"title":"Agency session"}'
+            title_response = {
+                "type": "done",
+                "message": {
+                    "role": "assistant",
+                    "blocks": [{"type": "text", "index": 0, "text": title_text}],
+                },
+                "stop_reason": "stop",
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0},
+            }
+            if body.get("stream"):
+
+                def title_gen():
+                    yield from self._format_agency_stream_to_harness(
+                        [{"type": "delta", "content": title_text}, title_response], model
+                    )
+
+                return StreamingResponse(title_gen(), media_type="text/event-stream")
+            return JSONResponse(self._format_context_agency_to_harness(title_response, model))
+
         @app.post("/v1/messages")
         async def messages(request: Request):
-            token = extract_bearer_token(request)
+            token = _request_token(request)
             if not token or not router.validate_token(token):
                 return _auth_error()
-            body = await request.json()
-            model = router.resolve_model(token)
-            if _is_session_title_request(body):
-                title_text = '{"title":"Agency session"}'
-                title_response = {
-                    "type": "done",
-                    "message": {
-                        "role": "assistant",
-                        "blocks": [{"type": "text", "index": 0, "text": title_text}],
+            native_auth = self.agconfig.llm.auth_mode == "native"
+            try:
+                raw = await request.body()
+                body = _decode_json_body(raw, request.headers.get("content-encoding", ""))
+            except (ValueError, UnicodeError, zlib.error, OSError):
+                return JSONResponse(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": "invalid or unsupported JSON request body",
+                        },
                     },
-                    "stop_reason": "stop",
-                    "usage": {"prompt_tokens": 0, "completion_tokens": 0},
-                }
-                if body.get("stream"):
-
-                    def title_gen():
-                        yield from self._format_agency_stream_to_harness(
-                            [{"type": "delta", "content": title_text}, title_response], model
-                        )
-
-                    return StreamingResponse(title_gen(), media_type="text/event-stream")
-                return JSONResponse(self._format_context_agency_to_harness(title_response, model))
+                    status_code=400,
+                )
+            model = body.get("model", "") if native_auth else router.resolve_model(token)
+            if not native_auth and _is_session_title_request(body):
+                return _title_response(body, model)
             agency_context = self._format_context_harness_to_agency(
                 body, request.headers, request.query_params
+            )
+            native_auth_headers = (
+                extract_native_auth_headers(request.headers) if native_auth else None
+            )
+            dispatch_kwargs = (
+                {"native_auth_headers": native_auth_headers} if native_auth_headers else {}
             )
             if body.get("stream"):
                 frames = stream_response(
@@ -955,7 +1017,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
                     keepalive_frame=_KEEPALIVE_FRAME,
                     keepalive_s=self.agconfig.harness_adapter.stream_keepalive_s,
                     error_frame=_anthropic_error_frame,
-                    wait_for_upstream=self.agconfig.llm.provider == "anthropic",
+                    wait_for_upstream=(self.agconfig.llm.provider == "anthropic" or native_auth),
+                    **dispatch_kwargs,
                 )
                 # Only the finalized message is published; see
                 # start_streaming_response for why the first frame comes first.
@@ -966,7 +1029,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
 
             try:
                 agency_response = await anyio.to_thread.run_sync(
-                    router.dispatch, token, agency_context
+                    lambda: router.dispatch(token, agency_context, **dispatch_kwargs)
                 )
             except HostDispatchError as exc:
                 response = _anthropic_error_response(exc)
@@ -977,9 +1040,22 @@ class ClaudeCodeAdapter(HarnessAdapter):
 
         @app.post("/v1/messages/count_tokens")
         async def count_tokens(request: Request):
-            token = extract_bearer_token(request)
+            token = _request_token(request)
             if not token or not router.validate_token(token):
                 return _auth_error()
+            if self.agconfig.llm.auth_mode == "native":
+                raw = await request.body()
+                native_auth_headers = extract_native_auth_headers(request.headers)
+                status, resp_headers, resp_body = await router.native_passthrough_http(
+                    token,
+                    "POST",
+                    "/v1/messages/count_tokens",
+                    query=request.url.query,
+                    headers=dict(request.headers),
+                    content=raw,
+                    native_auth_headers=native_auth_headers,
+                )
+                return Response(content=resp_body, status_code=status, headers=resp_headers)
             body = await request.json()
             approx_chars = len(str(body.get("system", ""))) + sum(
                 len(str(m.get("content", ""))) for m in body.get("messages", [])
@@ -991,7 +1067,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
     ) -> dict:
         from ...llm.message_store import request_envelope_parts
 
-        if self.agconfig.llm.provider == "anthropic":
+        if self.agconfig.llm.provider == "anthropic" or self.agconfig.llm.auth_mode == "native":
             from ...llm.anthropic_native import request_to_agency
 
             return request_to_agency(raw_request, headers, query_params)

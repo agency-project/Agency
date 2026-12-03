@@ -117,6 +117,7 @@ def test_native_request_roundtrip_preserves_fields_and_only_safe_headers(native_
         headers={
             "Anthropic-Beta": "fixture-beta",
             "Anthropic-Version": "2023-06-01",
+            "Accept-Encoding": "gzip, deflate, br, zstd",
             "Authorization": "Bearer secret",
             "X-Api-Key": "secret",
             "Host": "untrusted",

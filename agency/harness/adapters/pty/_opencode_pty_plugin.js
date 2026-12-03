@@ -6,6 +6,12 @@ export const AgencyPlugin = async ({ client }) => {
   const root = process.env.AGENCY_PTY_STATE
   const pending = new Map()
   const turns = new Map()
+  const boundSessions = new Set()
+  function bindSession(sessionId, source) {
+    if (!sessionId || boundSessions.has(sessionId)) return
+    boundSessions.add(sessionId)
+    post("/agpolicy/bind_session", { session_id: sessionId, source }).catch(() => {})
+  }
   async function emit(event) {
     const dir = join(root, "events")
     await mkdir(dir, { recursive: true })
@@ -25,6 +31,7 @@ export const AgencyPlugin = async ({ client }) => {
   }
   return {
     "chat.message": async (input, output) => {
+      bindSession(input.sessionID, "chat.message")
       const turn = { session_id: input.sessionID, turn_id: output.message.id,
         prompt: output.parts.filter(p => p.type === "text").map(p => p.text).join("\n") }
       turns.set(input.sessionID, turn)
@@ -75,7 +82,11 @@ export const AgencyPlugin = async ({ client }) => {
         output_tokens: replies.reduce((sum, m) => sum + (m.info.tokens?.output || 0), 0) })
     },
     "tool.execute.before": async (input, output) => {
-      const decision = await post("/agpolicy/check_tool", { tool_name: input.tool, tool_input: output.args })
+      const decision = await post("/agpolicy/check_tool", {
+        tool_name: input.tool,
+        tool_input: output.args,
+        ...(input.sessionID ? { session_id: input.sessionID } : {}),
+      })
       if (decision.decision !== "allow") throw new Error(decision.reason || "denied by agpolicy")
       if (decision.call_id) pending.set(input.callID, decision.call_id)
     },

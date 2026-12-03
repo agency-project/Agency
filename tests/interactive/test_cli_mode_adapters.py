@@ -89,7 +89,12 @@ def test_claude_runs_in_the_workspace_with_the_callers_own_settings(tmp_path, mo
         assert launch.state_dir.is_dir()
 
         settings = json.loads(launch.argv[launch.argv.index("--settings") + 1])
-        assert set(settings["hooks"]) == {"PreToolUse", "PostToolUse", "PostToolUseFailure"}
+        assert set(settings["hooks"]) == {
+            "SessionStart",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+        }
         command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         assert shlex.split(command)[0] == sys.executable
         assert shlex.split(command)[1].endswith("_harness_permission_hook.py")
@@ -97,6 +102,49 @@ def test_claude_runs_in_the_workspace_with_the_callers_own_settings(tmp_path, mo
         state_dir = launch.state_dir
         launch.cleanup()
     assert not state_dir.exists()
+
+
+def test_claude_native_auth_overlay_uses_proxy_and_preserves_native_login(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "user-native-key")
+    adapter, config, binary = _adapter("claude_code", tmp_path)
+    config.llm.auth_mode = "native"
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    proxy_env = {
+        "HTTPS_PROXY": "http://agency:attempt-token@127.0.0.1:54321",
+        "https_proxy": "http://agency:attempt-token@127.0.0.1:54321",
+        "NO_PROXY": "localhost,127.0.0.1,::1",
+        "no_proxy": "localhost,127.0.0.1,::1",
+        "NODE_EXTRA_CA_CERTS": "/tmp/trust.pem",
+    }
+    rt = AdapterRuntime(
+        agconfig=config,
+        model="",
+        engine_name="engine",
+        harness_base_url=BASE_URL,
+        token=TOKEN,
+        syscall_policy=None,
+        native_proxy_env=proxy_env,
+    )
+    os.chdir(workspace)
+    config.agent.cli_mode = True
+    config.agent.cli_arguments = ["--resume"]
+    launch = adapter.prepare_cli_mode(rt)
+    try:
+        assert launch.argv[0] == str(binary)
+        assert "--model" not in launch.argv
+        assert "--autocompact" not in launch.argv
+        assert "--settings" in launch.argv
+        assert launch.argv[-1] == "--resume"
+        assert "ANTHROPIC_BASE_URL" not in launch.env
+        assert "ANTHROPIC_AUTH_TOKEN" not in launch.env
+        assert launch.env["ANTHROPIC_API_KEY"] == "user-native-key"
+        for key, value in proxy_env.items():
+            assert launch.env[key] == value
+        assert launch.env["AGPOLICY_BASE_URL"] == BASE_URL
+        assert launch.env["AGPOLICY_TOKEN"] == TOKEN
+    finally:
+        launch.cleanup()
 
 
 def test_claude_is_told_the_real_context_window(tmp_path, monkeypatch):
@@ -190,7 +238,12 @@ def test_claude_ignores_settings_flag_after_double_dash(tmp_path):
     try:
         assert launch.argv[-3:] == ["--", "--settings", "not-a-file"]
         settings = json.loads(launch.argv[launch.argv.index("--settings") + 1])
-        assert set(settings["hooks"]) == {"PreToolUse", "PostToolUse", "PostToolUseFailure"}
+        assert set(settings["hooks"]) == {
+            "SessionStart",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+        }
     finally:
         launch.cleanup()
 
@@ -245,6 +298,38 @@ def test_codex_keeps_the_callers_home_and_passes_agency_as_overrides(tmp_path, m
         assert all("_harness_permission_hook.py" in h for h in hooks)
         # Agency's tools are not added to the caller's session.
         assert not any(o.startswith("mcp_servers") for o in overrides)
+    finally:
+        launch.cleanup()
+
+
+def test_codex_native_auth_overlay_uses_requires_openai_auth_and_separate_header(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "user-codex"))
+    adapter, config, binary = _adapter("codex", tmp_path)
+    config.llm.auth_mode = "native"
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=("resume", "--last")))
+    try:
+        assert launch.argv[0] == str(binary)
+        assert launch.argv[-2:] == ["resume", "--last"]
+        assert TOKEN not in " ".join(launch.argv)
+        assert launch.env["CODEX_HOME"] == str(tmp_path / "user-codex")
+        assert launch.env["AGENCY_PROXY_API_KEY"] == TOKEN
+
+        overrides = _overrides(launch.argv)
+        parsed = tomllib.loads("\n".join(overrides))
+        assert "model" not in parsed
+        assert "model_context_window" not in parsed
+        assert "model_catalog_json" not in parsed
+        assert parsed["model_provider"] == "agency_native"
+        provider = parsed["model_providers"]["agency_native"]
+        assert provider["base_url"] == f"{BASE_URL}/v1"
+        assert provider["wire_api"] == "responses"
+        assert provider["requires_openai_auth"] is True
+        assert provider["supports_websockets"] is True
+        assert provider["env_http_headers"] == {"x-agency-token": "AGENCY_PROXY_API_KEY"}
+        assert "env_key" not in provider
+        assert set(parsed["hooks"]) == {"PreToolUse", "PostToolUse", "Stop", "Interrupt"}
     finally:
         launch.cleanup()
 

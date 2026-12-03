@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers
 
@@ -45,11 +45,11 @@ class _AttemptFenceMiddleware:
         self._manager = manager
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] != "http":
+        if scope["type"] not in ("http", "websocket"):
             await self._app(scope, receive, send)
             return
 
-        if scope["path"] == _DAEMON_PING_PATH:
+        if scope["type"] == "http" and scope["path"] == _DAEMON_PING_PATH:
             await self._app(scope, receive, send)
             return
 
@@ -59,7 +59,10 @@ class _AttemptFenceMiddleware:
                 {"error": "unknown or inactive harness attempt token"},
                 status_code=401,
             )
-            await response(scope, receive, send)
+            if scope["type"] == "websocket":
+                await WebSocket(scope, receive, send).send_denial_response(response)
+            else:
+                await response(scope, receive, send)
             return
 
         try:

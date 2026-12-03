@@ -106,6 +106,39 @@ def _openai_responses_usage():
     )
 
 
+def _native_anthropic_passthrough_usage():
+    from agency.llm.native_passthrough import _anthropic_usage_from_raw
+
+    return _anthropic_usage_from_raw(
+        {
+            "input_tokens": UNCACHED,
+            "output_tokens": OUTPUT,
+            "cache_read_input_tokens": CACHE_READ,
+            "cache_creation_input_tokens": CACHE_WRITE,
+        }
+    )
+
+
+def _native_responses_passthrough_usage():
+    from agency.llm.responses_native import native_result
+
+    return native_result(
+        {
+            "status": "completed",
+            "output": [],
+            "usage": {
+                "input_tokens": PROMPT,
+                "output_tokens": OUTPUT,
+                "total_tokens": PROMPT + OUTPUT,
+                "input_tokens_details": {
+                    "cached_tokens": CACHE_READ,
+                    "cache_write_tokens": CACHE_WRITE,
+                },
+            },
+        }
+    )["usage"]
+
+
 # Backend class -> the usage it reports for the prompt above. Anthropic-on-AWS
 # and Claude-on-Bedrock inherit the Anthropic serializer; Bedrock's
 # OpenAI-compatible (Mantle) route, Gemini and Z.ai inherit OpenAI's, and
@@ -121,6 +154,8 @@ BACKEND_USAGE = {
     "_ZaiBackend": _openai_usage,
     "_OpenAIResponsesBackend": _openai_responses_usage,
     "_BedrockResponsesBackend": _openai_responses_usage,
+    "_NativeAnthropicPassthroughBackend": _native_anthropic_passthrough_usage,
+    "_NativeResponsesPassthroughBackend": _native_responses_passthrough_usage,
 }
 
 
