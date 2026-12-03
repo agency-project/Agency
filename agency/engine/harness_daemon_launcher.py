@@ -301,6 +301,8 @@ def _launch_host_daemon(
     handles: dict,
     progress_source,
     timeout_s: float,
+    *,
+    harness_api_ports: "list[int] | None" = None,
 ) -> DaemonHandle:
     """Start the daemon as a child of this process on the host.
 
@@ -313,6 +315,9 @@ def _launch_host_daemon(
 
     from ..utils.agutil import agency_package_dir
 
+    # Let the kernel pick an ephemeral port unless the config supplies its own
+    # candidate ports (forwarded via --config-json).
+    port_argument = "" if harness_api_ports else " --harness-api-port 0"
     command = (
         f"exec env AGENCY_DAEMON_LOG={shlex.quote(log_path)} "
         f"PYTHONPATH={shlex.quote(str(agency_package_dir()))} "
@@ -323,25 +328,28 @@ def _launch_host_daemon(
         f"--host-uds {shlex.quote(handle.container_host_uds_path)} "
         f"--engine-name {shlex.quote(engine_name)} "
         f"--harness {shlex.quote(harness)} "
-        f"--config-json {shlex.quote(config_json)} "
-        "--harness-api-port 0"
+        f"--config-json {shlex.quote(config_json)}"
+        f"{port_argument}"
     )
     if progress_source is not None:
         progress_source.bootstrap_failure = None
     workdir = os.getcwd()
     sandbox.exec_detached(command, workdir=workdir)
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if _is_ready(handle):
-            _register_daemon(sandbox, handle)
-            handles[engine_name] = handle
-            return handle
-        exit_code = sandbox._backend.detached_exit_code()
-        if exit_code is not None:
-            break
-        time.sleep(0.05)
-    else:
-        exit_code = None
+    exit_code = None
+    poll_client = handle.client(timeout_s=0.5)
+    try:
+        while time.monotonic() < deadline:
+            if _is_ready(handle, client=poll_client):
+                _register_daemon(sandbox, handle)
+                handles[engine_name] = handle
+                return handle
+            exit_code = sandbox._backend.detached_exit_code()
+            if exit_code is not None:
+                break
+            time.sleep(0.05)
+    finally:
+        poll_client.close()
     try:
         log_tail = Path(log_path).read_text(errors="replace")[-4000:]
     except OSError as exc:
@@ -435,6 +443,7 @@ def ensure_harness_daemon(
             handles,
             progress_source,
             timeout_s,
+            harness_api_ports=config.sandbox.harness_api_ports,
         )
 
     bootstrap = _package_bootstrap_command(

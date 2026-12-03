@@ -117,3 +117,29 @@ def test_no_gpu_environment_is_imposed_on_the_callers_processes():
         assert sandbox.current_real_gpu_ids() is None
     finally:
         sandbox.destroy()
+
+
+def test_exec_and_detached_receive_config_env_vars(tmp_path):
+    config = agconfig(
+        sandboxconfig(
+            backend="host",
+            env_vars={"USER_TEST_HOST_ENV": "hello world"},
+        )
+    )
+    instance = agsandbox_backend.for_config(
+        config, agname="a", name="sandbox-env", checkpoint_image=None, base_image="x", mounts={}
+    )
+    try:
+        output, status = instance.exec('printf "%s" "$USER_TEST_HOST_ENV"', workdir=str(tmp_path))
+        assert status == 0
+        assert output == "hello world"
+
+        out_file = tmp_path / "detached_env.txt"
+        instance.exec_detached(
+            f'printf "%s" "$USER_TEST_HOST_ENV" > {str(out_file)!r}',
+            workdir=str(tmp_path),
+        )
+        instance._detached[-1].wait(timeout=30)
+        assert out_file.read_text() == "hello world"
+    finally:
+        instance.destroy()
