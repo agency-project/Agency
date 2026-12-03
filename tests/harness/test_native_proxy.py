@@ -386,3 +386,57 @@ def test_harness_manager_starts_and_cleans_up_native_proxy_for_claude_native_mod
         manager.stop()
     assert manager._native_proxy is None
     assert not cert_dir.exists()
+
+
+def test_daemon_cleans_up_ephemeral_ca_dir_on_sigterm(tmp_path):
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    tmp_root = tmp_path / "daemon-tmp"
+    tmp_root.mkdir()
+    sandbox_uds = str(tmp_path / "sandbox.sock")
+    host_uds = str(tmp_path / "host.sock")
+    config_json = json.dumps({"llm_auth_mode": "native", "agent": {"cli_mode": True}})
+    env = {**os.environ, "TMPDIR": str(tmp_root)}
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "agency.harness.daemon",
+            "--sandbox-uds",
+            sandbox_uds,
+            "--host-uds",
+            host_uds,
+            "--engine-name",
+            "claude",
+            "--harness",
+            "claude_code",
+            "--config-json",
+            config_json,
+            "--harness-api-port",
+            "0",
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    cert_dirs = []
+    try:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            cert_dirs = list(tmp_root.glob("agency-claude-native-*"))
+            if cert_dirs and os.path.exists(sandbox_uds):
+                break
+            assert proc.poll() is None, proc.stderr.read().decode(errors="replace")
+            time.sleep(0.05)
+        assert len(cert_dirs) == 1
+        assert stat.S_IMODE(os.stat(cert_dirs[0]).st_mode) == 0o700
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+    assert not cert_dirs[0].exists()

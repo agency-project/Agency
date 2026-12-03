@@ -908,14 +908,18 @@ class LlmHandlerServer:
             call_label=call_label,
         )
         try:
+            extra_kwargs = (
+                {"native_auth_headers": native_auth_headers}
+                if native_auth_headers is not None
+                else {}
+            )
             thread = agprof.spawn_traced(
                 self._run_stream_producer,
                 request,
                 handle,
                 internal_kind=internal_kind,
-                native_auth_headers=native_auth_headers,
-                model_label=model_label,
                 daemon=True,
+                **extra_kwargs,
             )
             with self._handles_lock:
                 if self._stopping:
@@ -1785,9 +1789,10 @@ class LlmHandlerServer:
         handle: "_StreamHandle",
         internal_kind: "str | None" = None,
         native_auth_headers: "dict[str, str] | None" = None,
-        model_label: "str | None" = None,
     ) -> None:
         from ...observability.profiler import agprof
+
+        model_label = self._request_model(request)
 
         finalized = False
         entry_fields = self._transcript_fields(handle.call_label)
