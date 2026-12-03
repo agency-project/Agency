@@ -46,6 +46,7 @@ consenting to anything, and lists the working directory as trusted.
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import sqlite3
 from pathlib import Path
@@ -174,11 +175,11 @@ class AntigravityDriver(PtyDriver):
             self.argv += ["--conversation", self.session_id]
 
     def prepare_launch(self):
-        # agy asks whether to trust a folder it has not seen; the working
-        # directory is the one Agency chose.
+        # agy asks whether to trust a folder it has not seen, and checks the real
+        # path of the working directory, so a symlinked one is listed both ways.
         path = self.root / _CLI_HOME / "settings.json"
         settings = json.loads(path.read_text())
-        settings["trustedWorkspaces"] = [self.cwd]
+        settings["trustedWorkspaces"] = list(dict.fromkeys([self.cwd, os.path.realpath(self.cwd)]))
         path.write_text(json.dumps(settings))
 
     def ready(self, handle):

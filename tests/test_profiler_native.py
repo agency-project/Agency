@@ -265,6 +265,7 @@ def test_adapter_http_dispatch_reaches_real_profiler(engine, monkeypatch, tmp_pa
             bridge = SimpleNamespace(
                 validate_token=lambda token: token == "fixture-token",
                 resolve_model=lambda token: "fixture-model",
+                context_limit=lambda token: 200_000,
                 dispatch=lambda token, request: handler.dispatch(request),
             )
             app = FastAPI()

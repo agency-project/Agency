@@ -31,7 +31,6 @@ import pytest
 
 import agency.sandbox.chroot as _chroot_mod
 from agency.sandbox.chroot import (
-    _CHROOT_RO_BASE_DIRS,
     _CHROOT_SNAPSHOTS_DIR,
     _ChrootBackend,
     _chroot_gpu_dev_paths,
@@ -1382,28 +1381,43 @@ class TestJailFilesystem:
         yield sb
         sb.destroy()
 
-    # The template copies the host's own directories, so only those the host has.
-    @pytest.mark.parametrize("base", [b for b in _CHROOT_RO_BASE_DIRS if Path("/", b).is_dir()])
-    def test_system_directories_are_writable_own_copies_not_host_mounts(self, sb, base):
-        """The jail owns its filesystem (a template copy), so system
-        directories accept writes and stay isolated from the host: a file
-        created inside the jail must not appear on the host."""
-        sb._ensure_started()
-        jail_dir = sb._root / base
-        if not jail_dir.is_dir():
-            pytest.fail(f"/{base} does not exist in the template")
-        marker = f"agency-write-probe-{uuid.uuid4().hex[:8]}"
-        output, rc = sb.exec(f"touch /{base}/{marker} && echo rc=0")
-        assert rc == 0, f"write to /{base} failed inside the jail: {output}"
-        assert "rc=0" in output, output
+    def test_system_directories_are_writable_own_copies_not_host_mounts(self, sb):
+        """The jail owns its filesystem (a template copy), so every top-level
+        directory the template provides accepts writes and stays isolated
+        from the host and from the shared template: a file created inside
+        the jail must not appear in either."""
         from agency.sandbox.chroot_template import chroot_template_dir
 
-        assert not (chroot_template_dir() / base / marker).exists(), (
-            f"file written inside the jail leaked to the template's /{base}"
+        sb._ensure_started()
+        template = chroot_template_dir()
+        # Directories the jail setup mounts or creates itself, so their
+        # contents are not the template copy's own.
+        setup_managed = {"dev", "proc", "workspace"}
+        top_level_names = sorted(
+            entry.name for entry in sb._root.iterdir() if entry.name not in setup_managed
         )
-        assert not (Path("/") / base / marker).exists(), (
-            f"file written inside the jail leaked to the host's /{base}"
-        )
+        probed: "list[str]" = []
+        failures: "list[str]" = []
+        for name in top_level_names:
+            marker = f"agency-write-probe-{uuid.uuid4().hex[:8]}"
+            # Resolved from inside the jail, so a symlink (the merged /usr
+            # layout) is followed from the jail's root and entries that are
+            # not directories there are skipped.
+            output, rc = sb.exec(f"test -d /{name} || exit 3; touch /{name}/{marker} && echo rc=0")
+            if rc == 3:
+                continue
+            probed.append(name)
+            if rc != 0 or "rc=0" not in output:
+                failures.append(f"write to /{name} failed inside the jail: {output}")
+            if (template / name / marker).exists():
+                failures.append(f"file written inside the jail leaked to the template's /{name}")
+            # lexists, not Path.exists: a host directory this user cannot search
+            # (such as /root) raises PermissionError there, and nothing unprivileged
+            # could have written into it from the jail either.
+            if os.path.lexists(f"/{name}/{marker}"):
+                failures.append(f"file written inside the jail leaked to the host's /{name}")
+        assert probed, "the jail has no writable top-level system directories to probe"
+        assert not failures, "\n".join(failures)
 
     def test_an_existing_system_file_is_isolated_from_the_host(self, sb):
         output, _rc = sb.exec("echo jail-only-line >> /etc/passwd; echo rc=$?")

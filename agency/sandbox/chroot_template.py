@@ -160,6 +160,18 @@ def _publish_template(staging: Path, candidate: Path) -> None:
         shutil.rmtree(stale, ignore_errors=True)
 
 
+def _remove_staging_directory(staging: Path, prefix: "list[str]") -> None:
+    """Delete *staging* with *prefix* (sudo for a non-root process): the build
+    steps that run under that prefix create root-owned files an unprivileged
+    delete cannot remove. A failed delete is reported, never silent."""
+    removal = subprocess.run([*prefix, "rm", "-rf", str(staging)], capture_output=True, timeout=600)
+    if removal.returncode != 0:
+        _warn(
+            f"could not remove the chroot template staging directory {staging} "
+            f"(exit {removal.returncode}): {removal.stderr.decode('utf-8', errors='replace')[-500:]}"
+        )
+
+
 def _build_template_dir(timeout_s: float) -> "Path | None":
     """Build the template into a staging directory and publish it under the
     final name; None (with the staging directory removed) on any failure."""
@@ -168,11 +180,11 @@ def _build_template_dir(timeout_s: float) -> "Path | None":
     templates_dir.mkdir(parents=True, exist_ok=True)
     candidate = templates_dir / "root"
     staging = templates_dir / "staging"
-    shutil.rmtree(staging, ignore_errors=True)
+    prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    _remove_staging_directory(staging, prefix)
 
     release_id = _release_field("ID") or "ubuntu"
     codename = _release_field("VERSION_CODENAME") or "noble"
-    prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
 
     _progress(
         f"First chroot sandbox on this host: building the shared filesystem "
@@ -196,7 +208,7 @@ def _build_template_dir(timeout_s: float) -> "Path | None":
             f"chroot filesystem template build failed (exit {bootstrap.returncode}): "
             f"{bootstrap.stderr.decode('utf-8', errors='replace')[-2000:]}"
         )
-        shutil.rmtree(staging, ignore_errors=True)
+        _remove_staging_directory(staging, prefix)
         return None
 
     sources_lines = "\n".join(_sources_list_lines(release_id, codename))
@@ -208,8 +220,10 @@ def _build_template_dir(timeout_s: float) -> "Path | None":
         "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
         "--no-install-recommends python3-pip " + " ".join(SANDBOX_SYSTEM_PACKAGES) + "; "
         "rm -rf /var/lib/apt/lists/*; "
-        "python3 -m pip install --quiet --no-cache-dir --break-system-packages "
-        + " ".join(SANDBOX_PYTHON_PACKAGES)
+        # After the apt step, which can reinstall the marker, and before any pip install.
+        "rm -f /usr/lib/python3*/EXTERNALLY-MANAGED; "
+        "python3 -m pip install --quiet --no-cache-dir "
+        + " ".join(shlex.quote(requirement) for requirement in SANDBOX_PYTHON_PACKAGES)
     )
     configure = subprocess.run(
         [
@@ -229,7 +243,7 @@ def _build_template_dir(timeout_s: float) -> "Path | None":
             f"(exit {configure.returncode}): "
             f"{configure.stderr.decode('utf-8', errors='replace')[-2000:]}"
         )
-        shutil.rmtree(staging, ignore_errors=True)
+        _remove_staging_directory(staging, prefix)
         return None
 
     try:
@@ -270,7 +284,7 @@ def _build_template_dir(timeout_s: float) -> "Path | None":
         _publish_template(staging, candidate)
     except Exception as e:
         _warn(f"could not finalize the chroot filesystem template: {e}")
-        shutil.rmtree(staging, ignore_errors=True)
+        _remove_staging_directory(staging, prefix)
         return None
 
     _progress("Shared filesystem template ready.")

@@ -460,6 +460,9 @@ class _ChrootBackend(agsandbox_backend):
         self._watched_pids: dict[int, float] = {}
         self._daemon_pids: set[int] = set()
         self._ptrace_managed_pids: set[int] = set()  # see ingest_ptrace_pids() in base.py
+        # Read by shared base-class code; None means no baseline was captured,
+        # which is always the case here (tracking is by process group).
+        self._baseline_pids: "set[int] | None" = None
         self._started = False
         # Process-group ids captured from _exec_with_pid_tracking()'s own
         # invocations (see _run_unshared()) -- backs _has_pending_background_work()

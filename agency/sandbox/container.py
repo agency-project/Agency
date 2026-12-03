@@ -738,7 +738,7 @@ class _ContainerBackendBase(agsandbox_backend):
                 timeout=self._agconfig.sandbox.docker_rm_timeout_s,
             )
             packages_line = " ".join(SANDBOX_SYSTEM_PACKAGES)
-            python_packages_line = " ".join(SANDBOX_PYTHON_PACKAGES)
+            python_packages_line = " ".join(shlex.quote(r) for r in SANDBOX_PYTHON_PACKAGES)
             build_script = (
                 f"set -e; apt-get update -qq; "
                 f"DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "

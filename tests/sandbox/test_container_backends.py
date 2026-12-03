@@ -279,8 +279,14 @@ class TestPreparedImageName:
         base_id = "sha256:" + "a" * 64
         with patch.object(type(backend), "_image_id", return_value=base_id) as _probe:
             name = backend._prepared_image_name()
+        import hashlib
+
+        from agency.sandbox.sandbox_tools import SANDBOX_PYTHON_PACKAGES, SANDBOX_SYSTEM_PACKAGES
+
+        toolset = ";".join(SANDBOX_SYSTEM_PACKAGES + SANDBOX_PYTHON_PACKAGES)
+        toolset_digest = hashlib.sha256(toolset.encode()).hexdigest()[:12]
         base_part = backend._base_image.replace("/", "_").replace(":", "_")
-        assert name == (f"agency-sandbox-prepared-{base_part}-{base_id[:16]}-16ba383e3056"), (
+        assert name == (f"agency-sandbox-prepared-{base_part}-{base_id[:16]}-{toolset_digest}"), (
             "tag must carry the base image's ID prefix and the toolset digest"
         )
 

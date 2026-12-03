@@ -124,8 +124,9 @@ jobs:
 
       - name: Restore the chroot filesystem template from cache
         # The template (~500MB) is keyed on the tool-set content digest the
-        # builder itself derives (sandbox_tools.py's package lists), so a
-        # changed tool set produces a new key and a rebuild. Restoring it
+        # builder itself derives (sandbox_tools.py's system packages and the
+        # pyproject.toml dependencies), so a changed tool set produces a new
+        # key and a rebuild. Restoring it
         # turns the minutes-long debootstrap build into a short download;
         # the build step below runs only on a cache miss. The cached path
         # is the builder's own cache location (runner uid is 1001), so a
@@ -134,7 +135,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/agency-1001/chroot_filesystem_templates
-          key: agency-chroot-template-${{ runner.os }}-${{ hashFiles('agency/sandbox/sandbox_tools.py') }}
+          key: agency-chroot-template-${{ runner.os }}-${{ hashFiles('agency/sandbox/sandbox_tools.py', 'pyproject.toml') }}
           restore-keys: |
             agency-chroot-template-${{ runner.os }}-
 
@@ -183,6 +184,31 @@ jobs:
             sleep 10
             if [ "$attempt" = "3" ]; then exit 1; fi
           done
+
+      - name: Install the chroot sandbox backend prerequisites
+        # The product-space tests also run on the chroot backend, so this job
+        # needs what the sandbox shards install for it.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y debootstrap
+          # The chroot backend needs unprivileged user namespaces, which
+          # Ubuntu 24.04 and later restrict through AppArmor by default.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Restore the chroot filesystem template from cache
+        # Same cache key and path as the sandbox shards; see the sandbox job.
+        id: template_cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/agency-1001/chroot_filesystem_templates
+          key: agency-chroot-template-${{ runner.os }}-${{ hashFiles('agency/sandbox/sandbox_tools.py', 'pyproject.toml') }}
+          restore-keys: |
+            agency-chroot-template-${{ runner.os }}-
+
+      - name: Build the chroot filesystem template (cache miss only)
+        # Built once here so the parallel pytest workers never race to build it.
+        if: steps.template_cache.outputs.cache-hit != 'true'
+        run: uv run python -c "from agency.sandbox.chroot_template import chroot_template_dir; assert chroot_template_dir() is not None"
 
       - name: Run pytest in parallel
         run: uv run pytest -rs -n auto tests --ignore=tests/sandbox --ignore=tests/harness

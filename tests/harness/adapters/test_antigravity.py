@@ -4,6 +4,7 @@ screen recognition and session files (no CLI is run here)."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 
@@ -152,6 +153,18 @@ def test_the_launch_directory_is_trusted(tmp_path):
     settings = json.loads((tmp_path / ".gemini/antigravity-cli/settings.json").read_text())
     assert settings["trustedWorkspaces"] == ["/elsewhere"]
     assert settings["modelProvider"] == "gemini"
+
+
+def test_a_symlinked_launch_directory_is_trusted_under_both_paths(tmp_path):
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    link = tmp_path / "workspace_link"
+    link.symlink_to(repository)
+    driver = _driver(tmp_path)
+    driver.cwd = str(link)
+    driver.prepare_launch()
+    settings = json.loads((tmp_path / ".gemini/antigravity-cli/settings.json").read_text())
+    assert settings["trustedWorkspaces"] == [str(link), os.path.realpath(repository)]
 
 
 def test_a_resumed_launch_names_the_conversation(tmp_path):
