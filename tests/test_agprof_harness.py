@@ -89,7 +89,7 @@ _BARE_POPEN_ALLOWLIST = {
     # starts as a child that keeps the caller's terminal and job.
     ("agency/sandbox/host.py", "_HostBackend._container_exec_detached"): (
         1,
-        "harness daemon child of an attended session",
+        "harness daemon child of a CLI mode session",
     ),
 }
 

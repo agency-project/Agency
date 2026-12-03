@@ -136,7 +136,7 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
             max_steps=max_steps,
         )
 
-    def attached_overlay(self, runtime, state_dir, binary, context_limit):
+    def cli_mode_overlay(self, runtime, state_dir, binary, context_limit):
         """OpenCode in the caller's own project and terminal.
 
         Agency's provider is passed as inline config that OpenCode merges over
@@ -145,7 +145,7 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
         OpenCode reads its global instructions and settings from wherever
         OPENCODE_CONFIG_DIR points.
         """
-        from .pty.attached import AttachedOverlay
+        from .pty.cli_mode import CliModeOverlay
 
         model = runtime.model or "default"
         config_directory = state_dir / "config"
@@ -157,7 +157,7 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
         config = self._opencode_provider_config(
             runtime.harness_base_url, runtime.token, model, context_limit
         )
-        return AttachedOverlay(
+        return CliModeOverlay(
             env={
                 "OPENCODE_CONFIG_CONTENT": json.dumps(config),
                 "OPENCODE_CONFIG_DIR": str(config_directory),

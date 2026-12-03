@@ -87,17 +87,18 @@ def parse_arguments(argv: "list[str]") -> Arguments:
 
 
 def build_config(arguments: Arguments):
-    """The agconfig for this session: the caller's overrides on top of the
-    host-sandbox defaults of an attended run."""
+    """The agconfig for this session: the caller's overrides with CLI mode on,
+    which brings the host sandbox with it."""
     from ..configs.agconfig import agconfig
 
     config = agconfig()
     for override in arguments.overrides:
         apply_override(config, override)
     config.agent.harness = HARNESSES[arguments.command][0]
-    config.sandbox.backend = "host"
-    # Pausing freezes clocks only when asked to; attended sessions never pay
-    # for trapping every clock read in the CLI.
+    config.agent.cli_mode = True
+    config.agent.cli_arguments = list(arguments.cli_args)
+    # Pausing freezes clocks only when asked to; CLI mode never pays for
+    # trapping every clock read in the CLI.
     config.ptrace.time_control = False
     if not config.llm.model:
         raise UsageError(
@@ -185,13 +186,13 @@ def main(argv: "list[str] | None" = None) -> int:
     from ..agdata import agdata
     from ..agent import agent
     from ..observability.agwebui import agwebui
-    from .skill import agattachedskill
+    from ..agskill import agskill
 
     outcome: "dict[str, object]" = {}
 
     def session() -> None:
         ag = agent(arguments.command, agconfig=config)
-        skill = agattachedskill(str(cwd), arguments.cli_args, policy=policy)
+        skill = agskill(name="cli_mode", prompt="", policy=policy)
         result = skill.run(ag, agdata())
         result.wait()
         outcome.update(object.__getattribute__(result, "_data"))

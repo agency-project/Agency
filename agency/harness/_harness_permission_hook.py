@@ -76,7 +76,7 @@ def main() -> int:
     if kind == "allow":
         _remember_call_id(payload, call_id)
         # An explicit allow would skip the CLI's own approval prompt; an
-        # attended session leaves that decision to the CLI.
+        # CLI mode session leaves that decision to the CLI.
         if os.environ.get("AGPOLICY_NATIVE_APPROVALS") != "1":
             _emit("allow", reason)
     elif kind == "deny":

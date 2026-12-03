@@ -369,6 +369,10 @@ class agentconfig(confignamespace):
     checkpoint_save_timeout_s: int = 600
     checkpoint_load_timeout_s: int = 600
     harness: str = "native"
+    # Run the harness's real CLI on the caller's terminal and project, on the
+    # host sandbox, until it exits. `cli_arguments` go to the CLI unchanged.
+    cli_mode: bool = False
+    cli_arguments: "list[str]" = field(default_factory=list)
     annotation_arm: str = "baseline"
     native_trace_file: "str | None" = None
     experiment_run_id: "str | None" = None

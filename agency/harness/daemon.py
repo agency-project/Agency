@@ -473,7 +473,6 @@ def _run_adapter_attempt(
             register_control_handle=register_control_handle,
             register_redirect=register_redirect,
             run_pty_execution=run_pty_execution,
-            attached=request.attached,
             **({"on_job_stop": on_job_stop} if on_job_stop is not None else {}),
         )
         result: AttemptResult = adapter.run_daemon_attempt(
@@ -573,7 +572,7 @@ class HarnessManager:
         # see _register_control_handle().
         self._agent_paused = False
         # Set whenever the main thread has work: shutdown, or a keyboard job
-        # stop of an attended CLI, whose terminal handoff must run there.
+        # stop of the CLI in CLI mode, whose terminal handoff must run there.
         self.main_thread_wake = threading.Event()
         self._job_stop_pending = False
         self._interaction_server = HarnessInteractionServer(
@@ -676,7 +675,7 @@ class HarnessManager:
                 handle.resume()
 
     def _request_job_stop(self, _signal: int) -> None:
-        """Called from the tracer when the attended CLI's group is stopped."""
+        """Called from the tracer when the CLI's process group is stopped in CLI mode."""
         with self._control_lock:
             self._job_stop_pending = True
         self.main_thread_wake.set()
@@ -891,7 +890,7 @@ class HarnessManager:
                 self._register_control_handle,
                 self._register_redirect,
             )
-            if request.attached is not None:
+            if self._agconfig.agent.cli_mode:
                 return _run_adapter_attempt(*arguments, None, None, self._request_job_stop)
             if getattr(self, "_persistent", False):
                 policy_key = (
@@ -989,8 +988,8 @@ def _ping_daemon_lifecycle(
 
 
 def _redirect_python_output_to_log() -> None:
-    """Move this process's own prints off the terminal it shares with an
-    attended CLI. File descriptors 1 and 2 stay as inherited for that CLI."""
+    """Move this process's own prints off the terminal it shares with the
+    CLI of a CLI mode session. File descriptors 1 and 2 stay as inherited for that CLI."""
     log_path = os.environ.get("AGENCY_DAEMON_LOG")
     if log_path:
         log = open(log_path, "a", buffering=1, encoding="utf-8")  # noqa: SIM115

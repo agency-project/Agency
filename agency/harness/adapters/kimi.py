@@ -363,7 +363,7 @@ class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
             max_steps=max_steps,
         )
 
-    def attached_overlay(self, runtime, state_dir, binary, context_limit):
+    def cli_mode_overlay(self, runtime, state_dir, binary, context_limit):
         """Kimi in the caller's own project and terminal.
 
         Kimi takes its model from environment variables, so that part layers
@@ -371,8 +371,8 @@ class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
         Kimi runs from Agency's own home that links the caller's entries and
         holds their config.toml with the hooks added.
         """
-        from .pty.attached import (
-            AttachedOverlay,
+        from .pty.cli_mode import (
+            CliModeOverlay,
             cli_home,
             home_with_replaced_files,
             merged_toml_text,
@@ -388,7 +388,7 @@ class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
         config_file = real_home / "config.toml"
         existing = config_file.read_text() if config_file.is_file() else ""
         text = merged_toml_text(existing, {"hooks": hooks})
-        overlay = AttachedOverlay()
+        overlay = CliModeOverlay()
         home = home_with_replaced_files(
             real_home,
             cli_home("kimi", state_dir, overlay.cleanups),
