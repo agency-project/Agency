@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import base64
 import sqlite3
 from pathlib import Path
@@ -140,7 +141,9 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
 
         Agency's provider is passed as inline config that OpenCode merges over
         the caller's own, and its tool plugin lives in a private config
-        directory.
+        directory that links the caller's own config directory entries, since
+        OpenCode reads its global instructions and settings from wherever
+        OPENCODE_CONFIG_DIR points.
         """
         from .pty.attached import AttachedOverlay
 
@@ -150,6 +153,7 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
         # so its package install stays out of the caller's config directory.
         self._write_agpolicy_plugin(config_directory)
         self._seed_config_dependencies(config_directory)
+        self._link_caller_config(config_directory)
         config = self._opencode_provider_config(
             runtime.harness_base_url, runtime.token, model, context_limit
         )
@@ -237,6 +241,37 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
             (Path(__file__).parent / "pty" / "_opencode_pty_plugin.js").read_bytes()
         )
         return plugin_path
+
+    # What OpenCode generates inside a config directory, or Agency provides
+    # itself there, and so is never taken from the caller's.
+    _OWN_CONFIG_ENTRIES = (
+        "plugin",
+        "package.json",
+        "package-lock.json",
+        "node_modules",
+        ".gitignore",
+    )
+
+    def _link_caller_config(self, private_directory: Path) -> None:
+        """Link the caller's own OpenCode config directory into
+        *private_directory*, leaving Agency's plugin and dependency seed in
+        place. The caller's plugins are linked beside Agency's."""
+        configured = os.environ.get("OPENCODE_CONFIG_DIR")
+        real = (
+            Path(configured)
+            if configured
+            else Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode"
+        )
+        if not real.is_dir():
+            return
+        for entry in real.iterdir():
+            if entry.name not in self._OWN_CONFIG_ENTRIES:
+                (private_directory / entry.name).symlink_to(entry)
+        if (real / "plugin").is_dir():
+            for entry in (real / "plugin").iterdir():
+                target = private_directory / "plugin" / entry.name
+                if not os.path.lexists(target):
+                    target.symlink_to(entry)
 
     def _seed_config_dependencies(self, directory) -> None:
         """Mark opencode's config-dir plugin SDK install as already done.
