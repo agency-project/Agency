@@ -7,8 +7,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
-  <link rel="icon" type="image/svg+xml" href="/static/agency_bird_large.svg">
-<title>Agency Web UI</title>
+  <title>Agency Web UI</title>
   <link rel="stylesheet" href="/static/style.css">
   <link rel="stylesheet" href="/static/control-confirmation.css">
 </head>
@@ -16,7 +15,6 @@
   <nav id="view-tabs" aria-label="Views">
     <a class="investigator-link" href="/profiler">Profiler</a>
     <a class="investigator-link" href="/critical-path">Critical Path Profiler</a>
-    <a class="investigator-link" id="terminal-link" href="/terminal" hidden>Terminal</a>
   </nav>
   <div id="app">
     <div id="left">
@@ -86,11 +84,5 @@
     </div>
   </div>
   <script type="module" src="/static/app.js"></script>
-  <script type="module">
-    // Only runs started by `agency claude` or `agency codex` have a terminal.
-    fetch('/api/terminal').then((r) => r.json())
-      .then((status) => { document.getElementById('terminal-link').hidden = !status.available; })
-      .catch(() => {});
-  </script>
 </body>
 </html>

@@ -486,3 +486,125 @@ def test_native_approvals_do_not_soften_a_denial(monkeypatch, capsys, tmp_path):
     output = json.loads(capsys.readouterr().out)
     assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert output["hookSpecificOutput"]["permissionDecisionReason"] == "blocked"
+
+
+def _run_hook(monkeypatch, tmp_path, payload, urlopen):
+    monkeypatch.setenv("AGPOLICY_BASE_URL", "http://gateway")
+    monkeypatch.setenv("AGPOLICY_TOKEN", "policy-token")
+    monkeypatch.setenv("AGPOLICY_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(hook.sys, "stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr(hook.urllib.request, "urlopen", urlopen)
+    return hook.main()
+
+
+@pytest.mark.parametrize("event", ["Stop", "Interrupt"])
+def test_stop_and_interrupt_sweep_orphaned_pending_calls(monkeypatch, capsys, tmp_path, event):
+    (tmp_path / ".agpolicy_call_tool-1.json").write_text(json.dumps({"call_id": "call-1"}))
+    (tmp_path / ".agpolicy_call_tool-2.json").write_text(json.dumps({"call_id": "call-2"}))
+    (tmp_path / "model_catalog.json").write_text("{}")
+    requests = []
+
+    assert (
+        _run_hook(
+            monkeypatch,
+            tmp_path,
+            {"hook_event_name": event},
+            lambda r, timeout: requests.append(r) or _Response({"ok": True}),
+        )
+        == 0
+    )
+    assert capsys.readouterr().out == ""
+    assert [r.full_url for r in requests] == ["http://gateway/agpolicy/complete_tool"] * 2
+    assert [json.loads(r.data) for r in requests] == [
+        {"call_id": cid, "result": None, "error": "Tool did not complete (rejected or aborted)"}
+        for cid in ("call-1", "call-2")
+    ]
+    assert not (tmp_path / ".agpolicy_call_tool-1.json").exists()
+    assert not (tmp_path / ".agpolicy_call_tool-2.json").exists()
+    assert (tmp_path / "model_catalog.json").exists()
+
+
+def test_stop_sweep_is_noop_when_no_orphans_exist(monkeypatch, capsys, tmp_path):
+    fail = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not POST"))  # noqa: E731
+    assert _run_hook(monkeypatch, tmp_path, {"hook_event_name": "Stop"}, fail) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_stop_sweep_stops_posting_after_gateway_failure_but_cleans_all_state_files(
+    monkeypatch, capsys, tmp_path
+):
+    (tmp_path / ".agpolicy_call_tool-1.json").write_text(json.dumps({"call_id": "call-1"}))
+    (tmp_path / ".agpolicy_call_tool-2.json").write_text(json.dumps({"call_id": "call-2"}))
+    attempts = []
+
+    def fail_urlopen(request, timeout):
+        attempts.append(request)
+        raise urllib.error.URLError("gateway down")
+
+    assert _run_hook(monkeypatch, tmp_path, {"hook_event_name": "Interrupt"}, fail_urlopen) == 0
+    assert capsys.readouterr().out == ""
+    assert len(attempts) == 1
+    assert not (tmp_path / ".agpolicy_call_tool-1.json").exists()
+    assert not (tmp_path / ".agpolicy_call_tool-2.json").exists()
+
+
+def test_stop_sweep_only_closes_matching_session_id_and_preserves_other_sessions(
+    monkeypatch, capsys, tmp_path
+):
+    requests = []
+
+    def urlopen(request, timeout):
+        requests.append(request)
+        if request.full_url.endswith("/agpolicy/check_tool"):
+            tool_id = json.loads(request.data)["model_tool_call_id"]
+            return _Response({"decision": "allow", "call_id": f"call-for-{tool_id}"})
+        return _Response({"ok": True})
+
+    for tool_id, sid in (("parent-tool", "sess-parent"), ("sub-tool", "sess-subagent")):
+        payload = {**_payload("PreToolUse", tool_id), "session_id": sid}
+        assert _run_hook(monkeypatch, tmp_path, payload, urlopen) == 0
+    capsys.readouterr()
+
+    # Subagent stops: only its orphaned call is swept; parent's state file stays intact.
+    assert (
+        _run_hook(
+            monkeypatch,
+            tmp_path,
+            {"hook_event_name": "Stop", "session_id": "sess-subagent"},
+            urlopen,
+        )
+        == 0
+    )
+    assert capsys.readouterr().out == ""
+    assert not (tmp_path / ".agpolicy_call_sub-tool.json").exists()
+    assert (tmp_path / ".agpolicy_call_parent-tool.json").exists()
+
+    # Parent's PostToolUse later completes its own call normally.
+    parent_post = {
+        **_payload("PostToolUse", "parent-tool"),
+        "session_id": "sess-parent",
+        "tool_response": {"stdout": "done"},
+    }
+    assert _run_hook(monkeypatch, tmp_path, parent_post, urlopen) == 0
+    assert not (tmp_path / ".agpolicy_call_parent-tool.json").exists()
+    completions = [
+        json.loads(r.data) for r in requests if r.full_url.endswith("/agpolicy/complete_tool")
+    ]
+    assert completions == [
+        {
+            "call_id": "call-for-sub-tool",
+            "result": None,
+            "error": "Tool did not complete (rejected or aborted)",
+        },
+        {"call_id": "call-for-parent-tool", "result": {"stdout": "done"}, "error": None},
+    ]
+
+
+def test_stop_without_session_id_does_not_sweep_session_tagged_calls(monkeypatch, capsys, tmp_path):
+    (tmp_path / ".agpolicy_call_tool-1.json").write_text(
+        json.dumps({"call_id": "call-1", "session_id": "sess-parent"})
+    )
+    fail = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not POST"))  # noqa: E731
+    assert _run_hook(monkeypatch, tmp_path, {"hook_event_name": "Stop"}, fail) == 0
+    assert capsys.readouterr().out == ""
+    assert (tmp_path / ".agpolicy_call_tool-1.json").exists()

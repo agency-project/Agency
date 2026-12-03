@@ -110,6 +110,104 @@ def test_claude_is_told_the_real_context_window(tmp_path, monkeypatch):
         launch.cleanup()
 
 
+@pytest.mark.parametrize("flag_style", ["separate", "equals"])
+def test_claude_merges_inline_user_settings_and_strips_duplicate_flag(tmp_path, flag_style):
+    adapter, config, _ = _adapter("claude_code", tmp_path)
+    user_hook = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo check"}]}
+    stop_hook = {"hooks": [{"type": "command", "command": "echo done"}]}
+    user_settings = {
+        "permissions": {"allow": ["Read"]},
+        "hooks": {
+            "PreToolUse": [user_hook],
+            "Stop": [stop_hook],
+        },
+    }
+    raw = json.dumps(user_settings)
+    cli_args = (
+        ("--verbose", "--settings", raw, "--resume")
+        if flag_style == "separate"
+        else ("--verbose", f"--settings={raw}", "--resume")
+    )
+
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=cli_args))
+    try:
+        assert launch.argv.count("--settings") == 1
+        assert not any(arg.startswith("--settings=") for arg in launch.argv)
+        assert "--verbose" in launch.argv
+        assert launch.argv[-1] == "--resume"
+
+        merged = json.loads(launch.argv[launch.argv.index("--settings") + 1])
+        assert merged["permissions"] == {"allow": ["Read"]}
+        assert merged["hooks"]["Stop"] == [stop_hook]
+        assert merged["hooks"]["PreToolUse"][0] == user_hook
+        assert len(merged["hooks"]["PreToolUse"]) == 2
+        _assert_permission_hook(merged["hooks"]["PreToolUse"][1])
+        _assert_permission_hook(merged["hooks"]["PostToolUse"][0])
+        _assert_permission_hook(merged["hooks"]["PostToolUseFailure"][0])
+    finally:
+        launch.cleanup()
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_claude_merges_user_settings_from_file_path(tmp_path, relative):
+    adapter, config, _ = _adapter("claude_code", tmp_path)
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    settings_file = workspace / "custom-settings.json"
+    user_post_hook = {"hooks": [{"type": "command", "command": "echo post"}]}
+    settings_file.write_text(
+        json.dumps(
+            {
+                "theme": "light",
+                "hooks": {"PostToolUse": [user_post_hook]},
+            }
+        )
+    )
+    flag_val = "custom-settings.json" if relative else str(settings_file)
+    cli_args = ("--settings", flag_val) if not relative else (f"--settings={flag_val}",)
+
+    launch = adapter.prepare_cli_mode(_runtime(config, workspace, cli_args=cli_args))
+    try:
+        assert launch.argv.count("--settings") == 1
+        assert not any(arg.startswith("--settings=") for arg in launch.argv)
+
+        merged = json.loads(launch.argv[launch.argv.index("--settings") + 1])
+        assert merged["theme"] == "light"
+        assert merged["hooks"]["PostToolUse"][0] == user_post_hook
+        assert len(merged["hooks"]["PostToolUse"]) == 2
+        _assert_permission_hook(merged["hooks"]["PostToolUse"][1])
+        _assert_permission_hook(merged["hooks"]["PreToolUse"][0])
+        _assert_permission_hook(merged["hooks"]["PostToolUseFailure"][0])
+    finally:
+        launch.cleanup()
+
+
+def test_claude_ignores_settings_flag_after_double_dash(tmp_path):
+    adapter, config, _ = _adapter("claude_code", tmp_path)
+    launch = adapter.prepare_cli_mode(
+        _runtime(config, tmp_path, cli_args=("--", "--settings", "not-a-file"))
+    )
+    try:
+        assert launch.argv[-3:] == ["--", "--settings", "not-a-file"]
+        settings = json.loads(launch.argv[launch.argv.index("--settings") + 1])
+        assert set(settings["hooks"]) == {"PreToolUse", "PostToolUse", "PostToolUseFailure"}
+    finally:
+        launch.cleanup()
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "{not valid json",
+        "nonexistent-settings.json",
+    ],
+)
+def test_claude_rejects_unreadable_or_invalid_user_settings(tmp_path, bad_value):
+    adapter, config, _ = _adapter("claude_code", tmp_path)
+    with pytest.raises(ValueError, match="--settings"):
+        adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=("--settings", bad_value)))
+
+
 def _overrides(argv):
     return [argv[i + 1] for i, token in enumerate(argv) if token == "-c"]
 
@@ -121,10 +219,13 @@ def test_codex_keeps_the_callers_home_and_passes_agency_as_overrides(tmp_path, m
     try:
         assert launch.argv[0] == str(binary)
         assert launch.argv[-2:] == ["resume", "--last"]
-        for refused in ("--dangerously-bypass-approvals-and-sandbox", "--no-alt-screen"):
+        for refused in (
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--dangerously-bypass-hook-trust",
+            "--no-alt-screen",
+        ):
             assert refused not in launch.argv
         assert "--no-daemon" in launch.argv
-        assert "--dangerously-bypass-hook-trust" in launch.argv
         assert launch.env["CODEX_HOME"] == str(tmp_path / "user-codex")
         assert launch.env["AGENCY_PROXY_API_KEY"] == TOKEN
         assert launch.env["AGPOLICY_NATIVE_APPROVALS"] == "1"
@@ -135,7 +236,12 @@ def test_codex_keeps_the_callers_home_and_passes_agency_as_overrides(tmp_path, m
         assert f'model_providers.agency-proxy.base_url="{BASE_URL}/v1"' in overrides
         assert 'model_providers.agency-proxy.wire_api="responses"' in overrides
         hooks = [o for o in overrides if o.startswith("hooks.")]
-        assert [h.split("=", 1)[0] for h in hooks] == ["hooks.PreToolUse", "hooks.PostToolUse"]
+        assert [h.split("=", 1)[0] for h in hooks] == [
+            "hooks.PreToolUse",
+            "hooks.PostToolUse",
+            "hooks.Stop",
+            "hooks.Interrupt",
+        ]
         assert all("_harness_permission_hook.py" in h for h in hooks)
         # Agency's tools are not added to the caller's session.
         assert not any(o.startswith("mcp_servers") for o in overrides)
@@ -152,16 +258,53 @@ def test_codex_without_a_shared_daemon_gets_no_daemon_option(tmp_path):
         launch.cleanup()
 
 
-def test_codex_context_window_beyond_its_default_gets_a_model_catalog(tmp_path, monkeypatch):
-    monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: 1_000_000)
+@pytest.mark.parametrize(
+    ("cli_args", "expected_bypass"),
+    [
+        (("exec", "--skip-git-repo-check", "hi"), True),
+        (("e", "hi"), True),
+        (("-C", "/tmp", "--profile=work", "exec", "hi"), True),
+        ((), False),
+        (("resume", "--last"), False),
+        (("--", "exec"), False),
+        (("-m", "exec", "hi"), False),
+    ],
+)
+def test_codex_hook_trust_bypass_only_for_noninteractive_exec(tmp_path, cli_args, expected_bypass):
+    adapter, config, _ = _adapter("codex", tmp_path)
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=cli_args))
+    try:
+        assert ("--dangerously-bypass-hook-trust" in launch.argv) is expected_bypass
+    finally:
+        launch.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("context_limit", "expected_window"),
+    [
+        (None, 272_000),
+        (200_000, 200_000),
+        (1_000_000, 1_000_000),
+    ],
+)
+def test_codex_always_gets_a_model_catalog(tmp_path, monkeypatch, context_limit, expected_window):
+    monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: context_limit)
     adapter, config, _ = _adapter("codex", tmp_path)
     launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     try:
         overrides = _overrides(launch.argv)
-        assert "model_context_window=1000000" in overrides
-        catalog = next(o for o in overrides if o.startswith("model_catalog_json="))
-        assert (launch.state_dir / "model_catalog.json").is_file()
-        assert str(launch.state_dir) in catalog
+        if context_limit is not None:
+            assert f"model_context_window={context_limit}" in overrides
+        else:
+            assert not any(o.startswith("model_context_window=") for o in overrides)
+        catalog_override = next(o for o in overrides if o.startswith("model_catalog_json="))
+        catalog_path = launch.state_dir / "model_catalog.json"
+        assert catalog_path.is_file()
+        assert str(launch.state_dir) in catalog_override
+        entry = json.loads(catalog_path.read_text())["models"][0]
+        assert entry["slug"] == "my-model"
+        assert entry["context_window"] == expected_window
+        assert entry["max_context_window"] == expected_window
     finally:
         launch.cleanup()
 

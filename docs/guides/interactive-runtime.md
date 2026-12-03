@@ -47,10 +47,13 @@ and tool hook at Agency. A harness without one cannot run in CLI mode.
 
 - **Claude Code** gets `--model`, a `--settings` JSON with the tool hooks, the
   context-window flags, and `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` for the
-  gateway. `ANTHROPIC_API_KEY` is removed from its environment.
+  gateway. `ANTHROPIC_API_KEY` is removed from its environment. A `--settings` in
+  the CLI arguments, as JSON or a file, is merged with Agency's hook settings.
 - **Codex** keeps its own home. Provider, model, hooks and context window are
   passed as `-c` overrides, with `--no-daemon` when the build has a shared
-  daemon and `--dangerously-bypass-hook-trust` for Agency's hooks only.
+  daemon. Interactive sessions rely on Codex's own hook trust review;
+  non-interactive `codex exec` invocations pass `--dangerously-bypass-hook-trust`
+  so Agency's hooks still run without an interactive prompt.
 - **Grok** reads its settings, and skips its own sign-in, only from
   `config.toml`. It runs from Agency's own home,
   `~/.local/share/agency/cli_homes/grok`, which links every entry of yours
@@ -90,4 +93,3 @@ the CLI as a hook denial; an allow leaves the CLI's own prompt in charge.
 - No CPU or memory profiling of the CLI's processes (the host sandbox has no
   resource scope), and no pause/resume from the dashboard beyond the tracer's.
 - The orchestrator runs in the launching process; sessions do not share one.
-- Your own `--settings` in the CLI arguments replaces Agency's hook settings.

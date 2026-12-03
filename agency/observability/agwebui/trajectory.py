@@ -1449,8 +1449,8 @@ class LiveSource:
                     "stop_reason",
                     "ttft_ms",
                     "new_prompt_tokens",
-                    # How a self-reported request was assigned to an agent
-                    # (agency/sessions): evidence, not content.
+                    # How an observed request was assigned to an agent (e.g.
+                    # interactive sessions): evidence, not content.
                     "attribution",
                 )
                 if metadata.get(key) is not None
