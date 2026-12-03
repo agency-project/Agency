@@ -456,6 +456,54 @@ class HostServicesClient:
             )
             return response.status_code, dict(response.headers), response.content
 
+    @asynccontextmanager
+    async def open_native_websocket(
+        self,
+        token: str,
+        path: str,
+        *,
+        query: str = "",
+        headers=None,
+        subprotocols=None,
+        mount: str = "llm",
+    ):
+        """Open a host-side native Responses WebSocket over ``host.sock``."""
+        from websockets.asyncio.client import unix_connect
+
+        from ..native_auth import AGENCY_NATIVE_TOKEN_HEADER
+
+        skip = {
+            ATTEMPT_TOKEN_HEADER.lower(),
+            AGENCY_NATIVE_TOKEN_HEADER.lower(),
+            "host",
+            "connection",
+            "upgrade",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "content-length",
+        }
+        items = headers.items() if hasattr(headers, "items") else (headers or ())
+        outbound = [
+            (k, v)
+            for k, v in items
+            if k.lower() not in skip and not k.lower().startswith("sec-websocket-")
+        ]
+        outbound.extend(self._attempt_headers(token).items())
+        uri = f"ws://agmanager-host/{mount}/{path.lstrip('/')}" + (f"?{query}" if query else "")
+        async with unix_connect(
+            self._uds_path,
+            uri=uri,
+            additional_headers=outbound,
+            subprotocols=list(subprotocols) if subprotocols else None,
+            max_size=None,
+            user_agent_header=None,
+        ) as ws:
+            yield ws
+
     def _new_mcp_async_client(self) -> httpx.AsyncClient:
         transport = httpx.AsyncHTTPTransport(uds=self._uds_path)
         return httpx.AsyncClient(

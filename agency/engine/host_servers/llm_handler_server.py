@@ -14,9 +14,10 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Callable
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
+from starlette.websockets import WebSocketDisconnect
 
 from ...llm import (
     API_CONN_EXCS,
@@ -1205,6 +1206,11 @@ class LlmHandlerServer:
                 )
             return Response(content=body_bytes, status_code=status_code, headers=resp_headers)
 
+        @app.websocket("/ws/responses")
+        async def _ws_responses(websocket: WebSocket):
+            server = websocket.app.state.llm_handler_server
+            await server._handle_native_responses_ws(websocket)
+
         @app.get("/resolve_model")
         def _resolve_model(http_request: Request) -> JSONResponse:
             server = http_request.app.state.llm_handler_server
@@ -1216,6 +1222,333 @@ class LlmHandlerServer:
             return JSONResponse({"context_limit": server.context_limit()})
 
         return app
+
+    async def _handle_native_responses_ws(self, downstream: WebSocket) -> None:
+        """Relay native Codex Responses WebSocket turns through MessageStore + agDataLogger."""
+        from dataclasses import dataclass, field
+        from urllib.parse import urlsplit
+
+        import anyio
+        from websockets.asyncio.client import connect as websocket_connect
+        from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
+
+        from ...harness.native_auth import AGENCY_NATIVE_TOKEN_HEADER
+        from ...harness.protocol import ATTEMPT_TOKEN_HEADER
+        from ...llm.message_store import forwardable_headers
+        from ...llm.native_passthrough import _safe_response_headers
+        from ...llm.responses_native import (
+            NATIVE_REQUEST as RESPONSES_NATIVE_REQUEST,
+            context_from_request as responses_context_from_request,
+            native_result as responses_native_result,
+            request_from_agency as responses_request_from_agency,
+        )
+        from ...observability.profiler import agprof
+
+        if self._agconfig.llm.auth_mode != "native" or not hasattr(
+            self._backend, "ws_upstream_target"
+        ):
+            await downstream.send_denial_response(Response(status_code=404))
+            return
+
+        hop_skip = {
+            ATTEMPT_TOKEN_HEADER.lower(),
+            AGENCY_NATIVE_TOKEN_HEADER.lower(),
+            "host",
+            "connection",
+            "upgrade",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "content-length",
+        }
+        outbound_headers = [
+            (k, v)
+            for k, v in downstream.headers.items()
+            if k.lower() not in hop_skip and not k.lower().startswith("sec-websocket-")
+        ]
+        # Safe headers (zero credentials) used only for MessageStore projection.
+        safe_headers = forwardable_headers(downstream.headers)
+        query_params = dict(downstream.query_params)
+        ws_url, ssl_ctx = self._backend.ws_upstream_target(
+            downstream.headers, "v1/responses", downstream.url.query
+        )
+        ws_host = urlsplit(ws_url).hostname
+        proxy_arg = None if ws_host in {"127.0.0.1", "::1", "localhost"} else True
+
+        @dataclass
+        class _WsTurn:
+            call_label: str
+            request: dict
+            model: str
+            started_perf: float
+            ttft_ms: "float | None" = None
+            events: "list[dict]" = field(default_factory=list)
+            finished: bool = False
+
+        active_turns: "list[_WsTurn]" = []
+        turns_by_id: "dict[str, _WsTurn]" = {}
+        client_left = False
+
+        def _parse_json_obj(data) -> "dict | None":
+            try:
+                parsed = json.loads(data)
+            except (ValueError, UnicodeError):
+                return None
+            return parsed if isinstance(parsed, dict) else None
+
+        def _prepare_ws_turn(raw_data, body: dict):
+            call_label = uuid.uuid4().hex[:12]
+            agency_ctx = responses_context_from_request(body, safe_headers, query_params)
+            prepared = self._prepare_request(agency_ctx, call_label=call_label)
+            model_label = self._request_model(prepared)
+            self._data_logger.record_event(
+                type="agent_state",
+                payload={
+                    "state": "waiting_llm",
+                    "causal_evidence": self._request_evidence(prepared),
+                    "request_id": self._request_id,
+                    "model": model_label,
+                },
+                update_latest_snapshot=True,
+                flush=True,
+                call_label=call_label,
+            )
+            call = self._call_messages_of(call_label)
+            outbound_data = raw_data
+            if call and call.get("applied_patch_keys"):
+                # Reconstruct the patched Responses frame only when a patch modified blocks.
+                msgs, env = split_request_envelope(prepared["messages"])
+                native = env["extra"][RESPONSES_NATIVE_REQUEST]
+                rebuilt = responses_request_from_agency(
+                    msgs, env["tools"], env["tool_choice"], native, self._agconfig.llm
+                )
+                patched_body = dict(rebuilt.get("extra_body") or {})
+                if rebuilt.get("model"):
+                    patched_body["model"] = rebuilt["model"]
+                patched_body.setdefault("type", body.get("type", "response.create"))
+                outbound_data = json.dumps(patched_body)
+            turn = _WsTurn(
+                call_label=call_label,
+                request=prepared,
+                model=model_label,
+                started_perf=time.perf_counter(),
+            )
+            active_turns.append(turn)
+            return outbound_data
+
+        def _finalize_ws_turn(
+            turn: _WsTurn,
+            *,
+            terminal_event: "dict | None" = None,
+            cancelled: bool = False,
+            error: "BaseException | None" = None,
+        ) -> None:
+            if turn.finished:
+                return
+            turn.finished = True
+            for key in [k for k, t in turns_by_id.items() if t is turn]:
+                del turns_by_id[key]
+            if turn in active_turns:
+                active_turns.remove(turn)
+            with agprof.span(
+                "llm:attempt[0]",
+                parent_context=(
+                    self._profile_context_provider()
+                    if self._profile_context_provider
+                    else self._parent_context
+                ),
+            ) as span:
+                _annotate(
+                    span,
+                    **self._profile_attributes,
+                    model=turn.model,
+                    provider=type(self._backend).__name__,
+                    call_label=turn.call_label,
+                    transport="websocket",
+                    **agprof.detail_metadata("llm.messages", turn.request.get("messages", [])),
+                )
+                if cancelled:
+                    _annotate(span, outcome="cancelled")
+                    self._finalize_terminal(turn.call_label, kind="cancelled", request=turn.request)
+                    return
+                if error is not None:
+                    _annotate(span, outcome="failure", error_type=type(error).__name__)
+                    self._finalize_terminal(
+                        turn.call_label, kind="error", request=turn.request, error=error
+                    )
+                    return
+                response_body = (
+                    terminal_event.get("response")
+                    if isinstance(terminal_event, dict)
+                    and isinstance(terminal_event.get("response"), dict)
+                    else {}
+                )
+                result = responses_native_result(response_body, turn.events)
+                self._tag_metadata_block(
+                    self._tracked_messages(turn.call_label, turn.request),
+                    result["message"],
+                    ttft_ms=turn.ttft_ms,
+                )
+                with self._transcript_lock:
+                    self._transcript.append(
+                        {
+                            "request": turn.request,
+                            "response": result["message"],
+                            "usage": result["usage"],
+                            "finish_reason": result["stop_reason"],
+                            "streaming": False,
+                            "ts": time.time(),
+                            **self._transcript_fields(turn.call_label),
+                        }
+                    )
+                etype = terminal_event.get("type") if isinstance(terminal_event, dict) else None
+                if etype == "response.cancelled":
+                    _annotate(span, outcome="cancelled")
+                    self._finalize_terminal(turn.call_label, kind="cancelled", request=turn.request)
+                elif etype in {"response.failed", "error"}:
+                    _annotate(span, outcome="failure")
+                    self._finalize_terminal(
+                        turn.call_label,
+                        kind="error",
+                        request=turn.request,
+                        error=RuntimeError(f"upstream websocket {etype}"),
+                    )
+                else:
+                    _annotate(
+                        span,
+                        outcome="success",
+                        ttft_ms=turn.ttft_ms,
+                        **_response_profile_metadata(
+                            result["message"], result["usage"], result["stop_reason"]
+                        ),
+                    )
+                    self._finalize_success(turn.call_label, turn.request, result["message"])
+
+        try:
+            async with websocket_connect(
+                ws_url,
+                additional_headers=outbound_headers,
+                proxy=proxy_arg,
+                max_size=None,
+                subprotocols=downstream.scope.get("subprotocols") or None,
+                user_agent_header=None,
+                **({"ssl": ssl_ctx} if ssl_ctx is not None else {}),
+            ) as upstream:
+                resp_headers = _safe_response_headers(list(upstream.response.headers.raw_items()))
+                accept_headers = [
+                    (k.lower().encode("latin-1"), v.encode("latin-1"))
+                    for k, v in resp_headers.items()
+                    if not k.lower().startswith("sec-websocket-")
+                    and k.lower() not in {"date", "server"}
+                ]
+                await downstream.accept(subprotocol=upstream.subprotocol, headers=accept_headers)
+
+                async with anyio.create_task_group() as group:
+
+                    async def client_messages() -> None:
+                        nonlocal client_left
+                        try:
+                            while True:
+                                message = await downstream.receive()
+                                if message["type"] == "websocket.disconnect":
+                                    client_left = True
+                                    break
+                                data = message.get("text")
+                                if data is None:
+                                    data = message.get("bytes", b"")
+                                body = _parse_json_obj(data)
+                                outbound_data = data
+                                if (
+                                    body is not None
+                                    and body.get("type") == "response.create"
+                                    and body.get("generate") is not False
+                                ):
+                                    outbound_data = await asyncio.to_thread(
+                                        _prepare_ws_turn, data, body
+                                    )
+                                await upstream.send(outbound_data)
+                        except (WebSocketDisconnect, ConnectionClosed, OSError):
+                            client_left = True
+                        finally:
+                            group.cancel_scope.cancel()
+
+                    async def provider_messages() -> None:
+                        nonlocal client_left
+                        try:
+                            async for data in upstream:
+                                if isinstance(data, str):
+                                    await downstream.send_text(data)
+                                else:
+                                    await downstream.send_bytes(data)
+                                value = _parse_json_obj(data)
+                                if value is None:
+                                    continue
+                                response_obj = value.get("response")
+                                response_id = (
+                                    response_obj.get("id")
+                                    if isinstance(response_obj, dict)
+                                    else None
+                                ) or value.get("response_id")
+                                turn = turns_by_id.get(response_id) if response_id else None
+                                if turn is None:
+                                    turn = next((t for t in active_turns if not t.finished), None)
+                                if turn is None:
+                                    continue
+                                if response_id:
+                                    turns_by_id[response_id] = turn
+                                if turn.ttft_ms is None:
+                                    turn.ttft_ms = round(
+                                        (time.perf_counter() - turn.started_perf) * 1000, 3
+                                    )
+                                turn.events.append(value)
+                                if value.get("type") in {
+                                    "response.completed",
+                                    "response.incomplete",
+                                    "response.failed",
+                                    "response.cancelled",
+                                    "error",
+                                }:
+                                    await asyncio.to_thread(
+                                        _finalize_ws_turn, turn, terminal_event=value
+                                    )
+                            await downstream.close(code=upstream.close_code or 1000)
+                        except ConnectionClosed as exc:
+                            code = exc.rcvd.code if exc.rcvd else 1006
+                            with suppress(Exception):
+                                await downstream.close(
+                                    code=code if code not in (1005, 1006, 1015) else 1011
+                                )
+                        except (WebSocketDisconnect, OSError):
+                            client_left = True
+                        finally:
+                            group.cancel_scope.cancel()
+
+                    group.start_soon(client_messages)
+                    group.start_soon(provider_messages)
+        except InvalidStatus as exc:
+            response = exc.response
+            safe_err_headers = _safe_response_headers(list(response.headers.raw_items()))
+            await downstream.send_denial_response(
+                Response(
+                    content=bytes(response.body or b""),
+                    status_code=response.status_code,
+                    headers=safe_err_headers,
+                )
+            )
+        except (OSError, TimeoutError, InvalidHandshake):
+            await downstream.send_denial_response(Response(status_code=502))
+        finally:
+            for turn in list(active_turns):
+                if not turn.finished:
+                    if client_left:
+                        _finalize_ws_turn(turn, cancelled=True)
+                    else:
+                        _finalize_ws_turn(
+                            turn, error=RuntimeError("upstream websocket closed mid-response")
+                        )
 
     # ------------------------------------------------------------------
     # internal

@@ -12,7 +12,7 @@ import zlib
 from functools import partial
 from pathlib import Path
 
-from fastapi import Request
+from fastapi import Request, WebSocket
 
 from ...llm.response_check import tool_arguments_complete
 from ...llm.message_store import with_tool_schema
@@ -956,6 +956,91 @@ class CodexAdapter(HarnessAdapter):
         @app.get("/v1/models")
         async def models_list(request: Request):
             return await _forward_native_aux(request)
+
+        @app.websocket("/v1/responses")
+        async def responses_ws(websocket: WebSocket):
+            from contextlib import suppress
+
+            from starlette.websockets import WebSocketDisconnect
+            from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
+
+            from ...llm.native_passthrough import _safe_response_headers
+
+            if self.agconfig.llm.auth_mode != "native":
+                await websocket.send_denial_response(Response(status_code=404))
+                return
+            token = websocket.headers.get(AGENCY_NATIVE_TOKEN_HEADER)
+            if not token or not router.validate_token(token):
+                await websocket.send_denial_response(Response(status_code=401))
+                return
+            try:
+                async with router.open_native_websocket(
+                    token,
+                    "/ws/responses",
+                    query=websocket.url.query,
+                    headers=dict(websocket.headers),
+                    subprotocols=websocket.scope.get("subprotocols") or None,
+                ) as host_ws:
+                    resp_headers = _safe_response_headers(
+                        list(host_ws.response.headers.raw_items())
+                    )
+                    accept_headers = [
+                        (k.lower().encode("latin-1"), v.encode("latin-1"))
+                        for k, v in resp_headers.items()
+                        if not k.lower().startswith("sec-websocket-")
+                        and k.lower() not in {"date", "server"}
+                    ]
+                    await websocket.accept(subprotocol=host_ws.subprotocol, headers=accept_headers)
+                    async with anyio.create_task_group() as group:
+
+                        async def client_to_host():
+                            try:
+                                while True:
+                                    message = await websocket.receive()
+                                    if message["type"] == "websocket.disconnect":
+                                        break
+                                    data = message.get("text")
+                                    if data is None:
+                                        data = message.get("bytes", b"")
+                                    await host_ws.send(data)
+                            except (WebSocketDisconnect, ConnectionClosed, OSError):
+                                pass
+                            finally:
+                                group.cancel_scope.cancel()
+
+                        async def host_to_client():
+                            try:
+                                async for data in host_ws:
+                                    if isinstance(data, str):
+                                        await websocket.send_text(data)
+                                    else:
+                                        await websocket.send_bytes(data)
+                                await websocket.close(code=host_ws.close_code or 1000)
+                            except ConnectionClosed as exc:
+                                code = exc.rcvd.code if exc.rcvd else 1006
+                                with suppress(Exception):
+                                    await websocket.close(
+                                        code=code if code not in (1005, 1006, 1015) else 1011
+                                    )
+                            except (WebSocketDisconnect, OSError):
+                                pass
+                            finally:
+                                group.cancel_scope.cancel()
+
+                        group.start_soon(client_to_host)
+                        group.start_soon(host_to_client)
+            except InvalidStatus as exc:
+                response = exc.response
+                safe_headers = _safe_response_headers(list(response.headers.raw_items()))
+                await websocket.send_denial_response(
+                    Response(
+                        content=bytes(response.body or b""),
+                        status_code=response.status_code,
+                        headers=safe_headers,
+                    )
+                )
+            except (OSError, TimeoutError, InvalidHandshake):
+                await websocket.send_denial_response(Response(status_code=502))
 
     async def _report_untranslated_fields(self, router, token, body: dict) -> None:
         """Say once, in the agent's own log, which request fields Codex set
