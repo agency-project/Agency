@@ -86,7 +86,12 @@ def test_claude_runs_in_the_workspace_with_the_callers_own_settings(tmp_path, mo
         assert launch.state_dir.is_dir()
 
         settings = json.loads(launch.argv[launch.argv.index("--settings") + 1])
-        assert set(settings["hooks"]) == {"PreToolUse", "PostToolUse", "PostToolUseFailure"}
+        assert set(settings["hooks"]) == {
+            "SessionStart",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+        }
         command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         assert shlex.split(command)[0] == sys.executable
         assert shlex.split(command)[1].endswith("_harness_permission_hook.py")
@@ -187,7 +192,12 @@ def test_claude_ignores_settings_flag_after_double_dash(tmp_path):
     try:
         assert launch.argv[-3:] == ["--", "--settings", "not-a-file"]
         settings = json.loads(launch.argv[launch.argv.index("--settings") + 1])
-        assert set(settings["hooks"]) == {"PreToolUse", "PostToolUse", "PostToolUseFailure"}
+        assert set(settings["hooks"]) == {
+            "SessionStart",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+        }
     finally:
         launch.cleanup()
 

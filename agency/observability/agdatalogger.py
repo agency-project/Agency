@@ -856,5 +856,67 @@ def read_llm_exchanges(db_path: str, exchange_type: "str | None" = None) -> "lis
         connection.close()
 
 
+def read_harness_sessions(db_path: "str | Path") -> "list[dict]":
+    """Return every `harness_session_bound` record in *db_path* in recorded
+    order as ``{"session_id": ..., "timestamp": ..., "source": ...}``."""
+    connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = connection.execute(
+            "SELECT timestamp, payload FROM events "
+            "WHERE type = 'harness_session_bound' ORDER BY id"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        connection.close()
+    sessions: "list[dict]" = []
+    for timestamp, payload_json in rows:
+        try:
+            payload = json.loads(payload_json)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        session_id = payload.get("session_id")
+        if isinstance(session_id, str) and session_id:
+            sessions.append(
+                {
+                    "session_id": session_id,
+                    "timestamp": timestamp,
+                    "source": payload.get("source"),
+                }
+            )
+    return sessions
+
+
+def find_runs_for_session(
+    session_id: str, runs_root: "str | Path | None" = None
+) -> "list[Path]":
+    """Return every agent SQLite DB under *runs_root* that bound *session_id*,
+    ordered chronologically so resumed invocations can be stitched at read time."""
+    if runs_root is None:
+        from ..utils.agutil import agency_runs_dir
+
+        root = agency_runs_dir()
+    else:
+        root = Path(runs_root)
+    if not root.is_dir():
+        return []
+    matches: "list[tuple[float, Path]]" = []
+    for db_path in sorted(root.glob("*/logs/*_data.sqlite3")):
+        if db_path.name == "global_data.sqlite3":
+            continue
+        try:
+            timestamps = [
+                entry["timestamp"]
+                for entry in read_harness_sessions(db_path)
+                if entry["session_id"] == session_id
+            ]
+        except sqlite3.Error:
+            continue
+        if timestamps:
+            matches.append((min(timestamps), db_path))
+    matches.sort(key=lambda item: (item[0], str(item[1])))
+    return [db_path for _ts, db_path in matches]
+
+
 def resolve_global_db_path(log_dir: "str | Path") -> Path:
     return Path(log_dir) / "global_data.sqlite3"

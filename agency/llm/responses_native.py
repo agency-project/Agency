@@ -163,9 +163,11 @@ def context_from_request(body, headers=None, query_params=None):
                 "transfer-encoding",
                 "connection",
                 # Hop framing, not payload: the SDK sets its own (an inbound
-                # copy merges into "application/json, application/json").
+                # copy merges into "application/json, application/json", and an
+                # inbound accept-encoding advertises codecs httpx cannot decode).
                 "content-type",
                 "content-encoding",
+                "accept-encoding",
             }
         },
         "query": dict(query_params or {}),
