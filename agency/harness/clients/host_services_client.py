@@ -282,10 +282,22 @@ class HostServicesClient:
         )
         response.raise_for_status()
 
-    def dispatch(self, token: str, agency_context: dict, *, mount: str = "llm") -> dict:
+    def dispatch(
+        self,
+        token: str,
+        agency_context: dict,
+        *,
+        mount: str = "llm",
+        native_auth_headers: "dict[str, str] | None" = None,
+    ) -> dict:
+        payload = (
+            {**agency_context, "native_auth_headers": dict(native_auth_headers)}
+            if native_auth_headers
+            else agency_context
+        )
         resp = self.client.post(
             f"/{mount}/dispatch",
-            json=agency_context,
+            json=payload,
             headers=self._dispatch_headers(token),
         )
         if resp.status_code != 200:
@@ -328,7 +340,17 @@ class HostServicesClient:
                 if item["type"] == "done":
                     return
 
-    async def dispatch_stream_async(self, token: str, agency_context: dict, *, mount: str = "llm"):
+    async def dispatch_stream_async(
+        self,
+        token: str,
+        agency_context: dict,
+        *,
+        mount: str = "llm",
+        native_auth_headers: "dict[str, str] | None" = None,
+    ):
+        payload = {**agency_context, "stream": True}
+        if native_auth_headers:
+            payload["native_auth_headers"] = dict(native_auth_headers)
         async with httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(uds=self._uds_path),
             base_url="http://agency-host",
@@ -337,7 +359,7 @@ class HostServicesClient:
             async with client.stream(
                 "POST",
                 f"/{mount}/dispatch",
-                json={**agency_context, "stream": True},
+                json=payload,
                 headers=self._dispatch_headers(token),
             ) as response:
                 if response.is_error:
@@ -397,6 +419,42 @@ class HostServicesClient:
                 params=params,
             ) as response:
                 yield response
+
+    async def native_passthrough_http(
+        self,
+        token: str,
+        method: str,
+        path: str,
+        *,
+        query: str = "",
+        headers: "dict[str, str] | None" = None,
+        content: bytes = b"",
+        native_auth_headers: "dict[str, str] | None" = None,
+        mount: str = "llm",
+    ) -> "tuple[int, dict[str, str], bytes]":
+        """Forward an auxiliary native API request through the host without recording credentials."""
+        import base64
+
+        payload = {
+            "method": method,
+            "path": path,
+            "query": query,
+            "headers": dict(headers or {}),
+            "body_b64": base64.b64encode(content).decode("ascii") if content else "",
+        }
+        if native_auth_headers:
+            payload["native_auth_headers"] = dict(native_auth_headers)
+        async with httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(uds=self._uds_path),
+            base_url="http://agmanager-host",
+            timeout=self._timeout_s,
+        ) as client:
+            response = await client.post(
+                f"/{mount}/native_passthrough",
+                json=payload,
+                headers=self._attempt_headers(token),
+            )
+            return response.status_code, dict(response.headers), response.content
 
     def _new_mcp_async_client(self) -> httpx.AsyncClient:
         transport = httpx.AsyncHTTPTransport(uds=self._uds_path)

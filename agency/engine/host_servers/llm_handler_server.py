@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Callable
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
 from ...llm import (
@@ -26,6 +26,7 @@ from ...llm import (
     UnusableResponseError,
 )
 from ...llm.agllm import agllm, dispatch_attempt
+from ...llm.native_passthrough import NativeUpstreamError, native_auth_context
 from ...llm.response_check import (
     EMPTY,
     TRUNCATED,
@@ -34,6 +35,7 @@ from ...llm.response_check import (
     mark_incomplete_tool_calls,
 )
 from ...llm.message_store import (
+    CREDENTIAL_HEADER_NAMES,
     MessageStore,
     replace_envelope_headers,
     split_request_envelope,
@@ -126,6 +128,8 @@ def _classify_dispatch_exception(
 ) -> "tuple[int, bool] | None":
     """(status_code, transient) for a known LLM-backend failure category, or
     None if *error* isn't one of them (caller re-raises it unmodified)."""
+    if isinstance(error, NativeUpstreamError):
+        return error.status_code, error.transient
     if native:
         status = getattr(getattr(error, "response", None), "status_code", None)
         if isinstance(status, int) and 400 <= status <= 599:
@@ -224,18 +228,8 @@ def _response_ids_of(message: "dict | None") -> dict:
 # Headers never forwarded with a provider error: credentials and
 # transport-internal hop headers. Everything else rides; a provider that
 # adds a diagnostic header keeps it.
-_CREDENTIAL_HEADERS = frozenset(
+_CREDENTIAL_HEADERS = CREDENTIAL_HEADER_NAMES | frozenset(
     {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "openai-organization",
-        "openai-project",
-        "anthropic-api-key",
-        "x-amz-security-token",
-        "x-amz-date",
         "host",
         "content-length",
         "transfer-encoding",
@@ -613,7 +607,22 @@ class LlmHandlerServer:
     def resolve_model(self) -> str:
         return self._backend.model or ""
 
-    def context_limit(self) -> int:
+    def _request_model(self, request: dict) -> str:
+        resolved = self.resolve_model()
+        if resolved:
+            return resolved
+        extra = split_tool_schema(request.get("messages") or [])[3]
+        for key in ("anthropic_native_request", "openai_responses_native_request"):
+            native = extra.get(key)
+            if isinstance(native, dict):
+                options = native.get("options")
+                if isinstance(options, dict) and options.get("model"):
+                    return str(options["model"])
+        return ""
+
+    def context_limit(self) -> "int | None":
+        if self._agconfig.llm.auth_mode == "native":
+            return None
         return self._backend.fetch_context_limit()
 
     def _record_retry(self, call_label, attempt: int, reason: str, detail: str, **extra) -> dict:
@@ -636,6 +645,7 @@ class LlmHandlerServer:
         request: dict,
         *,
         abort_event: "threading.Event | None" = None,
+        native_auth_headers: "dict[str, str] | None" = None,
     ) -> dict:
         from ...observability.profiler import agprof
 
@@ -649,13 +659,14 @@ class LlmHandlerServer:
             call_label=call_label,
             internal_kind=internal_kind,
         )
+        model_label = self._request_model(request)
         self._data_logger.record_event(
             type="agent_state",
             payload={
                 "state": "waiting_llm",
                 "causal_evidence": self._request_evidence(request),
                 "request_id": self._request_id,
-                "model": self.resolve_model(),
+                "model": model_label,
             },
             update_latest_snapshot=True,
             flush=True,
@@ -709,17 +720,20 @@ class LlmHandlerServer:
                     _annotate(
                         attempt_span,
                         **self._profile_attributes,
-                        model=backend.model,
+                        model=model_label or backend.model,
                         provider=type(backend).__name__,
                         call_label=call_label,
                         **agprof.detail_metadata("llm.messages", request.get("messages", [])),
                     )
                     t0 = time.perf_counter()
                     try:
-                        with dispatch_attempt(
-                            attempt=attempt,
-                            retry_reason=retries[-1]["reason"] if retries else None,
-                            call_label=call_label,
+                        with (
+                            dispatch_attempt(
+                                attempt=attempt,
+                                retry_reason=retries[-1]["reason"] if retries else None,
+                                call_label=call_label,
+                            ),
+                            native_auth_context(native_auth_headers),
                         ):
                             result = backend.dispatch(request)
                     except BaseException as error:
@@ -862,6 +876,7 @@ class LlmHandlerServer:
         *,
         abort_event: "threading.Event | None" = None,
         _handle: "_StreamHandle | None" = None,
+        native_auth_headers: "dict[str, str] | None" = None,
     ) -> "_StreamHandle":
         from ...observability.profiler import agprof
 
@@ -878,13 +893,14 @@ class LlmHandlerServer:
             call_label=call_label,
             internal_kind=internal_kind,
         )
+        model_label = self._request_model(request)
         self._data_logger.record_event(
             type="agent_state",
             payload={
                 "state": "waiting_llm",
                 "causal_evidence": self._request_evidence(request),
                 "request_id": self._request_id,
-                "model": self.resolve_model(),
+                "model": model_label,
             },
             update_latest_snapshot=True,
             flush=True,
@@ -896,6 +912,8 @@ class LlmHandlerServer:
                 request,
                 handle,
                 internal_kind=internal_kind,
+                native_auth_headers=native_auth_headers,
+                model_label=model_label,
                 daemon=True,
             )
             with self._handles_lock:
@@ -1051,6 +1069,14 @@ class LlmHandlerServer:
         async def _dispatch(http_request: Request):
             server = http_request.app.state.llm_handler_server
             request = await http_request.json()
+            # Pop native auth headers before any staging, hashing, logging, or
+            # transcript capture so credentials remain strictly in memory.
+            raw_auth = request.pop("native_auth_headers", None)
+            native_auth_headers = (
+                {str(k): str(v) for k, v in raw_auth.items()}
+                if isinstance(raw_auth, dict)
+                else None
+            )
             try:
                 if request.pop("stream", False):
                     abort_event = threading.Event()
@@ -1060,6 +1086,7 @@ class LlmHandlerServer:
                         request,
                         abort_event=abort_event,
                         _handle=handle,
+                        native_auth_headers=native_auth_headers,
                     )
                     disconnected = await server._wait_for_http_worker(
                         http_request,
@@ -1097,6 +1124,7 @@ class LlmHandlerServer:
                     server.dispatch,
                     request,
                     abort_event=abort_event,
+                    native_auth_headers=native_auth_headers,
                 )
                 disconnected = await server._wait_for_http_worker(
                     http_request,
@@ -1120,6 +1148,62 @@ class LlmHandlerServer:
                 )
             except _RequestAborted as error:
                 raise ClientDisconnect from error
+
+        @app.post("/native_passthrough")
+        async def _native_passthrough(http_request: Request):
+            import base64
+
+            server = http_request.app.state.llm_handler_server
+            if server._agconfig.llm.auth_mode != "native" or not hasattr(
+                server._backend, "passthrough_http"
+            ):
+                return JSONResponse(
+                    {"error": {"message": "native passthrough is not enabled"}}, status_code=404
+                )
+            payload = await http_request.json()
+            raw_auth = payload.pop("native_auth_headers", None)
+            native_auth_headers = (
+                {str(k): str(v) for k, v in raw_auth.items()}
+                if isinstance(raw_auth, dict)
+                else None
+            )
+            method = str(payload.get("method", "POST")).upper()
+            path = str(payload.get("path", ""))
+            query = str(payload.get("query", ""))
+            headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+            body_b64 = payload.get("body_b64") or ""
+            try:
+                content = base64.b64decode(body_b64) if body_b64 else b""
+            except ValueError:
+                return JSONResponse(
+                    {"error": {"message": "invalid body encoding"}}, status_code=400
+                )
+
+            abort_event = threading.Event()
+            worker, result = server._spawn_http_worker(
+                server._backend.passthrough_http,
+                method,
+                path,
+                query=query,
+                headers=headers,
+                content=content,
+                native_auth_headers=native_auth_headers,
+            )
+            disconnected = await server._wait_for_http_worker(
+                http_request,
+                worker,
+                result,
+                abort_event.set,
+            )
+            if disconnected:
+                raise ClientDisconnect
+            try:
+                status_code, resp_headers, body_bytes = result.result()
+            except httpx.HTTPError:
+                return JSONResponse(
+                    {"error": {"message": "native upstream connection failed"}}, status_code=502
+                )
+            return Response(content=body_bytes, status_code=status_code, headers=resp_headers)
 
         @app.get("/resolve_model")
         def _resolve_model(http_request: Request) -> JSONResponse:
@@ -1212,7 +1296,8 @@ class LlmHandlerServer:
             # hashing: the headers are agency's addition, not the harness's
             # emission, so the harness's recorded messages stay exactly what
             # it sent and the patched hashes match what the backend sees.
-            self._inject_session_affinity_messages(patched_messages)
+            if self._agconfig.llm.auth_mode != "native":
+                self._inject_session_affinity_messages(patched_messages)
             patched_message_hashes = self._message_store.add_messages(patched_messages)
         prepared["messages"] = patched_messages
         with self._call_messages_lock:
@@ -1366,6 +1451,8 @@ class LlmHandlerServer:
         request: dict,
         handle: "_StreamHandle",
         internal_kind: "str | None" = None,
+        native_auth_headers: "dict[str, str] | None" = None,
+        model_label: "str | None" = None,
     ) -> None:
         from ...observability.profiler import agprof
 
@@ -1446,7 +1533,7 @@ class LlmHandlerServer:
                 _annotate(
                     attempt_span,
                     **self._profile_attributes,
-                    model=backend.model,
+                    model=model_label or backend.model,
                     provider=type(backend).__name__,
                     call_label=handle.call_label,
                     **agprof.detail_metadata("llm.messages", request.get("messages", [])),
@@ -1454,10 +1541,11 @@ class LlmHandlerServer:
                 t0 = time.perf_counter()
                 output = None
                 try:
-                    stream_iter = iter(
-                        backend.dispatch_stream(request, on_client=handle._set_stream_ref)
-                    )
-                    first_item = next(stream_iter)
+                    with native_auth_context(native_auth_headers):
+                        stream_iter = iter(
+                            backend.dispatch_stream(request, on_client=handle._set_stream_ref)
+                        )
+                        first_item = next(stream_iter)
                 except StopIteration:
                     empty_message = {"role": "assistant", "blocks": []}
                     _annotate(attempt_span, **_response_profile_metadata(empty_message, None, None))

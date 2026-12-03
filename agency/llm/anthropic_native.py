@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 
-from .message_store import with_tool_schema
+from .message_store import forwardable_headers, with_tool_schema
 
 
 NATIVE_REQUEST = "anthropic_native_request"
@@ -122,33 +122,7 @@ def request_to_agency(body: dict, headers=None, query_params=None) -> dict:
         for k, v in body.items()
         if k not in {"messages", "system", "tools", "tool_choice", "stream"}
     }
-    safe_headers = {
-        k.lower(): v
-        for k, v in (headers or {}).items()
-        if k.lower()
-        not in {
-            "authorization",
-            "proxy-authorization",
-            "cookie",
-            "set-cookie",
-            "x-api-key",
-            "anthropic-api-key",
-            "openai-organization",
-            "openai-project",
-            "x-amz-security-token",
-            "x-amz-date",
-            "host",
-            "content-length",
-            "transfer-encoding",
-            "connection",
-            # Hop framing, not payload: the SDK sets its own (an inbound
-            # copy merges into "application/json, application/json", and an
-            # inbound accept-encoding advertises codecs httpx cannot decode).
-            "content-type",
-            "content-encoding",
-            "accept-encoding",
-        }
-    }
+    safe_headers = forwardable_headers(headers)
     query = {"beta": query_params["beta"]} if query_params and "beta" in query_params else {}
     native = {
         "options": options,
