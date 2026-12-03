@@ -204,7 +204,8 @@ class AntigravityAdapter(GeminiApiProtocol, HarnessAdapter):
             usage = result.get("usage") or {}
             return AttemptResult(
                 ok=True,
-                final_text=result.get("response") or "",
+                # agy ends its printed answer with a newline the model did not write.
+                final_text=(result.get("response") or "").rstrip("\n"),
                 input_tokens=usage.get("input_tokens", 0),
                 output_tokens=usage.get("output_tokens", 0),
                 session_id=conversation if session_blob is not None else None,

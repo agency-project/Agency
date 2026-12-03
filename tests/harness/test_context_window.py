@@ -37,6 +37,8 @@ from agency.harness.adapters.claude_code import (
     claude_code_window_settings,
 )
 from agency.harness.adapters.codex import CODEX_UNKNOWN_MODEL_MAX_WINDOW, _responses_usage
+from agency.harness.adapters.deepseek_harness import DeepSeekHarnessAdapter
+from agency.harness.adapters.gemini_api import _usage_to_gemini
 from agency.harness.adapters.openai_chat_completions import _forward_usage
 from agency.harness.adapters.pty.driver import driver_for
 from agency.llm.agllm import agllm
@@ -149,7 +151,9 @@ def test_prompt_tokens_is_the_whole_prompt_for_every_backend(backend):
 # Codex: total_tokens, with cached_tokens a part of input_tokens.
 # Grok: total_tokens. OpenCode: prompt_tokens + completion_tokens (AI SDK's
 # totalTokens). Kimi: prompt_tokens, top-level cached_tokens split out of it.
-# Native: prompt_tokens() itself.
+# Native: prompt_tokens() itself. DeepSeek Harness: Chat Completions usage, as
+# Grok. Antigravity: usageMetadata.promptTokenCount, cachedContentTokenCount a
+# part of it.
 
 
 def _claude_code_view(usage):
@@ -175,9 +179,18 @@ def _chat_view(usage):
     return wire["prompt_tokens"]
 
 
+def _antigravity_view(usage):
+    wire = _usage_to_gemini(usage)
+    assert wire["totalTokenCount"] == wire["promptTokenCount"] + wire["candidatesTokenCount"]
+    assert wire.get("cachedContentTokenCount", 0) <= wire["promptTokenCount"]
+    return wire["promptTokenCount"]
+
+
 HARNESS_VIEW = {
+    "antigravity": _antigravity_view,
     "claude_code": _claude_code_view,
     "codex": _codex_view,
+    "dsh": _chat_view,
     "grok": _chat_view,
     "opencode": _chat_view,
     "kimi": _chat_view,
@@ -307,9 +320,21 @@ def _native_threshold(model, limit, tmp_path, monkeypatch):
     return int(limit * compaction.COMPACT_THRESHOLD)
 
 
+def _unverified_cli_threshold(harness):
+    def threshold(model, limit, tmp_path, monkeypatch):
+        pytest.skip(
+            f"{harness}'s own compaction rule is not restated here: it is not yet "
+            "checked against the pinned release (see docs/Context_Window.md)"
+        )
+
+    return threshold
+
+
 THRESHOLD = {
+    "antigravity": _unverified_cli_threshold("antigravity"),
     "claude_code": _claude_code_threshold,
     "codex": _codex_threshold,
+    "dsh": _unverified_cli_threshold("dsh"),
     "grok": _grok_threshold,
     "opencode": _opencode_threshold,
     "kimi": _kimi_threshold,
@@ -355,6 +380,19 @@ def test_every_harness_compacts_near_90_percent_for_every_model(
     low, high = _expected_range(harness, model, limit)
     assert low <= threshold <= high, (harness, model, limit, threshold)
     assert threshold < limit
+
+
+@pytest.mark.parametrize("model,limit", MODELS, ids=[m for m, _ in MODELS])
+def test_dsh_is_told_the_real_context_limit(model, limit, tmp_path):
+    adapter = DeepSeekHarnessAdapter(agconfig())
+    path = adapter._write_patch(
+        tmp_path, "http://127.0.0.1:8766", "token", model, context_limit=limit
+    )
+    provider = json.loads(path.read_text())[0]["config"]["providers"]["agency"]
+    entry = provider["models"][0]
+    assert entry["id"] == model
+    assert entry["contextWindow"] == limit
+    assert entry["maxTokens"] < limit
 
 
 @pytest.mark.parametrize("limit", [32_768, 131_072, 200_000, 922_000, 1_050_000])

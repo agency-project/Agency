@@ -53,7 +53,10 @@ from tests.harness_installs import skip_or_fail
 from .conftest import CONTAINER_BACKEND
 
 # for_config() currently uses these strings; there is no harness enum/registry.
-HARNESSES = ("native", "claude_code", "codex", "opencode", "grok", "kimi")
+HARNESSES = ("native", "claude_code", "codex", "opencode", "grok", "kimi", "antigravity", "dsh")
+# Harnesses with no terminal to interrupt: a redirect queues for the next
+# attempt instead of stopping the model request in flight.
+QUEUED_REDIRECT_HARNESSES = ("native", "antigravity", "dsh")
 INPUT = "golden invocation input"
 QUEUED = "golden queued message"
 REDIRECT = "golden redirect"
@@ -283,7 +286,7 @@ def _exercise_golden_lifecycle(harness, golden_image, directory, monkeypatch):
         with agprof.span("ag.run(): first"):
             result = ag.run(skill, agdata(instruction=INPUT), max_steps=4)
         assert backend.entered.wait(WAIT_SECONDS), "first model request never arrived"
-        if harness != "native":
+        if harness not in QUEUED_REDIRECT_HARNESSES:
             # The model request can precede native prompt acknowledgment. The
             # await span starts only after that acknowledgment enables controls.
             assert ready.wait(WAIT_SECONDS), "native prompt was not acknowledged"
@@ -303,7 +306,7 @@ def _exercise_golden_lifecycle(harness, golden_image, directory, monkeypatch):
 
         with agprof.span("ag.redirect(): active execution"):
             ag.redirect(result, REDIRECT)
-        if harness != "native":
+        if harness not in QUEUED_REDIRECT_HARNESSES:
             assert backend.interrupted.wait(5), "redirect did not interrupt the model stream"
         else:
             backend.release.set()
@@ -312,7 +315,7 @@ def _exercise_golden_lifecycle(harness, golden_image, directory, monkeypatch):
         assert result.to_dict() == {"answer": ANSWER}
         current_requests = list(backend.requests)
         assert all(FUTURE not in _text(r["messages"], "user") for r in current_requests)
-        if harness != "native":
+        if harness not in QUEUED_REDIRECT_HARNESSES:
             assert len(current_requests) >= 2
             assert REDIRECT in _text(current_requests[-1]["messages"], "user")
         else:

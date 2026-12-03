@@ -121,6 +121,9 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/adapters/test_grok.py",
         "tests/harness/adapters/test_opencode.py",
         "tests/harness/adapters/test_codex.py",
+        "tests/harness/adapters/test_antigravity.py",
+        "tests/harness/adapters/test_deepseek_harness.py",
+        "tests/harness/adapters/test_gemini_api.py",
     ],
 }
 

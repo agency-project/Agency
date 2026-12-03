@@ -27,8 +27,9 @@ import uuid
 
 from fastapi import Request
 
-from ...llm.message_store import with_tool_schema
+from ...llm.message_store import request_envelope_parts, with_tool_schema
 from ..common import extract_bearer_token
+from ...native_harness.usage import prompt_tokens
 from .streaming import start_streaming_response, stream_response, upstream_error
 
 # Google's Go SDK rejects SSE comment lines ("invalid stream chunk: : keepalive"),
@@ -40,6 +41,28 @@ _KNOWN_PART_KEYS = {"text", "thought", "thoughtSignature", "functionCall", "func
 _FINISH_REASON = {"max_tokens": "MAX_TOKENS", "refusal": "SAFETY"}
 
 _FUNCTION_CALLING_MODE = {"AUTO": "auto", "ANY": "required", "NONE": "none"}
+
+# Request fields the translation reads as content; every other body field rides
+# the envelope.
+_TRANSLATED_REQUEST_FIELDS = {
+    "contents",
+    "systemInstruction",
+    "system_instruction",
+    "tools",
+    "toolConfig",
+    "tool_config",
+}
+# Gemini-only request settings with no equivalent on any other wire: recorded
+# as consumed originals instead of riding to a backend that would reject them.
+_GEMINI_ONLY_REQUEST_FIELDS = {
+    "generationConfig",
+    "safetySettings",
+    "cachedContent",
+    "labels",
+    "serviceTier",
+}
+# Transport and credential query parameters of the route itself.
+_ROUTE_QUERY_PARAMS = {"key", "alt"}
 
 
 def gemini_error_frame(exc: BaseException) -> str:
@@ -53,7 +76,7 @@ _PLACEHOLDER_SIGNATURE = "skip_thought_signature_validator"
 
 
 def _decode_signature(value) -> "str | None":
-    if not isinstance(value, str) or not value or value == _PLACEHOLDER_SIGNATURE:
+    if not isinstance(value, str) or value == _PLACEHOLDER_SIGNATURE:
         return None
     try:
         return base64.b64decode(value, validate=True).decode("utf-8")
@@ -94,16 +117,16 @@ def _gemini_tools_to_agency(tools) -> "list[dict] | None":
                 parameters = decl["parametersJsonSchema"]
             else:
                 parameters = _lower_schema_types(decl.get("parameters"))
-            converted.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": decl.get("name", ""),
-                        "description": decl.get("description", ""),
-                        "parameters": parameters or {"type": "object", "properties": {}},
-                    },
-                }
-            )
+            # Every declaration field the translation does not read rides along.
+            function = {
+                key: value
+                for key, value in decl.items()
+                if key not in ("parametersJsonSchema", "parameters")
+            }
+            function["name"] = decl.get("name", "")
+            function["description"] = decl.get("description", "")
+            function["parameters"] = parameters or {"type": "object", "properties": {}}
+            converted.append({"type": "function", "function": function})
     return converted or None
 
 
@@ -128,22 +151,22 @@ def _response_text(response) -> str:
 
 
 def _usage_to_gemini(usage: "dict | None") -> dict:
+    """Gemini's ``usageMetadata``: ``promptTokenCount`` is the whole prompt (cache
+    reads included, whatever convention the backend reported in) and
+    ``cachedContentTokenCount`` a part of it, which is what the CLI budgets on."""
     usage = usage or {}
-    prompt = usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0
+    prompt = prompt_tokens(usage)
     output = usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0
     meta = {
-        "promptTokenCount": prompt,
+        "promptTokenCount": prompt.total,
         "candidatesTokenCount": output,
-        "totalTokenCount": usage.get("total_tokens") or prompt + output,
+        "totalTokenCount": prompt.total + output,
     }
     reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
     if reasoning:
         meta["thoughtsTokenCount"] = reasoning
-    cached = usage.get("cache_read_tokens") or (usage.get("prompt_tokens_details") or {}).get(
-        "cached_tokens"
-    )
-    if cached:
-        meta["cachedContentTokenCount"] = cached
+    if prompt.cache_read:
+        meta["cachedContentTokenCount"] = prompt.cache_read
     return meta
 
 
@@ -179,7 +202,9 @@ class GeminiApiProtocol:
             local = self._local_response(body, target_model, model)
             if local is not None:
                 return _local_reply(local, model, stream=method == "streamGenerateContent")
-            agency_context = self._format_context_harness_to_agency(body)
+            agency_context = self._format_context_harness_to_agency(
+                body, request.headers, request.query_params
+            )
             if method == "streamGenerateContent":
                 frames = stream_response(
                     router,
@@ -207,7 +232,9 @@ class GeminiApiProtocol:
         model the agent runs on."""
         return None
 
-    def _format_context_harness_to_agency(self, raw_request: dict) -> dict:
+    def _format_context_harness_to_agency(
+        self, raw_request: dict, headers=None, query_params=None
+    ) -> dict:
         messages: "list[dict]" = []
         system = raw_request.get("systemInstruction") or raw_request.get("system_instruction")
         if isinstance(system, dict):
@@ -283,11 +310,24 @@ class GeminiApiProtocol:
             if blocks:
                 messages.append({"role": role, "blocks": blocks})
 
+        extra, consumed, fwd_headers, query = request_envelope_parts(
+            {k: v for k, v in raw_request.items() if k not in _TRANSLATED_REQUEST_FIELDS},
+            headers,
+            {k: v for k, v in (query_params or {}).items() if k not in _ROUTE_QUERY_PARAMS},
+        )
+        for key in _GEMINI_ONLY_REQUEST_FIELDS & extra.keys():
+            consumed[key] = extra.pop(key)
         return {
             "messages": with_tool_schema(
                 messages,
                 _gemini_tools_to_agency(raw_request.get("tools")),
-                _gemini_tool_choice_to_agency(raw_request.get("toolConfig")),
+                _gemini_tool_choice_to_agency(
+                    raw_request.get("toolConfig") or raw_request.get("tool_config")
+                ),
+                extra or None,
+                consumed or None,
+                fwd_headers or None,
+                query or None,
             )
         }
 
@@ -323,13 +363,11 @@ class GeminiApiProtocol:
         return parts
 
     def _format_context_agency_to_harness(self, agency_response: dict, model: str) -> dict:
-        return {
+        message = agency_response["message"]
+        response = {
             "candidates": [
                 {
-                    "content": {
-                        "role": "model",
-                        "parts": self._parts_from_agency(agency_response["message"]),
-                    },
+                    "content": {"role": "model", "parts": self._parts_from_agency(message)},
                     "finishReason": _FINISH_REASON.get(agency_response.get("stop_reason"), "STOP"),
                     "index": 0,
                 }
@@ -338,6 +376,20 @@ class GeminiApiProtocol:
             "modelVersion": model,
             "responseId": uuid.uuid4().hex,
         }
+        # The provider's own response envelope rides whole: every field of the
+        # raw result this translation does not itself replace.
+        for block in message.get("blocks", []):
+            if block.get("type") != "metadata":
+                continue
+            data = block.get("data")
+            for fragment in data if isinstance(data, list) else [data]:
+                if isinstance(fragment, dict):
+                    for key, value in fragment.items():
+                        response.setdefault(key, value)
+        for key, value in agency_response.items():
+            if key not in ("message", "usage", "stop_reason"):
+                response[key] = value
+        return response
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str):
         for item in agency_stream:

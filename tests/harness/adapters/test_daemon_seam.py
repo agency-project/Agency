@@ -37,7 +37,10 @@ def _runtime(*, sandbox=None) -> AdapterRuntime:
     )
 
 
-@pytest.mark.parametrize("name", ["native", "claude_code", "codex", "grok", "kimi", "opencode"])
+@pytest.mark.parametrize(
+    "name",
+    ["native", "antigravity", "claude_code", "codex", "dsh", "grok", "kimi", "opencode"],
+)
 def test_every_engine_implements_daemon_attempt_seam(name):
     adapter = HarnessAdapter.for_config(name, agconfig())
     assert type(adapter).run_daemon_attempt is not HarnessAdapter.run_daemon_attempt

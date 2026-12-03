@@ -71,7 +71,9 @@ raise SystemExit(rc)
 """
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex", "grok", "kimi", "opencode"])
+@pytest.mark.parametrize(
+    "harness", ["antigravity", "claude_code", "codex", "dsh", "grok", "kimi", "opencode"]
+)
 @pytest.mark.parametrize("explicit_path", [False, True])
 def test_real_installed_cli_launches_from_read_only_installation(harness, explicit_path, runtime):
     host_binary = str(require_harness(harness))
@@ -125,7 +127,9 @@ def test_real_installed_cli_launches_from_read_only_installation(harness, explic
         sandbox.destroy()
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex", "grok", "kimi", "opencode"])
+@pytest.mark.parametrize(
+    "harness", ["antigravity", "claude_code", "codex", "dsh", "grok", "kimi", "opencode"]
+)
 def test_real_agent_harness_override_prepares_installation(harness, runtime):
     from agency import Agent
 

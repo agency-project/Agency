@@ -67,7 +67,7 @@ BACKEND_CONFIGS = [
     ),
 ]
 
-HARNESSES = ("claude_code", "codex", "native", "grok", "kimi", "opencode")
+HARNESSES = ("claude_code", "codex", "native", "grok", "kimi", "opencode", "dsh", "antigravity")
 
 
 def _random_json_value(rng: random.Random, depth: int = 0):
@@ -369,6 +369,13 @@ def _harness_wire_body(harness: str, rng: random.Random, prefix: str) -> dict:
     randomly generated unknown content part with arbitrary payload data."""
     payload = _random_json_value(rng)
     part_type = _random_modality_type(rng)
+    if harness == "antigravity":
+        # A Gemini part is keyed by its kind; its value is the payload.
+        return {
+            "contents": [
+                {"role": "user", "parts": [{"text": "hello"}, {part_type: payload}]},
+            ]
+        }
     if harness == "claude_code":
         return {
             "model": "m",
@@ -433,18 +440,25 @@ def test_random_wire_parts_survive_harness_ingress(harness):
         "grok": "openai_chatcompletions_",
         "kimi": "openai_chatcompletions_",
         "opencode": "openai_chatcompletions_",
+        "dsh": "openai_chatcompletions_",
+        "antigravity": "gemini_",
     }[harness]
     for _ in range(100):
         body = _harness_wire_body(harness, rng, prefix)
         agency_context = adapter._format_context_harness_to_agency(body)
         rendered = json.dumps(agency_context, default=str)
-        part = body.get("messages", body.get("input"))[0]
-        wire_part = part["content"][-1]
-        part_type = wire_part["type"]
+        if harness == "antigravity":
+            wire_part = body["contents"][0]["parts"][-1]
+            part_type = next(iter(wire_part))
+            payload = wire_part[part_type]
+        else:
+            part = body.get("messages", body.get("input"))[0]
+            wire_part = part["content"][-1]
+            part_type = wire_part["type"]
+            payload = wire_part.get("payload", wire_part)
         assert f"{prefix}{part_type}" in rendered, (
             f"{harness} ingress dropped unknown part type {part_type!r}"
         )
-        payload = wire_part.get("payload", wire_part)
         if payload not in ("", None, {}, []):
             marker = json.dumps(payload, default=str).strip('"')
             assert marker in rendered, (

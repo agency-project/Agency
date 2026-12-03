@@ -51,7 +51,7 @@ from tests.live.usage_ledger import instrument_backend
 pytestmark = [pytest.mark.timeout(900)]
 
 IMAGE = os.environ.get("AGENCY_TEST_HARNESS_IMAGE", "docker.io/library/python:3.12-slim")
-HARNESSES = ("native", "claude_code", "codex", "opencode", "grok", "kimi")
+HARNESSES = ("native", "claude_code", "codex", "opencode", "grok", "kimi", "antigravity", "dsh")
 
 _INSTRUCTION = (
     "You are a live test probe. Follow the user's instruction exactly and "

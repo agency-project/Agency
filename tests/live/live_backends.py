@@ -5,7 +5,7 @@ skips unless its credentials are in the environment. Nothing is embedded:
 keys and base URLs come from env vars only.
 
 The matrix: every supported harness dialect (native, claude_code, codex,
-opencode, grok, kimi -- the CLIs that are installed) x the real backends
+opencode, grok, kimi, antigravity, dsh -- the CLIs that are installed) x the real backends
 (litellm, vllm, openrouter, zai, anthropic, codex/openai_responses, bedrock).
 The backend-level tests go straight through `agllm.for_config`; the
 harness-level tests drive the full loop: harness adapter ingress ->
@@ -434,7 +434,10 @@ def test_live_cache_markers_accepted_and_cache_hits_reported(backend_name):
 
 
 @pytest.mark.parametrize("backend_name", LIVE_BACKENDS)
-@pytest.mark.parametrize("harness", ["native", "claude_code", "codex", "opencode", "grok", "kimi"])
+@pytest.mark.parametrize(
+    "harness",
+    ["native", "claude_code", "codex", "opencode", "grok", "kimi", "antigravity", "dsh"],
+)
 def test_live_harness_emission_reaches_the_provider(backend_name, harness):
     """Every harness dialect's ingress, through the message store, to every
     real backend: a marker embedded in each harness's own wire shape rides
@@ -454,7 +457,7 @@ def test_live_harness_emission_reaches_the_provider(backend_name, harness):
     # (claude_code->anthropic, codex->responses) replay the body's own model
     # field verbatim, so a placeholder would be sent to the provider.
     emitted_model = cfg["model"]
-    if harness in ("native", "opencode", "grok", "kimi"):
+    if harness in ("native", "opencode", "grok", "kimi", "dsh"):
         body = {
             "model": emitted_model,
             "stream": True,
@@ -462,6 +465,12 @@ def test_live_harness_emission_reaches_the_provider(backend_name, harness):
                 {"role": "user", "content": _probe_prompt(marker)},
             ],
             "prompt_cache_key": f"live-{harness}-{marker[:10]}",
+        }
+    elif harness == "antigravity":
+        # Gemini generateContent: the model rides in the URL, not the body.
+        body = {
+            "systemInstruction": {"parts": [{"text": "Follow the user instruction exactly."}]},
+            "contents": [{"role": "user", "parts": [{"text": _probe_prompt(marker)}]}],
         }
     elif harness == "claude_code":
         body = {

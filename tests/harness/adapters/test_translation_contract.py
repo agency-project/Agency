@@ -30,11 +30,19 @@ from agency.llm.openai import _OpenAICompatibleBackend
 from agency.llm.openai_responses import _OpenAIResponsesBackend
 
 # One representative harness per wire dialect: claude_code (A), codex (R),
-# opencode (C -- grok/kimi/opencode share the ChatCompletionsProtocol).
-HARNESSES = ("claude_code", "codex", "opencode")
+# opencode (C -- grok/kimi/opencode share the ChatCompletionsProtocol), plus
+# dsh (C again, through its own adapter) and antigravity (G, Gemini
+# generateContent: a harness-only dialect, no backend speaks it).
+HARNESSES = ("claude_code", "codex", "opencode", "dsh", "antigravity")
 
 # The dialect each harness speaks, for policy lookups.
-HARNESS_DIALECT = {"claude_code": "A", "codex": "R", "opencode": "C"}
+HARNESS_DIALECT = {
+    "claude_code": "A",
+    "codex": "R",
+    "opencode": "C",
+    "dsh": "C",
+    "antigravity": "G",
+}
 
 # One representative backend config per backend dialect.
 BACKEND_DIALECT_CONFIGS = {
@@ -60,8 +68,73 @@ def _backend(dialect: str):
     return agllm.for_config(agconfig(llmconfig(**BACKEND_DIALECT_CONFIGS[dialect])))
 
 
+def _append_user_content(body: dict, harness: str, part: dict) -> None:
+    """Add one more user turn carrying *part* in the harness's own dialect."""
+    if harness == "codex":
+        body["input"].append({"type": "message", "role": "user", "content": [part]})
+    elif harness == "antigravity":
+        body["contents"].append({"role": "user", "parts": [part]})
+    else:
+        body["messages"].append({"role": "user", "content": [part]})
+
+
+def _tool_definition_of(body: dict, harness: str) -> dict:
+    """The dict a harness's request holds its first tool definition in."""
+    if harness == "antigravity":
+        return body["tools"][0]["functionDeclarations"][0]
+    if harness in ("opencode", "dsh"):
+        return body["tools"][0]["function"]
+    return body["tools"][0]
+
+
 def _harness_request(harness: str) -> dict:
     """One small tool-loop conversation in the harness's own wire dialect."""
+    if harness == "antigravity":
+        return {
+            "model": "m",
+            "systemInstruction": {"parts": [{"text": "be helpful"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "weather in SF?"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "call1",
+                                "name": "get_weather",
+                                "args": {"city": "SF"},
+                            }
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "id": "call1",
+                                "name": "get_weather",
+                                "response": {"output": "sunny, 18C"},
+                            }
+                        }
+                    ],
+                },
+            ],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "get_weather",
+                            "description": "Get the weather",
+                            "parametersJsonSchema": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                            },
+                        }
+                    ]
+                }
+            ],
+        }
     if harness == "claude_code":
         return {
             "model": "m",
@@ -298,6 +371,26 @@ _HARNESS_MODILITY_EMISSIONS = {
             PDF_B64,
         ),
     },
+    "antigravity": {
+        "image_base64": (
+            {"inlineData": {"mimeType": "image/png", "data": IMAGE_PNG_B64}},
+            IMAGE_PNG_B64,
+        ),
+        "image_url": (
+            {"fileData": {"mimeType": "image/png", "fileUri": IMAGE_URL}},
+            IMAGE_URL,
+        ),
+        "document_base64": (
+            {
+                "inlineData": {
+                    "mimeType": "application/pdf",
+                    "data": PDF_B64,
+                    "displayName": DOC_TITLE,
+                }
+            },
+            PDF_B64,
+        ),
+    },
     "opencode": {
         "image_base64": (
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{IMAGE_PNG_B64}"}},
@@ -317,6 +410,9 @@ _HARNESS_MODILITY_EMISSIONS = {
     },
 }
 
+# dsh's wire is Chat Completions, the same as opencode's.
+_HARNESS_MODILITY_EMISSIONS["dsh"] = _HARNESS_MODILITY_EMISSIONS["opencode"]
+
 
 @pytest.mark.parametrize("carrier", ["image_base64", "image_url", "document_base64"])
 @pytest.mark.parametrize("harness", HARNESSES)
@@ -325,14 +421,10 @@ def test_harness_modality_emission_reaches_agency(harness, carrier):
     portable block (or its dialect's catch-all), carrying the payload."""
     emission, marker = _HARNESS_MODILITY_EMISSIONS[harness][carrier]
     body = _harness_request(harness)
-    if harness == "codex":
-        body["input"].append(
-            {"type": "message", "role": "user", "content": [emission]}
-            if carrier.startswith("image")
-            else emission
-        )
+    if harness == "codex" and not carrier.startswith("image"):
+        body["input"].append(emission)
     else:
-        body["messages"].append({"role": "user", "content": [emission]})
+        _append_user_content(body, harness, emission)
     agency_context = _adapter(harness)._format_context_harness_to_agency(body)
     rendered = json.dumps(agency_context, default=str)
     assert marker in rendered, f"{harness} ingress lost {carrier} content"
@@ -349,14 +441,10 @@ def test_harness_modality_emission_reaches_every_backend_wire(harness, carrier, 
     harness emitted rides out on every backend's own wire shape."""
     emission, marker = _HARNESS_MODILITY_EMISSIONS[harness][carrier]
     body = _harness_request(harness)
-    if harness == "codex":
-        body["input"].append(
-            {"type": "message", "role": "user", "content": [emission]}
-            if carrier.startswith("image")
-            else emission
-        )
+    if harness == "codex" and not carrier.startswith("image"):
+        body["input"].append(emission)
     else:
-        body["messages"].append({"role": "user", "content": [emission]})
+        _append_user_content(body, harness, emission)
     adapter = _adapter(harness)
     backend = _backend(backend_dialect)
     agency_context = adapter._format_context_harness_to_agency(body)
@@ -383,18 +471,19 @@ def test_unknown_modality_harness_emission_rides(harness, unknown_part):
     """A harness emission of a modality no dialect knows rides into Agency
     through the catch-all and out to the Chat Completions wire."""
     body = _harness_request(harness)
-    if harness == "codex":
-        body["input"].append({"type": "message", "role": "user", "content": [unknown_part]})
-    else:
-        body["messages"].append({"role": "user", "content": [unknown_part]})
-    adapter = _adapter(harness)
-    agency_context = adapter._format_context_harness_to_agency(body)
-    rendered = json.dumps(agency_context, default=str)
     marker = next(
         (v for k, v in unknown_part.items() if isinstance(v, (str, int)) and k != "type"),
         None,
     )
     assert marker is not None
+    emitted = unknown_part
+    if harness == "antigravity":
+        # Gemini parts are keyed by their kind, not typed.
+        emitted = {unknown_part["type"]: {k: v for k, v in unknown_part.items() if k != "type"}}
+    _append_user_content(body, harness, emitted)
+    adapter = _adapter(harness)
+    agency_context = adapter._format_context_harness_to_agency(body)
+    rendered = json.dumps(agency_context, default=str)
     assert str(marker) in rendered, (
         f"{harness} ingress dropped unknown modality {unknown_part['type']!r}"
     )
@@ -405,12 +494,7 @@ def test_tool_definition_extra_fields_ride(harness):
     """A tool definition's unknown fields survive ingress and reach the
     backend wire: nothing selects a subset of a tool dict."""
     body = _harness_request(harness)
-    # Each dialect's own tool shape: A tools are flat, C tools nest a
-    # function dict, R tools are flat with a type.
-    if harness == "opencode":
-        body["tools"][0]["function"]["future_tool_field"] = {"strictness": "ultra"}
-    else:
-        body["tools"][0]["future_tool_field"] = {"strictness": "ultra"}
+    _tool_definition_of(body, harness)["future_tool_field"] = {"strictness": "ultra"}
     adapter = _adapter(harness)
     agency_context = adapter._format_context_harness_to_agency(body)
     rendered = json.dumps(agency_context, default=str)

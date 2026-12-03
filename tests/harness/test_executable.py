@@ -58,8 +58,21 @@ def test_adapters_and_pty_drivers_run_the_managed_install_never_path(
         driver_for(adapter, runtime, first, None, None, 4)
     binary = install(pins.install_dir(harness) / pins.BINARY_RELPATH[harness])
     assert adapter.binary() == str(binary)
+
     driver = driver_for(adapter, runtime, second, None, None, 4)
     assert driver.argv[0] == str(binary)
+
+
+@pytest.mark.parametrize("harness", ["antigravity", "dsh"])
+def test_print_mode_adapters_run_the_managed_install_never_path(harness, tmp_path, monkeypatch):
+    monkeypatch.setenv(pins.HOME_ENV, str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    adapter = HarnessAdapter.for_config(harness, agconfig())
+    install(tmp_path / "bin" / adapter._DEFAULT_BINARY)  # on PATH, but must be ignored
+    with pytest.raises(pins.HarnessNotInstalled):
+        adapter.binary()
+    binary = install(pins.install_dir(harness) / pins.BINARY_RELPATH[harness])
+    assert adapter.binary() == str(binary)
 
 
 def test_native_does_not_discover_or_mount_external_files():

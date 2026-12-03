@@ -8,15 +8,25 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agency.configs.agconfig import agconfig
+from agency.harness.adapters.antigravity import AntigravityAdapter
 from agency.harness.adapters.claude_code import ClaudeCodeAdapter
 from agency.harness.adapters.codex import CodexAdapter
+from agency.harness.adapters.deepseek_harness import DeepSeekHarnessAdapter
 from agency.harness.adapters.grok import GrokAdapter
 from agency.harness.adapters.native import NativeAdapter
 from agency.harness.adapters.opencode import OpenCodeAdapter
 
 
 @pytest.mark.parametrize(
-    "backend_cls", [ClaudeCodeAdapter, CodexAdapter, GrokAdapter, OpenCodeAdapter]
+    "backend_cls",
+    [
+        AntigravityAdapter,
+        ClaudeCodeAdapter,
+        CodexAdapter,
+        DeepSeekHarnessAdapter,
+        GrokAdapter,
+        OpenCodeAdapter,
+    ],
 )
 def test_external_stream_only_emits_authoritative_text_after_redirect(backend_cls):
     stream = [
@@ -39,8 +49,10 @@ def test_external_stream_only_emits_authoritative_text_after_redirect(backend_cl
 @pytest.mark.parametrize(
     ("backend_cls", "path"),
     [
+        (AntigravityAdapter, "/v1beta/models/gemini-4-carbon:generateContent"),
         (ClaudeCodeAdapter, "/v1/messages"),
         (CodexAdapter, "/v1/responses"),
+        (DeepSeekHarnessAdapter, "/v1/chat/completions"),
         (GrokAdapter, "/v1/chat/completions"),
         (NativeAdapter, "/v1/chat/completions"),
         (OpenCodeAdapter, "/v1/chat/completions"),
@@ -55,7 +67,7 @@ def test_registered_adapter_routes_inject_fastapi_request(backend_cls, path):
         response = client.post(path, json={})
 
     assert response.status_code == 401
-    assert "unknown or missing bearer token" in response.text
+    assert "unknown or missing" in response.text
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -213,9 +225,19 @@ def test_codex_disconnect_before_first_frame_closes_upstream():
     ("backend_cls", "path", "body"),
     [
         (
+            AntigravityAdapter,
+            "/v1beta/models/gemini-4-carbon:generateContent",
+            {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        ),
+        (
             ClaudeCodeAdapter,
             "/v1/messages",
             {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
+        ),
+        (
+            DeepSeekHarnessAdapter,
+            "/v1/chat/completions",
+            {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
         ),
         (CodexAdapter, "/v1/responses", {"model": "m", "input": "hi"}),
         (

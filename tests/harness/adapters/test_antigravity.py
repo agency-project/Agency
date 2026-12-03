@@ -206,6 +206,13 @@ def test_attempt_returns_the_answer_usage_and_conversation(tmp_path, monkeypatch
     assert launched["envp"]["AGPOLICY_HOOK_DIALECT"] == "antigravity"
 
 
+def test_the_newline_agy_prints_after_its_answer_is_not_part_of_the_answer(tmp_path, monkeypatch):
+    result, _ = _attempt(
+        tmp_path, monkeypatch, _result(status="SUCCESS", response="line one\nline two\n")
+    )
+    assert result.final_text == "line one\nline two"
+
+
 def test_a_structured_error_is_reported_not_a_crash(tmp_path, monkeypatch):
     error = {"code": 429, "message": "quota"}
     result, _ = _attempt(tmp_path, monkeypatch, _result(status="ERROR", error=error), rc=1)

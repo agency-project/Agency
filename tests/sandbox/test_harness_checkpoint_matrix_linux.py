@@ -25,6 +25,9 @@ from agency.utils.agutil import new_uds_path
 from ._rootful_zfs_detect import criu_available, rootful_linux, zfs_parent
 
 MATRIX_TURNS = 3
+# Harnesses with no terminal session to carry through a fast resume: one
+# process per attempt, resumed from its session files.
+NO_LIVE_PTY_HARNESSES = ("native", "antigravity", "dsh")
 
 
 def _matrix_skip_reason() -> str:
@@ -39,11 +42,19 @@ def _matrix_skip_reason() -> str:
     try:
         missing = [
             harness
-            for harness in ("claude_code", "codex", "grok", "opencode", "kimi")
+            for harness in (
+                "claude_code",
+                "codex",
+                "grok",
+                "opencode",
+                "kimi",
+                "antigravity",
+                "dsh",
+            )
             if require_harness(harness) is None
         ]
     except Exception:
-        missing = ["claude_code", "codex", "grok", "opencode", "kimi"]
+        missing = ["claude_code", "codex", "grok", "opencode", "kimi", "antigravity", "dsh"]
     if missing:
         return f"harness CLIs not installed: {missing}"
     return ""
@@ -79,7 +90,9 @@ class ReplyBackend:
 
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("runtime,fast", [("podman", True), ("docker", False)])
-@pytest.mark.parametrize("harness", ["native", "claude_code", "codex", "grok", "opencode", "kimi"])
+@pytest.mark.parametrize(
+    "harness", ["native", "claude_code", "codex", "grok", "opencode", "kimi", "antigravity", "dsh"]
+)
 def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, monkeypatch):
     lifecycle_errors = []
     prepare = HarnessInteractionClient.prepare_fast_checkpoint
@@ -177,11 +190,13 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
             assert not sandbox._backend._container_running()
             assert checkpoint.stats["fast_resume_available"] is fast, lifecycle_errors
             if fast:
-                assert checkpoint.stats["fast_resume_live_pty"] is (harness != "native")
+                assert checkpoint.stats["fast_resume_live_pty"] is (
+                    harness not in NO_LIVE_PTY_HARNESSES
+                )
         if fast:
             # CRIU preserves namespace PIDs; kernel start ticks change on restore.
             assert len({identity[0] for identity in identities}) == 1
-            if harness != "native":
+            if harness not in NO_LIVE_PTY_HARNESSES:
                 roots = [cp.stats["sessions"][0]["root_pid"] for cp in checkpoints]
                 assert len(set(roots)) == 1
         else:

@@ -206,6 +206,7 @@ _CREDENTIAL_HEADER_NAMES = frozenset(
         "cookie",
         "set-cookie",
         "x-api-key",
+        "x-goog-api-key",
         "anthropic-api-key",
         "openai-organization",
         "openai-project",

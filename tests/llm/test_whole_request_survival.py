@@ -67,6 +67,40 @@ OPENCODE_REQUEST = {
     "session_id": "opencode-session-9",
 }
 
+# Antigravity's Gemini generateContent request: the model rides in the URL, so
+# the body holds only content, tools and settings.
+ANTIGRAVITY_REQUEST = {
+    "systemInstruction": {"parts": [{"text": "You are a coding agent."}]},
+    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+    "tools": [
+        {
+            "functionDeclarations": [
+                {
+                    "name": "shell",
+                    "description": "Run a command",
+                    "parametersJsonSchema": {
+                        "type": "object",
+                        "properties": {"cmd": {"type": "string"}},
+                    },
+                }
+            ]
+        }
+    ],
+    "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+    "generationConfig": {"temperature": 0.2, "thinkingConfig": {"includeThoughts": True}},
+    "safetySettings": [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF"}],
+    "session_id": "agy-session-3",
+}
+
+# dsh speaks Chat Completions, so its emissions are shaped like opencode's.
+HARNESS_REQUESTS = {
+    "codex": CODEX_REQUEST,
+    "opencode": OPENCODE_REQUEST,
+    "dsh": {**OPENCODE_REQUEST, "model": "agency", "session_id": "dsh-session-2"},
+    "antigravity": ANTIGRAVITY_REQUEST,
+}
+ALL_HARNESSES = tuple(HARNESS_REQUESTS)
+
 BACKEND_CONFIGS = [
     ("anthropic", dict(provider="anthropic", model="claude-sonnet-5-5")),
     ("openai", dict(provider="openai", base_url="http://x/v1", model="gpt-6")),
@@ -84,6 +118,13 @@ BACKEND_CONFIGS = [
 # not dropped) or consumes (replaced by Agency). Everything else must ride.
 CODEX_READ_FIELDS = {"model", "instructions", "input", "tools", "tool_choice", "stream"}
 OPENCODE_READ_FIELDS = {"model", "messages", "tools", "tool_choice", "stream"}
+ANTIGRAVITY_READ_FIELDS = {"contents", "systemInstruction", "tools", "toolConfig"}
+READ_FIELDS = {
+    "codex": CODEX_READ_FIELDS,
+    "opencode": OPENCODE_READ_FIELDS,
+    "dsh": OPENCODE_READ_FIELDS,
+    "antigravity": ANTIGRAVITY_READ_FIELDS,
+}
 
 
 def _random_json_value(rng: random.Random, depth: int = 0):
@@ -137,7 +178,7 @@ def _flatten(value):
 
 @pytest.mark.parametrize("seed", range(16))
 @pytest.mark.parametrize("backend_name", [name for name, _ in BACKEND_CONFIGS])
-@pytest.mark.parametrize("harness", ["codex", "opencode"])
+@pytest.mark.parametrize("harness", ALL_HARNESSES)
 def test_whole_harness_request_survives_to_every_backend(harness, backend_name, seed):
     """Every field the harness emitted rides to the provider wire: unknown
     body fields verbatim, read fields in their translated form, consumed
@@ -145,10 +186,10 @@ def test_whole_harness_request_survives_to_every_backend(harness, backend_name, 
     rng = random.Random(
         f"{harness}:{backend_name}:{seed}".encode() if isinstance(seed, str) else seed
     )
-    request = copy.deepcopy(CODEX_REQUEST if harness == "codex" else OPENCODE_REQUEST)
+    request = copy.deepcopy(HARNESS_REQUESTS[harness])
     unknown = _random_unknown_fields(rng, rng.randrange(1, 5))
     request.update(unknown)
-    read_fields = CODEX_READ_FIELDS if harness == "codex" else OPENCODE_READ_FIELDS
+    read_fields = READ_FIELDS[harness]
 
     adapter = _adapter(harness)
     agency_context = adapter._format_context_harness_to_agency(request, {}, {})
@@ -178,6 +219,10 @@ def test_whole_harness_request_survives_to_every_backend(harness, backend_name, 
             assert envelope["consumed"][key] == request[key], (
                 f"consumed field {key!r} original not recorded"
             )
+    # Gemini-only settings have no slot on another wire: recorded, never replayed.
+    for key in ("generationConfig", "safetySettings"):
+        if key in request:
+            assert envelope["consumed"][key] == request[key], f"{key!r} original not recorded"
 
     # Every backend egress carries the unknown fields onto its wire.
     name, cfg = next((n, c) for n, c in BACKEND_CONFIGS if n == backend_name)
@@ -190,7 +235,7 @@ def test_whole_harness_request_survives_to_every_backend(harness, backend_name, 
 
 
 @pytest.mark.parametrize("seed", range(8))
-@pytest.mark.parametrize("harness", ["codex", "opencode"])
+@pytest.mark.parametrize("harness", ALL_HARNESSES)
 def test_harness_request_headers_and_query_ride(harness, seed):
     """Non-credential headers and query params ride to OpenAI-family wires."""
     rng = random.Random(seed)
@@ -200,7 +245,7 @@ def test_harness_request_headers_and_query_ride(harness, seed):
         "user-agent": "codex/0.154.0",
     }
     query = {"beta": "responses=v1", "extra_param": "v2"}
-    request = copy.deepcopy(CODEX_REQUEST if harness == "codex" else OPENCODE_REQUEST)
+    request = copy.deepcopy(HARNESS_REQUESTS[harness])
 
     adapter = _adapter(harness)
     agency_context = adapter._format_context_harness_to_agency(request, headers, query)
@@ -225,7 +270,7 @@ def test_harness_request_headers_and_query_ride(harness, seed):
 
 
 @pytest.mark.parametrize("seed", range(8))
-@pytest.mark.parametrize("harness", ["codex", "opencode"])
+@pytest.mark.parametrize("harness", ALL_HARNESSES)
 def test_response_envelope_unknown_fields_reach_the_harness(harness, seed):
     """Unknown fields of the agency response ride to the harness response,
     and the provider's raw envelope fields ride with them."""

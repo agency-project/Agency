@@ -30,8 +30,12 @@ STAND_IN = "/stand-in/harness-cli"
 # native-specific files and test_daemon_seam.py).
 PTY_HARNESSES = ("claude_code", "codex", "grok", "kimi", "opencode")
 
+# The print-mode CLIs: one process per attempt with pipe output, no terminal
+# to drive (so none of the PTY driver contracts apply).
+PRINT_MODE_HARNESSES = ("antigravity", "dsh")
+
 # Every harness Agency supports, including native.
-ALL_HARNESSES = ("native", *PTY_HARNESSES)
+ALL_HARNESSES = ("native", *PTY_HARNESSES, *PRINT_MODE_HARNESSES)
 
 
 def _runtime(**overrides) -> AdapterRuntime:
@@ -48,7 +52,7 @@ def _runtime(**overrides) -> AdapterRuntime:
 
 def _patch_context_limit(monkeypatch, value):
     """Point every adapter's context-limit lookup at one deterministic value."""
-    for module in ("base", "claude_code", "codex", "grok", "kimi", "opencode"):
+    for module in ("base", "claude_code", "codex", "deepseek_harness", "grok", "kimi", "opencode"):
         monkeypatch.setattr(
             f"agency.harness.adapters.{module}.fetch_context_limit",
             lambda *args, **kwargs: value,

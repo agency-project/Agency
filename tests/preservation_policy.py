@@ -12,9 +12,11 @@ Dialect keys:
     A -- Anthropic Messages (claude_code harness; anthropic,
          bedrock-anthropic, anthropicAWS backends)
     R -- OpenAI Responses (codex harness; openai_responses backend)
-    C -- OpenAI Chat Completions (native/grok/kimi/opencode harnesses;
+    C -- OpenAI Chat Completions (native/grok/kimi/opencode/dsh harnesses;
          openai, vllm, bedrock-openai backends)
     B -- Bedrock Converse (backend only)
+    G -- Gemini generateContent (antigravity harness only; no backend speaks
+         it, so it is not in DIALECTS and has no policy cell)
 
 Policy values per (family, dialect, direction):
     PRESERVED     round-trips losslessly

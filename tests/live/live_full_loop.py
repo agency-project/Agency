@@ -2,7 +2,7 @@
 
 Unlike live_backends.py (adapter/backend translation layers against real
 providers), these tests run the REAL harness CLIs -- claude, codex, opencode,
-grok, kimi, and the native loop -- through the complete product path: a real
+grok, kimi, agy, dsh, and the native loop -- through the complete product path: a real
 docker sandbox, the engine's own harness-daemon launcher (ptrace supervision,
 config-home materialization), the host server manager (LLM handler server
 with staging, patching, affinity injection and recording), and the live
@@ -59,7 +59,16 @@ pytestmark = [pytest.mark.timeout(900)]
 
 IMAGE = os.environ.get("AGENCY_TEST_HARNESS_IMAGE", "docker.io/library/python:3.12-slim")
 
-LIVE_HARNESSES = ["native", "claude_code", "codex", "opencode", "grok", "kimi"]
+LIVE_HARNESSES = [
+    "native",
+    "claude_code",
+    "codex",
+    "opencode",
+    "grok",
+    "kimi",
+    "antigravity",
+    "dsh",
+]
 
 _INSTRUCTION = (
     "You are a live test probe. Reply to the user with exactly the token "

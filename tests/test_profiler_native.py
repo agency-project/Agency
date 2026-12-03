@@ -192,7 +192,9 @@ print(json.dumps(samples))
     assert any("pathlib" in s["name"] for s in samples)
 
 
-@pytest.mark.parametrize("engine", ["native", "claude_code", "codex", "opencode", "grok"])
+@pytest.mark.parametrize(
+    "engine", ["native", "claude_code", "codex", "opencode", "grok", "antigravity", "dsh"]
+)
 def test_common_harness_profile_contract_matches_golden(engine, monkeypatch, tmp_path):
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
     with agprof.session(tmp_path, sample_hz=0, auto_functions=False):
@@ -219,7 +221,9 @@ def test_common_harness_profile_contract_matches_golden(engine, monkeypatch, tmp
     assert summary["tool_metrics"]["latency"]["p95_ms"] is None
 
 
-@pytest.mark.parametrize("engine", ["native", "claude_code", "codex", "opencode", "grok"])
+@pytest.mark.parametrize(
+    "engine", ["native", "claude_code", "codex", "opencode", "grok", "antigravity", "dsh"]
+)
 def test_adapter_http_dispatch_reaches_real_profiler(engine, monkeypatch, tmp_path):
     import importlib
     from fastapi import FastAPI
@@ -237,8 +241,11 @@ def test_adapter_http_dispatch_reaches_real_profiler(engine, monkeypatch, tmp_pa
         "codex": "CodexAdapter",
         "opencode": "OpenCodeAdapter",
         "grok": "GrokAdapter",
+        "antigravity": "AntigravityAdapter",
+        "dsh": "DeepSeekHarnessAdapter",
     }
-    module = importlib.import_module("agency.harness.adapters." + engine)
+    modules = {"dsh": "deepseek_harness"}
+    module = importlib.import_module("agency.harness.adapters." + modules.get(engine, engine))
     config = agconfig(llmconfig(model="fixture-model", base_url="http://x/v1"))
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
     with agprof.session(tmp_path, sample_hz=0, auto_functions=False):
@@ -264,23 +271,27 @@ def test_adapter_http_dispatch_reaches_real_profiler(engine, monkeypatch, tmp_pa
             )
             app = FastAPI()
             getattr(module, classes[engine])(config).register(app, bridge)
-            path = (
-                "/v1/responses"
-                if engine == "codex"
-                else "/v1/messages"
-                if engine == "claude_code"
-                else "/v1/chat/completions"
-            )
+            path = {
+                "codex": "/v1/responses",
+                "claude_code": "/v1/messages",
+                "antigravity": "/v1beta/models/gemini-4-carbon:generateContent",
+            }.get(engine, "/v1/chat/completions")
             body = (
                 {"input": "hello"}
                 if engine == "codex"
+                else {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
+                if engine == "antigravity"
                 else {"messages": [{"role": "user", "content": "hello"}]}
             )
             with TestClient(app) as client:
                 response = client.post(
                     path,
                     json=body,
-                    headers={"Authorization": "Bearer fixture-token", "x-api-key": "fixture-token"},
+                    headers={
+                        "Authorization": "Bearer fixture-token",
+                        "x-api-key": "fixture-token",
+                        "x-goog-api-key": "fixture-token",
+                    },
                 )
             assert response.status_code == 200, response.text
             assert "done" in response.text

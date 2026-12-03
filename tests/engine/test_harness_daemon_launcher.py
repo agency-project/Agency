@@ -408,7 +408,9 @@ def test_daemon_config_forwards_adapter_and_ptrace_settings_without_credentials(
     assert not any("secret" in json.dumps(section) for section in result.values())
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex", "grok", "kimi", "opencode"])
+@pytest.mark.parametrize(
+    "harness", ["antigravity", "claude_code", "codex", "dsh", "grok", "kimi", "opencode"]
+)
 def test_all_external_harnesses_receive_a_resolved_absolute_binary_path(
     monkeypatch, tmp_path, harness
 ):
