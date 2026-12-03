@@ -113,6 +113,9 @@ class AdapterRuntime:
     # it exits. ``on_job_stop`` is called (from the tracer) when the CLI's
     # process group is stopped from the keyboard.
     on_job_stop: "Callable[[int], None]" = _discard_control_handle
+    # Environment variables injected by the daemon's local native-auth TLS
+    # proxy (HTTPS_PROXY / NODE_EXTRA_CA_CERTS) for Claude Code native login.
+    native_proxy_env: "dict[str, str] | None" = None
 
 
 class HarnessAdapter:

@@ -271,10 +271,15 @@ class _HarnessApiServer:
         self._ports = list(ports) if ports else [port]
         self._harness_backend = harness_backend
         self._server: "uvicorn.Server | None" = None
+        self._app: "FastAPI | None" = None
         self._thread: "threading.Thread | None" = None
         self._loop: "asyncio.AbstractEventLoop | None" = None
         self._sandbox_mcp_app = None
         self._persistent = live_session
+
+    @property
+    def app(self) -> "FastAPI | None":
+        return self._app
 
     @property
     def base_url(self) -> str:
@@ -293,6 +298,7 @@ class _HarnessApiServer:
                 self._loop = None
 
         app = FastAPI(lifespan=lifespan)
+        self._app = app
         self._harness_backend.register(app, self._bridge)
         app.include_router(interaction_router.build_router(self._bridge))
         app.include_router(mcp_proxy.build_router(self._bridge))
@@ -439,6 +445,7 @@ def _run_adapter_attempt(
     run_pty_execution=None,
     local_attempt_token: "str | None" = None,
     on_job_stop: "Callable[[int], None] | None" = None,
+    native_proxy_env: "dict[str, str] | None" = None,
 ) -> HarnessAttemptResult:
     attempt_token = local_attempt_token or request.attempt_token
     if not isinstance(attempt_token, str) or not attempt_token:
@@ -474,6 +481,7 @@ def _run_adapter_attempt(
             register_redirect=register_redirect,
             run_pty_execution=run_pty_execution,
             **({"on_job_stop": on_job_stop} if on_job_stop is not None else {}),
+            **({"native_proxy_env": native_proxy_env} if native_proxy_env is not None else {}),
         )
         result: AttemptResult = adapter.run_daemon_attempt(
             runtime,
@@ -542,6 +550,7 @@ class HarnessManager:
             live_session=self._persistent,
             ports=ports,
         )
+        self._native_proxy = None
         self._attempt_handler = (
             attempt_handler if attempt_handler is not None else self._run_adapter_request
         )
@@ -890,8 +899,18 @@ class HarnessManager:
                 self._register_control_handle,
                 self._register_redirect,
             )
+            native_proxy_env = (
+                self._native_proxy.proxy_environment(local_token)
+                if getattr(self, "_native_proxy", None) is not None
+                else None
+            )
+            extra_kwargs = (
+                {"native_proxy_env": native_proxy_env} if native_proxy_env is not None else {}
+            )
             if self._agconfig.agent.cli_mode:
-                return _run_adapter_attempt(*arguments, None, None, self._request_job_stop)
+                return _run_adapter_attempt(
+                    *arguments, None, None, self._request_job_stop, **extra_kwargs
+                )
             if getattr(self, "_persistent", False):
                 policy_key = (
                     bool(request.syscall_default_to_deny),
@@ -900,8 +919,8 @@ class HarnessManager:
                 runner = lambda key, factory, prompt: self._run_pty_execution(
                     (policy_key, key), factory, prompt
                 )
-                return _run_adapter_attempt(*arguments, runner, local_token)
-            return _run_adapter_attempt(*arguments)
+                return _run_adapter_attempt(*arguments, runner, local_token, **extra_kwargs)
+            return _run_adapter_attempt(*arguments, **extra_kwargs)
         except Exception as exc:
             return HarnessAttemptResult(ok=False, error_message=f"{type(exc).__name__}: {exc}")
 
@@ -913,15 +932,42 @@ class HarnessManager:
         )
         self._harness_api.start()
         try:
+            cfg = getattr(self, "_agconfig", None)
+            if (
+                cfg is not None
+                and cfg.llm.auth_mode == "native"
+                and getattr(self, "_harness", None) == "claude_code"
+            ):
+                from .native_proxy import ClaudeNativeProxy
+
+                proxy = ClaudeNativeProxy(
+                    self._harness_api._bridge.validate_token,
+                    self._harness_api.app,
+                )
+                proxy.start()
+                self._native_proxy = proxy
             return self._interaction_server.start()
         except BaseException:
+            proxy = getattr(self, "_native_proxy", None)
+            if proxy is not None:
+                proxy.stop()
+                self._native_proxy = None
             self._harness_api.stop()
             raise
 
     def stop(self) -> None:
-        self._retire_live_execution()
-        self._interaction_server.stop()
-        self._harness_api.stop()
+        try:
+            self._retire_live_execution()
+        finally:
+            try:
+                self._interaction_server.stop()
+            finally:
+                try:
+                    if getattr(self, "_native_proxy", None) is not None:
+                        self._native_proxy.stop()
+                        self._native_proxy = None
+                finally:
+                    self._harness_api.stop()
 
 
 def _parse_args(argv: "list[str] | None" = None) -> argparse.Namespace:

@@ -104,6 +104,49 @@ def test_claude_runs_in_the_workspace_with_the_callers_own_settings(tmp_path, mo
     assert not state_dir.exists()
 
 
+def test_claude_native_auth_overlay_uses_proxy_and_preserves_native_login(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "user-native-key")
+    adapter, config, binary = _adapter("claude_code", tmp_path)
+    config.llm.auth_mode = "native"
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    proxy_env = {
+        "HTTPS_PROXY": "http://agency:attempt-token@127.0.0.1:54321",
+        "https_proxy": "http://agency:attempt-token@127.0.0.1:54321",
+        "NO_PROXY": "localhost,127.0.0.1,::1",
+        "no_proxy": "localhost,127.0.0.1,::1",
+        "NODE_EXTRA_CA_CERTS": "/tmp/trust.pem",
+    }
+    rt = AdapterRuntime(
+        agconfig=config,
+        model="",
+        engine_name="engine",
+        harness_base_url=BASE_URL,
+        token=TOKEN,
+        syscall_policy=None,
+        native_proxy_env=proxy_env,
+    )
+    os.chdir(workspace)
+    config.agent.cli_mode = True
+    config.agent.cli_arguments = ["--resume"]
+    launch = adapter.prepare_cli_mode(rt)
+    try:
+        assert launch.argv[0] == str(binary)
+        assert "--model" not in launch.argv
+        assert "--autocompact" not in launch.argv
+        assert "--settings" in launch.argv
+        assert launch.argv[-1] == "--resume"
+        assert "ANTHROPIC_BASE_URL" not in launch.env
+        assert "ANTHROPIC_AUTH_TOKEN" not in launch.env
+        assert launch.env["ANTHROPIC_API_KEY"] == "user-native-key"
+        for key, value in proxy_env.items():
+            assert launch.env[key] == value
+        assert launch.env["AGPOLICY_BASE_URL"] == BASE_URL
+        assert launch.env["AGPOLICY_TOKEN"] == TOKEN
+    finally:
+        launch.cleanup()
+
+
 def test_claude_is_told_the_real_context_window(tmp_path, monkeypatch):
     monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: 400_000)
     adapter, config, _ = _adapter("claude_code", tmp_path)
