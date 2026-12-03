@@ -309,6 +309,36 @@ def test_opencode_provider_and_plugin_are_inline_config_over_the_callers(tmp_pat
         launch.cleanup()
 
 
+def test_opencode_private_config_directory_links_the_callers_own(tmp_path, monkeypatch):
+    monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: 200_000)
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    real = tmp_path / "home" / ".config" / "opencode"
+    (real / "plugin").mkdir(parents=True)
+    (real / "node_modules").mkdir()
+    (real / "AGENTS.md").write_text("caller instructions")
+    (real / "opencode.json").write_text("{}")
+    (real / "package.json").write_text("{}")
+    (real / "plugin" / "caller_plugin.js").write_text("// caller")
+    (real / "plugin" / "agpolicy_plugin.js").write_text("// caller copy that must not be written")
+    adapter, config = _unpinned_adapter("opencode", tmp_path)
+    launch = adapter.prepare_attached(_runtime(config, tmp_path))
+    try:
+        private = launch.state_dir / "config"
+        assert (private / "AGENTS.md").is_symlink()
+        assert (private / "AGENTS.md").read_text() == "caller instructions"
+        assert (private / "opencode.json").is_symlink()
+        assert (private / "plugin" / "caller_plugin.js").is_symlink()
+        # Agency's own entries are its own files, not the caller's.
+        assert not (private / "plugin" / "agpolicy_plugin.js").is_symlink()
+        assert not (private / "package.json").is_symlink()
+        assert not (private / "node_modules").is_symlink()
+        assert (real / "plugin" / "agpolicy_plugin.js").read_text().startswith("// caller copy")
+    finally:
+        launch.cleanup()
+    assert (real / "AGENTS.md").read_text() == "caller instructions"
+
+
 def test_every_harness_with_a_command_has_an_attended_launch(tmp_path):
     from agency.interactive.commands import HARNESSES
 
