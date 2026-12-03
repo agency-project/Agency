@@ -176,16 +176,32 @@ def test_codex_hook_trust_bypass_only_for_noninteractive_exec(tmp_path, cli_args
         launch.cleanup()
 
 
-def test_codex_context_window_beyond_its_default_gets_a_model_catalog(tmp_path, monkeypatch):
-    monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: 1_000_000)
+@pytest.mark.parametrize(
+    ("context_limit", "expected_window"),
+    [
+        (None, 272_000),
+        (200_000, 200_000),
+        (1_000_000, 1_000_000),
+    ],
+)
+def test_codex_always_gets_a_model_catalog(tmp_path, monkeypatch, context_limit, expected_window):
+    monkeypatch.setattr(base_module, "fetch_context_limit", lambda *a, **k: context_limit)
     adapter, config, _ = _adapter("codex", tmp_path)
     launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     try:
         overrides = _overrides(launch.argv)
-        assert "model_context_window=1000000" in overrides
-        catalog = next(o for o in overrides if o.startswith("model_catalog_json="))
-        assert (launch.state_dir / "model_catalog.json").is_file()
-        assert str(launch.state_dir) in catalog
+        if context_limit is not None:
+            assert f"model_context_window={context_limit}" in overrides
+        else:
+            assert not any(o.startswith("model_context_window=") for o in overrides)
+        catalog_override = next(o for o in overrides if o.startswith("model_catalog_json="))
+        catalog_path = launch.state_dir / "model_catalog.json"
+        assert catalog_path.is_file()
+        assert str(launch.state_dir) in catalog_override
+        entry = json.loads(catalog_path.read_text())["models"][0]
+        assert entry["slug"] == "my-model"
+        assert entry["context_window"] == expected_window
+        assert entry["max_context_window"] == expected_window
     finally:
         launch.cleanup()
 
