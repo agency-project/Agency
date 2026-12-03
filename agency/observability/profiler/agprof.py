@@ -143,7 +143,7 @@ _CGROUP_USER_REEXEC_ENV = "AGENCY_PROFILE_CGROUP_USER_REEXEC"
 _cg_registry: "dict[str, str]" = {}  # label (agname) -> cgroup dir
 _daemon_cg: "dict[str, str]" = {}  # cgroup dir -> agg kind ("conmon"/"dockerd")
 # Labels whose processes share the host's network namespace (e.g. a
-# standalone session's systemd scope). Their /proc/<pid>/net/dev is the
+# host-network cgroup scope). Their /proc/<pid>/net/dev is the
 # whole machine's traffic, so it must not be reported as theirs.
 _cg_host_network: "set[str]" = set()
 _cg_lock = threading.Lock()
@@ -830,8 +830,8 @@ def span(name: str, *, parent_context=None):
 
 def register_engine(engine: str, **coverage: str) -> None:
     """Record that *engine* ran in this session. *coverage* overrides the
-    defaults below for an engine observed some other way (e.g. a standalone
-    session whose model requests are self-reported, not host-observed)."""
+    defaults below for an engine observed some other way (e.g. an interactive
+    session or external engine with custom coverage)."""
     if not enabled():
         return
     _engine_coverage[str(engine)] = {
