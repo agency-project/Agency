@@ -16,15 +16,6 @@ class PromptPayload:
 
 
 @dataclass
-class AttachedLaunch:
-    """An attended attempt: the CLI runs in *workspace_dir* on the caller's
-    terminal with *cli_args*, and the attempt lasts until the CLI exits."""
-
-    workspace_dir: str
-    cli_args: "list[str]"
-
-
-@dataclass
 class HarnessAttemptRequest:
     prompt: PromptPayload
     harness: str
@@ -45,8 +36,6 @@ class HarnessAttemptRequest:
     # hook *names* cross this boundary, never the hook callables themselves.
     syscall_default_to_deny: bool = False
     syscall_hooked_names: "list[str] | None" = None
-    # Set for an attended session; the prompt is then unused.
-    attached: "AttachedLaunch | None" = None
 
 
 @dataclass
@@ -65,7 +54,6 @@ class HarnessAttemptResult:
 __all__ = [
     "ATTEMPT_TOKEN_HEADER",
     "PromptPayload",
-    "AttachedLaunch",
     "HarnessAttemptRequest",
     "HarnessAttemptResult",
 ]

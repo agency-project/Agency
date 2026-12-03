@@ -57,14 +57,22 @@ def test_malformed_arguments_say_what_is_wrong(argv, message):
         entry.parse_arguments(argv)
 
 
-def test_config_is_the_overrides_on_top_of_host_sandbox_defaults():
+def test_config_is_the_overrides_with_cli_mode_on():
     config = entry.build_config(
         entry.parse_arguments(["--llmconfig.model=m", "--llmconfig.base_url=http://h/v1", "codex"])
     )
     assert (config.llm.model, config.llm.base_url) == ("m", "http://h/v1")
     assert config.agent.harness == "codex"
-    assert config.sandbox.backend == "host"
+    assert config.agent.cli_mode is True
+    assert config.agent.cli_arguments == []
     assert config.ptrace.time_control is False
+
+
+def test_the_cli_arguments_reach_the_config_unchanged():
+    config = entry.build_config(
+        entry.parse_arguments(["--llmconfig.model=m", "codex", "exec", "--flag", "value"])
+    )
+    assert config.agent.cli_arguments == ["exec", "--flag", "value"]
 
 
 def test_a_model_is_required():

@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Callable
 import cloudpickle
 
 from ..harness.protocol import (
-    AttachedLaunch,
     HarnessAttemptRequest,
     HarnessAttemptResult,
     PromptPayload,
@@ -332,9 +331,8 @@ class AgentEngine:
                 # safe-boundary pause lasts longer than five minutes.
                 self._sandbox_interaction_client = handle.client(timeout_s=None)
 
-            attached = getattr(skill, "attached_launch", None)
-            if attached is not None:
-                return self._run_attached_session(skill, attached, max_steps)
+            if self.agconfig.agent.cli_mode:
+                return self._run_cli_mode_session(skill, max_steps)
 
             # Prefix retained host-only context that this harness session has
             # not incorporated yet.  Stateless harnesses have no advancing
@@ -430,8 +428,8 @@ class AgentEngine:
     # internal
     # ------------------------------------------------------------------
 
-    def _run_attached_session(self, skill, attached, max_steps) -> "agdata":
-        """An attended session: one attempt that lasts until the CLI exits.
+    def _run_cli_mode_session(self, skill, max_steps) -> "agdata":
+        """A CLI mode session: one attempt that lasts until the CLI exits.
 
         There is no prompt, output schema or retry, and the CLI's own exit
         status is the result, not a failure of the engine.
@@ -442,10 +440,9 @@ class AgentEngine:
             PromptPayload(system_instruction="", user_content=""),
             max_steps=max_steps,
             policy=skill.policy,
-            attached=attached,
         )
         if attempt.exit_code is None:
-            return agerror(attempt.error_message or "attended session did not start")
+            return agerror(attempt.error_message or "CLI mode session did not start")
         return agdata(exit_code=attempt.exit_code)
 
     def _build_prompt_payload(
@@ -511,7 +508,6 @@ class AgentEngine:
         prior_session_blob_b64: "str | None" = None,
         sandbox_mcp_tools: "list[agtool] | None" = None,
         policy: "agpolicy | None" = None,
-        attached: "AttachedLaunch | None" = None,
     ) -> HarnessAttemptResult:
         client = self._sandbox_interaction_client
         manager = self._host_server_manager
@@ -555,7 +551,6 @@ class AgentEngine:
                 if policy is not None
                 else False,
                 syscall_hooked_names=hooked_syscall_names,
-                attached=attached,
             )
             return self._run_attempt_with_watchdog(client, request)
         finally:

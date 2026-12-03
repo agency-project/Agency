@@ -663,7 +663,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             max_steps=max_steps,
         )
 
-    def attached_overlay(self, runtime, state_dir, binary, context_limit):
+    def cli_mode_overlay(self, runtime, state_dir, binary, context_limit):
         """Claude Code in the caller's own project and terminal.
 
         The caller's Claude settings, memory files, MCP servers and history
@@ -671,7 +671,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         reports to the host, and the context window, and the CLI's own
         approval prompts decide whether a tool runs.
         """
-        from .pty.attached import AttachedOverlay, tool_hooks
+        from .pty.cli_mode import CliModeOverlay, tool_hooks
 
         settings = json.dumps(
             {"hooks": tool_hooks(("PreToolUse", "PostToolUse", "PostToolUseFailure"))}
@@ -689,7 +689,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         if context_limit is not None:
             model, argv_extra, window_env = claude_code_window_settings(model, context_limit)
             env.update(window_env)
-        return AttachedOverlay(
+        return CliModeOverlay(
             argv=["--model", model, "--settings", settings, *argv_extra],
             env=env,
             removed_env=("ANTHROPIC_API_KEY",),

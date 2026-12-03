@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Callable, ClassVar, Protocol
 
 if TYPE_CHECKING:
     from ...configs.agconfig import agconfig as agconfig_cls
-    from ..protocol import AttachedLaunch
 
 
 def _discard_control_handle(_handle: object) -> None:
@@ -69,7 +68,7 @@ class AttemptResult:
     session_id: "str | None" = None
     session_blob: "bytes | None" = None
     error_message: str = ""
-    # Only an attended session reports one: the CLI's own exit status.
+    # Only a CLI mode session reports one: the CLI's own exit status.
     exit_code: "int | None" = None
 
 
@@ -119,10 +118,9 @@ class AdapterRuntime:
     )
     # Records a part of the log the harness CLI wrote itself in the per-agent data log.
     record_cli_log: "Callable[[dict], None]" = _discard_cli_log
-    # Set for an attended session: the CLI owns the caller's terminal and the
-    # attempt ends when it exits. ``on_job_stop`` is called (from the tracer)
-    # when the CLI's process group is stopped from the keyboard.
-    attached: "AttachedLaunch | None" = None
+    # In CLI mode the CLI owns the caller's terminal and the attempt ends when
+    # it exits. ``on_job_stop`` is called (from the tracer) when the CLI's
+    # process group is stopped from the keyboard.
     on_job_stop: "Callable[[int], None]" = _discard_control_handle
 
 
@@ -187,19 +185,19 @@ class HarnessAdapter:
         """Run one CLI attempt through the narrow sandbox-daemon seam."""
         raise NotImplementedError
 
-    def prepare_attached(self, runtime: AdapterRuntime):
+    def prepare_cli_mode(self, runtime: AdapterRuntime):
         """The command that runs this harness's real CLI in the caller's own
         project and terminal, with the caller's CLI settings still in effect.
 
         The caller's environment is kept. Each harness contributes only its
-        ``attached_overlay``: how its model traffic and tool hook reach Agency.
+        ``cli_mode_overlay``: how its model traffic and tool hook reach Agency.
         """
-        from .pty.attached import AttachedCommand, new_state_dir, policy_environment
+        from .pty.cli_mode import CliModeCommand, new_state_dir, policy_environment
 
         binary = self.binary()
-        state_dir = new_state_dir(f"agency-{self._HARNESS}-attached-")
+        state_dir = new_state_dir(f"agency-{self._HARNESS}-cli-mode-")
         try:
-            overlay = self.attached_overlay(
+            overlay = self.cli_mode_overlay(
                 runtime,
                 state_dir,
                 binary,
@@ -210,22 +208,20 @@ class HarnessAdapter:
                 env.pop(name, None)
             env.update(policy_environment(runtime, state_dir))
             env.update(overlay.env)
-            argv = [binary, *overlay.argv, *runtime.attached.cli_args]
-            return AttachedCommand(
-                argv, env, runtime.attached.workspace_dir, state_dir, overlay.cleanups
-            )
+            argv = [binary, *overlay.argv, *runtime.agconfig.agent.cli_arguments]
+            return CliModeCommand(argv, env, os.getcwd(), state_dir, overlay.cleanups)
         except BaseException:
             shutil.rmtree(state_dir, ignore_errors=True)
             raise
 
-    def attached_overlay(
+    def cli_mode_overlay(
         self,
         runtime: AdapterRuntime,
         state_dir: Path,
         binary: str,
         context_limit: "int | None",
     ):
-        raise NotImplementedError(f"{self._HARNESS} has no attended launch")
+        raise NotImplementedError(f"{self._HARNESS} has no CLI mode launch")
 
     def register(self, app, router) -> None:
         raise NotImplementedError
