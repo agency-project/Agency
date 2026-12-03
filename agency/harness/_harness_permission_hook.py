@@ -32,6 +32,7 @@ policy gateway is unavailable. Completion telemetry is best-effort; its
 failure never revokes an already-admitted tool call.
 """
 
+from contextlib import suppress
 import json
 import os
 import sys
@@ -71,7 +72,7 @@ def main() -> int:
         if hook_event_name in ("PostToolUse", "PostToolUseFailure"):
             _report_completion(payload, hook_event_name)
         elif hook_event_name in ("Stop", "Interrupt"):
-            _sweep_orphaned_calls(payload, hook_event_name)
+            _sweep_orphaned_calls(payload)
         else:
             _emit("deny", "Cannot check invocation admission: unknown hook event")
         return 0
@@ -263,28 +264,22 @@ def _report_completion(payload: dict, hook_event_name: str) -> None:
     _post_completion(call_id, result, error)
 
 
-def _sweep_orphaned_calls(payload: dict, hook_event_name: str) -> None:
-    """Close any pending tool spans left behind at a turn boundary (Stop /
-    Interrupt) for this session -- e.g. a tool admitted by PreToolUse that the
-    user rejected at the CLI's native approval prompt or that aborted before
-    PostToolUse. Calls belonging to other sessions (such as a concurrent
-    parent or subagent) are left untouched."""
+def _sweep_orphaned_calls(payload: dict) -> None:
+    """Close pending tool spans for this session left behind at Stop/Interrupt,
+    leaving concurrent parent/subagent sessions untouched."""
     state_dir = os.environ.get("AGPOLICY_STATE_DIR")
     if not state_dir:
         return
     try:
         names = sorted(
-            name
-            for name in os.listdir(state_dir)
-            if name.startswith(_CALL_STATE_PREFIX) and name.endswith(_CALL_STATE_SUFFIX)
+            n
+            for n in os.listdir(state_dir)
+            if n.startswith(_CALL_STATE_PREFIX) and n.endswith(_CALL_STATE_SUFFIX)
         )
     except OSError:
         return
-    if not names:
-        return
 
     event_session_id = _session_id(payload)
-    error = "Tool did not complete (rejected or aborted)"
     gateway_ok = True
     for name in names:
         path = os.path.join(state_dir, name)
@@ -292,29 +287,18 @@ def _sweep_orphaned_calls(payload: dict, hook_event_name: str) -> None:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, json.JSONDecodeError):
-            try:
+            with suppress(OSError):
                 os.remove(path)
-            except OSError:
-                pass
             continue
-        if not isinstance(data, dict):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        if isinstance(data, dict) and _session_id(data) != event_session_id:
             continue
-        file_session_id = data.get("session_id")
-        if not isinstance(file_session_id, str) or not file_session_id:
-            file_session_id = None
-        if file_session_id != event_session_id:
-            continue
-        try:
+        with suppress(OSError):
             os.remove(path)
-        except OSError:
-            pass
-        call_id = data.get("call_id")
+        call_id = data.get("call_id") if isinstance(data, dict) else None
         if call_id and gateway_ok:
-            gateway_ok = _post_completion(call_id, None, error)
+            gateway_ok = _post_completion(
+                call_id, None, "Tool did not complete (rejected or aborted)"
+            )
 
 
 def _emit(decision: str, reason: "str | None") -> None:
