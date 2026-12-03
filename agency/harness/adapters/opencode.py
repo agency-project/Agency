@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import base64
 import sqlite3
+from pathlib import Path
 from .pty.execution import MAX_SESSION_BYTES
 
 from .base import AdapterRuntime, AttemptResult, HarnessAdapter, fetch_context_limit
@@ -25,7 +26,7 @@ class OpencodeDriver(PtyDriver):
     def _configure(self, adapter, runtime, max_steps):
         self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
         plugin = adapter._write_agpolicy_plugin(self.root)
-        adapter._seed_config_dependencies(self.env["XDG_CONFIG_HOME"])
+        adapter._seed_config_dependencies(Path(self.env["XDG_CONFIG_HOME"]) / "opencode")
         adapter._write_opencode_config(
             self.root,
             runtime.harness_base_url,
@@ -134,6 +135,57 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
             max_steps=max_steps,
         )
 
+    def attached_overlay(self, runtime, state_dir, binary, context_limit):
+        """OpenCode in the caller's own project and terminal.
+
+        Agency's provider is passed as inline config that OpenCode merges over
+        the caller's own, and its tool plugin lives in a private config
+        directory.
+        """
+        from .pty.attached import AttachedOverlay
+
+        model = runtime.model or "default"
+        config_directory = state_dir / "config"
+        # A plugin in the config directory's own plugin folder is found there,
+        # so its package install stays out of the caller's config directory.
+        self._write_agpolicy_plugin(config_directory)
+        self._seed_config_dependencies(config_directory)
+        config = self._opencode_provider_config(
+            runtime.harness_base_url, runtime.token, model, context_limit
+        )
+        return AttachedOverlay(
+            env={
+                "OPENCODE_CONFIG_CONTENT": json.dumps(config),
+                "OPENCODE_CONFIG_DIR": str(config_directory),
+                "OPENCODE_DISABLE_AUTOUPDATE": "true",
+                "AGENCY_PTY_STATE": str(state_dir),
+            }
+        )
+
+    def _opencode_provider_config(
+        self, base_url: str, token: str, model: str, context_limit: "int | None"
+    ) -> dict:
+        model_entry = {"name": model}
+        if context_limit is not None:
+            # OpenCode compacts at limit.context - min(limit.output, 32_000), so
+            # these two values put that point at 90% of the real context limit.
+            reserve = max(1, min(int(context_limit * 0.1), OPENCODE_MAX_RESERVE))
+            model_entry["limit"] = {
+                "context": int(context_limit * 0.9) + reserve,
+                "output": reserve,
+            }
+        return {
+            "provider": {
+                self._PROVIDER_NAME: {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": "Agency Proxy",
+                    "options": {"baseURL": f"{base_url}/v1", "apiKey": token},
+                    "models": {model: model_entry},
+                }
+            },
+            "model": f"{self._PROVIDER_NAME}/{model}",
+        }
+
     def _write_opencode_config(
         self,
         config_home,
@@ -146,39 +198,18 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
         has_sandbox_mcp_tools: bool = False,
         context_limit: "int | None" = None,
     ) -> None:
-        model_entry = {"name": model}
-        if context_limit is not None:
-            # Without this, OpenCode has no idea how much context an
-            # unrecognized (agency-proxied) model actually has. OpenCode 1.18.15
-            # compacts once a step's tokens reach
-            #   limit.context - min(limit.output, 32_000)
-            # (session/overflow.ts) and requires limit.output alongside
-            # limit.context. Both are set so that this lands on 90% of the
-            # real limit, as in the native harness: limit.output is OpenCode's
-            # reserve, not what Agency asks the backend for.
-            reserve = max(1, min(int(context_limit * 0.1), OPENCODE_MAX_RESERVE))
-            model_entry["limit"] = {
-                "context": int(context_limit * 0.9) + reserve,
-                "output": reserve,
+        config = self._opencode_provider_config(base_url, token, model, context_limit)
+        config.update(
+            {
+                # Agency owns session titles. Keep
+                # that auxiliary generation out of the invocation's model channel
+                # and final-answer checkpoints (OpenCode's built-in title agent).
+                "agent": {"title": {"disable": True}},
+                # Per opencode.ai/docs/config's `plugin` array: local plugins are
+                # referenced by file:// URL alongside npm-package version specs.
+                "plugin": [f"file://{plugin_path}"],
             }
-        config = {
-            "provider": {
-                self._PROVIDER_NAME: {
-                    "npm": "@ai-sdk/openai-compatible",
-                    "name": "Agency Proxy",
-                    "options": {"baseURL": f"{base_url}/v1", "apiKey": token},
-                    "models": {model: model_entry},
-                }
-            },
-            "model": f"{self._PROVIDER_NAME}/{model}",
-            # Agency owns session titles. Keep
-            # that auxiliary generation out of the invocation's model channel
-            # and final-answer checkpoints (OpenCode's built-in title agent).
-            "agent": {"title": {"disable": True}},
-            # Per opencode.ai/docs/config's `plugin` array: local plugins are
-            # referenced by file:// URL alongside npm-package/version specs.
-            "plugin": [f"file://{plugin_path}"],
-        }
+        )
         if max_steps is not None:
             config["agent"]["build"] = {"steps": max_steps}
         # The Agency MCP servers, in OpenCode's own dialect (1.19.x maps
@@ -202,14 +233,12 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
         plugin_dir = config_home / "plugin"
         plugin_dir.mkdir(parents=True, exist_ok=True)
         plugin_path = plugin_dir / "agpolicy_plugin.js"
-        from pathlib import Path
-
         plugin_path.write_bytes(
             (Path(__file__).parent / "pty" / "_opencode_pty_plugin.js").read_bytes()
         )
         return plugin_path
 
-    def _seed_config_dependencies(self, xdg_config_home) -> None:
+    def _seed_config_dependencies(self, directory) -> None:
         """Mark opencode's config-dir plugin SDK install as already done.
 
         With any plugin configured, opencode npm-installs @opencode-ai/plugin
@@ -219,12 +248,10 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
         imports only Node built-ins and never needs the SDK. opencode skips
         the install when node_modules exists and package-lock.json already
         lists every package.json dependency."""
-        from pathlib import Path
-
         from ..pins import harness_pins
 
         dependencies = {"@opencode-ai/plugin": harness_pins()["opencode"]}
-        directory = Path(xdg_config_home) / "opencode"
+        directory = Path(directory)
         (directory / "node_modules").mkdir(parents=True, exist_ok=True)
         (directory / "package.json").write_text(json.dumps({"dependencies": dependencies}))
         (directory / "package-lock.json").write_text(

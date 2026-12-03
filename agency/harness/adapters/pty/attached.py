@@ -8,9 +8,16 @@ attempt lasts until the CLI exits.
 
 from __future__ import annotations
 
+import datetime
+import fcntl
+import json
 import os
+import re
+import shlex
 import shutil
+import sys
 import tempfile
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -34,8 +41,125 @@ class AttachedCommand:
             shutil.rmtree(self.state_dir, ignore_errors=True)
 
 
+@dataclass
+class AttachedOverlay:
+    """What one harness adds to the caller's own CLI setup: arguments placed
+    before the caller's, environment variables, and variables to drop."""
+
+    argv: "list[str]" = field(default_factory=list)
+    env: "dict[str, str]" = field(default_factory=dict)
+    removed_env: "tuple[str, ...]" = ()
+    cleanups: "list[Callable[[], None]]" = field(default_factory=list)
+
+
 def new_state_dir(prefix: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=prefix))
+
+
+def permission_hook_command() -> str:
+    """The shell command every CLI's tool hook runs: the admission and
+    telemetry hook shared by all harnesses."""
+    hook_path = Path(__file__).parent.parent.parent / "_harness_permission_hook.py"
+    return shlex.join([sys.executable, str(hook_path)])
+
+
+def tool_hooks(events: "tuple[str, ...]") -> "dict[str, list[dict]]":
+    """The permission hook registered for each event, in the matcher-group
+    layout Claude Code, Grok and Kimi share."""
+    group = {"hooks": [{"type": "command", "command": permission_hook_command()}]}
+    return {event: [group] for event in events}
+
+
+def merged_toml_text(existing_text: str, additions: dict) -> str:
+    """*existing_text* with *additions* merged in: tables merge, lists are
+    extended and any other value is replaced. Comments in the original are
+    not kept."""
+    merged = _merge_settings(tomllib.loads(existing_text), additions)
+    return "".join(f"{_toml_key(key)} = {_toml_value(value)}\n" for key, value in merged.items())
+
+
+def _merge_settings(base: dict, additions: dict) -> dict:
+    merged = dict(base)
+    for key, value in additions.items():
+        current = merged.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            merged[key] = _merge_settings(current, value)
+        elif isinstance(current, list) and isinstance(value, list):
+            merged[key] = [*current, *value]
+        else:
+            merged[key] = value
+    return merged
+
+
+def _toml_key(key: str) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else json.dumps(key)
+
+
+def _toml_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    if isinstance(value, (datetime.date, datetime.time)):
+        return value.isoformat()
+    return json.dumps(value)
+
+
+def agency_cli_homes_root() -> Path:
+    return Path.home() / ".local" / "share" / "agency" / "cli_homes"
+
+
+def home_with_replaced_files(
+    real_home: Path,
+    private_home: Path,
+    replacements: "dict[str, str]",
+    unshared: "tuple[str, ...]" = (),
+) -> Path:
+    """Bring *private_home*, a CLI home Agency owns, up to date: every entry
+    of the caller's *real_home* is linked, so sessions, credentials and caches
+    stay shared, except the *unshared* names that would tie the CLI to another
+    running instance. *replacements* maps file names to the text they get
+    instead. Anything else already in *private_home* is left as it is."""
+    private_home.mkdir(parents=True, exist_ok=True)
+    for entry in private_home.iterdir():
+        stale = entry.is_symlink() and (
+            entry.name in replacements
+            or entry.name in unshared
+            or not (real_home / entry.name).exists()
+        )
+        if stale:
+            entry.unlink()
+    if real_home.is_dir():
+        for entry in real_home.iterdir():
+            target = private_home / entry.name
+            if entry.name in replacements or entry.name in unshared or os.path.lexists(target):
+                continue
+            target.symlink_to(entry)
+    for name, text in replacements.items():
+        pending = private_home / f".{name}.pending"
+        pending.write_text(text)
+        os.replace(pending, private_home / name)
+    return private_home
+
+
+def cli_home(name: str, state_dir: Path, cleanups: "list[Callable[[], None]]") -> Path:
+    """Where a CLI that reads its settings only from its home runs: one
+    directory per CLI that outlives the session, so what the CLI keeps there
+    persists. Its config.toml holds this session's gateway address, so only
+    one session can use it at a time; a concurrent session gets a throwaway
+    home inside *state_dir*."""
+    root = agency_cli_homes_root()
+    root.mkdir(parents=True, exist_ok=True)
+    lock = open(root / f"{name}.lock", "w")  # noqa: SIM115
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        return state_dir / f"{name}-home"
+    cleanups.append(lock.close)
+    return root / name
 
 
 def policy_environment(runtime, state_dir: Path) -> "dict[str, str]":

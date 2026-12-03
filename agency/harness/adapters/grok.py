@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import anyio
 import os
+from pathlib import Path
 
 from fastapi import Request
 
@@ -210,6 +211,51 @@ class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
             prior_session_blob=prior_session_blob,
             max_steps=max_steps,
         )
+
+    def attached_overlay(self, runtime, state_dir, binary, context_limit):
+        """Grok in the caller's own project and terminal.
+
+        Grok skips its own sign-in only for a model defined in config.toml, so
+        it runs from Agency's own home that links the caller's entries and holds
+        their config.toml with Agency's model and tool hooks merged in. Grok's
+        own approval prompts still decide whether a tool runs.
+        """
+        from .pty.attached import (
+            AttachedOverlay,
+            cli_home,
+            home_with_replaced_files,
+            merged_toml_text,
+            tool_hooks,
+        )
+
+        model_entry = {
+            "model": runtime.model or "default",
+            "base_url": f"{runtime.harness_base_url}/v1",
+            "api_key": runtime.token,
+            "api_backend": "chat_completions",
+        }
+        if context_limit is not None:
+            model_entry["context_window"] = int(context_limit)
+        additions = {
+            "auto_update": False,
+            "models": {"default": self._MODEL_NAME},
+            "model": {self._MODEL_NAME: model_entry},
+            "ui": {"prompt_suggestions": False},
+            "hooks": tool_hooks(("PreToolUse", "PostToolUse")),
+        }
+        real_home = Path(os.environ.get("GROK_HOME") or Path.home() / ".grok")
+        config_file = real_home / "config.toml"
+        existing = config_file.read_text() if config_file.is_file() else ""
+        text = merged_toml_text(existing, additions)
+        overlay = AttachedOverlay(argv=["--leader-socket", str(state_dir / "leader.sock")])
+        home = home_with_replaced_files(
+            real_home,
+            cli_home("grok", state_dir, overlay.cleanups),
+            {"config.toml": text},
+            unshared=("leader.sock",),
+        )
+        overlay.env["GROK_HOME"] = str(home)
+        return overlay
 
     def _write_grok_config(
         self,

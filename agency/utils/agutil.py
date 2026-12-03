@@ -302,8 +302,11 @@ def _ensure_owned_by_us(path: Path) -> None:
 
 
 def launched_as_interactive_command(argv=None) -> bool:
-    """Whether this process is ``agency [options] claude|codex ...``. Such a
+    """Whether this process is ``agency [options] COMMAND ...`` for a CLI Agency
+    runs on the caller's terminal. Such a
     run happens inside someone else's project, where Agency leaves no files."""
+    from ..interactive.commands import HARNESSES
+
     argv = list(sys.argv if argv is None else argv)
     if not argv or Path(argv[0]).name not in ("agency", "cli.py", "-m"):
         return False
@@ -311,7 +314,7 @@ def launched_as_interactive_command(argv=None) -> bool:
     for token in argv[1:]:
         if skip_value:
             skip_value = False
-        elif token in ("claude", "codex"):
+        elif token in HARNESSES:
             return True
         elif token in ("--cwd", "--port", "--policy"):
             skip_value = True

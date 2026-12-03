@@ -1,6 +1,7 @@
-# Tutorial: Claude Code and Codex in your terminal
+# Tutorial: a coding CLI in your terminal
 
-`agency claude` and `agency codex` run the real CLI in the terminal you are
+`agency claude`, `agency codex`, `agency grok`, `agency kimi` and
+`agency opencode` run the real CLI in the terminal you are
 already in, in your own project, through the same agent, orchestrator, engine
 and harness daemon as a managed run. The model calls go through Agency's model
 handler, so you choose the backend with `agconfig` settings on the command
@@ -9,7 +10,8 @@ line. Agency prints nothing to your terminal; its output goes to a log file.
 ## Before you start
 
 - Linux x86-64 and this checkout installed with `uv sync --locked --python 3.12`.
-- The pinned CLI installed: `uv run agency install-harnesses claude_code codex`.
+- The pinned CLI installed: `uv run agency install-harnesses claude_code codex grok kimi opencode`
+  (or just the ones you use).
   Agency runs the pinned version, not the one on your `PATH`; point at another
   build with `--harnessadapterconfig.binary_path=/absolute/path`.
 - A model backend Agency can call, for example an OpenAI-compatible endpoint.

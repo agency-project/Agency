@@ -1,4 +1,4 @@
-"""``agency [options] claude|codex [CLI arguments]``.
+"""``agency [options] COMMAND [CLI arguments]`` for each CLI in `commands.HARNESSES`.
 
 Boots one agent through the orchestrator and engine like any managed run,
 on the host sandbox: the engine starts the harness daemon, which launches the
@@ -16,16 +16,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .commands import HARNESSES
 from .config_args import ConfigOverrideError, apply_override, is_override
 
 DEFAULT_DASHBOARD_PORT = 7860
 
-# command -> (agent.harness value, display name)
-HARNESSES = {"claude": ("claude_code", "Claude Code"), "codex": ("codex", "Codex")}
-
 USAGE = """\
 usage: agency [--cwd DIR] [--port PORT] [--policy FILE] [--NAMESPACE.FIELD=VALUE ...]
-              {claude,codex} [CLI arguments ...]
+              {claude,codex,grok,kimi,opencode} [CLI arguments ...]
 
 Options before the command are Agency's; everything after it goes to the CLI.
   --cwd DIR                 directory the CLI works in (default: current)
@@ -85,7 +83,7 @@ def parse_arguments(argv: "list[str]") -> Arguments:
         else:
             raise UsageError(f"unexpected argument {token!r} before the command")
         index += 1
-    raise UsageError("expected a command: claude or codex")
+    raise UsageError(f"expected a command: {', '.join(HARNESSES)}")
 
 
 def build_config(arguments: Arguments):
