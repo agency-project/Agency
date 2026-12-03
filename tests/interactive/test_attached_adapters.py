@@ -135,7 +135,12 @@ def test_codex_keeps_the_callers_home_and_passes_agency_as_overrides(tmp_path, m
         assert f'model_providers.agency-proxy.base_url="{BASE_URL}/v1"' in overrides
         assert 'model_providers.agency-proxy.wire_api="responses"' in overrides
         hooks = [o for o in overrides if o.startswith("hooks.")]
-        assert [h.split("=", 1)[0] for h in hooks] == ["hooks.PreToolUse", "hooks.PostToolUse"]
+        assert [h.split("=", 1)[0] for h in hooks] == [
+            "hooks.PreToolUse",
+            "hooks.PostToolUse",
+            "hooks.Stop",
+            "hooks.Interrupt",
+        ]
         assert all("_harness_permission_hook.py" in h for h in hooks)
         # Agency's tools are not added to the caller's session.
         assert not any(o.startswith("mcp_servers") for o in overrides)
