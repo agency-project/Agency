@@ -1087,8 +1087,11 @@ class TestRunUnshared:
             seen["args"], seen["kw"] = args, kw
             return proc
 
-        with patch.object(
-            _chroot_mod, "_chroot_unshare_prefix", return_value=prefix or ["unshare"]
+        # A host's cgroup mechanism would add its own subprocess calls to the
+        # patched Popen; the argv under test is the one without it.
+        with (
+            patch.object(sb, "_cgroup_driver", return_value=None),
+            patch.object(_chroot_mod, "_chroot_unshare_prefix", return_value=prefix or ["unshare"]),
         ):
             with patch.object(_chroot_mod.subprocess, "Popen", popen):
                 result = sb._run_unshared("echo hi", timeout=kwargs.pop("timeout", 5), **kwargs)
@@ -1191,9 +1194,10 @@ def _lines(sb=None):
 class TestJailSetupLines:
     def test_no_host_system_directory_is_mounted_into_the_jail(self):
         """The jail owns a full filesystem copied from the shared template;
-        host system directories must never be mounted over it."""
+        host system directories must never be mounted over it. The one
+        exception is /proc, which has no copy to own."""
         _sb, lines = _lines()
-        system_mounts = [l for l in lines if re.match(r"mount --rbind /(?!dev/)", l)]
+        system_mounts = [l for l in lines if re.match(r"mount --rbind /(?!dev/|proc )", l)]
         assert system_mounts == []
 
     def test_a_bare_bind_is_never_used_for_directories(self):
@@ -1244,11 +1248,11 @@ class TestJailSetupLines:
         root = str(sb._root)
         assert f"mkdir -p {root}/dev/shm" in lines and f"chmod 1777 {root}/dev/shm" in lines
 
-    def test_proc_is_left_as_an_empty_directory_and_never_mounted(self):
+    def test_the_host_proc_is_rbind_mounted_and_no_fresh_procfs_is_mounted(self):
         sb, lines = _lines()
-        joined = "\n".join(lines)
         assert f"mkdir -p {sb._root}/proc" in lines
-        assert "-t proc" not in joined and "/proc " not in joined.replace(f"{sb._root}/proc", "")
+        assert f"mount --rbind /proc {sb._root}/proc" in lines
+        assert "-t proc" not in "\n".join(lines)
 
     def test_workspace_and_tmp_exist_in_every_jail(self):
         sb, lines = _lines()
@@ -1444,9 +1448,14 @@ class TestJailFilesystem:
         assert rc == 0
         assert not os.path.exists(f"/dev/shm/{name}")
 
-    def test_proc_is_an_empty_directory_inside_the_jail(self, sb):
-        output, rc = sb.exec("ls -A /proc | wc -l")
-        assert (rc, output.strip()) == (0, "0")
+    def test_the_jail_sees_a_working_proc_for_its_own_process(self, sb):
+        """Bun aborts without /proc/self/exe and the harness daemon reads its
+        own /proc/self/stat; the jail has no PID namespace, so /proc is the host's."""
+        output, rc = sb.exec("readlink /proc/self/exe && cut -d' ' -f1 /proc/self/stat; echo $$")
+        assert rc == 0
+        exe, stat_pid, shell_pid = output.split()
+        assert exe.startswith("/")
+        assert stat_pid.isdigit()
 
     def test_inside_root_is_the_host_user_so_files_are_owned_by_the_host_user(self, sb):
         output, rc = sb.exec("id -u && echo data > /workspace/owned.txt")

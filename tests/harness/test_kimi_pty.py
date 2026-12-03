@@ -361,6 +361,28 @@ def test_transcript_completion_survives_a_missing_stop_hook(driver):
     ]
 
 
+def test_a_cancelled_turn_is_an_interrupt_not_a_stop(driver):
+    """Kimi writes turn.ended (reason cancelled) and runs its Stop hook for a
+    turn the user interrupted; neither may end the attempt, or a redirect
+    would find the attempt already stopped."""
+    driver.session_id = SESSION
+    _transcript(
+        driver,
+        [
+            {"type": "turn.ended", "turnId": 0, "reason": "cancelled"},
+            {"type": "turn.ended", "turnId": 1, "reason": "completed"},
+        ],
+    )
+    assert driver.events() == [
+        {"kind": "interrupt", "turn_id": "0", "text": ""},
+        {"kind": "stop", "turn_id": "1", "text": ""},
+    ]
+    driver._last_turn_id = "0"
+    _hook(driver, hook_event_name="Stop", session_id=SESSION)
+    stop_hook = [event for event in driver.events() if event["turn_id"] == "0"]
+    assert {event["kind"] for event in stop_hook} == {"interrupt"}
+
+
 def test_completion_reads_answer_and_usage_from_the_transcript(driver):
     driver.session_id = SESSION
     _transcript(

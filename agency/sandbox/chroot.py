@@ -44,6 +44,10 @@ this backend's code can route around -- nothing short of not chrooting at
 all (defeating the entire point of this backend) fixes it. Untested against
 AMD/ROCm, which may not carry the same restriction.
 
+(The module's notes below on /proc: a fresh procfs and a plain bind of the host's
+are refused, but `mount --rbind /proc` works, so the jail does see the host's
+/proc; see `_setup_lines()`.)
+
 Background-process tracking is PGID-only here -- there is no baseline-diff
 or before/after BGPIDS mechanism the way docker/podman (and an earlier
 version of this backend) use. Reading a jailed `/proc` at all has its own
@@ -815,10 +819,11 @@ class _ChrootBackend(agsandbox_backend):
         directories is mounted -- only device files, the caller-configured
         mounts, and the fixed directory skeleton below.
 
-        Does not attempt to mount /proc inside the jail -- see module
-        docstring for why that's refused by the kernel for both a fresh
-        instance and a bind mount, and how PID tracking works around it
-        instead (`_read_proc_table()`/`_exec_with_pid_tracking()`).
+        /proc is the host's, mounted with --rbind: a fresh procfs, or a plain
+        --bind of the host's, is refused in a namespace that owns no PID
+        namespace, but a recursive bind is allowed. PID tracking still reads the
+        host's /proc from outside the jail (`_read_proc_table()`/
+        `_exec_with_pid_tracking()`).
         """
         root = str(self._root)
         lines: "list[str]" = []
@@ -875,7 +880,11 @@ class _ChrootBackend(agsandbox_backend):
                     f"mount -o remount,bind,ro {shlex.quote(jail_path)} 2>/dev/null || true"
                 )
         lines.append(f"mkdir -p {shlex.quote(root + '/workspace')}")
-        lines.append(f"mkdir -p {shlex.quote(root + '/proc')}")  # left empty, see module docstring
+        # The host's /proc, since there is no PID namespace to own a fresh one.
+        # Runtimes read /proc/self/exe (Bun aborts without it, Node and Codex
+        # warn), and the harness daemon reads its own /proc/self/stat.
+        lines.append(f"mkdir -p {shlex.quote(root + '/proc')}")
+        lines.append(f"mount --rbind /proc {shlex.quote(root + '/proc')}")
         lines.append(f"mkdir -p {shlex.quote(root + '/tmp')}")
         return lines
 

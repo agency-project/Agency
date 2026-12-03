@@ -223,23 +223,8 @@ class _GoldenReplay(_MockBackend):
         return super().dispatch(request)
 
 
-_KIMI_INTERRUPT_BUG = pytest.mark.xfail(
-    reason="Kimi's interrupt handling ends the whole session (StopFailure: "
-    "session ended) instead of just the current turn, so the golden "
-    "redirect phase cannot complete. Tracked for a driver fix; all "
-    "other lifecycle phases pass up to that point.",
-    strict=True,
-)
-
-
 @pytest.mark.timeout(420)
-@pytest.mark.parametrize(
-    "harness",
-    [
-        pytest.param(name, marks=_KIMI_INTERRUPT_BUG) if name == "kimi" else name
-        for name in HARNESSES
-    ],
-)
+@pytest.mark.parametrize("harness", HARNESSES)
 def test_golden_execution(
     harness, product_sandbox, golden_image, harness_ready, golden_profile, monkeypatch
 ):
