@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import anyio
+import gzip
 import json
 import os
 import subprocess
 import uuid
+import zlib
 from functools import partial
 from pathlib import Path
 
@@ -515,6 +517,20 @@ def _sse(event_type: str, data: dict) -> str:
     return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
 
 
+def _decode_json_body(raw: bytes, encoding: str) -> dict:
+    enc = (encoding or "").strip().lower()
+    if enc == "gzip":
+        raw = gzip.decompress(raw)
+    elif enc == "deflate":
+        raw = zlib.decompress(raw)
+    elif enc and enc != "identity":
+        raise ValueError(f"unsupported content-encoding: {encoding!r}")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("request body must be a JSON object")
+    return parsed
+
+
 def _provider_error_response(exc):
     from fastapi.responses import JSONResponse, Response
 
@@ -687,42 +703,65 @@ class CodexAdapter(HarnessAdapter):
         Codex's own approval prompts decide whether a tool runs.
         """
         from .pty.cli_mode import CliModeOverlay, permission_hook_command
+        from ..native_auth import AGENCY_NATIVE_TOKEN_HEADER, CODEX_NATIVE_PROVIDER_NAME
 
-        model = runtime.model or "default"
-        provider = f"model_providers.{self._PROVIDER_NAME}"
-        settings: "list[tuple[str, object]]" = [
-            ("model", model),
-            ("model_provider", self._PROVIDER_NAME),
-            (f"{provider}.name", "Agency Proxy"),
-            (f"{provider}.base_url", f"{runtime.harness_base_url}/v1"),
-            (f"{provider}.env_key", self._ENV_KEY_NAME),
-            (f"{provider}.wire_api", "responses"),
-        ]
-        for config_name, field in (
-            ("model_reasoning_effort", "reasoning_effort"),
-            ("model_reasoning_summary", "reasoning_summary"),
-        ):
-            value = getattr(self.agconfig.llm, field, None)
-            if value is not None:
-                settings.append((config_name, value))
-        for name in ("request_max_retries", "stream_max_retries"):
-            value = getattr(self.agconfig.llm, "codex_" + name, None)
-            if value is not None:
-                settings.append((f"{provider}.{name}", int(value)))
-        if context_limit is not None:
-            settings.append(("model_context_window", int(context_limit)))
-        # Custom providers like `agency-proxy` have no built-in Codex catalog,
-        # so Codex emits a missing-metadata warning unless a catalog entry is
-        # supplied for the configured model slug.
-        catalog_window = (
-            int(context_limit) if context_limit is not None else CODEX_UNKNOWN_MODEL_MAX_WINDOW
-        )
-        catalog = state_dir / "model_catalog.json"
-        catalog.write_text(json.dumps(codex_model_catalog(model, catalog_window)))
-        settings.append(("model_catalog_json", str(catalog)))
         overrides: "list[str]" = []
-        for key, value in settings:
-            overrides += ["-c", f"{key}={json.dumps(value)}"]
+        if runtime.agconfig.llm.auth_mode == "native":
+            # Native login keeps Codex's own OpenAI/ChatGPT authentication,
+            # model selection, history, and compaction; Agency's local route
+            # token travels in a separate env-backed header stripped before
+            # upstream dispatch.
+            provider = f"model_providers.{CODEX_NATIVE_PROVIDER_NAME}"
+            native_settings: "list[tuple[str, object]]" = [
+                ("model_provider", CODEX_NATIVE_PROVIDER_NAME),
+                (f"{provider}.name", "OpenAI (Agency)"),
+                (f"{provider}.base_url", f"{runtime.harness_base_url}/v1"),
+                (f"{provider}.wire_api", "responses"),
+                (f"{provider}.requires_openai_auth", True),
+                (f"{provider}.supports_websockets", True),
+            ]
+            for key, value in native_settings:
+                overrides += ["-c", f"{key}={json.dumps(value)}"]
+            overrides += [
+                "-c",
+                f"{provider}.env_http_headers="
+                f"{{{json.dumps(AGENCY_NATIVE_TOKEN_HEADER)}={json.dumps(self._ENV_KEY_NAME)}}}",
+            ]
+        else:
+            model = runtime.model or "default"
+            provider = f"model_providers.{self._PROVIDER_NAME}"
+            settings: "list[tuple[str, object]]" = [
+                ("model", model),
+                ("model_provider", self._PROVIDER_NAME),
+                (f"{provider}.name", "Agency Proxy"),
+                (f"{provider}.base_url", f"{runtime.harness_base_url}/v1"),
+                (f"{provider}.env_key", self._ENV_KEY_NAME),
+                (f"{provider}.wire_api", "responses"),
+            ]
+            for config_name, field in (
+                ("model_reasoning_effort", "reasoning_effort"),
+                ("model_reasoning_summary", "reasoning_summary"),
+            ):
+                value = getattr(self.agconfig.llm, field, None)
+                if value is not None:
+                    settings.append((config_name, value))
+            for name in ("request_max_retries", "stream_max_retries"):
+                value = getattr(self.agconfig.llm, "codex_" + name, None)
+                if value is not None:
+                    settings.append((f"{provider}.{name}", int(value)))
+            if context_limit is not None:
+                settings.append(("model_context_window", int(context_limit)))
+            # Custom providers like `agency-proxy` have no built-in Codex catalog,
+            # so Codex emits a missing-metadata warning unless a catalog entry is
+            # supplied for the configured model slug.
+            catalog_window = (
+                int(context_limit) if context_limit is not None else CODEX_UNKNOWN_MODEL_MAX_WINDOW
+            )
+            catalog = state_dir / "model_catalog.json"
+            catalog.write_text(json.dumps(codex_model_catalog(model, catalog_window)))
+            settings.append(("model_catalog_json", str(catalog)))
+            for key, value in settings:
+                overrides += ["-c", f"{key}={json.dumps(value)}"]
         command = json.dumps(permission_hook_command())
         for event in ("PreToolUse", "PostToolUse", "Stop", "Interrupt"):
             overrides += [
@@ -803,25 +842,66 @@ class CodexAdapter(HarnessAdapter):
         (config_home / "config.toml").write_text(toml_text)
 
     def register(self, app, router) -> None:
-        from fastapi.responses import JSONResponse
+        from fastapi.responses import JSONResponse, Response
+
+        from ...llm.message_store import extract_native_auth_headers
+        from ..native_auth import AGENCY_NATIVE_TOKEN_HEADER
 
         def _auth_error():
             return JSONResponse(
                 {"error": {"message": "unknown or missing bearer token"}}, status_code=401
             )
 
-        @app.post("/v1/responses")
-        async def responses(request: Request):
-            token = extract_bearer_token(request)
+        def _request_token(request: Request) -> "str | None":
+            if self.agconfig.llm.auth_mode == "native":
+                return request.headers.get(AGENCY_NATIVE_TOKEN_HEADER)
+            return extract_bearer_token(request)
+
+        async def _forward_native_aux(request: Request):
+            if self.agconfig.llm.auth_mode != "native":
+                return JSONResponse({"error": {"message": "not found"}}, status_code=404)
+            token = _request_token(request)
             if not token or not router.validate_token(token):
                 return _auth_error()
-            body = await request.json()
-            model = router.resolve_model(token)
-            native = self.agconfig.llm.provider == "openai_responses"
+            raw = await request.body()
+            native_auth_headers = extract_native_auth_headers(request.headers)
+            status, resp_headers, resp_body = await router.native_passthrough_http(
+                token,
+                request.method,
+                request.url.path,
+                query=request.url.query,
+                headers=dict(request.headers),
+                content=raw,
+                native_auth_headers=native_auth_headers,
+            )
+            return Response(content=resp_body, status_code=status, headers=resp_headers)
+
+        @app.post("/v1/responses")
+        async def responses(request: Request):
+            token = _request_token(request)
+            if not token or not router.validate_token(token):
+                return _auth_error()
+            native_auth = self.agconfig.llm.auth_mode == "native"
+            try:
+                raw = await request.body()
+                body = _decode_json_body(raw, request.headers.get("content-encoding", ""))
+            except (ValueError, UnicodeError, zlib.error, OSError):
+                return JSONResponse(
+                    {"error": {"message": "invalid or unsupported JSON request body"}},
+                    status_code=400,
+                )
+            model = body.get("model", "") if native_auth else router.resolve_model(token)
+            native = self.agconfig.llm.provider == "openai_responses" or native_auth
             if not native:
                 await self._report_untranslated_fields(router, token, body)
             agency_context = self._format_context_harness_to_agency(
                 body, request.headers, request.query_params
+            )
+            native_auth_headers = (
+                extract_native_auth_headers(request.headers) if native_auth else None
+            )
+            dispatch_kwargs = (
+                {"native_auth_headers": native_auth_headers} if native_auth_headers else {}
             )
             # Keep routing request-local: one adapter serves multiple tokens.
             tool_routes = _responses_tool_routes(body)
@@ -834,6 +914,7 @@ class CodexAdapter(HarnessAdapter):
                     partial(self._format_agency_stream_to_harness, tool_routes=tool_routes),
                     keepalive_frame=None,
                     keepalive_s=0,
+                    **dispatch_kwargs,
                 )
                 # This adapter already buffers through `done`; see
                 # start_streaming_response for why the first frame comes first.
@@ -842,7 +923,7 @@ class CodexAdapter(HarnessAdapter):
                 )
             try:
                 agency_response = await anyio.to_thread.run_sync(
-                    router.dispatch, token, agency_context
+                    lambda: router.dispatch(token, agency_context, **dispatch_kwargs)
                 )
             except Exception as exc:
                 response = _provider_error_response(exc)
@@ -859,6 +940,22 @@ class CodexAdapter(HarnessAdapter):
                     status_code=502,
                 )
             return JSONResponse(payload)
+
+        @app.post("/v1/responses/compact")
+        async def responses_compact(request: Request):
+            return await _forward_native_aux(request)
+
+        @app.get("/v1/responses/{response_id}")
+        async def responses_get(request: Request, response_id: str):
+            return await _forward_native_aux(request)
+
+        @app.post("/v1/responses/{response_id}/cancel")
+        async def responses_cancel(request: Request, response_id: str):
+            return await _forward_native_aux(request)
+
+        @app.get("/v1/models")
+        async def models_list(request: Request):
+            return await _forward_native_aux(request)
 
     async def _report_untranslated_fields(self, router, token, body: dict) -> None:
         """Say once, in the agent's own log, which request fields Codex set
@@ -889,7 +986,10 @@ class CodexAdapter(HarnessAdapter):
     def _format_context_harness_to_agency(
         self, raw_request: dict, headers=None, query_params=None
     ) -> dict:
-        if self.agconfig.llm.provider == "openai_responses":
+        if (
+            self.agconfig.llm.provider == "openai_responses"
+            or self.agconfig.llm.auth_mode == "native"
+        ):
             from ...llm.responses_native import context_from_request
 
             return context_from_request(raw_request, headers, query_params)

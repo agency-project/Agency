@@ -302,6 +302,38 @@ def test_codex_keeps_the_callers_home_and_passes_agency_as_overrides(tmp_path, m
         launch.cleanup()
 
 
+def test_codex_native_auth_overlay_uses_requires_openai_auth_and_separate_header(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "user-codex"))
+    adapter, config, binary = _adapter("codex", tmp_path)
+    config.llm.auth_mode = "native"
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=("resume", "--last")))
+    try:
+        assert launch.argv[0] == str(binary)
+        assert launch.argv[-2:] == ["resume", "--last"]
+        assert TOKEN not in " ".join(launch.argv)
+        assert launch.env["CODEX_HOME"] == str(tmp_path / "user-codex")
+        assert launch.env["AGENCY_PROXY_API_KEY"] == TOKEN
+
+        overrides = _overrides(launch.argv)
+        parsed = tomllib.loads("\n".join(overrides))
+        assert "model" not in parsed
+        assert "model_context_window" not in parsed
+        assert "model_catalog_json" not in parsed
+        assert parsed["model_provider"] == "agency_native"
+        provider = parsed["model_providers"]["agency_native"]
+        assert provider["base_url"] == f"{BASE_URL}/v1"
+        assert provider["wire_api"] == "responses"
+        assert provider["requires_openai_auth"] is True
+        assert provider["supports_websockets"] is True
+        assert provider["env_http_headers"] == {"x-agency-token": "AGENCY_PROXY_API_KEY"}
+        assert "env_key" not in provider
+        assert set(parsed["hooks"]) == {"PreToolUse", "PostToolUse", "Stop", "Interrupt"}
+    finally:
+        launch.cleanup()
+
+
 def test_codex_without_a_shared_daemon_gets_no_daemon_option(tmp_path):
     adapter, config, _ = _adapter("codex", tmp_path, daemon_option=False)
     launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
