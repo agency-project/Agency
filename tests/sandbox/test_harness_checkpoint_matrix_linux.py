@@ -28,7 +28,6 @@ from tests.product_space import (
     EXTERNAL_HARNESSES,
     HARNESSES,
     NATIVE_HARNESSES,
-    PRINT_MODE_HARNESSES,
 )
 
 from ._rootful_zfs_detect import criu_available, rootful_linux, zfs_parent
@@ -36,7 +35,7 @@ from ._rootful_zfs_detect import criu_available, rootful_linux, zfs_parent
 MATRIX_TURNS = 3
 # Harnesses with no terminal session to carry through a fast resume: one
 # process per attempt, resumed from its session files.
-NO_LIVE_PTY_HARNESSES = (*NATIVE_HARNESSES, *PRINT_MODE_HARNESSES)
+NO_LIVE_PTY_HARNESSES = NATIVE_HARNESSES
 
 
 def _matrix_problem(runtime: str) -> str:

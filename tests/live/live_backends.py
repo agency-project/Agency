@@ -5,7 +5,7 @@ skips unless its credentials are in the environment. Nothing is embedded:
 keys and base URLs come from env vars only.
 
 The matrix: every supported harness dialect (native, claude_code, codex,
-opencode, grok, kimi, antigravity, dsh -- the CLIs that are installed) x the real backends
+opencode, grok, kimi, antigravity -- the CLIs that are installed) x the real backends
 (litellm, vllm, openrouter, zai, anthropic, codex/openai_responses, bedrock).
 The backend-level tests go straight through `agllm.for_config`; the
 harness-level tests drive the full loop: harness adapter ingress ->

@@ -71,7 +71,7 @@ Agency provides a sandboxed execution environment, Python API, supported agent h
 
 | Layer | Supported options |
 | --- | --- |
-| Agent harnesses | Native, Claude Code, Codex, OpenCode, Grok, Kimi, Antigravity CLI, DeepSeek Harness |
+| Agent harnesses | Native, Claude Code, Codex, OpenCode, Grok, Kimi, Antigravity CLI |
 | Model backends | OpenAI Chat Completions / Responses, Anthropic, Amazon Bedrock, OpenAI-compatible endpoints (including vLLM) |
 | Environment | Linux sandboxes using Docker or Podman, with configurable resources and mounts |
 

@@ -200,7 +200,6 @@ class HarnessAdapter:
         from .antigravity import AntigravityAdapter
         from .claude_code import ClaudeCodeAdapter
         from .codex import CodexAdapter
-        from .deepseek_harness import DeepSeekHarnessAdapter
         from .grok import GrokAdapter
         from .kimi import KimiAdapter
         from .native import NativeAdapter
@@ -214,7 +213,6 @@ class HarnessAdapter:
             "grok": GrokAdapter,
             "kimi": KimiAdapter,
             "antigravity": AntigravityAdapter,
-            "dsh": DeepSeekHarnessAdapter,
         }
 
     @staticmethod

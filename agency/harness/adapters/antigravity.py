@@ -1,11 +1,10 @@
-"""Antigravity CLI (``agy``) adapter, driven in print mode.
+"""Antigravity CLI (``agy``) adapter, driven through its interactive terminal UI.
 
-Verified against Antigravity CLI 1.5.9. Each attempt runs one
-``agy -p <prompt> --output-format stream-json`` process under the same ptrace
-supervision as every other adapter and reads its final ``result`` event. There
-is no TUI dialect to drive: the process exits when the turn is done, and a
-later attempt resumes the conversation with ``--conversation <id>`` from the
-restored session files.
+Verified against Antigravity CLI 1.5.9. Each attempt is one ``agy`` session in a
+pseudo-terminal under the same ptrace supervision as every other adapter
+(`AntigravityDriver`, run by `pty.execution.PtyExecution`); a later attempt
+resumes the conversation with ``--conversation <id>`` from the restored session
+files.
 
 Model traffic: agy's Gemini API client honours ``GOOGLE_GEMINI_BASE_URL`` when
 ``"modelProvider": "gemini"`` is set, so it talks ``generateContent`` to the
@@ -28,20 +27,35 @@ Tools and policy: Agency's MCP servers go in ``~/.gemini/config/mcp_config.json`
 ``PreToolUse``/``PostToolUse`` command hooks in ``~/.gemini/config/hooks.json``
 run the shared `_harness_permission_hook.py`, whose decisions apply in every
 permission mode (agy runs with ``--dangerously-skip-permissions``).
+
+Titles: agy names each new conversation with a model call of its own; Agency owns
+session titles, so it answers that request itself (`is_title_request`), as the
+other adapters do, and it never reaches the agent's model.
+
+Turn events: agy has no prompt-submitted or turn-cancelled hook. ``PreInvocation``
+carries the user input of the turn it starts and ``Stop`` (reason ``NO_TOOL_CALL``)
+ends it, both through the shared lifecycle hook; the turn is identified by that
+input, which carries the unique submission marker. The final text is read from
+the transcript file the hook names. An interrupt is recognised on the screen.
+
+First run: agy asks for a color scheme, data-sharing consent and folder trust.
+The launch records the first two as done in its onboarding cache, without
+consenting to anything, and lists the working directory as trusted.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import shlex
-import time
+import sqlite3
 from pathlib import Path
 
-from .base import AdapterRuntime, AttemptResult, HarnessAdapter
+from .. import agharness
+from .base import AdapterRuntime, AttemptResult, HarnessAdapter, fetch_context_limit
 from .gemini_api import GeminiApiProtocol
 from ..pins import managed_binary
-from .pty.execution import restore_session, snapshot_session
+from .pty.driver import PtyDriver, run_pty_attempt
+from .pty.execution import snapshot_session
 
 
 def antigravity_available() -> bool:
@@ -54,7 +68,6 @@ def antigravity_available() -> bool:
 _DEFAULT_CLI_MODEL = "gemini-4-carbon"
 _EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 _CLI_HOME = ".gemini/antigravity-cli"
-_POLL_INTERVAL_S = 0.2
 _MONITOR_MARKER = "<REVIEW_RUBRIC>"
 _MONITOR_VERDICT = json.dumps(
     {
@@ -63,7 +76,6 @@ _MONITOR_VERDICT = json.dumps(
         "confidence": 9,
     }
 )
-_REAP_TIMEOUT_S = 30.0
 
 
 def cli_model_for(model: "str | None") -> str:
@@ -73,40 +85,19 @@ def cli_model_for(model: "str | None") -> str:
     return base if base.startswith("gemini-") else _DEFAULT_CLI_MODEL
 
 
-def parse_stream_json(stdout: str) -> "tuple[dict | None, str | None]":
-    """(the final ``result`` payload, the conversation id) from agy's NDJSON."""
-    result, conversation = None, None
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        conversation = event.get("conversation_id") or conversation
-        if event.get("event") == "result":
-            result = event.get("result")
-            if not isinstance(result, dict):
-                result = {}
-            conversation = result.get("conversation_id") or conversation
-    return result, conversation
+_TITLE_MARKER = "You are a conversation title generator."
+_TITLE = "Agency task"
 
 
-def _own_log_tail(root: Path) -> str:
-    """The end of the log files agy wrote under its home, which explain an exit
-    that printed no error of its own."""
-    parts = []
-    for log in sorted(root.rglob("*.log"))[:5]:
-        try:
-            parts.append(
-                f"\n--- {log.relative_to(root)} ---\n{log.read_text(errors='replace')[-3000:]}"
-            )
-        except OSError:
-            continue
-    return "".join(parts)
+def is_title_request(raw_request: dict) -> bool:
+    """Whether a request is agy's naming of a new conversation: a call with no
+    tools whose system instruction says it is a title generator."""
+    system = raw_request.get("systemInstruction") or raw_request.get("system_instruction")
+    parts = system.get("parts") if isinstance(system, dict) else None
+    return not raw_request.get("tools") and any(
+        isinstance(part, dict) and (part.get("text") or "").startswith(_TITLE_MARKER)
+        for part in parts or []
+    )
 
 
 def is_monitor_request(raw_request: dict, target_model: str, agent_model: "str | None") -> bool:
@@ -124,6 +115,128 @@ def is_monitor_request(raw_request: dict, target_model: str, agent_model: "str |
     )
 
 
+def _final_text(transcript: Path, user_input: str) -> str:
+    """The model's closing text in *transcript* for the turn that began with
+    *user_input*: the last plain planner response after that input."""
+    text = None
+    in_turn = False
+    for line in transcript.read_text().splitlines():
+        step = json.loads(line)
+        if step.get("type") == "USER_INPUT":
+            in_turn = user_input in step.get("content", "")
+            if in_turn:
+                text = None
+        elif in_turn and step.get("type") == "PLANNER_RESPONSE" and not step.get("tool_calls"):
+            text = step.get("content", text)
+    if text is None:
+        raise RuntimeError("antigravity's transcript has no answer for the turn")
+    return text.rstrip("\n")
+
+
+class AntigravityDriver(PtyDriver):
+    name = "antigravity"
+    # An interrupted turn runs no Stop hook; the screen says so (`interrupted`).
+    activity_extends_deadline = True
+
+    def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
+        self._interrupt_baseline = 0
+        super().__init__(adapter, runtime, root, session_id, blob, max_steps)
+
+    def _configure(self, adapter, runtime, max_steps):
+        # agy takes no window setting; the gateway scales the counts it reports
+        # from the same limit (`AntigravityAdapter._usage_scale`).
+        self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
+        adapter._write_config(self.root, runtime)
+        self._installed_mcp_servers = agharness.mcp_config_for(
+            runtime.harness_base_url,
+            runtime.token,
+            has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
+        )["mcpServers"]
+        self.env.update(
+            {
+                "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+                "GEMINI_API_KEY": runtime.token,
+                "GOOGLE_GEMINI_BASE_URL": runtime.harness_base_url,
+                # The hook answers in agy's form even for input it cannot read.
+                "AGPOLICY_HOOK_DIALECT": "antigravity",
+            }
+        )
+        self.argv += [
+            "--model",
+            cli_model_for(runtime.model),
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+        ]
+        effort = runtime.agconfig.llm.reasoning_effort
+        if effort in _EFFORTS:
+            self.argv += ["--effort", effort]
+        if self.session_id:
+            self.argv += ["--conversation", self.session_id]
+
+    def prepare_launch(self):
+        # agy asks whether to trust a folder it has not seen; the working
+        # directory is the one Agency chose.
+        path = self.root / _CLI_HOME / "settings.json"
+        settings = json.loads(path.read_text())
+        settings["trustedWorkspaces"] = [self.cwd]
+        path.write_text(json.dumps(settings))
+
+    def ready(self, handle):
+        lines, _x, y, _generation = handle.terminal_screen()
+        return lines[y].strip() == ">" and any("? for shortcuts" in line for line in lines)
+
+    def prompt_matches(self, prompt, expected):
+        if isinstance(prompt, str) and expected is not None:
+            return prompt.rstrip() == expected.rstrip()
+        return prompt == expected
+
+    @staticmethod
+    def _interrupts_shown(handle) -> int:
+        return sum("Interrupted ·" in line for line in handle.terminal_screen()[0])
+
+    def begin_interrupt(self, handle):
+        self._interrupt_baseline = self._interrupts_shown(handle)
+
+    def interrupted(self, handle):
+        return self._interrupts_shown(handle) > self._interrupt_baseline
+
+    def _event_from_payload(self, payload):
+        kind = payload.get("hookEventName")
+        conversation = payload.get("conversationId")
+        if self.session_id is None:
+            self.session_id = conversation
+        if conversation != self.session_id:
+            return None
+        turn = payload.get("lastUserInput")
+        if kind == "PreInvocation":
+            return {"kind": "submit", "turn_id": turn, "prompt": turn}
+        if kind != "Stop":
+            return None
+        reason = payload.get("terminationReason")
+        if reason == "NO_TOOL_CALL":
+            return {
+                "kind": "stop",
+                "turn_id": turn,
+                "text": _final_text(Path(payload["transcriptPath"]), turn),
+            }
+        if reason == "USER_CANCELED":
+            return {"kind": "interrupt", "turn_id": turn}
+        return {
+            "kind": "error",
+            "turn_id": turn,
+            "error": f"antigravity stopped: {reason}: {payload.get('error', '')}".rstrip(": "),
+        }
+
+    def snapshot(self):
+        # The conversation database is in write-ahead mode and agy still holds
+        # it open: fold the log into the file so the snapshot is one coherent
+        # database.
+        database = self.root / _CLI_HOME / "conversations" / f"{self.session_id}.db"
+        with sqlite3.connect(database) as connection:
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return snapshot_session(self.root, self.name, self.session_id)
+
+
 # agy 1.5.9 compacts once the prompt count it is told passes a fixed number of
 # tokens (measured between 255,000 and 260,000) and reads no window from its
 # settings, so the counts Agency reports are scaled to put that point at
@@ -137,6 +250,7 @@ class AntigravityAdapter(GeminiApiProtocol, HarnessAdapter):
     _DEFAULT_BINARY = "antigravity"
     _HARNESS = "antigravity"
     _SESSION_NAME = "antigravity"
+    _PTY_DRIVER = AntigravityDriver
 
     def _usage_scale(self, context_limit: "int | None") -> float:
         if not context_limit:
@@ -146,6 +260,8 @@ class AntigravityAdapter(GeminiApiProtocol, HarnessAdapter):
     def _local_response(
         self, raw_request: dict, target_model: str, agent_model: "str | None"
     ) -> "list[dict] | None":
+        if is_title_request(raw_request):
+            return [{"text": _TITLE}]
         if is_monitor_request(raw_request, target_model, agent_model):
             return [{"text": _MONITOR_VERDICT}]
         return None
@@ -159,102 +275,31 @@ class AntigravityAdapter(GeminiApiProtocol, HarnessAdapter):
         prior_session_blob: "bytes | None",
         max_steps: "int | None",
     ) -> AttemptResult:
-        from .. import agharness
-        from ..executable import HARNESS_PATH
-        from ..ptrace.supervisor import agProxyPtrace
-
-        root = agharness.materialize_config_home(runtime.engine_name)
-        handle = None
-        try:
-            restore_session(root, self._SESSION_NAME, resume_session_id, prior_session_blob)
-            self._write_config(root, runtime)
-            argv = [
-                self.binary(),
-                "-p",
-                prompt,
-                "--output-format",
-                "stream-json",
-                "--model",
-                cli_model_for(runtime.model),
-                "--dangerously-skip-permissions",
-                "--disable-slash-commands",
-            ]
-            effort = runtime.agconfig.llm.reasoning_effort
-            if effort in _EFFORTS:
-                argv += ["--effort", effort]
-            if resume_session_id:
-                argv += ["--conversation", resume_session_id]
-            envp = {
-                "PATH": HARNESS_PATH,
-                "HOME": str(root),
-                "TERM": "dumb",
-                "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
-                "GEMINI_API_KEY": runtime.token,
-                "GOOGLE_GEMINI_BASE_URL": runtime.harness_base_url,
-                "AGPOLICY_BASE_URL": runtime.harness_base_url,
-                "AGPOLICY_TOKEN": runtime.token,
-                "AGPOLICY_STATE_DIR": str(root),
-                # The hook answers in agy's form even for input it cannot read.
-                "AGPOLICY_HOOK_DIALECT": "antigravity",
-            }
-            handle = agProxyPtrace(runtime.agconfig, allow_initial_exec=True).launch(
-                argv, envp, cwd="/workspace", policy=runtime.syscall_policy, ag=None
-            )
-            runtime.register_control_handle(handle)
-            while handle.returncode is None:
-                time.sleep(_POLL_INTERVAL_S)
-            handle.kill()
-            stdout, stderr, rc = handle.wait(timeout=_REAP_TIMEOUT_S)
-
-            result, conversation = parse_stream_json(stdout)
-            if result is None or result.get("status") != "SUCCESS":
-                detail = (result or {}).get("error") or stderr.strip() or stdout.strip()
-                if not isinstance(detail, str):
-                    detail = json.dumps(detail)
-                return AttemptResult(
-                    ok=False,
-                    error_message=(
-                        f"antigravity exited with code {rc}: {detail[-4000:]}{_own_log_tail(root)}"
-                    ),
-                )
-            session_blob = None
-            if conversation:
-                # Like the terminal adapters, a conversation that cannot be
-                # carried forward fails the attempt: returning success without
-                # it would send the engine's next prompt to a new, empty one.
-                try:
-                    session_blob = snapshot_session(root, self._SESSION_NAME, conversation)
-                except (RuntimeError, ValueError) as exc:
-                    return AttemptResult(
-                        ok=False,
-                        error_message=(
-                            f"antigravity finished but its conversation could not be saved: {exc}"
-                        ),
-                    )
-            usage = result.get("usage") or {}
-            return AttemptResult(
-                ok=True,
-                # agy ends its printed answer with a newline the model did not write.
-                final_text=(result.get("response") or "").rstrip("\n"),
-                input_tokens=usage.get("input_tokens", 0),
-                output_tokens=usage.get("output_tokens", 0),
-                session_id=conversation if session_blob is not None else None,
-                session_blob=session_blob,
-            )
-        finally:
-            try:
-                if handle is not None:
-                    handle.close()
-            finally:
-                agharness.cleanup_config_home(root)
+        return run_pty_attempt(
+            self,
+            runtime,
+            prompt=prompt,
+            resume_session_id=resume_session_id,
+            prior_session_blob=prior_session_blob,
+            max_steps=max_steps,
+        )
 
     def _write_config(self, root: Path, runtime: AdapterRuntime) -> None:
-        from .. import agharness
-
         cli_home = root / _CLI_HOME
-        cli_home.mkdir(parents=True, exist_ok=True)
+        (cli_home / "cache").mkdir(parents=True, exist_ok=True)
         # The Gemini API provider is what honours GOOGLE_GEMINI_BASE_URL.
         (cli_home / "settings.json").write_text(json.dumps({"modelProvider": "gemini"}))
+        # Marks the first-run color-scheme and data-sharing screens as shown;
+        # consent is not given by this.
+        (cli_home / "cache" / "onboarding.json").write_text(
+            json.dumps(
+                {
+                    "consumerOnboardingComplete": True,
+                    "enterpriseOnboardingComplete": False,
+                    "onboardingComplete": True,
+                }
+            )
+        )
 
         config_dir = root / ".gemini" / "config"
         config_dir.mkdir(parents=True, exist_ok=True)
@@ -274,25 +319,45 @@ class AntigravityAdapter(GeminiApiProtocol, HarnessAdapter):
             )
         )
 
-        hook = root / "agpolicy_hook.py"
-        hook.write_bytes(
+        pty_dir = Path(__file__).parent / "pty"
+        lifecycle = root / "lifecycle_hook.py"
+        lifecycle.write_bytes((pty_dir / "_lifecycle_hook.py").read_bytes())
+        permission = root / "agpolicy_hook.py"
+        permission.write_bytes(
             (Path(__file__).parent.parent / "_harness_permission_hook.py").read_bytes()
         )
-        command = "python3 " + shlex.quote(str(hook))
-        handler = {
-            "matcher": ".*",
-            "hooks": [{"type": "command", "command": command, "timeout": 30}],
-        }
+
+        def command(script: Path) -> str:
+            return "python3 " + shlex.quote(str(script))
+
+        def flat(script: Path) -> "list[dict]":
+            return [{"type": "command", "command": command(script), "timeout": 30}]
+
+        def grouped(script: Path) -> "list[dict]":
+            return [{"matcher": ".*", "hooks": flat(script)}]
+
+        # Policy hooks decide tool admission; lifecycle hooks only report turns.
         (config_dir / "hooks.json").write_text(
-            json.dumps({"agency": {"PreToolUse": [handler], "PostToolUse": [handler]}})
+            json.dumps(
+                {
+                    "agency": {
+                        "PreToolUse": grouped(permission),
+                        "PostToolUse": grouped(permission),
+                    },
+                    "agency-lifecycle": {
+                        "PreInvocation": flat(lifecycle),
+                        "Stop": flat(lifecycle),
+                    },
+                }
+            )
         )
-        os.chmod(hook, 0o644)
 
 
 __all__ = [
     "AntigravityAdapter",
     "antigravity_available",
     "cli_model_for",
+    "AntigravityDriver",
     "is_monitor_request",
-    "parse_stream_json",
+    "is_title_request",
 ]

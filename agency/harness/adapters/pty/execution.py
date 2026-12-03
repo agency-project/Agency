@@ -96,16 +96,10 @@ def _antigravity_session_file(path):
     return path.parts[2] == "brain" and path.suffix in {".jsonl", ".json", ".md", ".txt"}
 
 
-def _dsh_session_file(path):
-    # $DSH_HOME/sessions/<workspace key>/<session id>/session.v4.jsonl.zstd
-    return path.parts[0] == "sessions" and path.suffix in {".zstd", ".jsonl", ".json"}
-
-
 _SESSION_FILE_RULES = {
     "codex": _jsonl_sessions,
     "grok": _jsonl_sessions,
     "antigravity": _antigravity_session_file,
-    "dsh": _dsh_session_file,
 }
 
 

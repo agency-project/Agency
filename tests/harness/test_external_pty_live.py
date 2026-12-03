@@ -18,12 +18,17 @@ from agency.engine.clients import HarnessInteractionClient
 from agency.engine.host_servers.host_server_manager import HostServerManager
 from agency.harness.daemon import HarnessManager
 from tests.harness_installs import require_harness
+from tests.product_space import PTY_HARNESSES
 from agency.harness.protocol import HarnessAttemptRequest, PromptPayload
 from agency.llm.message_store import split_request_envelope
 from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.agdatalogger import agDataLogger
 
 pytestmark = pytest.mark.usefixtures("ptrace_required")
+
+# Claude Code and Kimi have live tests of their own (test_claude_pty_live.py,
+# test_kimi_pty_live.py).
+HARNESSES_WITH_OWN_LIVE_TEST = {"claude_code", "kimi"}
 
 
 def _managed(harness):
@@ -106,6 +111,7 @@ class SyntheticBackend:
                             "shell_command",
                             "bash",
                             "run_terminal_command",
+                            "run_command",
                             "Bash",
                         ]
                         if name in names
@@ -116,6 +122,12 @@ class SyntheticBackend:
                 arguments = {"command": "sleep 30", "description": "interrupt probe"}
                 if name == "exec_command":
                     arguments = {"cmd": "sleep 30", "yield_time_ms": 30000}
+                elif name == "run_command":
+                    arguments = {
+                        "CommandLine": "sleep 30",
+                        "toolSummary": "interrupt probe",
+                        "WaitMsBeforeAsync": 30000,
+                    }
                 yield {
                     "type": "content",
                     "index": 0,
@@ -146,7 +158,9 @@ class SyntheticBackend:
 
 
 @pytest.mark.timeout(150)
-@pytest.mark.parametrize("harness", ["codex", "grok", "opencode"])
+@pytest.mark.parametrize(
+    "harness", [h for h in PTY_HARNESSES if h not in HARNESSES_WITH_OWN_LIVE_TEST]
+)
 @pytest.mark.parametrize("mode", ["generation", "tool"])
 def test_real_external_interrupt_acknowledgment_and_resumed_session(
     harness, mode, monkeypatch, tmp_path
@@ -334,14 +348,17 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
                 )
 
 
+# Claude Code's own live test (test_claude_pty_live.py) builds the state its
+# terminal needs to reach the composer; a bare launch stops at its dialogs.
 @pytest.mark.timeout(1200)
-def test_opencode_terminal_process_tree_is_reaped_repeatedly(tmp_path):
+@pytest.mark.parametrize("harness", [h for h in PTY_HARNESSES if h != "claude_code"])
+def test_terminal_process_tree_is_reaped_repeatedly(harness, tmp_path):
     from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
     from agency.harness.adapters.pty.driver import driver_for
     from agency.harness.ptrace.supervisor import agProxyPtrace
 
     config = agconfig()
-    config.harness_adapter.binary_path = _managed("opencode")
+    config.harness_adapter.binary_path = _managed(harness)
     runtime = AdapterRuntime(
         config,
         "test-model",
@@ -354,8 +371,12 @@ def test_opencode_terminal_process_tree_is_reaped_repeatedly(tmp_path):
         root = tmp_path / str(index)
         root.mkdir()
         driver = driver_for(
-            HarnessAdapter.for_config("opencode", config), runtime, root, None, None, None
+            HarnessAdapter.for_config(harness, config), runtime, root, None, None, None
         )
+        driver.cwd = str(tmp_path)
+        if driver.name == "codex":
+            driver.argv += ["-c", f'projects.{json.dumps(str(tmp_path))}.trust_level="trusted"']
+        driver.prepare_launch()
         handle = agProxyPtrace(config, allow_initial_exec=True).launch(
             driver.argv,
             driver.env,
@@ -365,9 +386,9 @@ def test_opencode_terminal_process_tree_is_reaped_repeatedly(tmp_path):
             ag=None,
         )
         try:
-            # OpenCode's TUI can take ~20s to paint its composer on an idle
-            # host and far longer under a loaded runner; 90s leaves headroom
-            # while still bounding a hung launch.
+            # A TUI can take ~20s to paint its composer on an idle host and
+            # far longer under a loaded runner; 90s leaves headroom while
+            # still bounding a hung launch.
             deadline = time.monotonic() + 90
             while not driver.ready(handle) and time.monotonic() < deadline:
                 time.sleep(0.025)

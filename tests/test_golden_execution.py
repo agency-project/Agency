@@ -54,12 +54,11 @@ from tests.product_space import (
     CONTAINER_SANDBOXES,
     HARNESSES,
     NATIVE_HARNESSES,
-    PRINT_MODE_HARNESSES,
 )
 
 # Harnesses with no terminal to interrupt: a redirect queues for the next
 # attempt instead of stopping the model request in flight.
-QUEUED_REDIRECT_HARNESSES = (*NATIVE_HARNESSES, *PRINT_MODE_HARNESSES)
+QUEUED_REDIRECT_HARNESSES = NATIVE_HARNESSES
 INPUT = "golden invocation input"
 QUEUED = "golden queued message"
 REDIRECT = "golden redirect"

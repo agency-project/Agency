@@ -2,7 +2,7 @@
 
 Unlike live_backends.py (adapter/backend translation layers against real
 providers), these tests run the REAL harness CLIs -- claude, codex, opencode,
-grok, kimi, agy, dsh, and the native loop -- through the complete product path: a real
+grok, kimi, agy, and the native loop -- through the complete product path: a real
 docker sandbox, the engine's own harness-daemon launcher (ptrace supervision,
 config-home materialization), the host server manager (LLM handler server
 with staging, patching, affinity injection and recording), and the live

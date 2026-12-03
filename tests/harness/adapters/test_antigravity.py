@@ -1,5 +1,5 @@
-"""Antigravity CLI adapter: configuration, output parsing and session files (no
-CLI is run here)."""
+"""Antigravity CLI adapter and terminal driver: configuration, hook-event mapping,
+screen recognition and session files (no CLI is run here)."""
 
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ from agency.configs.agconfig import agconfig
 from agency.harness.adapters.antigravity import (
     AntigravityAdapter,
     cli_model_for,
+    AntigravityDriver,
+    _final_text,
     is_monitor_request,
-    parse_stream_json,
+    is_title_request,
 )
 from agency.harness.adapters.pty.execution import (
     restore_session,
@@ -40,45 +42,29 @@ def test_antigravity_model_names():
     assert cli_model_for(None) == "gemini-4-carbon"
 
 
-def test_antigravity_parses_the_result_event():
-    stdout = "\n".join(
-        [
-            json.dumps({"event": "init", "conversation_id": "conv-1"}),
-            "not json",
-            json.dumps(
-                {
-                    "event": "result",
-                    "result": {
-                        "conversation_id": "conv-1",
-                        "status": "SUCCESS",
-                        "response": "done\n",
-                        "usage": {"input_tokens": 3, "output_tokens": 4},
-                    },
-                }
-            ),
-        ]
-    )
-    result, conversation = parse_stream_json(stdout)
-    assert conversation == "conv-1"
-    assert result["status"] == "SUCCESS" and result["response"] == "done\n"
-    assert parse_stream_json("") == (None, None)
-
-
 def test_antigravity_config_routes_models_tools_and_policy(tmp_path):
     AntigravityAdapter(agconfig())._write_config(tmp_path, _runtime())
     settings = json.loads((tmp_path / ".gemini/antigravity-cli/settings.json").read_text())
     assert settings == {"modelProvider": "gemini"}
+    onboarding = json.loads(
+        (tmp_path / ".gemini/antigravity-cli/cache/onboarding.json").read_text()
+    )
+    assert onboarding["onboardingComplete"] is True
     mcp = json.loads((tmp_path / ".gemini/config/mcp_config.json").read_text())["mcpServers"]
     assert mcp["agency"] == {
         "serverUrl": "http://127.0.0.1:9/mcp",
         "headers": {"Authorization": "Bearer tok"},
     }
     assert mcp["agency-sandbox"]["serverUrl"] == "http://127.0.0.1:9/sandbox/mcp"
-    hooks = json.loads((tmp_path / ".gemini/config/hooks.json").read_text())["agency"]
+    hooks = json.loads((tmp_path / ".gemini/config/hooks.json").read_text())
     for event in ("PreToolUse", "PostToolUse"):
-        command = hooks[event][0]["hooks"][0]["command"]
+        command = hooks["agency"][event][0]["hooks"][0]["command"]
         assert command.startswith("python3 ") and command.endswith("agpolicy_hook.py")
+    for event in ("PreInvocation", "Stop"):
+        command = hooks["agency-lifecycle"][event][0]["command"]
+        assert command.startswith("python3 ") and command.endswith("lifecycle_hook.py")
     assert (tmp_path / "agpolicy_hook.py").is_file()
+    assert (tmp_path / "lifecycle_hook.py").is_file()
 
 
 def test_antigravity_session_files():
@@ -142,87 +128,137 @@ def test_a_conversation_that_mentions_the_rubric_still_reaches_the_model():
     assert not is_monitor_request({}, monitor, None)
 
 
-def _attempt(tmp_path, monkeypatch, events, *, rc=0, conversation=True):
-    """Run one attempt against a stand-in for the traced agy process."""
-    import sys
-    from types import ModuleType
+def _driver(tmp_path, session_id=None):
+    adapter = AntigravityAdapter(agconfig())
+    adapter.binary = lambda: "agy"
+    runtime = _runtime(engine_name="worker", agconfig=agconfig())
+    return AntigravityDriver(adapter, runtime, tmp_path, session_id, None, None)
 
-    from agency.harness import agharness
 
-    launched = {}
+def test_the_launch_enters_the_interactive_ui_with_the_policy_settings(tmp_path):
+    driver = _driver(tmp_path)
+    assert driver.argv[0] == "agy"
+    assert "-p" not in driver.argv and "--output-format" not in driver.argv
+    assert "--dangerously-skip-permissions" in driver.argv
+    assert driver.env["GOOGLE_GEMINI_BASE_URL"] == "http://127.0.0.1:9"
+    assert driver.env["AGPOLICY_HOOK_DIALECT"] == "antigravity"
+    assert "--conversation" not in driver.argv
 
-    class Handle:
-        returncode = rc
 
-        def kill(self):
-            pass
+def test_the_launch_directory_is_trusted(tmp_path):
+    driver = _driver(tmp_path)
+    driver.cwd = "/elsewhere"
+    driver.prepare_launch()
+    settings = json.loads((tmp_path / ".gemini/antigravity-cli/settings.json").read_text())
+    assert settings["trustedWorkspaces"] == ["/elsewhere"]
+    assert settings["modelProvider"] == "gemini"
 
-        def wait(self, timeout=None):
-            return "\n".join(json.dumps(event) for event in events), "stderr text", rc
 
-        def close(self):
-            pass
+def test_a_resumed_launch_names_the_conversation(tmp_path):
+    (tmp_path / "x").mkdir()
+    adapter = AntigravityAdapter(agconfig())
+    adapter.binary = lambda: "agy"
+    blob = json.dumps(
+        {
+            "version": 1,
+            "harness": "antigravity",
+            "session_id": "c1",
+            "files": {
+                ".gemini/antigravity-cli/conversations/c1.db": "c3FsaXRl",
+            },
+        }
+    ).encode()
+    driver = AntigravityDriver(adapter, _runtime(), tmp_path / "x", "c1", blob, None)
+    assert driver.argv[driver.argv.index("--conversation") + 1] == "c1"
 
-    class Tracer:
-        def __init__(self, *args, **kwargs):
-            pass
 
-        def launch(self, argv, envp, **kwargs):
-            launched.update(argv=argv, envp=envp)
-            if conversation:
-                db = tmp_path / ".gemini/antigravity-cli/conversations/conv-1.db"
-                db.parent.mkdir(parents=True, exist_ok=True)
-                db.write_bytes(b"sqlite")
-            return Handle()
+def _payload(event, **fields):
+    return {"hookEventName": event, "conversationId": "c1", "lastUserInput": "turn", **fields}
 
-    supervisor = ModuleType("agency.harness.ptrace.supervisor")
-    supervisor.agProxyPtrace = Tracer
-    monkeypatch.setitem(sys.modules, "agency.harness.ptrace.supervisor", supervisor)
-    monkeypatch.setattr(agharness, "materialize_config_home", lambda name: tmp_path)
-    monkeypatch.setattr(agharness, "cleanup_config_home", lambda root: None)
-    monkeypatch.setattr(AntigravityAdapter, "binary", lambda self: "/harness/antigravity")
-    runtime = _runtime(
-        engine_name="worker", syscall_policy=None, register_control_handle=lambda handle: None
+
+def test_hook_payloads_become_turn_events(tmp_path):
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text(
+        "\n".join(
+            json.dumps(step)
+            for step in (
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>\nturn\n</USER_REQUEST>"},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command"}]},
+                {"type": "PLANNER_RESPONSE", "content": "the answer\n"},
+            )
+        )
     )
-    result = AntigravityAdapter(agconfig()).run_daemon_attempt(
-        runtime, prompt="do it", resume_session_id=None, prior_session_blob=None, max_steps=None
+    driver = _driver(tmp_path)
+    submit = driver._event_from_payload(_payload("PreInvocation", invocationNum=0))
+    assert submit == {"kind": "submit", "turn_id": "turn", "prompt": "turn"}
+    assert driver.session_id == "c1"
+    stop = driver._event_from_payload(
+        _payload("Stop", terminationReason="NO_TOOL_CALL", transcriptPath=str(transcript))
     )
-    return result, launched
-
-
-def _result(**fields):
-    return [{"event": "result", "result": {"conversation_id": "conv-1", **fields}}]
-
-
-def test_attempt_returns_the_answer_usage_and_conversation(tmp_path, monkeypatch):
-    usage = {"input_tokens": 3, "output_tokens": 4}
-    result, launched = _attempt(
-        tmp_path, monkeypatch, _result(status="SUCCESS", response="done", usage=usage)
+    assert stop == {"kind": "stop", "turn_id": "turn", "text": "the answer"}
+    cancelled = driver._event_from_payload(_payload("Stop", terminationReason="USER_CANCELED"))
+    assert cancelled["kind"] == "interrupt"
+    failed = driver._event_from_payload(
+        _payload("Stop", terminationReason="ERROR", error="quota exceeded")
     )
-    assert result.ok and result.final_text == "done"
-    assert (result.input_tokens, result.output_tokens) == (3, 4)
-    assert result.session_id == "conv-1" and result.session_blob
-    assert launched["argv"][1:3] == ["-p", "do it"]
-    assert launched["envp"]["AGPOLICY_HOOK_DIALECT"] == "antigravity"
+    assert failed["kind"] == "error" and "quota exceeded" in failed["error"]
+    assert driver._event_from_payload(_payload("PostInvocation")) is None
+    other = _payload("Stop", terminationReason="NO_TOOL_CALL")
+    other["conversationId"] = "someone-else"
+    assert driver._event_from_payload(other) is None
 
 
-def test_the_newline_agy_prints_after_its_answer_is_not_part_of_the_answer(tmp_path, monkeypatch):
-    result, _ = _attempt(
-        tmp_path, monkeypatch, _result(status="SUCCESS", response="line one\nline two\n")
+def test_the_final_text_is_the_last_answer_of_the_matching_turn(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    steps = [
+        {"type": "USER_INPUT", "content": "first"},
+        {"type": "PLANNER_RESPONSE", "content": "one"},
+        {"type": "USER_INPUT", "content": "second"},
+        {"type": "PLANNER_RESPONSE", "content": "two"},
+    ]
+    transcript.write_text("\n".join(json.dumps(step) for step in steps))
+    assert _final_text(transcript, "first") == "one"
+    assert _final_text(transcript, "second") == "two"
+
+
+class _Screen:
+    def __init__(self, lines, row):
+        self._lines, self._row = lines, row
+
+    def terminal_screen(self):
+        return self._lines, 2, self._row, 1
+
+
+def test_the_composer_is_ready_only_when_empty_and_idle(tmp_path):
+    driver = _driver(tmp_path)
+    idle = ["──", ">", "──", "? for shortcuts   Gemini 3.1 Pro · low"]
+    assert driver.ready(_Screen(idle, 1))
+    assert not driver.ready(_Screen(["──", "> half typed", "──", "? for shortcuts"], 1))
+    assert not driver.ready(_Screen(["──", ">", "──", "esc to cancel   Gemini 3.1 Pro"], 1))
+
+
+def test_an_interrupt_is_recognised_by_a_new_notice_on_the_screen(tmp_path):
+    driver = _driver(tmp_path)
+    before = _Screen(["  ⎿  Interrupted · What should Antigravity CLI do instead?"], 0)
+    driver.begin_interrupt(before)
+    assert not driver.interrupted(before)
+    after = _Screen(["  ⎿  Interrupted · What should…", "  ⎿  Interrupted · What should…"], 0)
+    assert driver.interrupted(after)
+
+
+def test_antigravity_answers_its_conversation_title_request_locally():
+    title = {
+        "systemInstruction": {
+            "parts": [{"text": "You are a conversation title generator. The message is content."}]
+        },
+        "contents": [{"role": "user", "parts": [{"text": "fix the build"}]}],
+    }
+    assert is_title_request(title)
+    assert AntigravityAdapter(agconfig())._local_response(title, "gemini-3.1-flash-lite", None) == [
+        {"text": "Agency task"}
+    ]
+    assert not is_title_request(
+        {**title, "tools": [{"functionDeclarations": []}]} | {"tools": [{"x": 1}]}
     )
-    assert result.final_text == "line one\nline two"
-
-
-def test_a_structured_error_is_reported_not_a_crash(tmp_path, monkeypatch):
-    error = {"code": 429, "message": "quota"}
-    result, _ = _attempt(tmp_path, monkeypatch, _result(status="ERROR", error=error), rc=1)
-    assert not result.ok and "quota" in result.error_message and "code 1" in result.error_message
-    result, _ = _attempt(tmp_path, monkeypatch, [{"event": "result", "result": "oops"}], rc=1)
-    assert not result.ok and "stderr text" in result.error_message
-
-
-def test_a_conversation_that_cannot_be_saved_fails_the_attempt(tmp_path, monkeypatch):
-    result, _ = _attempt(
-        tmp_path, monkeypatch, _result(status="SUCCESS", response="done"), conversation=False
-    )
-    assert not result.ok and "conversation could not be saved" in result.error_message
+    turn = {"systemInstruction": {"parts": [{"text": "<identity>You are Antigravity"}]}}
+    assert not is_title_request(turn)

@@ -568,6 +568,17 @@ def test_pty_harness_configs_wire_the_agency_mcp_servers(
         assert servers["agency"]["url"] == f"{base}/mcp"
         assert servers["agency"]["headers"] == {"Authorization": f"Bearer {token}"}
         assert servers["agency"]["oauth"] is False
+    elif harness == "antigravity":
+        servers = json.loads((tmp_path / ".gemini/config/mcp_config.json").read_text())[
+            "mcpServers"
+        ]
+        assert set(servers) == expected
+        assert servers["agency"] == {
+            "serverUrl": f"{base}/mcp",
+            "headers": {"Authorization": f"Bearer {token}"},
+        }
+        # Only the url key differs from the neutral form.
+        servers = {name: {**server, "url": server["serverUrl"]} for name, server in servers.items()}
     else:
         raise AssertionError(f"no config reader for the {harness} PTY harness: add one here")
     if has_sandbox_tools:

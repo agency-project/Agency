@@ -58,7 +58,6 @@ def test_adapters_and_pty_drivers_run_the_managed_install_never_path(
             driver_for(adapter, runtime, first, None, None, 4)
     binary = install(pins.install_dir(harness) / pins.BINARY_RELPATH[harness])
     assert adapter.binary() == str(binary)
-    # A print-mode harness has no terminal driver: its adapter runs the binary.
     if harness in PTY_HARNESSES:
         driver = driver_for(adapter, runtime, second, None, None, 4)
         assert driver.argv[0] == str(binary)

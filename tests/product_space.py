@@ -29,14 +29,12 @@ _BACKENDS = registered_backends()
 HARNESSES = tuple(_ADAPTERS)
 SANDBOXES = tuple(_BACKENDS)
 
-# Harnesses that run an external CLI (the ones with pinned installs), and how
-# each is driven: a terminal session in a pseudo-terminal, or one
-# non-interactive process per attempt. Native is neither.
+# Harnesses that run an external CLI (the ones with pinned installs), each
+# driven as a terminal session in a pseudo-terminal. Native is not.
 EXTERNAL_HARNESSES = tuple(name for name, cls in _ADAPTERS.items() if cls._HARNESS)
 PTY_HARNESSES = tuple(
     name for name in EXTERNAL_HARNESSES if getattr(_ADAPTERS[name], "_PTY_DRIVER", None)
 )
-PRINT_MODE_HARNESSES = tuple(name for name in EXTERNAL_HARNESSES if name not in PTY_HARNESSES)
 NATIVE_HARNESSES = tuple(name for name in HARNESSES if name not in EXTERNAL_HARNESSES)
 
 # Sandboxes that run containers through a daemon, and the one that does not.

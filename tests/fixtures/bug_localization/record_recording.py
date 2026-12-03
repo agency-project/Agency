@@ -5,7 +5,7 @@ against the django__django-11066 image with a live LLM through the harness's
 real CLI, then freezes the agent's database and the answer next to the other
 recordings:
 
-    python tests/fixtures/bug_localization/record_recording.py dsh
+    python tests/fixtures/bug_localization/record_recording.py kimi
 
 The problem statement is the one already inside the native recording, so every
 harness is recorded on the same task. Credentials come from the environment

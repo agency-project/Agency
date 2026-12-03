@@ -28,9 +28,8 @@ from tests.product_space import HARNESSES, PTY_HARNESSES, adapter_class
 STAND_IN = "/stand-in/harness-cli"
 
 # The harness sets come from the product's registry (tests/product_space.py):
-# PTY_HARNESSES run a terminal session; PRINT_MODE_HARNESSES run one
-# non-interactive process per attempt, so none of the PTY driver contracts
-# apply to them; native is Agency's own react loop.
+# PTY_HARNESSES run a terminal session; native is Agency's own react loop, so
+# none of the PTY driver contracts apply to it.
 ALL_HARNESSES = HARNESSES
 
 
