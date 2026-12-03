@@ -14,8 +14,6 @@ import threading
 from collections import Counter
 from pathlib import Path
 
-import pytest
-
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _AGENCY_ROOT = _REPO_ROOT / "agency"
@@ -293,7 +291,6 @@ def run():
 
 def test_session_stop_preserves_an_inflight_run_as_interrupted(monkeypatch, tmp_path):
     """An interrupted harness run must not disappear or look successful."""
-    pytest.importorskip("opentelemetry.sdk.trace")
     from agency.observability.profiler import agprof
 
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)

@@ -29,18 +29,19 @@ from agency.harness.executable import (
 from agency.sandbox.agsandbox import agSandbox
 from agency.utils.agutil import agharness_llm_gateway_dir
 from agency.harness.daemon import _REQUIRED_HARNESS_PACKAGES
-from tests.harness_installs import container_image_problem, require_harness, skip_or_fail
+from tests.harness_installs import container_image_problem, require_harness, fail_missing
+from tests.product_space import CONTAINER_SANDBOXES, EXTERNAL_HARNESSES
 
 
 IMAGE = os.environ.get("AGENCY_TEST_HARNESS_IMAGE", "docker.io/library/python:3.12-slim")
 
 
-@pytest.fixture(autouse=True, params=["docker", "podman"])
+@pytest.fixture(autouse=True, params=CONTAINER_SANDBOXES)
 def runtime(request):
-    """Both container runtimes; one that is unusable skips (fails in CI)."""
+    """Every container runtime; one that is unusable fails."""
     problem = container_image_problem(request.param, IMAGE)
     if problem:
-        skip_or_fail(problem)
+        fail_missing(problem)
     return request.param
 
 
@@ -71,9 +72,7 @@ raise SystemExit(rc)
 """
 
 
-@pytest.mark.parametrize(
-    "harness", ["antigravity", "claude_code", "codex", "dsh", "grok", "kimi", "opencode"]
-)
+@pytest.mark.parametrize("harness", EXTERNAL_HARNESSES)
 @pytest.mark.parametrize("explicit_path", [False, True])
 def test_real_installed_cli_launches_from_read_only_installation(harness, explicit_path, runtime):
     host_binary = str(require_harness(harness))
@@ -127,9 +126,7 @@ def test_real_installed_cli_launches_from_read_only_installation(harness, explic
         sandbox.destroy()
 
 
-@pytest.mark.parametrize(
-    "harness", ["antigravity", "claude_code", "codex", "dsh", "grok", "kimi", "opencode"]
-)
+@pytest.mark.parametrize("harness", EXTERNAL_HARNESSES)
 def test_real_agent_harness_override_prepares_installation(harness, runtime):
     from agency import Agent
 

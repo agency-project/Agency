@@ -398,6 +398,9 @@ class _HarnessApiServer:
     def resolve_model(self, token: str) -> str:
         return self._bridge.resolve_model(token)
 
+    def context_limit(self, token: str) -> "int | None":
+        return self._bridge.context_limit(token)
+
     def syscall_policy(
         self,
         token: str,

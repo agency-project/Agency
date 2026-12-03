@@ -1,0 +1,12 @@
+{
+  "instance_id": "django__django-11066",
+  "harness": "antigravity",
+  "backend": "litellm",
+  "model": "claude-sonnet-5-5",
+  "max_steps": 60,
+  "status": "ok",
+  "reasoning": "In RenameContentType._rename() in django/contrib/contenttypes/management/__init__.py, the content type is fetched via ContentType.objects.db_manager(db) and the save is wrapped in transaction.atomic(using=db), but content_type.save(update_fields={'model'}) is called without using=db. The save therefore goes through the router and may hit the default database. Changing it to content_type.save(using=db, update_fields={'model'}) fixes it. Only this file needs to change.",
+  "reported_files": [
+    "django/contrib/contenttypes/management/__init__.py"
+  ]
+}

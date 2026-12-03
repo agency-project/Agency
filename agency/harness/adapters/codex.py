@@ -588,6 +588,7 @@ class CodexDriver(_HookPtyDriver):
 
 
 class CodexAdapter(HarnessAdapter):
+    _WIRE_DIALECT = "R"
     _CONFIG_HOME_IN_USER_DATA = True
     _DEFAULT_BINARY = "codex"
     _HARNESS = "codex"
@@ -903,8 +904,14 @@ class CodexAdapter(HarnessAdapter):
         from ...llm.responses_native import response_fields
 
         native = response_fields(agency_response["message"])
+        extras = {
+            key: value
+            for key, value in agency_response.items()
+            if key not in ("message", "usage", "stop_reason", "structured_output_complete")
+        }
         if native is not None and "response" in native:
-            return native["response"]
+            # The provider's own response, plus every field Agency added to it.
+            return {**extras, **native["response"]}
         response = {
             "id": f"resp_{uuid.uuid4().hex}",
             "object": "response",
@@ -912,9 +919,7 @@ class CodexAdapter(HarnessAdapter):
             "usage": _responses_usage(agency_response.get("usage")),
         }
         # Every other field of the agency response rides under its own name.
-        for key, value in agency_response.items():
-            if key not in ("message", "usage", "stop_reason", "structured_output_complete"):
-                response[key] = value
+        response.update(extras)
         reason = _incomplete_reason(agency_response.get("stop_reason"))
         if reason is not None:
             # A cut-off turn carries no output items: whatever was generated

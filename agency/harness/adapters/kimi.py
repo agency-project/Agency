@@ -340,6 +340,7 @@ _KIMI_TRIGGER_RATIO = 0.85
 
 
 class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
+    _WIRE_DIALECT = "C"
     _DEFAULT_BINARY = "kimi"
     _HARNESS = "kimi"
     _PTY_DRIVER = KimiDriver

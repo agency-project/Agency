@@ -44,15 +44,16 @@ import pytest
 from agency.configs.agconfig import agconfig, llmconfig
 from agency.llm.agllm import agllm
 from agency.llm.message_store import split_request_envelope, with_tool_schema
+from tests.product_space import HARNESSES, wire_dialect
 
 pytestmark = [pytest.mark.timeout(240)]
 
 _MARKER_RE = re.compile(r"\[(?:OK|FAIL):([A-Z0-9_]+)\]")
 
 
-def _backend_config(name: str) -> "dict | None":  # noqa: PLR0911 - one branch per backend
+def _default_backend_config(name: str) -> "dict | None":  # noqa: PLR0911 - one branch per backend
     """The llconfig fields for a live backend, or None when its credentials
-    are missing from the environment (the test skips)."""
+    are missing from the environment (the test fails)."""
     if name == "litellm":
         key, base = os.environ.get("LITELLM_API_KEY"), os.environ.get("LITELLM_API_BASE")
         if not key:
@@ -137,27 +138,21 @@ def _backend_config(name: str) -> "dict | None":  # noqa: PLR0911 - one branch p
     raise ValueError(name)
 
 
-LIVE_BACKENDS = [
-    "litellm",
-    "vllm",
-    "openrouter",
-    "zai",
-    "anthropic",
-    "codex",
-    "gemini",
-    "bedrock_haiku",
-    "bedrock_luna",
-]
-
-
-def _live_backend(name: str):
-    cfg = _backend_config(name)
+def _backend_config(name: str, model: "str | None" = None) -> dict:
+    """The llmconfig fields for *model* on a live backend. Missing credentials
+    fail the test, as everywhere in the product space."""
+    cfg = _default_backend_config(name)
     if cfg is None:
-        pytest.skip(f"{name} credentials not in environment")
+        pytest.fail(f"{name} credentials are not in the environment")
+    return {**cfg, "model": model or cfg["model"]}
+
+
+def _live_backend(target):
     from tests.live.usage_ledger import instrument_backend
 
+    cfg = _backend_config(target.backend, target.model)
     backend = agllm.for_config(agconfig(llmconfig(**cfg)))
-    instrument_backend(backend, name, _current_test_name())
+    instrument_backend(backend, target.id, _current_test_name())
     return backend
 
 
@@ -266,8 +261,7 @@ def _model_saw_marker(response: dict, marker: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("backend_name", LIVE_BACKENDS)
-def test_live_backend_round_trip(backend_name):
+def test_live_backend_round_trip(live_target, backend_name):
     """One real round trip: the provider accepts the request Agency builds
     (markers, affinity key and all) and its reply comes back as an agency
     message whose text carries the marker unchanged -- nothing was lost in
@@ -278,7 +272,7 @@ def test_live_backend_round_trip(backend_name):
     invented), so its fixture triggers a fresh tool call instead of
     replaying a foreign one -- same as the unsigned-thinking degradation
     the policy table already records for Claude."""
-    backend = _live_backend(backend_name)
+    backend = _live_backend(live_target)
     marker = f"OK{uuid.uuid4().hex[:8].upper()}"
     if backend_name == "gemini":
         messages = [
@@ -314,11 +308,10 @@ def test_live_backend_round_trip(backend_name):
     assert response.get("stop_reason"), f"{backend_name}: no stop reason in {response}"
 
 
-@pytest.mark.parametrize("backend_name", LIVE_BACKENDS)
-def test_live_context_limit_is_real(backend_name):
+def test_live_context_limit_is_real(live_target, backend_name):
     """`fetch_context_limit` returns the provider's real window, not the
     blind default (a live listing, or a known-model table value)."""
-    backend = _live_backend(backend_name)
+    backend = _live_backend(live_target)
     limit = backend.fetch_context_limit()
     assert limit > 0
     assert limit != agconfig().llm.default_context_limit or backend.agconfig.llm.context_limit, (
@@ -331,13 +324,12 @@ def test_live_context_limit_is_real(backend_name):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("backend_name", LIVE_BACKENDS)
-def test_live_session_affinity_key_is_sent_and_stable(backend_name):
+def test_live_session_affinity_key_is_sent_and_stable(live_target, backend_name):
     """The affinity key Agency attaches (harness body field > header >
     llmconfig > minted) reaches the provider wire on every call of a
     conversation, unchanged between calls."""
 
-    backend = _live_backend(backend_name)
+    backend = _live_backend(live_target)
     backend.agconfig.llm.session_affinity = f"live-affinity-{uuid.uuid4().hex[:8]}"
 
     original_call = backend._call_backend
@@ -377,13 +369,12 @@ def test_live_session_affinity_key_is_sent_and_stable(backend_name):
     )
 
 
-@pytest.mark.parametrize("backend_name", LIVE_BACKENDS)
-def test_live_cache_markers_accepted_and_cache_hits_reported(backend_name):
+def test_live_cache_markers_accepted_and_cache_hits_reported(live_target, backend_name):
     """Two calls with a shared prefix: the first writes the cache (markers
     accepted, no 400), the second reports cached tokens where the provider
     reports usage. A provider that does not report cache reads is skipped,
     not failed -- implicit and no-cache providers are valid configurations."""
-    backend = _live_backend(backend_name)
+    backend = _live_backend(live_target)
     # Big enough to clear every provider's minimum cacheable prefix
     # (Anthropic's is 1024 tokens) and distinct per run so an old cache
     # entry can never answer for this test.
@@ -433,56 +424,35 @@ def test_live_cache_markers_accepted_and_cache_hits_reported(backend_name):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("backend_name", LIVE_BACKENDS)
-@pytest.mark.parametrize(
-    "harness",
-    ["native", "claude_code", "codex", "opencode", "grok", "kimi", "antigravity", "dsh"],
-)
-def test_live_harness_emission_reaches_the_provider(backend_name, harness):
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_live_harness_emission_reaches_the_provider(live_target, backend_name, harness):
     """Every harness dialect's ingress, through the message store, to every
     real backend: a marker embedded in each harness's own wire shape rides
     the whole pipeline and the provider's model sees it (the reply echoes
     it). This is the live version of the zero-drop contract."""
     from agency.harness.adapters.base import HarnessAdapter
 
-    cfg = _backend_config(backend_name)
-    if cfg is None:
-        pytest.skip(f"{backend_name} credentials not in environment")
+    cfg = _backend_config(live_target.backend, live_target.model)
     adapter = HarnessAdapter.for_config(harness, agconfig(llmconfig(**cfg)))
-    backend = _live_backend(backend_name)
+    backend = _live_backend(live_target)
     marker = f"OK{uuid.uuid4().hex[:8].upper()}"
 
-    # Each harness dialect's own emission shape, marker embedded in the text.
+    # Each wire dialect's own emission shape, marker embedded in the text.
     # `model` carries the real configured model: the native-request paths
     # (claude_code->anthropic, codex->responses) replay the body's own model
     # field verbatim, so a placeholder would be sent to the provider.
     emitted_model = cfg["model"]
-    if harness in ("native", "opencode", "grok", "kimi", "dsh"):
-        body = {
-            "model": emitted_model,
-            "stream": True,
-            "messages": [
-                {"role": "user", "content": _probe_prompt(marker)},
-            ],
-            "prompt_cache_key": f"live-{harness}-{marker[:10]}",
-        }
-    elif harness == "antigravity":
-        # Gemini generateContent: the model rides in the URL, not the body.
-        body = {
-            "systemInstruction": {"parts": [{"text": "Follow the user instruction exactly."}]},
-            "contents": [{"role": "user", "parts": [{"text": _probe_prompt(marker)}]}],
-        }
-    elif harness == "claude_code":
-        body = {
+    cache_key = f"live-{harness}-{marker[:10]}"
+    body = {
+        "A": {
             "model": emitted_model,
             "stream": True,
             "system": "Follow the user instruction exactly.",
             "messages": [
                 {"role": "user", "content": [{"type": "text", "text": _probe_prompt(marker)}]},
             ],
-        }
-    elif harness == "codex":
-        body = {
+        },
+        "R": {
             "model": emitted_model,
             "stream": True,
             "instructions": "Follow the user instruction exactly.",
@@ -493,10 +463,20 @@ def test_live_harness_emission_reaches_the_provider(backend_name, harness):
                     "content": [{"type": "input_text", "text": _probe_prompt(marker)}],
                 }
             ],
-            "prompt_cache_key": f"live-{harness}-{marker[:10]}",
-        }
-    else:
-        pytest.skip(f"no live emission shape for {harness}")
+            "prompt_cache_key": cache_key,
+        },
+        "C": {
+            "model": emitted_model,
+            "stream": True,
+            "messages": [{"role": "user", "content": _probe_prompt(marker)}],
+            "prompt_cache_key": cache_key,
+        },
+        # Gemini generateContent: the model rides in the URL, not the body.
+        "G": {
+            "systemInstruction": {"parts": [{"text": "Follow the user instruction exactly."}]},
+            "contents": [{"role": "user", "parts": [{"text": _probe_prompt(marker)}]}],
+        },
+    }[wire_dialect(harness)]
 
     agency_context = adapter._format_context_harness_to_agency(body, {}, {})
     response = backend.dispatch(agency_context)
@@ -511,18 +491,15 @@ def test_live_harness_emission_reaches_the_provider(backend_name, harness):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("backend_name", LIVE_BACKENDS)
-def test_live_native_harness_identity_rides_the_bridge(backend_name):
+def test_live_native_harness_identity_rides_the_bridge(live_target, backend_name):
     """The native harness's LLMClient emission (its session id as
     prompt_cache_key + affinity headers, auto markers on tail and last tool)
     survives the native adapter's ingress and reaches the real provider."""
     from agency.harness.adapters.native import NativeAdapter
 
-    cfg = _backend_config(backend_name)
-    adapter = NativeAdapter(agconfig(llmconfig(**cfg))) if cfg else None
-    if adapter is None:
-        pytest.skip(f"{backend_name} credentials not in environment")
-    backend = _live_backend(backend_name)
+    cfg = _backend_config(live_target.backend, live_target.model)
+    adapter = NativeAdapter(agconfig(llmconfig(**cfg)))
+    backend = _live_backend(live_target)
     session_id = f"native-live-{uuid.uuid4().hex[:12]}"
     marker = f"OK{uuid.uuid4().hex[:8].upper()}"
 
@@ -580,8 +557,7 @@ class _NullLogger:
         pass
 
 
-@pytest.mark.parametrize("backend_name", LIVE_BACKENDS)
-def test_live_server_pipeline_over_real_backend(backend_name):
+def test_live_server_pipeline_over_real_backend(live_target, backend_name):
     """The full host-side pipeline -- LlmHandlerServer staging, message-store
     patching, session-affinity injection, dispatch -- against a real backend.
     The recorded request (what the backend was sent) carries the injected
@@ -591,7 +567,7 @@ def test_live_server_pipeline_over_real_backend(backend_name):
     from agency.engine.host_servers.llm_handler_server import LlmHandlerServer
     from agency.llm.usage_tracker import LlmUsageTracker
 
-    backend = _live_backend(backend_name)
+    backend = _live_backend(live_target)
     marker = f"OK{uuid.uuid4().hex[:8].upper()}"
     server = LlmHandlerServer(
         backend.agconfig,

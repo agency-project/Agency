@@ -12,11 +12,9 @@ import pytest
 from agency.configs.agconfig import agconfig, harnessadapterconfig
 from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
 from agency.harness.adapters.claude_code import ClaudeCodeAdapter
-from agency.harness.adapters.codex import CodexAdapter
-from agency.harness.adapters.grok import GrokAdapter
 from agency.harness.adapters import native as native_module
 from agency.harness.adapters.native import NativeAdapter
-from agency.harness.adapters.opencode import OpenCodeAdapter
+from tests.product_space import HARNESSES, PTY_HARNESSES, adapter_class
 
 STAND_IN = "/stand-in/harness-cli"  # adapters only build argv; nothing runs it
 
@@ -37,17 +35,15 @@ def _runtime(*, sandbox=None) -> AdapterRuntime:
     )
 
 
-@pytest.mark.parametrize(
-    "name",
-    ["native", "antigravity", "claude_code", "codex", "dsh", "grok", "kimi", "opencode"],
-)
+@pytest.mark.parametrize("name", HARNESSES)
 def test_every_engine_implements_daemon_attempt_seam(name):
     adapter = HarnessAdapter.for_config(name, agconfig())
     assert type(adapter).run_daemon_attempt is not HarnessAdapter.run_daemon_attempt
 
 
-@pytest.mark.parametrize("backend_cls", [CodexAdapter, GrokAdapter, OpenCodeAdapter])
-def test_external_adapters_use_the_shared_pty_runner(monkeypatch, backend_cls, tmp_path):
+@pytest.mark.parametrize("harness", PTY_HARNESSES)
+def test_external_adapters_use_the_shared_pty_runner(monkeypatch, harness, tmp_path):
+    backend_cls = adapter_class(harness)
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     from agency.harness.adapters.base import AttemptResult
     from agency.harness.adapters.pty.execution import PtyExecution
@@ -73,7 +69,10 @@ def test_external_adapters_use_the_shared_pty_runner(monkeypatch, backend_cls, t
     assert result.ok and result.final_text == "native-final"
     assert captured["runtime"] is runtime
     assert captured["prompt"] == "do the thing"
-    assert captured["driver"].cwd == "/workspace"
+    # Claude Code launches in its config home (its transcript path derives from
+    # the launch directory); every other CLI works in the workspace.
+    driver = captured["driver"]
+    assert driver.cwd in ("/workspace", str(driver.root))
     assert not {"exec", "run", "--json", "--prompt-file", "--format"} & set(captured["driver"].argv)
 
 
@@ -516,7 +515,7 @@ def _extract_toml_mcp_servers(config_toml: str) -> "dict[str, dict]":
     return servers
 
 
-@pytest.mark.parametrize("harness", ["codex", "grok", "kimi", "opencode"])
+@pytest.mark.parametrize("harness", PTY_HARNESSES)
 @pytest.mark.parametrize("has_sandbox_tools", [False, True])
 def test_pty_harness_configs_wire_the_agency_mcp_servers(
     monkeypatch, tmp_path, harness, has_sandbox_tools
@@ -535,7 +534,12 @@ def test_pty_harness_configs_wire_the_agency_mcp_servers(
     expected = {"agency", "agency-sandbox"} if has_sandbox_tools else {"agency"}
     base, token = runtime.harness_base_url, runtime.token
 
-    if harness == "codex":
+    if harness == "claude_code":
+        servers = json.loads(driver.argv[driver.argv.index("--mcp-config") + 1])["mcpServers"]
+        assert set(servers) == expected
+        assert servers["agency"]["url"] == f"{base}/mcp"
+        assert servers["agency"]["headers"] == {"Authorization": f"Bearer {token}"}
+    elif harness == "codex":
         servers = _extract_toml_mcp_servers((tmp_path / "config.toml").read_text())
         assert set(servers) == expected
         assert servers["agency"]["url"] == f'"{base}/mcp"'
@@ -564,11 +568,7 @@ def test_pty_harness_configs_wire_the_agency_mcp_servers(
         assert servers["agency"]["url"] == f"{base}/mcp"
         assert servers["agency"]["headers"] == {"Authorization": f"Bearer {token}"}
         assert servers["agency"]["oauth"] is False
+    else:
+        raise AssertionError(f"no config reader for the {harness} PTY harness: add one here")
     if has_sandbox_tools:
-        sandbox_url = {
-            "codex": f"{base}/sandbox/mcp",
-            "grok": f"{base}/sandbox/mcp",
-            "kimi": f"{base}/sandbox/mcp",
-            "opencode": f"{base}/sandbox/mcp",
-        }[harness]
-        assert servers["agency-sandbox"]["url"].strip('"') == sandbox_url
+        assert servers["agency-sandbox"]["url"].strip('"') == f"{base}/sandbox/mcp"

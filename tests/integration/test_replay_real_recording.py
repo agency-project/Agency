@@ -5,9 +5,10 @@ made against. This works because replay matches by position, not by what a tool 
 (agency/llm/mock.py), so a tool call against the wrong filesystem can fail, but replay
 hands back the next recorded answer anyway.
 
-Data needed: tests/fixtures/bug_localization/<harness>/{recording.sqlite3,result.json}, frozen
-from agency-benchmarks/targeted/bug_localization's own output/, instance
-django__django-11066.
+Data needed: tests/fixtures/bug_localization/<harness>/{recording.sqlite3,result.json} for every
+registered harness, instance django__django-11066. The first three were frozen from
+agency-benchmarks/targeted/bug_localization's own output/; the rest come from
+tests/fixtures/bug_localization/record_recording.py. A harness with no recording fails.
 
 To regenerate, see the README at agency/tests/fixtures/bug_localization/README.md
 
@@ -30,10 +31,10 @@ from agency import Agent, agconfig, agdata, agskill
 from agency.configs.agconfig import agentconfig, llmconfig, sandboxconfig
 from agency.utils.provenance import harness_binary_version
 
-# golden_image is a conftest.py fixture, picked up automatically by name -- no import needed.
-from ..conftest import CONTAINER_BACKEND
+# product_sandbox and golden_image are conftest.py fixtures, picked up by name: the
+# replay runs once on every sandbox, for every harness.
+from tests.product_space import HARNESSES
 
-HARNESSES = ("native", "claude_code", "codex")
 FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "bug_localization"
 
 
@@ -94,7 +95,9 @@ def _tool_call_count(db_path: Path) -> int:
 
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("harness", HARNESSES)
-def test_replays_a_real_recording_end_to_end(harness, golden_image, tmp_path) -> None:
+def test_replays_a_real_recording_end_to_end(
+    harness, product_sandbox, golden_image, tmp_path
+) -> None:
     fixture_dir = FIXTURES_DIR / harness
     expected = json.loads((fixture_dir / "result.json").read_text())
     recording = fixture_dir / "recording.sqlite3"
@@ -102,7 +105,7 @@ def test_replays_a_real_recording_end_to_end(harness, golden_image, tmp_path) ->
 
     config = agconfig(
         agentconfig(harness=harness, log_dir=str(tmp_path / "logs")),
-        sandboxconfig(backend=CONTAINER_BACKEND, base_image=golden_image),
+        sandboxconfig(backend=product_sandbox, base_image=golden_image),
         llmconfig(
             provider="mock",
             model="claude-sonnet-5",

@@ -8,9 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from agency.harness.ptrace.supervisor import agProxyPtrace, ptrace_available
+from agency.harness.ptrace.supervisor import agProxyPtrace
 
-pytestmark = pytest.mark.skipif(not ptrace_available(), reason="Linux ptrace required")
+pytestmark = pytest.mark.usefixtures("ptrace_required")
 
 
 @pytest.mark.timeout(20)

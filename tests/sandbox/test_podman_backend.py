@@ -31,15 +31,12 @@ import pytest
 import agency.sandbox.podman as _mod
 from agency.sandbox import checkpoint as cp
 from tests.sandbox.conftest import (
-    backend_available,
     make_backend,
     make_cow_backend,
     started_run_cmd,
 )
 
-podman_daemon = pytest.mark.skipif(
-    not backend_available("podman"), reason="Podman daemon not reachable"
-)
+podman_daemon = pytest.mark.usefixtures("podman_required")
 
 
 def _info_backend(info, **kwargs):

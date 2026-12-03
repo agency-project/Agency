@@ -188,6 +188,7 @@ class GrokDriver(_HookPtyDriver):
 
 
 class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
+    _WIRE_DIALECT = "C"
     _DEFAULT_BINARY = "grok"
     _HARNESS = "grok"
     _PTY_DRIVER = GrokDriver

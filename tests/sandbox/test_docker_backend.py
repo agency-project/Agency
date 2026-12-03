@@ -34,15 +34,12 @@ import pytest
 import agency.sandbox.docker as _mod
 from agency.sandbox import checkpoint as cp
 from tests.sandbox.conftest import (
-    backend_available,
     make_backend,
     make_cow_backend,
     started_run_cmd,
 )
 
-docker_daemon = pytest.mark.skipif(
-    not backend_available("docker"), reason="Docker daemon not reachable"
-)
+docker_daemon = pytest.mark.usefixtures("docker_required")
 
 
 class _FakeCompleted:
@@ -283,7 +280,7 @@ class TestLocateLayerDiffDir:
             ).stdout
         )
         if info.get("Driver") != "overlayfs":
-            pytest.skip(f"Docker Driver is {info.get('Driver')!r}, not overlayfs")
+            pytest.fail(f"Docker Driver is {info.get('Driver')!r}, not overlayfs")
 
         # Rootful containerd stores are often 0700; make the snapshotter
         # tree traversable/readable for this process when passwordless
@@ -295,7 +292,7 @@ class TestLocateLayerDiffDir:
                 capture_output=True,
             )
             if chmod.returncode != 0 or not os.access(snap_root, os.R_OK | os.X_OK):
-                pytest.skip("containerd snapshotter storage not readable")
+                pytest.fail("containerd snapshotter storage not readable")
 
         name = f"test-ctrd-locate-{uuid.uuid4().hex[:8]}"
         tag = f"agency-test-ctrd-locate-{uuid.uuid4().hex[:8]}:latest"

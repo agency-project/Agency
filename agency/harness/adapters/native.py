@@ -95,6 +95,8 @@ def _session_file_path(session_dir: str, session_id: str) -> str:
 
 
 class NativeAdapter(HarnessAdapter):
+    _WIRE_DIALECT = "C"
+
     def run_daemon_attempt(
         self,
         runtime: AdapterRuntime,

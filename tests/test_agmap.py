@@ -26,9 +26,7 @@ def _runtime_available() -> bool:
         return False
 
 
-container = pytest.mark.skipif(
-    not _runtime_available(), reason="container runtime (docker/podman) not reachable"
-)
+container = pytest.mark.usefixtures("container_runtime_required")
 
 
 # ---------------------------------------------------------------------------

@@ -15,7 +15,6 @@ from agency.observability.agdatalogger import agDataLogger
 
 
 def test_completed_profiler_spans_flow_to_agprofs_own_data_logger(monkeypatch, tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
 
     agprof.start(tmp_path, sample_hz=0, sample_gpu=False)
@@ -56,7 +55,6 @@ def test_completed_profiler_spans_flow_to_agprofs_own_data_logger(monkeypatch, t
 
 
 def test_external_profiler_span_flows_to_agprofs_own_data_logger(monkeypatch, tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
 
     agprof.start(tmp_path, sample_hz=0, sample_gpu=False)
@@ -93,7 +91,6 @@ def test_external_profiler_span_flows_to_agprofs_own_data_logger(monkeypatch, tm
 
 
 def test_external_data_span_name_preserves_profiler_trace_name(monkeypatch):
-    pytest.importorskip("opentelemetry.sdk.trace")
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
 
     agprof.start(None, sample_hz=0, sample_gpu=False)
@@ -112,7 +109,6 @@ def test_external_data_span_name_preserves_profiler_trace_name(monkeypatch):
 
 
 def test_profiler_uses_memory_when_its_disk_datalogger_cannot_start(monkeypatch, tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
     real_start = agDataLogger.start
 
@@ -742,7 +738,6 @@ def _automatic_probe(value):
 
 
 def test_real_session_keeps_semantic_spans_and_automatic_calls(monkeypatch, tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
 
     with agprof.session(
@@ -809,7 +804,6 @@ def test_trace_emits_semantic_thread_name_without_sampled_process_lifetime():
 
 
 def test_real_otel_session_records_nested_parent_ids(monkeypatch, tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
 
     with agprof.session(tmp_path, sample_hz=0, sample_gpu=False):
@@ -829,7 +823,6 @@ def test_real_otel_session_records_nested_parent_ids(monkeypatch, tmp_path):
 
 
 def test_external_span_completion_can_retime_exact_interval(monkeypatch, tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
 
     with agprof.session(tmp_path, sample_hz=0, sample_gpu=False):
@@ -872,7 +865,6 @@ def test_external_span_completion_can_retime_exact_interval(monkeypatch, tmp_pat
 
 
 def test_open_external_span_is_interrupted_at_profiler_stop(monkeypatch, tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
 
     with agprof.session(tmp_path, sample_hz=0, sample_gpu=False):
@@ -899,7 +891,6 @@ def test_open_external_span_is_interrupted_at_profiler_stop(monkeypatch, tmp_pat
 
 
 def test_cancel_external_span_is_silent_and_idempotent(monkeypatch, tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
 
     with agprof.session(tmp_path, sample_hz=0, sample_gpu=False):
@@ -923,7 +914,6 @@ def test_cancel_external_span_is_silent_and_idempotent(monkeypatch, tmp_path):
 
 def test_external_span_registration_is_atomic_with_stop(monkeypatch, tmp_path):
     """stop cannot drain between the session check and live-span registration."""
-    pytest.importorskip("opentelemetry.sdk.trace")
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
 
     real_observed_span = agprof._ObservedSpan
@@ -994,7 +984,6 @@ def test_external_span_registration_is_atomic_with_stop(monkeypatch, tmp_path):
 
 def test_concurrent_async_spans_keep_annotations_task_local(monkeypatch, tmp_path):
     """An open span in one coroutine must not own another task's annotate()."""
-    pytest.importorskip("opentelemetry.sdk.trace")
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
 
     async def overlap_spans():

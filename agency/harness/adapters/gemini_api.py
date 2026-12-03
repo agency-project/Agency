@@ -24,6 +24,7 @@ import base64
 import binascii
 import json
 import uuid
+from functools import partial
 
 from fastapi import Request
 
@@ -150,23 +151,25 @@ def _response_text(response) -> str:
     return json.dumps(response)
 
 
-def _usage_to_gemini(usage: "dict | None") -> dict:
+def _usage_to_gemini(usage: "dict | None", scale: float = 1.0) -> dict:
     """Gemini's ``usageMetadata``: ``promptTokenCount`` is the whole prompt (cache
     reads included, whatever convention the backend reported in) and
-    ``cachedContentTokenCount`` a part of it, which is what the CLI budgets on."""
+    ``cachedContentTokenCount`` a part of it, which is what the CLI budgets on.
+    *scale* multiplies the prompt counts (see ``_usage_scale``)."""
     usage = usage or {}
     prompt = prompt_tokens(usage)
     output = usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0
+    total = round(prompt.total * scale)
     meta = {
-        "promptTokenCount": prompt.total,
+        "promptTokenCount": total,
         "candidatesTokenCount": output,
-        "totalTokenCount": prompt.total + output,
+        "totalTokenCount": total + output,
     }
     reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
     if reasoning:
         meta["thoughtsTokenCount"] = reasoning
     if prompt.cache_read:
-        meta["cachedContentTokenCount"] = prompt.cache_read
+        meta["cachedContentTokenCount"] = round(prompt.cache_read * scale)
     return meta
 
 
@@ -175,6 +178,8 @@ class GeminiApiProtocol:
 
     def register(self, app, router) -> None:
         from fastapi.responses import JSONResponse
+
+        self._context_limits = {}
 
         async def generate(request: Request, target: str):
             token = (
@@ -205,23 +210,39 @@ class GeminiApiProtocol:
             agency_context = self._format_context_harness_to_agency(
                 body, request.headers, request.query_params
             )
+            if token not in self._context_limits:
+                self._context_limits[token] = await anyio.to_thread.run_sync(
+                    router.context_limit, token
+                )
+            scale = self._usage_scale(self._context_limits[token])
             if method == "streamGenerateContent":
                 frames = stream_response(
                     router,
                     token,
                     agency_context,
                     model,
-                    self._format_agency_stream_to_harness,
+                    partial(self._format_agency_stream_to_harness, usage_scale=scale),
                     keepalive_frame=GEMINI_KEEPALIVE_FRAME,
                     keepalive_s=self.agconfig.harness_adapter.stream_keepalive_s,
                     error_frame=gemini_error_frame,
                 )
                 return await start_streaming_response(request, frames)
             agency_response = await anyio.to_thread.run_sync(router.dispatch, token, agency_context)
-            return JSONResponse(self._format_context_agency_to_harness(agency_response, model))
+            return JSONResponse(
+                self._format_context_agency_to_harness(agency_response, model, usage_scale=scale)
+            )
 
         for version in ("v1beta", "v1"):
             app.add_api_route(f"/{version}/models/{{target:path}}", generate, methods=["POST"])
+
+    # Token budget per attempt token; the model's limit does not change.
+    _context_limits: "dict[str, int | None]"
+
+    def _usage_scale(self, context_limit: "int | None") -> float:
+        """The factor applied to the prompt counts reported to the CLI. A CLI
+        that compacts at a fixed count of its own gets counts scaled so that
+        it compacts at the same share of the real limit as the others."""
+        return 1.0
 
     def _local_response(
         self, raw_request: dict, target_model: str, agent_model: "str | None"
@@ -362,7 +383,9 @@ class GeminiApiProtocol:
             parts.append(part)
         return parts
 
-    def _format_context_agency_to_harness(self, agency_response: dict, model: str) -> dict:
+    def _format_context_agency_to_harness(
+        self, agency_response: dict, model: str, usage_scale: float = 1.0
+    ) -> dict:
         message = agency_response["message"]
         response = {
             "candidates": [
@@ -372,7 +395,7 @@ class GeminiApiProtocol:
                     "index": 0,
                 }
             ],
-            "usageMetadata": _usage_to_gemini(agency_response.get("usage")),
+            "usageMetadata": _usage_to_gemini(agency_response.get("usage"), usage_scale),
             "modelVersion": model,
             "responseId": uuid.uuid4().hex,
         }
@@ -391,13 +414,13 @@ class GeminiApiProtocol:
                 response[key] = value
         return response
 
-    def _format_agency_stream_to_harness(self, agency_stream, model: str):
+    def _format_agency_stream_to_harness(self, agency_stream, model: str, usage_scale: float = 1.0):
         for item in agency_stream:
             if item["type"] == "delta":
                 # As with Chat Completions: a redirect can replace the draft,
                 # so only the authoritative message is published.
                 continue
-            payload = self._format_context_agency_to_harness(item, model)
+            payload = self._format_context_agency_to_harness(item, model, usage_scale)
             yield f"data: {json.dumps(payload)}\r\n\r\n"
             return
 

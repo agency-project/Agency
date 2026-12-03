@@ -45,6 +45,7 @@ from typing import Callable
 from unittest.mock import MagicMock, call, patch
 
 import pytest
+from tests.product_space import CONTAINER_SANDBOXES
 
 import agency.sandbox.container as _container
 from agency.configs.agconfig import agconfig as agconfig_cls
@@ -362,7 +363,7 @@ class TestKeyringQuotaDiagnostics:
             _container._container_semaphore.release()
         assert limit_after == limit
         if before_held == "?" or after_held == "?":
-            pytest.skip("sem_getvalue is unavailable on this platform")
+            pytest.fail("sem_getvalue is unavailable on this platform")
         assert int(after_held) == int(before_held) + 1
 
     def test_semaphore_held_count_falls_back_to_unknown_on_error(self):
@@ -686,7 +687,7 @@ class TestStaticImageHelpersUseTheirOwnRuntime:
             backend_class(container_runtime).relabel_owner_pid("img", 5, 3)
         assert {c[0][0] for c in calls} == {container_runtime}
 
-    @pytest.mark.parametrize("detected", ["docker", "podman"])
+    @pytest.mark.parametrize("detected", CONTAINER_SANDBOXES)
     def test_base_class_uses_the_detected_runtime(self, detected):
         calls, fake = self._recording()
         with patch.object(_container, "get_container_runtime", return_value=detected):
@@ -1320,9 +1321,7 @@ def _docker_daemon_reachable() -> bool:
         return False
 
 
-_docker_daemon = pytest.mark.skipif(
-    not _docker_daemon_reachable(), reason="Docker daemon not reachable"
-)
+_docker_daemon = pytest.mark.usefixtures("docker_required")
 
 
 class TestCpuCapSurvivesLifecycle:
@@ -1343,7 +1342,7 @@ class TestCpuCapSurvivesLifecycle:
     @pytest.mark.parametrize("cpus", [None, 0.5, 2 * (os.cpu_count() or 1)])
     def test_cpu_cap_survives_creation_live_update_and_checkpoint_restore(self, cpus):
         if not _container._ContainerBackendBase._cfs_supported():
-            pytest.skip("CFS CPU quotas are unavailable")
+            pytest.fail("CFS CPU quotas are unavailable")
         sb = self._sandbox(cpus)
 
         def assert_cap(expected):
@@ -3533,12 +3532,13 @@ class TestCheckpointAccumulator:
         must be fast, correct, and leave the base image's own layers
         untouched. rm_container() between cycles makes each commit a genuinely
         incremental layer on the previous checkpoint."""
-        pytest.importorskip("agency.sandbox._layer_squash")
+        import agency.sandbox._layer_squash  # noqa: F401
+
         sb = make_sandbox(container_kind)
         probe = getattr(sb._backend, kind_spec.storage_probe)()
         if probe is None or probe[1] not in {kind_spec.good_driver, "overlayfs"}:
             sb.destroy()
-            pytest.skip(f"fast layer accumulator needs {kind_spec.good_driver} storage: {probe}")
+            pytest.fail(f"fast layer accumulator needs {kind_spec.good_driver} storage: {probe}")
         data_root, driver = probe
         if driver in ("overlay2", "overlay"):
             readable = (
@@ -3550,7 +3550,7 @@ class TestCheckpointAccumulator:
                 next(readable.iterdir(), None)
             except OSError:
                 sb.destroy()
-                pytest.skip(
+                pytest.fail(
                     f"test process cannot read {readable}: fast path structurally unavailable"
                 )
 
@@ -3989,7 +3989,7 @@ class TestIngestPtracePidsUnit:
         assert 888 not in backend._watched_pids and 888 not in backend._ptrace_managed_pids
 
 
-@pytest.mark.parametrize("runtime", ["docker", "podman"])
+@pytest.mark.parametrize("runtime", CONTAINER_SANDBOXES)
 def test_backend_destroy_remains_retryable_after_removal_failure(runtime, tmp_path):
     """A failed rm_container() leaves ``_destroyed`` False so destroy() can be
     retried; once it succeeds further calls are no-ops."""

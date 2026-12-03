@@ -31,6 +31,8 @@ from agency.llm.bedrock import (
 from agency.llm.message_store import MessageStore, with_tool_schema
 from agency.llm.openai import _OpenAICompatibleBackend
 from agency.llm.openai_responses import _OpenAIResponsesBackend
+from tests.product_space import HARNESSES as ALL_HARNESSES
+from tests.product_space import wire_dialect
 
 BACKEND_CONFIGS = [
     ("anthropic", dict(provider="anthropic", model="claude-sonnet-5-5"), _AnthropicBackend),
@@ -67,7 +69,7 @@ BACKEND_CONFIGS = [
     ),
 ]
 
-HARNESSES = ("claude_code", "codex", "native", "grok", "kimi", "opencode", "dsh", "antigravity")
+HARNESSES = ALL_HARNESSES
 
 
 def _random_json_value(rng: random.Random, depth: int = 0):
@@ -369,14 +371,15 @@ def _harness_wire_body(harness: str, rng: random.Random, prefix: str) -> dict:
     randomly generated unknown content part with arbitrary payload data."""
     payload = _random_json_value(rng)
     part_type = _random_modality_type(rng)
-    if harness == "antigravity":
+    dialect = wire_dialect(harness)
+    if dialect == "G":
         # A Gemini part is keyed by its kind; its value is the payload.
         return {
             "contents": [
                 {"role": "user", "parts": [{"text": "hello"}, {part_type: payload}]},
             ]
         }
-    if harness == "claude_code":
+    if dialect == "A":
         return {
             "model": "m",
             "messages": [
@@ -392,7 +395,7 @@ def _harness_wire_body(harness: str, rng: random.Random, prefix: str) -> dict:
                 }
             ],
         }
-    if harness == "codex":
+    if dialect == "R":
         return {
             "model": "m",
             "input": [
@@ -434,20 +437,16 @@ def test_random_wire_parts_survive_harness_ingress(harness):
     rng = random.Random(20261201)
     adapter = HarnessAdapter.for_config(harness, agconfig())
     prefix = {
-        "claude_code": "anthropic_",
-        "codex": "openai_responses_",
-        "native": "openai_chatcompletions_",
-        "grok": "openai_chatcompletions_",
-        "kimi": "openai_chatcompletions_",
-        "opencode": "openai_chatcompletions_",
-        "dsh": "openai_chatcompletions_",
-        "antigravity": "gemini_",
-    }[harness]
+        "A": "anthropic_",
+        "R": "openai_responses_",
+        "C": "openai_chatcompletions_",
+        "G": "gemini_",
+    }[wire_dialect(harness)]
     for _ in range(100):
         body = _harness_wire_body(harness, rng, prefix)
         agency_context = adapter._format_context_harness_to_agency(body)
         rendered = json.dumps(agency_context, default=str)
-        if harness == "antigravity":
+        if wire_dialect(harness) == "G":
             wire_part = body["contents"][0]["parts"][-1]
             part_type = next(iter(wire_part))
             payload = wire_part[part_type]

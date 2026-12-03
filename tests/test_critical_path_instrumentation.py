@@ -250,7 +250,6 @@ def test_llm_request_ownership_survives_an_unrelated_server_thread(tmp_path):
     assert record[6]["agency.run_id"] == "run4"
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Linux subprocess identity")
 @pytest.mark.parametrize(
     "command,timeout,exit_code",
     [
@@ -523,7 +522,6 @@ def test_reused_host_service_thread_scopes_launcher_identity_to_recorded_request
     ]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux /proc measurements")
 def test_native_cpu_subprocess_resources_survive_saved_profiler_reload(tmp_path):
     from agency.agpolicy import agpolicy
     from agency.engine.host_servers.host_interaction_server import HostInteractionServer

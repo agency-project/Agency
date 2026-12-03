@@ -22,48 +22,39 @@ from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.agdatalogger import agDataLogger
 from agency.sandbox.agsandbox import agSandbox
 from agency.utils.agutil import new_uds_path
+from tests.harness_installs import require_harness
+from tests.product_space import (
+    CONTAINER_SANDBOXES,
+    EXTERNAL_HARNESSES,
+    HARNESSES,
+    NATIVE_HARNESSES,
+    PRINT_MODE_HARNESSES,
+)
+
 from ._rootful_zfs_detect import criu_available, rootful_linux, zfs_parent
 
 MATRIX_TURNS = 3
 # Harnesses with no terminal session to carry through a fast resume: one
 # process per attempt, resumed from its session files.
-NO_LIVE_PTY_HARNESSES = ("native", "antigravity", "dsh")
+NO_LIVE_PTY_HARNESSES = (*NATIVE_HARNESSES, *PRINT_MODE_HARNESSES)
 
 
-def _matrix_skip_reason() -> str:
+def _matrix_problem(runtime: str) -> str:
     if not rootful_linux():
         return "requires root Linux"
-    if zfs_parent() is None:
+    if zfs_parent(runtime) is None:
         return "no ZFS dataset found (agency setup-host pool or an agency-owned dataset)"
-    if not (criu_available("podman") or criu_available("docker")):
-        return "no rootful container runtime with CRIU"
-    from tests.harness_installs import require_harness
-
-    try:
-        missing = [
-            harness
-            for harness in (
-                "claude_code",
-                "codex",
-                "grok",
-                "opencode",
-                "kimi",
-                "antigravity",
-                "dsh",
-            )
-            if require_harness(harness) is None
-        ]
-    except Exception:
-        missing = ["claude_code", "codex", "grok", "opencode", "kimi", "antigravity", "dsh"]
-    if missing:
-        return f"harness CLIs not installed: {missing}"
+    if not criu_available(runtime):
+        return f"no rootful {runtime} with CRIU"
     return ""
 
 
-pytestmark = pytest.mark.skipif(
-    bool(_matrix_skip_reason()),
-    reason=_matrix_skip_reason() or "rootful ZFS/CRIU host with installed harnesses",
-)
+@pytest.fixture(autouse=True)
+def _host_runs_the_matrix(runtime):
+    """A host that cannot run a cell fails it: nothing here is skipped."""
+    problem = _matrix_problem(runtime)
+    if problem:
+        pytest.fail(problem)
 
 
 class ReplyBackend:
@@ -89,11 +80,12 @@ class ReplyBackend:
 
 
 @pytest.mark.timeout(300)
-@pytest.mark.parametrize("runtime,fast", [("podman", True), ("docker", False)])
-@pytest.mark.parametrize(
-    "harness", ["native", "claude_code", "codex", "grok", "opencode", "kimi", "antigravity", "dsh"]
-)
+@pytest.mark.parametrize("fast", [True, False])
+@pytest.mark.parametrize("runtime", CONTAINER_SANDBOXES)
+@pytest.mark.parametrize("harness", HARNESSES)
 def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, monkeypatch):
+    if harness in EXTERNAL_HARNESSES:
+        require_harness(harness)
     lifecycle_errors = []
     prepare = HarnessInteractionClient.prepare_fast_checkpoint
 

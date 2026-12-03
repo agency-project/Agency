@@ -1,0 +1,12 @@
+{
+  "instance_id": "django__django-11066",
+  "harness": "opencode",
+  "backend": "litellm",
+  "model": "claude-sonnet-5-5",
+  "max_steps": 60,
+  "status": "ok",
+  "reasoning": "In django/contrib/contenttypes/management/__init__.py, RenameContentType._rename() wraps the save in transaction.atomic(using=db), but line 27 calls content_type.save(update_fields={'model'}) without using=db. The save goes through the router, so it can write to the default database instead of the one the migration is running on. Changing it to content_type.save(using=db, update_fields={'model'}) fixes this. Only this one file needs to change.",
+  "reported_files": [
+    "django/contrib/contenttypes/management/__init__.py"
+  ]
+}

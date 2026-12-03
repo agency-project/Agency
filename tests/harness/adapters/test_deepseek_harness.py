@@ -58,7 +58,7 @@ def test_deepseek_harness_patch(tmp_path):
     assert provider["baseURL"] == "http://127.0.0.1:9/v1"
     assert provider["apiKeyEnv"] == "AGENCY_TOKEN" and "secret-token-1" not in json.dumps(provider)
     assert provider["models"][0]["id"] == "DeepSeek-V4.1-Flash"
-    assert provider["models"][0]["contextWindow"] == 100_000
+    assert provider["models"][0]["contextWindow"] == 90_000
     assert patch["agent-default-model"]["config"] == {
         "provider": "agency",
         "model": "DeepSeek-V4.1-Flash",

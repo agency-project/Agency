@@ -28,21 +28,14 @@ from agency.llm.bedrock import (
 )
 from agency.llm.openai import _OpenAICompatibleBackend
 from agency.llm.openai_responses import _OpenAIResponsesBackend
+from tests.product_space import HARNESSES as HARNESSES_ALL
+from tests.product_space import wire_dialect
 
-# One representative harness per wire dialect: claude_code (A), codex (R),
-# opencode (C -- grok/kimi/opencode share the ChatCompletionsProtocol), plus
-# dsh (C again, through its own adapter) and antigravity (G, Gemini
-# generateContent: a harness-only dialect, no backend speaks it).
-HARNESSES = ("claude_code", "codex", "opencode", "dsh", "antigravity")
-
-# The dialect each harness speaks, for policy lookups.
-HARNESS_DIALECT = {
-    "claude_code": "A",
-    "codex": "R",
-    "opencode": "C",
-    "dsh": "C",
-    "antigravity": "G",
-}
+# Every harness, and the dialect each speaks (G, Gemini generateContent, is a
+# harness-only dialect: no backend speaks it). Both come from the product's
+# registries, so a new harness is exercised here without a test edit.
+HARNESSES = HARNESSES_ALL
+HARNESS_DIALECT = {harness: wire_dialect(harness) for harness in HARNESSES}
 
 # One representative backend config per backend dialect.
 BACKEND_DIALECT_CONFIGS = {
@@ -70,9 +63,10 @@ def _backend(dialect: str):
 
 def _append_user_content(body: dict, harness: str, part: dict) -> None:
     """Add one more user turn carrying *part* in the harness's own dialect."""
-    if harness == "codex":
+    dialect = HARNESS_DIALECT[harness]
+    if dialect == "R":
         body["input"].append({"type": "message", "role": "user", "content": [part]})
-    elif harness == "antigravity":
+    elif dialect == "G":
         body["contents"].append({"role": "user", "parts": [part]})
     else:
         body["messages"].append({"role": "user", "content": [part]})
@@ -80,16 +74,18 @@ def _append_user_content(body: dict, harness: str, part: dict) -> None:
 
 def _tool_definition_of(body: dict, harness: str) -> dict:
     """The dict a harness's request holds its first tool definition in."""
-    if harness == "antigravity":
+    dialect = HARNESS_DIALECT[harness]
+    if dialect == "G":
         return body["tools"][0]["functionDeclarations"][0]
-    if harness in ("opencode", "dsh"):
+    if dialect == "C":
         return body["tools"][0]["function"]
     return body["tools"][0]
 
 
 def _harness_request(harness: str) -> dict:
     """One small tool-loop conversation in the harness's own wire dialect."""
-    if harness == "antigravity":
+    dialect = HARNESS_DIALECT[harness]
+    if dialect == "G":
         return {
             "model": "m",
             "systemInstruction": {"parts": [{"text": "be helpful"}]},
@@ -135,7 +131,7 @@ def _harness_request(harness: str) -> dict:
                 }
             ],
         }
-    if harness == "claude_code":
+    if dialect == "A":
         return {
             "model": "m",
             "system": "be helpful",
@@ -167,7 +163,7 @@ def _harness_request(harness: str) -> dict:
                 }
             ],
         }
-    if harness == "codex":
+    if dialect == "R":
         return {
             "model": "m",
             "instructions": "be helpful",
@@ -335,7 +331,7 @@ from tests.llm.corpus import (  # noqa: E402
 
 # Each harness dialect's native emission, per carrier.
 _HARNESS_MODILITY_EMISSIONS = {
-    "claude_code": {
+    "A": {
         "image_base64": (
             {
                 "type": "image",
@@ -356,7 +352,7 @@ _HARNESS_MODILITY_EMISSIONS = {
             PDF_B64,
         ),
     },
-    "codex": {
+    "R": {
         "image_base64": (
             {"type": "input_image", "image_url": f"data:image/png;base64,{IMAGE_PNG_B64}"},
             IMAGE_PNG_B64,
@@ -371,7 +367,7 @@ _HARNESS_MODILITY_EMISSIONS = {
             PDF_B64,
         ),
     },
-    "antigravity": {
+    "G": {
         "image_base64": (
             {"inlineData": {"mimeType": "image/png", "data": IMAGE_PNG_B64}},
             IMAGE_PNG_B64,
@@ -391,7 +387,7 @@ _HARNESS_MODILITY_EMISSIONS = {
             PDF_B64,
         ),
     },
-    "opencode": {
+    "C": {
         "image_base64": (
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{IMAGE_PNG_B64}"}},
             IMAGE_PNG_B64,
@@ -410,18 +406,15 @@ _HARNESS_MODILITY_EMISSIONS = {
     },
 }
 
-# dsh's wire is Chat Completions, the same as opencode's.
-_HARNESS_MODILITY_EMISSIONS["dsh"] = _HARNESS_MODILITY_EMISSIONS["opencode"]
-
 
 @pytest.mark.parametrize("carrier", ["image_base64", "image_url", "document_base64"])
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_harness_modality_emission_reaches_agency(harness, carrier):
     """A harness's native image/document emission becomes a first-class
     portable block (or its dialect's catch-all), carrying the payload."""
-    emission, marker = _HARNESS_MODILITY_EMISSIONS[harness][carrier]
+    emission, marker = _HARNESS_MODILITY_EMISSIONS[HARNESS_DIALECT[harness]][carrier]
     body = _harness_request(harness)
-    if harness == "codex" and not carrier.startswith("image"):
+    if HARNESS_DIALECT[harness] == "R" and not carrier.startswith("image"):
         body["input"].append(emission)
     else:
         _append_user_content(body, harness, emission)
@@ -439,9 +432,9 @@ def test_harness_modality_emission_reaches_agency(harness, carrier):
 def test_harness_modality_emission_reaches_every_backend_wire(harness, carrier, backend_dialect):
     """The full harness x backend matrix for modality content: what the
     harness emitted rides out on every backend's own wire shape."""
-    emission, marker = _HARNESS_MODILITY_EMISSIONS[harness][carrier]
+    emission, marker = _HARNESS_MODILITY_EMISSIONS[HARNESS_DIALECT[harness]][carrier]
     body = _harness_request(harness)
-    if harness == "codex" and not carrier.startswith("image"):
+    if HARNESS_DIALECT[harness] == "R" and not carrier.startswith("image"):
         body["input"].append(emission)
     else:
         _append_user_content(body, harness, emission)
@@ -477,7 +470,7 @@ def test_unknown_modality_harness_emission_rides(harness, unknown_part):
     )
     assert marker is not None
     emitted = unknown_part
-    if harness == "antigravity":
+    if HARNESS_DIALECT[harness] == "G":
         # Gemini parts are keyed by their kind, not typed.
         emitted = {unknown_part["type"]: {k: v for k, v in unknown_part.items() if k != "type"}}
     _append_user_content(body, harness, emitted)

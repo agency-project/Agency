@@ -1,29 +1,72 @@
 """Reset mutable agent class-level and module-level state between tests."""
 
 import os
-import sys
 
 import pytest
 import agency.utils.agutil as _agutil_module
 from agency.agent import agent
 from agency.agname import agname as _agname
 
-from tests.harness_installs import container_image_problem, skip_or_fail
+from tests.harness_installs import container_image_problem, fail_missing
+from tests.product_space import CONTAINER_SANDBOXES, SANDBOXES
 
-CONTAINER_BACKEND = os.environ.get("AGENCY_TEST_CONTAINER_BACKEND", "docker")
+
+@pytest.fixture(params=SANDBOXES)
+def product_sandbox(request) -> str:
+    """Every sandbox backend: the golden tests run once on each."""
+    return request.param
 
 
-@pytest.fixture(scope="module")
-def golden_image():
+@pytest.fixture
+def golden_image(product_sandbox):
+    """The base image of a golden run on *product_sandbox*; a container runtime
+    or image that is not usable fails the run. A non-container sandbox has no
+    image to prepare (it fails when its own backend cannot be built)."""
     image = os.environ.get("AGENCY_TEST_HARNESS_IMAGE", "docker.io/library/python:3.12-slim")
     problem = None
-    if not sys.platform.startswith("linux"):
-        problem = "golden profiling and real external harnesses require Linux"
-    else:
-        problem = container_image_problem(CONTAINER_BACKEND, image)
+    if product_sandbox in CONTAINER_SANDBOXES:
+        problem = container_image_problem(product_sandbox, image)
     if problem:
-        skip_or_fail(problem)
+        fail_missing(problem)
     return image
+
+
+def _require_sandbox(kind: str) -> None:
+    from tests.sandbox.conftest import backend_available
+
+    if not backend_available(kind):
+        pytest.fail(f"the {kind} sandbox backend is not usable on this host")
+
+
+@pytest.fixture
+def docker_required():
+    _require_sandbox("docker")
+
+
+@pytest.fixture
+def podman_required():
+    _require_sandbox("podman")
+
+
+@pytest.fixture
+def chroot_required():
+    _require_sandbox("chroot")
+
+
+@pytest.fixture
+def container_runtime_required():
+    """Docker and podman are both required: a container test runs on each."""
+    for kind in CONTAINER_SANDBOXES:
+        _require_sandbox(kind)
+
+
+@pytest.fixture
+def ptrace_required():
+    """Fail, never skip, on a host where the ptrace supervisor cannot run."""
+    from agency.harness.ptrace.supervisor import ptrace_available
+
+    if not ptrace_available():
+        pytest.fail("ptrace is not usable on this host (a fork + PTRACE_TRACEME smoke test failed)")
 
 
 @pytest.fixture(autouse=True)

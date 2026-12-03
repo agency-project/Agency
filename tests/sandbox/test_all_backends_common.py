@@ -12,6 +12,10 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import os
+import socket
+import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -19,7 +23,9 @@ from pathlib import Path
 import pytest
 
 from tests.sandbox.conftest import (
+    CAPABILITY_DESCRIPTIONS,
     backend_class,
+    has_capability,
     make_sandbox,
     requires,
 )
@@ -43,6 +49,11 @@ class _Box:
         self._tags: list[str] = []
 
     def requires(self, *capabilities: str) -> None:
+        """Return when the backend has every capability. For one it lacks,
+        assert that it really lacks it, then end the test as a pass."""
+        for capability in capabilities:
+            if not has_capability(self.kind, capability):
+                ABSENCE_PROBES[capability](self)
         requires(self.kind, *capabilities)
 
     def config(self, *mounts, gpu: bool = False, **resources):
@@ -114,6 +125,108 @@ def wait_until(predicate, *, timeout: float = 30.0, interval: float = 0.25):
         time.sleep(interval)
 
 
+# ---------------------------------------------------------------------------
+# What a backend without a capability does instead
+# ---------------------------------------------------------------------------
+#
+# Each probe runs only on a backend that lacks the capability and asserts the
+# behavior that lacking it means, so a backend that gains a capability fails
+# until BACKEND_CAPABILITIES says so.
+
+_SETSID_MARKER_SECONDS = 6173
+
+
+def _absent_network_namespace(box):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        _, rc = box.sandbox().exec(
+            'python3 -c "import socket; '
+            f"socket.create_connection(('127.0.0.1', {port}), timeout=3)\""
+        )
+    assert rc == 0, "the sandbox cannot reach the host's loopback, yet lacks a network namespace"
+
+
+def _absent_pid_namespace(box):
+    marker = f"agencyhostproc{uuid.uuid4().hex}"
+    host_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", marker])
+    try:
+        out, _ = box.sandbox().exec(f"grep -la '[a]{marker[1:]}' /proc/[0-9]*/cmdline; true")
+        assert out.strip(), "the sandbox cannot see a host process, yet lacks a PID namespace"
+    finally:
+        host_proc.kill()
+
+
+def _absent_env_isolation(box):
+    os.environ["AGENCY_TEST_HOST_SECRET"] = "s3cret-value"
+    try:
+        out, _ = box.sandbox().exec("echo [$AGENCY_TEST_HOST_SECRET]")
+    finally:
+        del os.environ["AGENCY_TEST_HOST_SECRET"]
+    assert out.strip() == "[s3cret-value]", "the host environment is not inherited"
+
+
+def _absent_cgroup_limits(box):
+    from agency.sandbox._chroot_cgroup import select_cgroup_factory
+
+    assert select_cgroup_factory() is None
+    sandbox = box.sandbox()
+    assert ok(sandbox, "true") == ""
+    sandbox.update_limits(cpus=1.0, memory="256m")  # a no-op, not an error
+    assert ok(sandbox, "echo still-runs") == "still-runs"
+
+
+def _absent_checkpoint_handle(box):
+    sandbox = box.sandbox()
+    sandbox.write_file("/workspace/kept.txt", "kept\n")
+    with pytest.raises(AttributeError):
+        sandbox.checkpoint()
+    assert sandbox.commit(box.tag()) is not False  # the snapshot API it does have
+
+
+def _absent_ptrace_ingest(box):
+    sandbox = box.sandbox()
+    sandbox._backend.ingest_ptrace_pids(spawned={999001})
+    assert 999001 not in sandbox.get_live_pids()
+
+
+def _absent_pid_elapsed_summary(box):
+    sandbox = box.sandbox()
+    sandbox.exec("sleep 30 &")
+    summary = sandbox.pid_status_summary()
+    assert "PID" in summary and "running" not in summary
+
+
+def _absent_detached_pid_tracking(box):
+    sandbox = box.sandbox()
+    sandbox.exec_detached("sleep 60")
+    assert sandbox.get_live_pids() == set()
+
+
+def _absent_session_escape_tracking(box):
+    sandbox = box.sandbox()
+    sandbox.exec(f"setsid sleep {_SETSID_MARKER_SECONDS} >/dev/null 2>&1 &")
+    try:
+        assert sandbox.get_live_pids() == set(), "a setsid process is tracked"
+    finally:
+        subprocess.run(["pkill", "-f", f"sleep {_SETSID_MARKER_SECONDS}"], check=False)
+
+
+ABSENCE_PROBES = {
+    "network_namespace": _absent_network_namespace,
+    "pid_namespace": _absent_pid_namespace,
+    "env_isolation": _absent_env_isolation,
+    "cgroup_limits": _absent_cgroup_limits,
+    "checkpoint_handle": _absent_checkpoint_handle,
+    "ptrace_ingest": _absent_ptrace_ingest,
+    "pid_elapsed_summary": _absent_pid_elapsed_summary,
+    "detached_pid_tracking": _absent_detached_pid_tracking,
+    "session_escape_tracking": _absent_session_escape_tracking,
+}
+assert set(ABSENCE_PROBES) == set(CAPABILITY_DESCRIPTIONS)
+
+
 def effective_limits(sandbox, kind: str) -> "tuple[float | None, int | None]":
     """``(cpus, memory_bytes)`` actually in force for *sandbox* (None =
     unlimited). Containers expose their cgroup inside the sandbox; a chroot
@@ -131,14 +244,14 @@ def effective_limits(sandbox, kind: str) -> "tuple[float | None, int | None]":
 
 
 def require_enforced(box, sandbox, controller: str) -> None:
-    """Skip unless this host can enforce *controller* ("cpu"/"memory") for
+    """Fail unless this host can enforce *controller* ("cpu"/"memory") for
     the backend under test."""
     if box.kind == "chroot":
         driver = sandbox._backend._cgroup_driver()
         if driver is None or controller not in driver.enforces:
-            pytest.skip(f"no cgroup {controller} controller usable for the chroot backend here")
+            pytest.fail(f"no cgroup {controller} controller usable for the chroot backend here")
     elif controller == "cpu" and not backend_class(box.kind)._cfs_supported():
-        pytest.skip("kernel cannot enforce a CPU quota here (no cgroup cpu controller)")
+        pytest.fail("kernel cannot enforce a CPU quota here (no cgroup cpu controller)")
 
 
 # Eight 4s busy loops; prints the average number of CPUs they consumed. A

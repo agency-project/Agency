@@ -147,6 +147,14 @@ class CgroupDriver:
             _warn(f"{self.jail}: {msg}")
 
     @staticmethod
+    def _wait_until_empty(read_pids, deadline_s: float = 5.0) -> None:
+        """cgroup.kill only signals; return once every member has gone, so a
+        caller that stops a jail can rely on nothing of it still running."""
+        deadline = time.monotonic() + deadline_s
+        while read_pids() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    @staticmethod
     def _kill_pids(read_pids, deadline_s: float = 5.0) -> None:
         """SIGKILL until *read_pids()* is empty (fallback when the cgroup has
         no cgroup.kill)."""
@@ -301,8 +309,11 @@ class _V2Driver(CgroupDriver):
         return set(_read_pids(self._dir / "cgroup.procs"))
 
     def kill(self) -> None:
+        read = lambda: _read_pids(self._dir / "cgroup.procs")  # noqa: E731
         if not (self._dir / "cgroup.kill").exists() or not _try_write(self._dir / "cgroup.kill", 1):
-            self._kill_pids(lambda: _read_pids(self._dir / "cgroup.procs"))
+            self._kill_pids(read)
+        else:
+            self._wait_until_empty(read)
 
     def remove(self) -> None:
         self.kill()
@@ -507,8 +518,11 @@ class _SystemdDriver(CgroupDriver):
 
     def kill(self) -> None:
         d = self._cgroup_dir()
-        if d is not None and d.is_dir() and not _try_write(d / "cgroup.kill", 1):
-            self._kill_pids(lambda: list(self.pids()))
+        if d is not None and d.is_dir():
+            if _try_write(d / "cgroup.kill", 1):
+                self._wait_until_empty(self.pids)
+            else:
+                self._kill_pids(lambda: list(self.pids()))
 
     def remove(self) -> None:
         self.kill()

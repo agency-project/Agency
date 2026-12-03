@@ -23,7 +23,7 @@ def _docker_available() -> bool:
     return _runtime_works("docker")
 
 
-docker = pytest.mark.skipif(not _docker_available(), reason="Docker daemon not reachable")
+docker = pytest.mark.usefixtures("docker_required")
 
 
 def make_mock_agent(sandbox=None, ping_interval_s=300, poll_interval_s=5):

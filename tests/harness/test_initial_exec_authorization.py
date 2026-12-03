@@ -103,7 +103,7 @@ def test_initial_exec_remains_policy_controlled_without_opt_in(monkeypatch):
     ]
 
 
-@pytest.mark.skipif(not supervisor.ptrace_available(), reason="ptrace unavailable")
+@pytest.mark.usefixtures("ptrace_required")
 def test_live_deny_policy_allows_only_selected_root_executable():
     root_policy = _DenyPolicy()
     root = supervisor.agProxyPtrace(allow_initial_exec=True).launch(

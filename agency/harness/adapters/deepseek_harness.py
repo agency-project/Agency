@@ -38,6 +38,7 @@ def deepseek_harness_available() -> bool:
 
 _PROVIDER = "agency"
 _POLL_INTERVAL_S = 0.2
+_COMPACT_AT_SHARE = 0.9
 _REAP_TIMEOUT_S = 30.0
 _PLUGIN = "_dsh_agpolicy_plugin.mjs"
 _PLUGIN_LOADED = "agpolicy.loaded"
@@ -72,6 +73,7 @@ def parse_json_events(stdout: str) -> "tuple[dict | None, int, int]":
 
 
 class DeepSeekHarnessAdapter(ChatCompletionsProtocol, HarnessAdapter):
+    _WIRE_DIALECT = "C"
     _DEFAULT_BINARY = "dsh"
     _HARNESS = "dsh"
     _SESSION_NAME = "dsh"
@@ -188,9 +190,12 @@ class DeepSeekHarnessAdapter(ChatCompletionsProtocol, HarnessAdapter):
 
         model_entry: dict = {"id": model}
         if context_limit is not None:
-            model_entry["contextWindow"] = int(context_limit)
-            model_entry["maxTokens"] = max(
-                self.agconfig.llm.default_max_tokens, int(0.1 * context_limit)
+            # dsh compacts once usage exceeds contextWindow, so the window it
+            # is given is the point to compact at, not the model's limit.
+            model_entry["contextWindow"] = int(_COMPACT_AT_SHARE * context_limit)
+            model_entry["maxTokens"] = min(
+                max(self.agconfig.llm.default_max_tokens, int(0.1 * context_limit)),
+                model_entry["contextWindow"] // 2,
             )
         plugin = root / _PLUGIN
         plugin.write_bytes((Path(__file__).parent / _PLUGIN).read_bytes())

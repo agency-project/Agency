@@ -1,8 +1,19 @@
 # Data needed for the integration test
 
-Frozen recordings of `django__django-11066` from
-[bug_localization](https://github.com/agency-project/agency-benchmarks/tree/main/targeted/bug_localization),
-one per harness. Used by `tests/integration/test_replay_real_recording.py`.
+Frozen recordings of `django__django-11066`, one per registered harness. Used by
+`tests/integration/test_replay_real_recording.py`, which replays every harness on every sandbox
+and fails for a harness with no recording.
+
+`native`, `claude_code` and `codex` were frozen from
+[bug_localization](https://github.com/agency-project/agency-benchmarks/tree/main/targeted/bug_localization)'s
+own output. Every other harness is recorded by `record_recording.py` in this directory, which runs
+the test's own skill against the same image with a live LLM:
+
+```bash
+python tests/fixtures/bug_localization/record_recording.py <harness>
+```
+
+When a harness is registered, run that for it and commit the two files it writes.
 
 ## When to refresh
 

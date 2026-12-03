@@ -1,0 +1,12 @@
+{
+  "instance_id": "django__django-11066",
+  "harness": "grok",
+  "backend": "litellm",
+  "model": "claude-sonnet-5-5",
+  "max_steps": 60,
+  "status": "ok",
+  "reasoning": "In RenameContentType._rename() in django/contrib/contenttypes/management/__init__.py, the content type is fetched with ContentType.objects.db_manager(db), but line 27 calls content_type.save(update_fields={'model'}) without using=db. The save therefore goes through the router and can hit the default database instead of schema_editor.connection.alias. The fix is to change it to content_type.save(using=db, update_fields={'model'}). Only this file needs to change.",
+  "reported_files": [
+    "django/contrib/contenttypes/management/__init__.py"
+  ]
+}

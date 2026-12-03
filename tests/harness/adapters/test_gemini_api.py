@@ -223,6 +223,9 @@ class _Router:
     def resolve_model(self, token):
         return "backend-model"
 
+    def context_limit(self, token):
+        return None
+
     def dispatch(self, token, context):
         self.dispatched.append(context)
         return {

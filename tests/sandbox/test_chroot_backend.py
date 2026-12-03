@@ -36,13 +36,10 @@ from agency.sandbox.chroot import (
     _ChrootBackend,
     _chroot_gpu_dev_paths,
     _sanitize_tag,
-    chroot_available,
 )
 from tests.sandbox.conftest import make_backend
 
-chroot = pytest.mark.skipif(
-    not chroot_available(), reason="unprivileged user namespaces not usable"
-)
+chroot = pytest.mark.usefixtures("chroot_required")
 
 
 def _make_backend(**kwargs):
@@ -333,7 +330,7 @@ class TestChrootSnapshots:
 
         template = chroot_template_dir()
         if template is None:
-            pytest.skip("chroot filesystem template not available on this host")
+            pytest.fail("chroot filesystem template not available on this host")
         return template
 
     @staticmethod
@@ -1381,7 +1378,8 @@ class TestJailFilesystem:
         yield sb
         sb.destroy()
 
-    @pytest.mark.parametrize("base", _CHROOT_RO_BASE_DIRS)
+    # The template copies the host's own directories, so only those the host has.
+    @pytest.mark.parametrize("base", [b for b in _CHROOT_RO_BASE_DIRS if Path("/", b).is_dir()])
     def test_system_directories_are_writable_own_copies_not_host_mounts(self, sb, base):
         """The jail owns its filesystem (a template copy), so system
         directories accept writes and stay isolated from the host: a file
@@ -1389,7 +1387,7 @@ class TestJailFilesystem:
         sb._ensure_started()
         jail_dir = sb._root / base
         if not jail_dir.is_dir():
-            pytest.skip(f"/{base} does not exist in the template")
+            pytest.fail(f"/{base} does not exist in the template")
         marker = f"agency-write-probe-{uuid.uuid4().hex[:8]}"
         output, rc = sb.exec(f"touch /{base}/{marker} && echo rc=0")
         assert rc == 0, f"write to /{base} failed inside the jail: {output}"

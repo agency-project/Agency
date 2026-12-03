@@ -19,15 +19,11 @@ from agency.engine.host_servers.host_server_manager import HostServerManager
 from agency.harness.daemon import HarnessManager
 from tests.harness_installs import require_harness
 from agency.harness.protocol import HarnessAttemptRequest, PromptPayload
-from agency.harness.ptrace.supervisor import ptrace_available
 from agency.llm.message_store import split_request_envelope
 from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.agdatalogger import agDataLogger
 
-pytestmark = pytest.mark.skipif(
-    not ptrace_available(),
-    reason="requires Linux x86_64 ptrace",
-)
+pytestmark = pytest.mark.usefixtures("ptrace_required")
 
 
 def _managed(harness):

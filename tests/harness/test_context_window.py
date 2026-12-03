@@ -31,6 +31,7 @@ import agency.llm.openai_responses as openai_responses_llm
 import agency.llm.zai  # noqa: F401  (registers _ZaiBackend)
 from agency.configs.agconfig import agconfig
 from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
+from agency.harness.adapters.antigravity import COMPACTION_TOKENS, AntigravityAdapter
 from agency.harness.adapters.claude_code import (
     ClaudeDriver,
     _forward_usage_to_anthropic,
@@ -320,21 +321,30 @@ def _native_threshold(model, limit, tmp_path, monkeypatch):
     return int(limit * compaction.COMPACT_THRESHOLD)
 
 
-def _unverified_cli_threshold(harness):
-    def threshold(model, limit, tmp_path, monkeypatch):
-        pytest.skip(
-            f"{harness}'s own compaction rule is not restated here: it is not yet "
-            "checked against the pinned release (see docs/Context_Window.md)"
-        )
+def _antigravity_threshold(model, limit, tmp_path, monkeypatch):
+    # agy 1.5.9 compacts when the prompt count it is told passes
+    # COMPACTION_TOKENS (test_context_window_live.py measures it); the
+    # adapter scales the counts it reports, so the real count that reaches it
+    # is COMPACTION_TOKENS / scale.
+    scale = AntigravityAdapter(agconfig())._usage_scale(limit)
+    return COMPACTION_TOKENS / scale
 
-    return threshold
+
+def _dsh_threshold(model, limit, tmp_path, monkeypatch):
+    # dsh 0.2.2: compacts once reported usage exceeds the model's
+    # contextWindow (tests/harness/test_context_window_live.py measures it).
+    path = DeepSeekHarnessAdapter(agconfig())._write_patch(
+        tmp_path, "http://127.0.0.1:8766", "token", model, context_limit=limit
+    )
+    provider = json.loads(path.read_text())[0]["config"]["providers"]["agency"]
+    return provider["models"][0]["contextWindow"]
 
 
 THRESHOLD = {
-    "antigravity": _unverified_cli_threshold("antigravity"),
+    "antigravity": _antigravity_threshold,
     "claude_code": _claude_code_threshold,
     "codex": _codex_threshold,
-    "dsh": _unverified_cli_threshold("dsh"),
+    "dsh": _dsh_threshold,
     "grok": _grok_threshold,
     "opencode": _opencode_threshold,
     "kimi": _kimi_threshold,
@@ -362,8 +372,6 @@ def _expected_range(harness, model, limit):
         if limit * 0.9 + 33_000 > 1_000_000:
             # --autocompact stops at 1M: Claude Code can't wait past 967K.
             return 1_000_000 - 33_000, 1_000_000 - 33_000
-        if model.startswith("claude-") and limit * 0.9 + 33_000 < 100_000:
-            pytest.skip("Claude Code's 100K minimum window binds; no Claude model is that small")
     if harness == "kimi":
         # Kimi's own behavior: min(0.85 * max, max - 50K reserve) -- the 50K
         # reserve binds below ~333K and pulls the trigger point lower.
@@ -383,7 +391,7 @@ def test_every_harness_compacts_near_90_percent_for_every_model(
 
 
 @pytest.mark.parametrize("model,limit", MODELS, ids=[m for m, _ in MODELS])
-def test_dsh_is_told_the_real_context_limit(model, limit, tmp_path):
+def test_dsh_is_told_a_window_at_its_compaction_point(model, limit, tmp_path):
     adapter = DeepSeekHarnessAdapter(agconfig())
     path = adapter._write_patch(
         tmp_path, "http://127.0.0.1:8766", "token", model, context_limit=limit
@@ -391,8 +399,8 @@ def test_dsh_is_told_the_real_context_limit(model, limit, tmp_path):
     provider = json.loads(path.read_text())[0]["config"]["providers"]["agency"]
     entry = provider["models"][0]
     assert entry["id"] == model
-    assert entry["contextWindow"] == limit
-    assert entry["maxTokens"] < limit
+    assert entry["contextWindow"] == int(0.9 * limit)
+    assert entry["maxTokens"] < entry["contextWindow"]
 
 
 @pytest.mark.parametrize("limit", [32_768, 131_072, 200_000, 922_000, 1_050_000])
@@ -534,3 +542,17 @@ def test_native_counts_what_came_after_at_the_measured_rate():
     messages.append({"role": "tool", "tool_call_id": "later", "content": "z" * 4_000})
     compaction.maybe_compact(messages, 10_000, llm, "m", None, measured=measured)
     assert llm.calls == 1
+
+
+@pytest.mark.parametrize("limit", [32_768, 131_072, 922_000])
+def test_antigravity_is_told_a_prompt_that_reaches_its_threshold_at_90_percent(limit):
+    usage = {"prompt_tokens": int(0.9 * limit), "completion_tokens": 10}
+    scale = AntigravityAdapter(agconfig())._usage_scale(limit)
+    told = _usage_to_gemini(usage, scale)["promptTokenCount"]
+    assert abs(told - COMPACTION_TOKENS) <= 0.001 * COMPACTION_TOKENS
+    cached = _usage_to_gemini({**usage, "cache_read_tokens": int(0.8 * limit)}, scale)
+    assert cached["cachedContentTokenCount"] <= cached["promptTokenCount"]
+
+
+def test_antigravity_usage_is_unscaled_without_a_known_limit():
+    assert AntigravityAdapter(agconfig())._usage_scale(None) == 1.0

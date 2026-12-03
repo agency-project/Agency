@@ -95,6 +95,20 @@ def parse_stream_json(stdout: str) -> "tuple[dict | None, str | None]":
     return result, conversation
 
 
+def _own_log_tail(root: Path) -> str:
+    """The end of the log files agy wrote under its home, which explain an exit
+    that printed no error of its own."""
+    parts = []
+    for log in sorted(root.rglob("*.log"))[:5]:
+        try:
+            parts.append(
+                f"\n--- {log.relative_to(root)} ---\n{log.read_text(errors='replace')[-3000:]}"
+            )
+        except OSError:
+            continue
+    return "".join(parts)
+
+
 def is_monitor_request(raw_request: dict, target_model: str, agent_model: "str | None") -> bool:
     """Whether a request is one of agy's tool-safety monitor reviews: its last
     turn carries the rubric, and it is sent to one of agy's small monitor models
@@ -110,10 +124,24 @@ def is_monitor_request(raw_request: dict, target_model: str, agent_model: "str |
     )
 
 
+# agy 1.5.9 compacts once the prompt count it is told passes a fixed number of
+# tokens (measured between 255,000 and 260,000) and reads no window from its
+# settings, so the counts Agency reports are scaled to put that point at
+# COMPACT_AT_SHARE of the model's real limit.
+COMPACTION_TOKENS = 257_500
+COMPACT_AT_SHARE = 0.9
+
+
 class AntigravityAdapter(GeminiApiProtocol, HarnessAdapter):
+    _WIRE_DIALECT = "G"
     _DEFAULT_BINARY = "antigravity"
     _HARNESS = "antigravity"
     _SESSION_NAME = "antigravity"
+
+    def _usage_scale(self, context_limit: "int | None") -> float:
+        if not context_limit:
+            return 1.0
+        return COMPACTION_TOKENS / (COMPACT_AT_SHARE * context_limit)
 
     def _local_response(
         self, raw_request: dict, target_model: str, agent_model: "str | None"
@@ -185,7 +213,9 @@ class AntigravityAdapter(GeminiApiProtocol, HarnessAdapter):
                     detail = json.dumps(detail)
                 return AttemptResult(
                     ok=False,
-                    error_message=f"antigravity exited with code {rc}: {detail[-4000:]}",
+                    error_message=(
+                        f"antigravity exited with code {rc}: {detail[-4000:]}{_own_log_tail(root)}"
+                    ),
                 )
             session_blob = None
             if conversation:

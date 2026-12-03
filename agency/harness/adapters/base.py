@@ -115,6 +115,9 @@ class HarnessAdapter:
     _DEFAULT_BINARY: ClassVar[str | None] = None
     # The agent.harness name (the key in the harness pins) of an external CLI.
     _HARNESS: ClassVar[str | None] = None
+    # The wire dialect the harness speaks to the gateway: "A" Anthropic Messages,
+    # "R" OpenAI Responses, "C" OpenAI Chat Completions, "G" Gemini generateContent.
+    _WIRE_DIALECT: ClassVar[str | None] = None
 
     # Fields with no viable fallback for a given agconfig.agent.harness --
     # checked eagerly by _validate_config() on every construction/
@@ -190,7 +193,10 @@ class HarnessAdapter:
         )["mcpServers"]
 
     @staticmethod
-    def for_config(harness: str, agconfig: "agconfig_cls") -> "HarnessAdapter":
+    def registered_adapters() -> "dict[str, type[HarnessAdapter]]":
+        """Every harness Agency supports, by its ``agent(harness=...)`` name.
+        The one place a new harness is registered: the shared tests enumerate
+        this dict, so a harness added here is covered by all of them."""
         from .antigravity import AntigravityAdapter
         from .claude_code import ClaudeCodeAdapter
         from .codex import CodexAdapter
@@ -200,7 +206,7 @@ class HarnessAdapter:
         from .native import NativeAdapter
         from .opencode import OpenCodeAdapter
 
-        adapters = {
+        return {
             "native": NativeAdapter,
             "opencode": OpenCodeAdapter,
             "claude_code": ClaudeCodeAdapter,
@@ -210,6 +216,10 @@ class HarnessAdapter:
             "antigravity": AntigravityAdapter,
             "dsh": DeepSeekHarnessAdapter,
         }
+
+    @staticmethod
+    def for_config(harness: str, agconfig: "agconfig_cls") -> "HarnessAdapter":
+        adapters = HarnessAdapter.registered_adapters()
         if harness not in adapters:
             raise ValueError(
                 f"Unknown harness {harness!r} -- set agent(harness=...) to one of "

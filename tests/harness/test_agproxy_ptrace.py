@@ -23,7 +23,7 @@ import pytest
 from agency.configs.agconfig import agconfig
 from agency.harness.ptrace.supervisor import agProxyPtrace, ptrace_available
 
-ptrace = pytest.mark.skipif(not ptrace_available(), reason="ptrace not usable on this host")
+ptrace = pytest.mark.usefixtures("ptrace_required")
 
 
 @pytest.fixture
@@ -736,7 +736,6 @@ def test_launch_resolves_multi_exec_argv():
 
 @ptrace
 def test_launch_records_process_lifecycles_under_current_span(tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     from agency.observability.profiler import agprof
 
     with agprof.session(tmp_path, sample_hz=0, sample_gpu=False):
@@ -762,7 +761,6 @@ def test_launch_records_process_lifecycles_under_current_span(tmp_path):
 
 @ptrace
 def test_traced_thread_does_not_create_process_span(tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     from agency.observability.profiler import agprof
 
     script = (
@@ -788,7 +786,6 @@ def test_traced_thread_does_not_create_process_span(tmp_path):
 
 @ptrace
 def test_live_traced_process_is_incomplete_when_profiler_stops(tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     from agency.observability.profiler import agprof
 
     handle = None

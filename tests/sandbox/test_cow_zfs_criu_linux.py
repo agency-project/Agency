@@ -17,13 +17,14 @@ import time
 from pathlib import Path
 
 import pytest
+from tests.product_space import CONTAINER_SANDBOXES
 
 from agency.configs.agconfig import agconfig
 from agency.sandbox.agsandbox import agSandbox
 from agency.utils.agutil import AGENCY_PACKAGE_CONTAINER_MOUNT
 from ._rootful_zfs_detect import criu_available, rootful_linux, zfs_parent
 
-_RUNTIMES = ("podman", "docker")
+_RUNTIMES = CONTAINER_SANDBOXES
 
 
 def _select_runtime() -> "str | None":

@@ -10,10 +10,10 @@ import time
 import pytest
 
 from agency.configs.agconfig import agconfig, ptraceconfig
-from agency.harness.ptrace.supervisor import agProxyPtrace, ptrace_available
+from agency.harness.ptrace.supervisor import agProxyPtrace
 
 pytestmark = [
-    pytest.mark.skipif(not ptrace_available(), reason="ptrace not usable on this host"),
+    pytest.mark.usefixtures("ptrace_required"),
     pytest.mark.timeout(120),
 ]
 

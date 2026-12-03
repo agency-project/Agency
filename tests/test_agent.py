@@ -4,6 +4,8 @@ import shutil
 import subprocess
 import threading
 import pytest
+
+from tests.product_space import HARNESSES
 from unittest.mock import MagicMock, patch
 from agency.agdata import agdata, agerror
 from agency.agcontext import agcontext
@@ -234,7 +236,7 @@ def test_harness_from_agconfig():
     assert ag.harness == "opencode"
 
 
-@pytest.mark.parametrize("harness_name", ["native", "claude_code"])
+@pytest.mark.parametrize("harness_name", HARNESSES)
 def test_run_dispatches_to_agent_engine(harness_name, monkeypatch):
     calls = []
 
@@ -778,7 +780,7 @@ def _docker_available():
         return False
 
 
-_docker_ok = pytest.mark.skipif(not _docker_available(), reason="Docker not available")
+_docker_ok = pytest.mark.usefixtures("docker_required")
 
 
 @pytest.mark.parametrize(
