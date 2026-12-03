@@ -39,6 +39,7 @@ class Workspace:
 
     def __init__(self, base: Path) -> None:
         self.base = base
+        base.mkdir(parents=True, exist_ok=True)
         self.project = base / "project"
         self.project.mkdir()
         self.home = prepared_home(base)
