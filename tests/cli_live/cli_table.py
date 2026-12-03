@@ -1,7 +1,7 @@
 """How each CLI is driven from the command line, without its interactive screen.
 
 Every CLI has a mode that takes one prompt, prints the answer and exits. The
-session is still an attended `agency <cli>` run: the CLI keeps the terminal,
+session is still a CLI mode `agency <cli>` run: the CLI keeps the terminal,
 reads the user's own settings and its exit status is the run's result.
 """
 
@@ -18,10 +18,6 @@ _RUN_TOOLS_WITHOUT_ASKING = {
     "kimi": [],
     "opencode": ["--auto"],
 }
-
-# One-prompt modes that run tools with no approval step, so the CLI's own
-# approvals cannot be observed without its interactive screen.
-ONE_PROMPT_RUNS_TOOLS_UNASKED = ("grok", "kimi")
 
 # Where each CLI reads the user's own standing instructions, relative to the
 # user's home, and the file name it reads inside a project.

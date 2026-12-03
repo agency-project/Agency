@@ -124,31 +124,15 @@ def agency_environment(home: Path, arguments: "list[str]", overrides: dict) -> "
     return environment
 
 
-def run_agency(
-    command: str,
-    cli_arguments: "list[str]",
-    *,
-    project: Path,
-    home: Path,
-    overrides: dict,
-    agency_options: "list[str] | None" = None,
-    timeout_s: float = 300.0,
-) -> Outcome:
-    """`agency [options] <command> <cli_arguments>` on a pseudo-terminal until
-    it exits. Returns what the terminal showed and the exit status."""
-    binary = pinned_binary(command)
-    arguments = [
-        f"--cwd={project}",
-        f"--harnessadapterconfig.binary_path={binary}",
-        *(agency_options or []),
-        command,
-        *cli_arguments,
-    ]
-    argv = [sys.executable, str(Path(__file__).parent / "launch_agency.py")]
-    environment = agency_environment(home, arguments, overrides)
+def run_on_pseudo_terminal(
+    argv: "list[str]", environment: "dict[str, str]", cwd: Path, *, timeout_s: float
+) -> "tuple[int, str, bool]":
+    """Run *argv* with a pseudo-terminal as its terminal until it exits,
+    answering the terminal queries CLIs send. Returns the exit status, what
+    the terminal showed and whether the run had to be killed at the timeout."""
     pid, terminal = pty.fork()
     if pid == 0:
-        os.chdir(project)
+        os.chdir(cwd)
         os.execvpe(argv[0], argv, environment)
     shown = b""
     timed_out = False
@@ -174,9 +158,41 @@ def run_agency(
                 os.write(terminal, reply)
     _, status = os.waitpid(pid, 0)
     os.close(terminal)
+    return (
+        os.waitstatus_to_exitcode(status),
+        shown.decode("utf-8", errors="replace"),
+        timed_out,
+    )
+
+
+def run_agency(
+    command: str,
+    cli_arguments: "list[str]",
+    *,
+    project: Path,
+    home: Path,
+    overrides: dict,
+    agency_options: "list[str] | None" = None,
+    timeout_s: float = 300.0,
+) -> Outcome:
+    """`agency [options] <command> <cli_arguments>` on a pseudo-terminal until
+    it exits. Returns what the terminal showed and the exit status."""
+    binary = pinned_binary(command)
+    arguments = [
+        f"--cwd={project}",
+        f"--harnessadapterconfig.binary_path={binary}",
+        *(agency_options or []),
+        command,
+        *cli_arguments,
+    ]
+    argv = [sys.executable, str(Path(__file__).parent / "launch_agency.py")]
+    environment = agency_environment(home, arguments, overrides)
+    exit_status, shown, timed_out = run_on_pseudo_terminal(
+        argv, environment, project, timeout_s=timeout_s
+    )
     return Outcome(
-        exit_status=os.waitstatus_to_exitcode(status),
-        terminal_output=shown.decode("utf-8", errors="replace"),
+        exit_status=exit_status,
+        terminal_output=shown,
         home=home,
         project=project,
         timed_out=timed_out,

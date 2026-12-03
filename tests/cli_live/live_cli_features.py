@@ -1,4 +1,4 @@
-"""What only the attended CLI path offers, live, for every CLI.
+"""What only CLI mode offers, live, for every CLI.
 
 The matrix file shows each CLI answers through Agency. These tests check the
 features of `agency <cli>` itself: the user's own files, settings and sessions
@@ -25,12 +25,12 @@ from tests.cli_live.cli_table import (
     CLI_HOME_DIRECTORY,
     COMMANDS,
     GLOBAL_INSTRUCTIONS_FILE,
-    ONE_PROMPT_RUNS_TOOLS_UNASKED,
     PROJECT_INSTRUCTIONS_FILE,
     SHELL_TOOL_NAMES,
     continue_arguments,
     one_prompt_arguments,
 )
+from tests.cli_live.direct_cli import run_without_agency
 from tests.cli_live.live_support import (
     FEATURE_BACKEND,
     Workspace,
@@ -270,22 +270,27 @@ def test_policy_sees_the_tool_call_and_lets_it_run(command, workspace, overrides
 
 
 @pytest.mark.parametrize("command", COMMANDS)
-def test_cli_approvals_still_decide_when_agency_allows(command, workspace, overrides, request):
-    if command in ONE_PROMPT_RUNS_TOOLS_UNASKED:
-        pytest.skip(f"{command}'s one-prompt mode runs tools without asking")
-    outcome = _run(
-        workspace,
-        command,
-        one_prompt_arguments(
-            command, "Use your shell tool to run: touch needs_approval.txt . Then reply DONE."
-        ),
-        overrides,
-        request,
+def test_agency_keeps_the_cli_approval_behavior(command, tmp_path, overrides, request):
+    """A command the CLI would or would not run on its own is treated the same
+    under Agency, whatever the CLI's default is."""
+    require_cli(command)
+    arguments = one_prompt_arguments(
+        command, "Use your shell tool to run: touch needs_approval.txt . Then reply DONE."
     )
-    assert outcome.exit_status == 0, outcome.terminal_output[-800:]
-    assert not (workspace.project / "needs_approval.txt").exists(), (
-        f"{command}: a tool ran without the CLI's own approval"
+    without = Workspace(tmp_path / "without_agency")
+    with_agency = Workspace(tmp_path / "with_agency")
+    plain = run_without_agency(
+        command, arguments, project=without.project, home=without.home, overrides=overrides
     )
+    wrapped = _run(with_agency, command, arguments, overrides, request)
+    assert not plain.timed_out, f"{command}: did not finish without Agency"
+    ran_without_agency = (without.project / "needs_approval.txt").exists()
+    ran_with_agency = (with_agency.project / "needs_approval.txt").exists()
+    assert ran_with_agency == ran_without_agency, (
+        f"{command}: the shell command ran={ran_without_agency} without Agency "
+        f"but ran={ran_with_agency} under it"
+    )
+    assert wrapped.exit_status == plain.exit_status
 
 
 # ---------------------------------------------------------------------------

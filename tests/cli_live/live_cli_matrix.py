@@ -1,4 +1,4 @@
-"""Every attended CLI x every live LLM backend, on the host sandbox.
+"""Every CLI in CLI mode x every live LLM backend, on the host sandbox.
 
 `agency <cli>` runs the real pinned CLI in a project directory with a home of
 its own; the prompt is given on the CLI's own command line so the screen
