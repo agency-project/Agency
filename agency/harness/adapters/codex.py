@@ -759,7 +759,7 @@ class CodexAdapter(HarnessAdapter):
         for key, value in settings:
             overrides += ["-c", f"{key}={json.dumps(value)}"]
         command = json.dumps(permission_hook_command())
-        for event in ("PreToolUse", "PostToolUse"):
+        for event in ("PreToolUse", "PostToolUse", "Stop", "Interrupt"):
             overrides += [
                 "-c",
                 f'hooks.{event}=[{{hooks=[{{type="command",command={command}}}]}}]',
