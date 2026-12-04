@@ -132,7 +132,7 @@ def test_claude_merges_inline_user_settings_and_strips_duplicate_flag(tmp_path, 
         else ("--verbose", f"--settings={raw}", "--resume")
     )
 
-    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=cli_args))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=cli_args))
     try:
         assert launch.argv.count("--settings") == 1
         assert not any(arg.startswith("--settings=") for arg in launch.argv)
@@ -169,7 +169,7 @@ def test_claude_merges_user_settings_from_file_path(tmp_path, relative):
     flag_val = "custom-settings.json" if relative else str(settings_file)
     cli_args = ("--settings", flag_val) if not relative else (f"--settings={flag_val}",)
 
-    launch = adapter.prepare_attached(_runtime(config, workspace, cli_args=cli_args))
+    launch = adapter.prepare_cli_mode(_runtime(config, workspace, cli_args=cli_args))
     try:
         assert launch.argv.count("--settings") == 1
         assert not any(arg.startswith("--settings=") for arg in launch.argv)
@@ -187,7 +187,7 @@ def test_claude_merges_user_settings_from_file_path(tmp_path, relative):
 
 def test_claude_ignores_settings_flag_after_double_dash(tmp_path):
     adapter, config, _ = _adapter("claude_code", tmp_path)
-    launch = adapter.prepare_attached(
+    launch = adapter.prepare_cli_mode(
         _runtime(config, tmp_path, cli_args=("--", "--settings", "not-a-file"))
     )
     try:
@@ -208,7 +208,7 @@ def test_claude_ignores_settings_flag_after_double_dash(tmp_path):
 def test_claude_rejects_unreadable_or_invalid_user_settings(tmp_path, bad_value):
     adapter, config, _ = _adapter("claude_code", tmp_path)
     with pytest.raises(ValueError, match="--settings"):
-        adapter.prepare_attached(_runtime(config, tmp_path, cli_args=("--settings", bad_value)))
+        adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=("--settings", bad_value)))
 
 
 def _overrides(argv):
@@ -275,7 +275,7 @@ def test_codex_without_a_shared_daemon_gets_no_daemon_option(tmp_path):
 )
 def test_codex_hook_trust_bypass_only_for_noninteractive_exec(tmp_path, cli_args, expected_bypass):
     adapter, config, _ = _adapter("codex", tmp_path)
-    launch = adapter.prepare_attached(_runtime(config, tmp_path, cli_args=cli_args))
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path, cli_args=cli_args))
     try:
         assert ("--dangerously-bypass-hook-trust" in launch.argv) is expected_bypass
     finally:
