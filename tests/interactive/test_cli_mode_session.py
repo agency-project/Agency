@@ -34,7 +34,7 @@ def session(tmp_path):
     home.mkdir()
     record = tmp_path / "launch.json"
 
-    def run(command, harness, *cli_args, extra=(), answer=b"hello\r"):
+    def run(command, harness, *cli_args, extra=(), answer=b"hello\r", environment=None):
         binary = write_fake_cli(tmp_path / f"fake-{command}", harness)
         argv = agency_command(
             "--cwd",
@@ -47,7 +47,7 @@ def session(tmp_path):
             command,
             *cli_args,
         )
-        env = agency_environment(home, FAKE_OUT=str(record))
+        env = agency_environment(home, FAKE_OUT=str(record), **(environment or {}))
         shown, status = run_on_terminal(argv, cwd=project, env=env, answer=answer)
         launched = json.loads(record.read_text()) if record.exists() else None
         return shown, status, launched
@@ -88,6 +88,13 @@ def test_codex_is_pointed_at_the_agency_gateway(session):
     assert 'model="test-model"' in overrides
     assert any(o.startswith("model_providers.agency-proxy.base_url=") for o in overrides)
     assert launched["env"]["AGENCY_PROXY_API_KEY"] == launched["env"]["AGPOLICY_TOKEN"]
+
+
+def test_the_api_key_variable_never_reaches_the_cli(session):
+    secret = "provider-key-0123456789abcdef"
+    _, _, launched = session("claude", "claude_code", environment={"AGENCY_API_KEY_INPUT": secret})
+    assert "AGENCY_API_KEY_INPUT" not in launched["env"]
+    assert secret not in launched["env"].values()
 
 
 def test_the_cli_runs_in_the_project_and_agency_leaves_no_files_there(session):

@@ -20,6 +20,7 @@ from .commands import HARNESSES
 from .config_args import ConfigOverrideError, apply_override, is_override
 
 DEFAULT_DASHBOARD_PORT = 7860
+API_KEY_ENVIRONMENT_VARIABLE = "AGENCY_API_KEY_INPUT"
 
 USAGE = """\
 usage: agency [--cwd DIR] [--port PORT] [--policy FILE] [--NAMESPACE.FIELD=VALUE ...]
@@ -31,6 +32,10 @@ Options before the command are Agency's; everything after it goes to the CLI.
   --policy FILE             Python file exporting policy = agpolicy(...)
   --NAMESPACE.FIELD=VALUE   agconfig override, e.g. --llmconfig.model=gpt-6-luna
                             --llmconfig.base_url=https://router.example/v1
+
+Environment:
+  AGENCY_API_KEY_INPUT      model API key, used when --llmconfig.api_key is not given;
+                            removed from the environment so the CLI never sees it
 """
 
 
@@ -94,6 +99,11 @@ def build_config(arguments: Arguments):
     config = agconfig()
     for override in arguments.overrides:
         apply_override(config, override)
+    # Consumed here, so no child process (daemon, dashboard, the CLI and its
+    # tools) inherits the key. An explicit --llmconfig.api_key takes precedence.
+    key_from_environment = os.environ.pop(API_KEY_ENVIRONMENT_VARIABLE, None)
+    if config.llm.api_key is None and key_from_environment:
+        config.llm.api_key = key_from_environment
     config.agent.harness = HARNESSES[arguments.command][0]
     config.agent.cli_mode = True
     config.agent.cli_arguments = list(arguments.cli_args)
@@ -103,7 +113,8 @@ def build_config(arguments: Arguments):
     if not config.llm.model:
         raise UsageError(
             "no model: pass --llmconfig.model=NAME (and --llmconfig.base_url, "
-            "--llmconfig.provider, --llmconfig.api_key as the backend needs)"
+            "--llmconfig.provider as the backend needs; the API key goes in "
+            f"{API_KEY_ENVIRONMENT_VARIABLE} or --llmconfig.api_key)"
         )
     return config
 
