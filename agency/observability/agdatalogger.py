@@ -186,12 +186,8 @@ class agDataLogger:
         term_message: "str | None" = None,
         print_to_terminal: bool = True,
         flush: bool = False,
-        timestamp: "float | None" = None,
     ) -> None:
-        # A reporter that learns of an event after the fact (e.g. a batched
-        # telemetry export carrying its own measured time) passes that time
-        # here. Row ids still follow arrival order.
-        timestamp = time.time() if timestamp is None else timestamp
+        timestamp = time.time()
         payload_json = json.dumps(payload)
         name = self._default_name if name is None else name
         object = self._default_object if object is None else object
@@ -268,7 +264,6 @@ class agDataLogger:
         object: "str | None" = None,
         term_message: "str | None" = None,
         print_to_terminal: bool = True,
-        timestamp: "float | None" = None,
     ) -> None:
         """Atomically clear every `stream_deltas` row for *call_label* (both
         already-flushed and still-pending), then record the exchange by message
@@ -286,7 +281,7 @@ class agDataLogger:
         `message_patch_lookup`, one row per replacement block (a removed block is one
         row with a NULL `replacement_hash`), with the blocks on both sides in
         `message_block_lookup` and who made the patch in `origin`."""
-        timestamp = time.time() if timestamp is None else timestamp
+        timestamp = time.time()
         name = self._default_name if name is None else name
         object = self._default_object if object is None else object
         if term_message is not None and print_to_terminal:

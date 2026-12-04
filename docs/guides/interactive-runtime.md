@@ -62,9 +62,11 @@ and tool hook at Agency. A harness without one cannot run in CLI mode.
 - **Kimi** takes the model from `KIMI_MODEL_*` variables. Its hooks exist only
   in `config.toml`, so it runs from `~/.local/share/agency/cli_homes/kimi`,
   which links your entries and holds your `config.toml` with the hooks added.
-  Anything either CLI creates in its Agency home outlives the session. The
-  `config.toml` there names one session's gateway, so a lock lets one session
-  use the home at a time; a second concurrent session gets a throwaway home.
+  Anything either CLI creates in its Agency home outlives the session, except
+  Grok's `config.toml`, which holds the session's gateway token and is deleted
+  when the session ends. Agency writes the `config.toml` in either home readable
+  only by you. A lock lets one session use a home at a time; a second concurrent
+  session gets a throwaway home.
 - **OpenCode** gets the provider as inline config merged over yours
   (`OPENCODE_CONFIG_CONTENT`) and its tool plugin in a private
   `OPENCODE_CONFIG_DIR`.

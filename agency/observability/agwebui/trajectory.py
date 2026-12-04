@@ -1420,7 +1420,6 @@ class LiveSource:
         markers = next((b for b in chains["response"] if b.get("error") or b.get("cancelled")), {})
         prompt = chains["prompt"] if full else chains["prompt"][:80]
         preview_limit = None if full else 1200
-        capture = metadata.get("capture") or {}
         return {
             "model": recorded_model if isinstance(recorded_model, str) else None,
             "model_response": model_response,
@@ -1443,16 +1442,7 @@ class LiveSource:
             # captured identity / usage timing, never the opaque native body.
             "metadata": {
                 key: metadata[key]
-                for key in (
-                    "request_id",
-                    "skill",
-                    "stop_reason",
-                    "ttft_ms",
-                    "new_prompt_tokens",
-                    # How an observed request was assigned to an agent (e.g.
-                    # interactive sessions): evidence, not content.
-                    "attribution",
-                )
+                for key in ("request_id", "skill", "stop_reason", "ttft_ms", "new_prompt_tokens")
                 if metadata.get(key) is not None
             },
             "context": {
@@ -1470,8 +1460,7 @@ class LiveSource:
                 ],
                 "chars": sum(len(text(b)) for b in chains["prompt"]),
                 "dropped": [],
-                "complete": capture.get("complete", True),
-                "capture": capture,
+                "complete": True,
                 "comparison_available": False,
                 "truncated": not full
                 and (len(chains["prompt"]) > 80 or any(len(text(b)) > 1200 for b in prompt)),
