@@ -112,6 +112,17 @@ def agency_cli_homes_root() -> Path:
     return Path.home() / ".local" / "share" / "agency" / "cli_homes"
 
 
+def write_owner_only_file(path: Path, text: str) -> None:
+    """Replace *path* with *text* in one step. The file is created owner-only,
+    so it is never readable by others, even briefly."""
+    pending = path.with_name(f".{path.name}.pending")
+    pending.unlink(missing_ok=True)
+    descriptor = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as stream:
+        stream.write(text)
+    os.replace(pending, path)
+
+
 def home_with_replaced_files(
     real_home: Path,
     private_home: Path,
@@ -140,13 +151,7 @@ def home_with_replaced_files(
                 continue
             target.symlink_to(entry)
     for name, text in replacements.items():
-        pending = private_home / f".{name}.pending"
-        pending.unlink(missing_ok=True)
-        # Created owner-only, so the text is never readable by others, even briefly.
-        descriptor = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w") as stream:
-            stream.write(text)
-        os.replace(pending, private_home / name)
+        write_owner_only_file(private_home / name, text)
     return private_home
 
 
@@ -168,17 +173,24 @@ def cli_home(name: str, state_dir: Path, cleanups: "list[Callable[[], None]]") -
     return root / name
 
 
-def discard_at_cleanup(path: Path, cleanups: "list[Callable[[], None]]") -> None:
-    """Delete *path* when the session's cleanups run. Added after the home's
-    lock, it runs before the lock is released, so no later session can race it."""
+def scrub_secret_at_cleanup(path: Path, secret: str, cleanups: "list[Callable[[], None]]") -> None:
+    """Remove *secret* from the file at *path* when the session's cleanups run,
+    keeping the rest of the file. Added after the home's lock, it runs before
+    the lock is released, so no later session can race it."""
 
-    def discard() -> None:
+    def scrub() -> None:
         try:
-            path.unlink(missing_ok=True)
+            text = path.read_text()
+            if secret and secret in text:
+                write_owner_only_file(path, text.replace(secret, ""))
+        except FileNotFoundError:
+            return
         except OSError as exc:
-            logging.getLogger(__name__).warning("Could not remove %s: %s", path, type(exc).__name__)
+            logging.getLogger(__name__).warning(
+                "Could not remove the session secret from %s: %s", path, type(exc).__name__
+            )
 
-    cleanups.append(discard)
+    cleanups.append(scrub)
 
 
 def policy_environment(runtime, state_dir: Path) -> "dict[str, str]":
