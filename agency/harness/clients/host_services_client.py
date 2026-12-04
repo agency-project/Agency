@@ -170,6 +170,7 @@ class HostServicesClient:
         tool_input: dict,
         annotation: dict | None = None,
         model_tool_call_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict:
         # Admission is policy-only: GPU waits happen at exec (see wait_for_gpus), not here.
         # No client timeout, as for engine.py's run_harness_attempt.
@@ -180,6 +181,7 @@ class HostServicesClient:
                 "tool_input": tool_input,
                 **({"annotation": annotation} if annotation is not None else {}),
                 **({"model_tool_call_id": model_tool_call_id} if model_tool_call_id else {}),
+                **({"session_id": session_id} if session_id else {}),
             },
             headers=self._attempt_headers(token),
             timeout=None,
@@ -191,6 +193,17 @@ class HostServicesClient:
             "reason": result.get("reason"),
             "call_id": result.get("call_id"),
         }
+
+    def bind_harness_session(
+        self, token: str, session_id: str, source: "str | None" = None
+    ) -> None:
+        response = self.client.post(
+            "/interaction/bind_session",
+            json={"session_id": session_id, **({"source": source} if source else {})},
+            headers=self._attempt_headers(token),
+            timeout=2,
+        )
+        response.raise_for_status()
 
     def complete_tool_policy(
         self,

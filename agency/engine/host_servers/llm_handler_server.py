@@ -240,6 +240,9 @@ _CREDENTIAL_HEADERS = frozenset(
         "content-length",
         "transfer-encoding",
         "connection",
+        # The error body has already been decoded by httpx; forwarding
+        # content-encoding makes the CLI try to decompress plain JSON/text.
+        "content-encoding",
     }
 )
 

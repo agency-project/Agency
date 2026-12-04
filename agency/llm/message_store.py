@@ -218,9 +218,13 @@ _CREDENTIAL_HEADER_NAMES = frozenset(
         # Content framing describes the hop, not the payload: the backend's
         # own client sets it for its connection. Replaying an inbound
         # content-type alongside the client's merges into e.g.
-        # "application/json, application/json" and the provider 400s.
+        # "application/json, application/json" and the provider 400s;
+        # replaying accept-encoding (e.g. Node's "gzip, deflate, br, zstd")
+        # advertises codecs httpx cannot decode when optional decoders are
+        # absent.
         "content-type",
         "content-encoding",
+        "accept-encoding",
     }
 )
 

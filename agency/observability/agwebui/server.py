@@ -1047,13 +1047,19 @@ async def critical_path_page():
     return FileResponse(_STATIC / "critical-path.html")
 
 
+def _runs_root() -> Path:
+    return _run_dir.resolve().parent.parent
+
+
 @app.get("/api/investigator/runs")
 async def investigator_runs():
     from .investigator import catalog
     from .investigator_demo import DEMO_ENTRIES
+    from .trajectory import session_catalog
     from .trajectory_scenarios import ENTRY, SCALE_ENTRY, MULTI_AGENT_ENTRIES
 
     entries = await asyncio.to_thread(catalog, str(_profiler_dir()), int(_time.time() // 30))
+    sessions = await asyncio.to_thread(session_catalog, _runs_root())
     live = {
         "id": "live",
         "title": "Current live execution",
@@ -1065,6 +1071,7 @@ async def investigator_runs():
     }
     return {
         "runs": [live]
+        + sessions
         + [{k: v for k, v in e.items() if k != "path"} for e in entries]
         + DEMO_ENTRIES
         + [ENTRY, SCALE_ENTRY]
@@ -1098,14 +1105,30 @@ async def investigator_run_review(run_id: str):
     return run
 
 
-async def investigator_run(run_id: str):
-    from .investigator import catalog
-    from .investigator_demo import DEMO_ENTRIES
-
+async def _live_or_session_run(run_id: str):
     if run_id == "live":
         source = _trajectory_source()
         await asyncio.to_thread(source.refresh, force=True)
         return source.message()["run"]
+    from .trajectory import session_trajectory
+
+    try:
+        run, _events = await asyncio.to_thread(
+            session_trajectory, run_id.removeprefix("session:"), _runs_root()
+        )
+        return run
+    except KeyError:
+        return JSONResponse(
+            {"error": "Session not found. Refresh the run catalog."}, status_code=404
+        )
+
+
+async def investigator_run(run_id: str):
+    from .investigator import catalog
+    from .investigator_demo import DEMO_ENTRIES
+
+    if run_id == "live" or run_id.startswith("session:"):
+        return await _live_or_session_run(run_id)
     if run_id in {
         "trajectory-scenarios",
         "trajectory-scale",
@@ -1273,6 +1296,18 @@ async def _trajectory_replay_data(run_id):
                 {**record, "at": record["at"] - origin} if "at" in record else record
                 for record in source.measurements
             ]
+        return run, sorted(rows, key=lambda event: (event["ts"], event["id"]))
+    if run_id.startswith("session:"):
+        from .trajectory import session_trajectory
+
+        try:
+            run, raw_events = await asyncio.to_thread(
+                session_trajectory, run_id.removeprefix("session:"), _runs_root()
+            )
+        except KeyError as exc:
+            raise ValueError("Session not found.") from exc
+        origin = run.get("time_origin") or 0
+        rows = [{**event, "ts": max(0, event["ts"] - origin)} for event in raw_events]
         return run, sorted(rows, key=lambda event: (event["ts"], event["id"]))
     run = await investigator_run(run_id)
     if isinstance(run, JSONResponse):
