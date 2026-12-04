@@ -13,9 +13,9 @@ tests/fixtures/bug_localization/record_recording.py. A harness with no recording
 To regenerate, see the README at tests/fixtures/bug_localization/README.md
 
 A recording whose recorded harness version differs from the installed pin still runs, but
-the replay can misalign (a harness's request pattern changes between versions -- codex
-0.172 added a title-generation request the 0.147 recording never saw, and positional replay
-served it a recorded conversation answer). Provenance mismatches warn here instead.
+the replay can misalign (a harness's request pattern changes between versions, and positional
+replay serves a new request the answer recorded for the next one). Provenance mismatches warn
+here instead.
 """
 
 from __future__ import annotations

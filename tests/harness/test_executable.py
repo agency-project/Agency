@@ -50,6 +50,7 @@ def test_adapters_and_pty_drivers_run_the_managed_install_never_path(
         agconfig=adapter.agconfig,
         model="m",
         has_sandbox_mcp_tools=False,
+        mcp_tool_listing_answered=lambda server_path: True,
     )
     with pytest.raises(pins.HarnessNotInstalled):
         adapter.binary()

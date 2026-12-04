@@ -31,13 +31,14 @@ jobs:
   # Sandbox + harness tests. These are sensitive to CPU contention
   # (cgroup throughput assertions, wall-clock budgets, ptrace timing), so
   # every shard runs serially on its own runner -- never with xdist.
-  # Ten shards, each sized to stay well under ~8 minutes of pytest: the
+  # Eleven shards, each sized to stay well under ~8 minutes of pytest: the
   # x3-backend parametrized contract file is split five ways (exec/file I/O,
   # mounts/isolation/lifecycle, agent save/load and process tracking,
   # ptrace ingest/daemons/unix sockets, resources/network/ptrace); the remaining sandbox files split in two
   # (mock-heavy container unit tests vs the real-runtime backend files); and
-  # the harness side splits into the slow live-CLI PTY tier plus two halves
-  # of everything else (ptrace/daemon/containers vs PTY fakes/adapters). The
+  # the harness side splits into the slow live-CLI PTY tier, the
+  # container-backed executable tests, ptrace/daemon/MCP/time control, and PTY
+  # fakes/adapters. The
   # chroot filesystem template is cached per runner, so no shard rebuilds it
   # after the first run.
   sandbox:
@@ -55,7 +56,8 @@ jobs:
             sandbox_backends,
             sandbox_runtimes,
             harness_live_pty,
-            harness_everything_else,
+            harness_executable_container,
+            harness_ptrace_daemon_mcp_time_control,
             harness_pty_adapters,
           ]
     steps:
@@ -76,7 +78,7 @@ jobs:
           uv pip install -e ".[dev]"
 
       - name: Install harness CLIs
-        # Each of the 10 shards downloads the same harness packages from
+        # Each of the 11 shards downloads the same harness packages from
         # external CDNs; concurrent bursts occasionally hit TLS handshake
         # timeouts, so retry the whole install before failing the shard.
         run: |
@@ -167,9 +169,19 @@ jobs:
           if-no-files-found: ignore
 
   # Everything outside tests/sandbox and tests/harness, including the tests that start
-  # real chroot, docker and podman sandboxes. It runs in parallel with pytest-xdist (-n auto).
+  # real chroot, docker and podman sandboxes, in two shards that each run with pytest-xdist
+  # (-n auto). The recorded-replay integration tests, which boot a sandbox per harness and
+  # backend, take as long as all the rest together, so they have a runner of their own.
   general:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: integration_replays
+            paths: tests/integration
+          - shard: everything_else
+            paths: tests --ignore=tests/sandbox --ignore=tests/harness --ignore=tests/integration
     steps:
       - uses: actions/checkout@v4
 
@@ -225,8 +237,8 @@ jobs:
         if: steps.template_cache.outputs.cache-hit != 'true'
         run: uv run python -c "from agency.sandbox.chroot_template import chroot_template_dir; assert chroot_template_dir() is not None"
 
-      - name: Run pytest in parallel
-        run: uv run pytest -rs -n auto tests --ignore=tests/sandbox --ignore=tests/harness
+      - name: Run pytest in parallel (shard ${{ matrix.shard }})
+        run: uv run pytest -rs -n auto ${{ matrix.paths }}
 
       - name: Collect the retained files of failed tests
         # pytest keeps only failed tests' temp directories; copy their small logs out before the runner is discarded.
@@ -241,7 +253,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: failed-test-files-general
+          name: failed-test-files-general-${{ matrix.shard }}
           path: failed-test-files
           retention-days: 14
           if-no-files-found: ignore

@@ -1,7 +1,7 @@
 """CI shard definitions for the sandbox/harness pytest job.
 
 The CI workflow (.github/workflows/tests.yml) runs tests/sandbox and
-tests/harness as 10 parallel matrix shards, each serial on its own runner,
+tests/harness as 11 parallel matrix shards, each serial on its own runner,
 because those tests are sensitive to CPU contention (cgroup throughput
 assertions, wall-clock budgets, ptrace timing). The split follows observed
 CI wall time: the x3-backend parametrized contract file ran ~22 minutes
@@ -10,12 +10,13 @@ mounts/isolation/lifecycle, agent save/load and process tracking,
 ptrace ingest/daemons/unix sockets, resources/network/ptrace) with one
 runner each. The remaining sandbox files
 split in two (mock-heavy container unit tests vs real-runtime backend
-files), and the harness side splits into the slow live-CLI PTY tier plus
-two halves of everything else (ptrace/daemon/containers vs PTY fakes and
-adapters).
+files), and the harness side splits into the slow live-CLI PTY tier, the
+container-backed executable tests, ptrace/daemon/MCP/time control, and PTY
+fakes and adapters.
 
 Everything outside tests/sandbox and tests/harness runs in the separate
-"general" job with pytest-xdist and needs no shard list.
+"general" job with pytest-xdist, in two shards (tests/integration and the rest)
+named by directory in the workflow, so it needs no shard list.
 """
 
 from __future__ import annotations
@@ -70,11 +71,12 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_kimi_pty_live.py",
         "tests/harness/test_context_window_live.py",
     ],
-    # Everything else, in two halves by runtime profile. The first drives
-    # ptrace, the harness daemon, executables and short-lived containers
-    # (the heavier files); the second is PTY driver tests against fakes plus
-    # the adapter/translation contracts and context-window logic.
-    "harness_everything_else": [
+    # Everything else, in three parts by runtime profile. The executable tests
+    # that start real containers take most of the time on their own; the next
+    # part drives ptrace, the harness daemon, MCP servers and time control; the
+    # last is PTY driver tests against fakes plus the adapter contracts.
+    "harness_executable_container": ["tests/harness/test_executable_container.py"],
+    "harness_ptrace_daemon_mcp_time_control": [
         "tests/harness/test_agproxy_ptrace.py",
         "tests/harness/test_daemon.py",
         "tests/harness/test_connection_outcome_linux.py",
@@ -99,7 +101,6 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_checkpoint_handoff_linux.py",
         "tests/harness/test_attribution_smoke.py",
         "tests/harness/test_host_services_client_mount.py",
-        "tests/harness/test_executable_container.py",
         "tests/harness/test_dual_uds_rpc.py",
         "tests/harness/test_mcp_transport.py",
         "tests/harness/test_agharness.py",

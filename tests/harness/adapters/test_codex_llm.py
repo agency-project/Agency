@@ -1059,3 +1059,99 @@ def test_native_http_error_status_body_and_retry_headers_survive_daemon(stream, 
     assert response.headers["retry-after"] == "7"
     assert response.headers["content-type"] == content_type
     assert (response.json() if isinstance(body, dict) else response.text) == body
+
+
+_TITLE_METADATA = json.dumps({"thread_source": "thread_title", "request_kind": "turn"})
+_TITLE_INSTRUCTION = (
+    "Generate a concise, single-line task title of at most 36 characters.\n\nUser prompt:\nhi"
+)
+
+
+def _title_body(stream):
+    return {
+        "stream": stream,
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": _TITLE_INSTRUCTION}]}
+        ],
+        "text": {"format": {"type": "json_schema", "name": "codex_output_schema"}},
+    }
+
+
+@pytest.mark.parametrize(
+    "body, headers, expected",
+    [
+        pytest.param(
+            _title_body(True), {"x-codex-turn-metadata": _TITLE_METADATA}, True, id="marked"
+        ),
+        pytest.param(_title_body(True), {}, True, id="instruction-only"),
+        pytest.param(
+            {"input": [{"role": "user", "content": "fix the bug"}]},
+            {"x-codex-turn-metadata": json.dumps({"thread_source": "user"})},
+            False,
+            id="user-turn",
+        ),
+        pytest.param(
+            {**_title_body(True), "tools": [{"type": "function", "name": "exec"}]},
+            {"x-codex-turn-metadata": _TITLE_METADATA},
+            False,
+            id="has-tools",
+        ),
+        pytest.param(
+            {"input": "fix the bug"}, {"x-codex-turn-metadata": "not json"}, False, id="bad-header"
+        ),
+    ],
+)
+def test_title_requests_are_recognised(body, headers, expected):
+    from agency.harness.adapters.codex import is_title_request
+
+    assert is_title_request(body, headers) is expected
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_title_request_is_answered_locally_and_never_reaches_the_model(stream):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    dispatched = []
+
+    class Router:
+        def validate_token(self, token):
+            return token == "synthetic-token"
+
+        def resolve_model(self, token):
+            return "m"
+
+        def dispatch(self, token, request):
+            dispatched.append(request)
+            raise AssertionError("a title request must not reach the model")
+
+        async def dispatch_stream_async(self, token, request):
+            dispatched.append(request)
+            raise AssertionError("a title request must not reach the model")
+            yield
+
+        def log_warning(self, token, message):
+            pass
+
+    app = FastAPI()
+    _backend().register(app, Router())
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/responses",
+            headers={
+                "Authorization": "Bearer synthetic-token",
+                "x-codex-turn-metadata": _TITLE_METADATA,
+            },
+            json=_title_body(stream),
+        )
+    assert response.status_code == 200
+    if stream:
+        events = _parse_sse(response.text)
+        assert events[-1][0] == "response.completed"
+        item = next(data["item"] for kind, data in events if kind == "response.output_item.done")
+    else:
+        assert response.json()["status"] == "completed"
+        item = response.json()["output"][0]
+    title = json.loads(item["content"][0]["text"])["title"]
+    assert 0 < len(title) <= 36
+    assert dispatched == []

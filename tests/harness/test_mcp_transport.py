@@ -114,3 +114,65 @@ def test_mcp_live_sessions_decline_the_modern_listen_stream(surface):
                 assert "tools" in response.json()["result"]
 
     asyncio.run(check())
+
+
+ROOTS_CHANGED = {"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}
+
+
+async def _post_to(app, body, headers):
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await asyncio.wait_for(
+                client.post(
+                    "/mcp",
+                    headers={"accept": "application/json, text/event-stream", **headers},
+                    json=body,
+                ),
+                5,
+            )
+
+
+@pytest.mark.parametrize("surface", ["host", "sandbox"])
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({}, id="no-version"),
+        pytest.param({"mcp-protocol-version": "2025-11-25"}, id="handshake-version"),
+        pytest.param({"mcp-protocol-version": "2026-07-28"}, id="modern-version"),
+    ],
+)
+def test_a_notification_without_a_session_is_accepted_not_refused(surface, live, headers):
+    """A CLI takes a 400 for a notification as its MCP server connection failing."""
+    response = asyncio.run(_post_to(make_app(surface, live), ROOTS_CHANGED, headers))
+    assert response.status_code == 202, response.text
+
+
+@pytest.mark.parametrize("surface", ["host", "sandbox"])
+def test_a_batch_of_notifications_without_a_session_is_accepted(surface):
+    body = [ROOTS_CHANGED, {"jsonrpc": "2.0", "method": "notifications/cancelled"}]
+    response = asyncio.run(_post_to(make_app(surface, False), body, {}))
+    assert response.status_code == 202, response.text
+
+
+@pytest.mark.parametrize("surface", ["host", "sandbox"])
+@pytest.mark.parametrize(
+    "body, sdk_refusal",
+    [
+        pytest.param(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, "Missing session ID", id="request"
+        ),
+        pytest.param(
+            [ROOTS_CHANGED, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}],
+            "Validation error",
+            id="mixed-batch",
+        ),
+    ],
+)
+def test_a_request_without_a_session_still_reaches_the_sdk(surface, body, sdk_refusal):
+    """Only notifications are accepted here; anything carrying a request gets the SDK's answer."""
+    response = asyncio.run(_post_to(make_app(surface, False), body, {}))
+    assert response.status_code == 400
+    assert sdk_refusal in response.text

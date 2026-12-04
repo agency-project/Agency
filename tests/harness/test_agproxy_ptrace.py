@@ -1256,9 +1256,17 @@ def test_ptrace_ignoring_esrch_swallows_resume_of_an_already_dead_pid():
     _ptrace_ignoring_esrch(pt.PTRACE_CONT, pid, 0, 0)  # must not raise
 
 
+def _wait_for_own_task(task):
+    """Wait for one task this thread traces or forked. Never waitpid(-1): that would also
+    take the stops of tasks other tracer threads in this process own, stranding them."""
+    from agency.harness.ptrace import _ctypes_defs as pt
+
+    return os.waitpid(task, pt.WAIT_ALL | pt.WAIT_NOTHREAD)[1]
+
+
 def _tracee_at_a_fork_event_stop():
-    """A child that forks in a loop under PTRACE_TRACEME, returned (as a pid)
-    while stopped at one of its fork event stops."""
+    """A child that forks in a loop under PTRACE_TRACEME, stopped at its first fork event
+    stop. Returns its pid and the pid of the child that fork created."""
     from agency.harness.ptrace import _ctypes_defs as pt
 
     pid = os.fork()
@@ -1270,30 +1278,34 @@ def _tracee_at_a_fork_event_stop():
             if child == 0:
                 os._exit(0)
             os.waitpid(child, 0)
-    os.waitpid(pid, 0)
+    _wait_for_own_task(pid)
     pt.ptrace(pt.PTRACE_SETOPTIONS, pid, 0, pt.PTRACE_O_TRACEFORK | pt.PTRACE_O_TRACEEXIT)
     pt.ptrace(pt.PTRACE_CONT, pid, 0, 0)
     while True:
-        waited, status = os.waitpid(-1, pt.WAIT_ALL)
-        if waited == pid and os.WIFSTOPPED(status) and status >> 16 == pt.PTRACE_EVENT_FORK:
-            return pid
-        try:
-            pt.ptrace(pt.PTRACE_CONT, waited, 0, 0)
-        except pt.PtraceError:
-            pass
+        status = _wait_for_own_task(pid)
+        if os.WIFSTOPPED(status) and status >> 16 == pt.PTRACE_EVENT_FORK:
+            return pid, pt.get_eventmsg(pid)
+        pt.ptrace(pt.PTRACE_CONT, pid, 0, 0)
 
 
-def _reap_every_traced_task():
+def _end_traced_tasks(*tasks):
+    """Kill and reap the given tasks this thread traces, resuming each stop until it exits."""
     from agency.harness.ptrace import _ctypes_defs as pt
 
-    while True:
+    for task in tasks:
         try:
-            waited, status = os.waitpid(-1, pt.WAIT_ALL)
-        except ChildProcessError:
-            return
-        if os.WIFSTOPPED(status):
+            os.kill(task, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        while True:
             try:
-                pt.ptrace(pt.PTRACE_CONT, waited, 0, 0)
+                status = _wait_for_own_task(task)
+            except ChildProcessError:
+                break
+            if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+                break
+            try:
+                pt.ptrace(pt.PTRACE_CONT, task, 0, 0)
             except pt.PtraceError:
                 pass
 
@@ -1302,14 +1314,13 @@ def _reap_every_traced_task():
 def test_fork_event_message_names_the_traced_child():
     from agency.harness.ptrace import _tracer_loop
 
-    pid = _tracee_at_a_fork_event_stop()
+    pid, forked = _tracee_at_a_fork_event_stop()
     try:
         child = _pause_loop()._spawned_task(pid)
-        assert child is not None and child != pid
+        assert child == forked and child != pid
         assert _tracer_loop._is_traced_by_current_thread(child)
     finally:
-        os.kill(pid, signal.SIGKILL)
-        _reap_every_traced_task()
+        _end_traced_tasks(pid, forked)
 
 
 @ptrace
@@ -1319,12 +1330,12 @@ def test_fork_event_message_is_never_taken_from_a_tracee_killed_after_the_stop()
     the read then succeeds with that, or fails because the tracee is gone."""
     loop = _pause_loop()
     for _ in range(40):
-        pid = _tracee_at_a_fork_event_stop()
+        pid, forked = _tracee_at_a_fork_event_stop()
         try:
             os.kill(pid, signal.SIGKILL)
             assert loop._spawned_task(pid) is None
         finally:
-            _reap_every_traced_task()
+            _end_traced_tasks(pid, forked)
 
 
 @ptrace

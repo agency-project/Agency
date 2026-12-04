@@ -106,6 +106,13 @@ def _answer_kind(response_prefix: bytes) -> str:
     return "error" if error != -1 else "unrecognized"
 
 
+def _header(scope, name: bytes) -> "str | None":
+    for header, value in scope.get("headers", ()):
+        if header == name:
+            return value.decode("latin-1")
+    return None
+
+
 def _bearer_token(scope) -> "str | None":
     for name, value in scope.get("headers", ()):
         if name == b"authorization":
@@ -183,6 +190,8 @@ class McpRequestObserver:
                 "server": _SERVER_NAMES_BY_PATH.get(path, path),
                 "path": path,
                 "http_method": scope["method"],
+                "protocol_version": _header(scope, b"mcp-protocol-version"),
+                "has_session_id": _header(scope, b"mcp-session-id") is not None,
                 "methods": methods(),
                 "http_status": state["status"],
                 "outcome": outcome,

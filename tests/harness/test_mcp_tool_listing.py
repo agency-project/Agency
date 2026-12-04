@@ -191,6 +191,24 @@ def test_a_tool_listing_is_recorded_with_its_server_method_status_answer_and_too
     assert payload["answer_complete"] is True and payload["seconds_to_respond"] >= 0
     assert payload["listed_tool_names"] == ["submit_output"]
     assert payload["listing_answer_truncated"] is False
+    assert payload["protocol_version"] is None and payload["has_session_id"] is False
+
+
+def test_the_protocol_version_and_session_of_a_request_are_recorded():
+    recorder = _Recorder()
+    client = _recording_client(recorder, lambda request: Response(status_code=202))
+    client.post(
+        "/mcp",
+        content=json.dumps({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}),
+        headers={
+            "Authorization": "Bearer attempt-token",
+            "MCP-Protocol-Version": "2026-07-28",
+            "Mcp-Session-Id": "session",
+        },
+    )
+    assert recorder.wait_for(1)
+    payload = recorder.calls[0][1]
+    assert payload["protocol_version"] == "2026-07-28" and payload["has_session_id"] is True
 
 
 def test_the_sandbox_server_is_named_and_an_error_answer_is_told_apart():
