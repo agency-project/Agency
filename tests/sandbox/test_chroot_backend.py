@@ -1536,3 +1536,86 @@ class TestPublishTemplate:
         assert (tmp_path / "root" / "new-marker").is_file()
         assert not (tmp_path / "root" / "old-marker").exists()
         assert sorted(p.name for p in tmp_path.iterdir()) == ["root"]
+
+
+class TestTemplatePythonPin:
+    """The jail's python3 is a pinned standalone CPython on top of the host release's system."""
+
+    @staticmethod
+    def _build_with_recorded_commands(monkeypatch, tmp_path):
+        """Run the template build with every subprocess call recorded. The base
+        system step reports success; the tool-installation step fails, which
+        ends the build."""
+        from agency.sandbox import chroot_template
+
+        calls = []
+        staging = tmp_path / "templates" / "staging"
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            if "debootstrap" in command:
+                (staging / "usr" / "bin").mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+            if "chroot" in command:
+                return subprocess.CompletedProcess(command, 1, b"", b"stopped")
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        monkeypatch.setattr(chroot_template, "_templates_dir", lambda: tmp_path / "templates")
+        monkeypatch.setattr(
+            chroot_template,
+            "_release_field",
+            lambda field: {"ID": "ubuntu", "VERSION_CODENAME": "jammy"}[field],
+        )
+        monkeypatch.setattr(chroot_template.subprocess, "run", fake_run)
+        assert chroot_template._build_template_dir(60) is None
+        return calls
+
+    def test_debootstrap_builds_the_hosts_own_release(self, monkeypatch, tmp_path):
+        calls = self._build_with_recorded_commands(monkeypatch, tmp_path)
+        bootstrap = next(call for call in calls if "debootstrap" in call)
+        assert "jammy" in bootstrap
+        assert "--include=python3" in bootstrap
+
+    def test_the_standalone_python_is_installed_and_checked_before_the_packages_are_baked(
+        self, monkeypatch, tmp_path
+    ):
+        from agency.sandbox import chroot_template
+
+        calls = self._build_with_recorded_commands(monkeypatch, tmp_path)
+        script = next(call for call in calls if "chroot" in call)[-1]
+        check = f"sys.version_info[:2] == {chroot_template._JAIL_PYTHON_VERSION}"
+        assert f"uv=={chroot_template._JAIL_UV_VERSION}" in script
+        assert "uv python install 3.12" in script
+        assert script.index("uv python install") < script.index(check)
+        assert script.index(check) < script.rindex("/usr/local/bin/python3 -m pip install")
+
+    def test_the_standalone_pythons_externally_managed_marker_is_removed_before_the_bake(
+        self, monkeypatch, tmp_path
+    ):
+        calls = self._build_with_recorded_commands(monkeypatch, tmp_path)
+        script = next(call for call in calls if "chroot" in call)[-1]
+        removal = "rm -f /opt/python/*/lib/python*/EXTERNALLY-MANAGED"
+        assert script.index("uv python install") < script.index(removal)
+        assert script.index(removal) < script.rindex("/usr/local/bin/python3 -m pip install")
+
+    def test_the_check_resolves_python3_the_way_the_harness_daemon_does(
+        self, monkeypatch, tmp_path
+    ):
+        calls = self._build_with_recorded_commands(monkeypatch, tmp_path)
+        script = next(call for call in calls if "chroot" in call)[-1]
+        assert "env PATH=/usr/local/bin:/usr/bin:/bin python3 -c" in script
+
+    def test_the_unversioned_python_wrapper_runs_the_pinned_interpreter(self):
+        from agency.sandbox import chroot_template
+
+        assert "/usr/local/bin/python3" in chroot_template._PYTHON_WRAPPER
+
+    @pytest.mark.parametrize(
+        ("pin", "other_value"), [("_JAIL_PYTHON_VERSION", (3, 13)), ("_JAIL_UV_VERSION", "0.0.1")]
+    )
+    def test_changing_a_pin_gets_a_different_marker(self, monkeypatch, pin, other_value):
+        from agency.sandbox import chroot_template
+
+        before = chroot_template._template_marker_name()
+        monkeypatch.setattr(chroot_template, pin, other_value)
+        assert chroot_template._template_marker_name() != before

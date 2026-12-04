@@ -7,10 +7,14 @@ full sandbox with its own system directories -- matching what container
 sandboxes get from their base image, including the same basic tool set
 (see agency/sandbox/sandbox_tools.py).
 
+The jail's python3 is a pinned standalone CPython installed on top of the
+host release's own system, so every host's jails run the same interpreter
+version whatever Ubuntu or Debian release the host is.
+
 The template lives under the process's temp root (alongside chroot jail
-state) and is keyed by OS release, tool-set content digest, and ownership
-uid, so a changed tool set or a different owner rebuilds rather than
-reusing a stale or inaccessible template.
+state) and is keyed by OS release, pinned Python, tool-set content digest,
+and ownership uid, so a changed tool set or a different owner rebuilds
+rather than reusing a stale or inaccessible template.
 """
 
 from __future__ import annotations
@@ -31,10 +35,15 @@ from .sandbox_tools import SANDBOX_PYTHON_PACKAGES, SANDBOX_SYSTEM_PACKAGES
 _template_lock = threading.Lock()
 _template_root_cache: "Path | None" = None
 
+# The interpreter every jail runs as python3: a standalone CPython that uv
+# downloads. The uv release that does the install is pinned as well.
+_JAIL_PYTHON_VERSION = (3, 12)
+_JAIL_UV_VERSION = "0.8.17"
+
 # Shell script installed as /usr/local/bin/python inside the template so
 # "python" (unversioned) works exactly as it does in container images.
 _PYTHON_WRAPPER = """#!/bin/sh
-exec /usr/bin/python3 "$@"
+exec /usr/local/bin/python3 "$@"
 """
 
 
@@ -48,9 +57,9 @@ def _templates_dir() -> Path:
 
 def _template_marker_name() -> str:
     """Filename that stamps a finished template with everything that makes
-    it this host's current template: OS release, tool-set content, and the
-    owning uid (jail directories are copied per-jail and must stay readable
-    by the sandbox process)."""
+    it this host's current template: OS release, pinned Python, tool-set
+    content, and the owning uid (jail directories are copied per-jail and
+    must stay readable by the sandbox process)."""
     try:
         release = (
             subprocess.run(
@@ -65,7 +74,8 @@ def _template_marker_name() -> str:
     except Exception:
         release = "unknown"
     tool_content = ";".join(SANDBOX_SYSTEM_PACKAGES + SANDBOX_PYTHON_PACKAGES)
-    digest = hashlib.sha256(f"{release};{tool_content}".encode()).hexdigest()[:16]
+    pinned_python = f"{_JAIL_PYTHON_VERSION};{_JAIL_UV_VERSION}"
+    digest = hashlib.sha256(f"{release};{pinned_python};{tool_content}".encode()).hexdigest()[:16]
     return f".agency-chroot-template-ready-uid{os.getuid()}-{digest}"
 
 
@@ -172,6 +182,26 @@ def _remove_staging_directory(staging: Path, prefix: "list[str]") -> None:
         )
 
 
+def _pinned_python_install_script() -> str:
+    """Shell steps, run inside the jail, that install the pinned standalone
+    CPython as /usr/local/bin/python3 and fail unless the python3 found on the
+    harness daemon's PATH reports the pinned version. uv is installed to a
+    temporary directory and removed again."""
+    minor = ".".join(str(part) for part in _JAIL_PYTHON_VERSION)
+    return (
+        "python3 -m pip install --quiet --no-cache-dir --target /tmp/uv_installer "
+        f"uv=={_JAIL_UV_VERSION}; "
+        "UV_PYTHON_INSTALL_DIR=/opt/python UV_PYTHON_BIN_DIR=/usr/local/bin "
+        f"/tmp/uv_installer/bin/uv python install {minor}; "
+        f"ln -sf python{minor} /usr/local/bin/python3; "
+        # uv marks its interpreters as externally managed, which blocks the pip bake.
+        "rm -f /opt/python/*/lib/python*/EXTERNALLY-MANAGED; "
+        "rm -rf /tmp/uv_installer /root/.cache/uv; "
+        "env PATH=/usr/local/bin:/usr/bin:/bin python3 -c "
+        f"'import sys; assert sys.version_info[:2] == {_JAIL_PYTHON_VERSION}, sys.version'; "
+    )
+
+
 def _build_template_dir(timeout_s: float) -> "Path | None":
     """Build the template into a staging directory and publish it under the
     final name; None (with the staging directory removed) on any failure."""
@@ -222,7 +252,8 @@ def _build_template_dir(timeout_s: float) -> "Path | None":
         "rm -rf /var/lib/apt/lists/*; "
         # After the apt step, which can reinstall the marker, and before any pip install.
         "rm -f /usr/lib/python3*/EXTERNALLY-MANAGED; "
-        "python3 -m pip install --quiet --no-cache-dir "
+        + _pinned_python_install_script()
+        + "/usr/local/bin/python3 -m pip install --quiet --no-cache-dir "
         + " ".join(shlex.quote(requirement) for requirement in SANDBOX_PYTHON_PACKAGES)
     )
     configure = subprocess.run(

@@ -6,6 +6,7 @@ synthetic so session and filesystem continuity do not depend on model behavior.
 
 import copy
 import json
+import os
 import uuid
 from types import SimpleNamespace
 
@@ -50,9 +51,12 @@ def _matrix_problem(runtime: str) -> str:
 
 @pytest.fixture(autouse=True)
 def _host_runs_the_matrix(runtime):
-    """A host that cannot run a cell fails it: nothing here is skipped."""
+    """A host that cannot run a cell fails it. Only GitHub Actions runners, which
+    have no root, ZFS pool or CRIU, skip it."""
     problem = _matrix_problem(runtime)
     if problem:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.skip(problem)
         pytest.fail(problem)
 
 
@@ -108,6 +112,9 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
     cfg.sandbox.checkpoint_backend = "cow_zfs"
     cfg.sandbox.checkpoint_fast_resume = fast
     cfg.sandbox.checkpoint_zfs_parent = zfs_parent(runtime)
+    if runtime == "docker":
+        # Managed Docker runs every container on the host network (agency/host/profile.py).
+        cfg.sandbox.flags = [*cfg.sandbox.flags, "--network=host"]
     cfg.resources.idle_cpus = 2
     cfg.ptrace.file_access = True
     cfg.data_logger.db_path = str(tmp_path / "agent.db")

@@ -4,10 +4,12 @@ directory chrooted into via an unprivileged user+mount namespace
 `rootlesskit --net=none` on hosts that deny it to bare `unshare` -- see
 `_unshare_prefix_candidates()`), needing no root/sudo/setcap.
 
-What this gets you: each agent sees only its own writable workspace plus a
-read-only view of the host's own interpreters/system libraries (bin, lib,
-usr, ...) bind-mounted in -- it cannot read or write anything on the host
-outside that. "Committing"/"restoring" is a plain directory copy
+What this gets you: each agent runs in its own complete root filesystem,
+copied from a shared template (see `chroot_template.py`), so it owns its
+system directories and can write anywhere inside its jail. It cannot read or
+write anything on the host outside that, apart from the host's /proc, the
+device files and the caller-configured mounts bound in by `_setup_lines()`.
+"Committing"/"restoring" is a plain directory copy
 (`cp -a --reflink=auto`, so it's a true point-in-time copy, not a hardlink
 clone that a later in-place write would silently corrupt) instead of an
 image layer.
@@ -286,12 +288,6 @@ def _chroot_unshare_prefix() -> "list[str]":
 _CHROOT_STATE_ROOT = agency_tmp_dir() / agency_run_dir_name() / "sandboxes"
 _CHROOT_JAILS_DIR = _CHROOT_STATE_ROOT / "jails"
 _CHROOT_SNAPSHOTS_DIR = _CHROOT_STATE_ROOT / "snapshots"
-
-# Host directories formerly bind-mounted read-only into every jail. The
-# jail now owns a full filesystem copied from the shared template
-# (chroot_template.py), so these are no longer mounted; kept only because
-# checkpoint/restore paths and tests reference the tuple.
-_CHROOT_RO_BASE_DIRS = ("bin", "sbin", "lib", "lib32", "lib64", "usr", "etc")
 
 # /dev cannot be bind-mounted as a whole directory (devtmpfs bind-mounting
 # is refused from a nested unprivileged user namespace -- see module

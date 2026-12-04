@@ -125,8 +125,8 @@ jobs:
       - name: Restore the chroot filesystem template from cache
         # The template (~500MB) is keyed on the tool-set content digest the
         # builder itself derives (sandbox_tools.py's system packages and the
-        # pyproject.toml dependencies), so a changed tool set produces a new
-        # key and a rebuild. Restoring it
+        # pyproject.toml dependencies) and on the builder source, so a changed
+        # tool set or builder produces a new key and a rebuild. Restoring it
         # turns the minutes-long debootstrap build into a short download;
         # the build step below runs only on a cache miss. The cached path
         # is the builder's own cache location (runner uid is 1001), so a
@@ -135,7 +135,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/agency-1001/chroot_filesystem_templates
-          key: agency-chroot-template-${{ runner.os }}-${{ hashFiles('agency/sandbox/sandbox_tools.py', 'pyproject.toml') }}
+          key: agency-chroot-template-${{ runner.os }}-${{ hashFiles('agency/sandbox/sandbox_tools.py', 'agency/sandbox/chroot_template.py', 'pyproject.toml') }}
           restore-keys: |
             agency-chroot-template-${{ runner.os }}-
 
@@ -148,11 +148,8 @@ jobs:
         # silently stopped running shows up in the log.
         run: uv run pytest -rs $(uv run python -c "from tests.ci_shards import sandbox_shard_files; print(' '.join(sandbox_shard_files('${{ matrix.shard }}')))")
 
-  # Everything outside tests/sandbox and tests/harness: no container
-  # lifecycles, no cgroup throughput assertions, no wall-clock budgets --
-  # safe to run in parallel with pytest-xdist. -n auto spawns one worker
-  # per core, so this job automatically scales if the runner size
-  # increases later.
+  # Everything outside tests/sandbox and tests/harness, including the tests that start
+  # real chroot, docker and podman sandboxes. It runs in parallel with pytest-xdist (-n auto).
   general:
     runs-on: ubuntu-latest
     steps:
@@ -201,7 +198,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/agency-1001/chroot_filesystem_templates
-          key: agency-chroot-template-${{ runner.os }}-${{ hashFiles('agency/sandbox/sandbox_tools.py', 'pyproject.toml') }}
+          key: agency-chroot-template-${{ runner.os }}-${{ hashFiles('agency/sandbox/sandbox_tools.py', 'agency/sandbox/chroot_template.py', 'pyproject.toml') }}
           restore-keys: |
             agency-chroot-template-${{ runner.os }}-
 

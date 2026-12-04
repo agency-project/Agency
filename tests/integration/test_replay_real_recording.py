@@ -10,7 +10,7 @@ registered harness, instance django__django-11066. The first three were frozen f
 agency-benchmarks/targeted/bug_localization's own output/; the rest come from
 tests/fixtures/bug_localization/record_recording.py. A harness with no recording fails.
 
-To regenerate, see the README at agency/tests/fixtures/bug_localization/README.md
+To regenerate, see the README at tests/fixtures/bug_localization/README.md
 
 A recording whose recorded harness version differs from the installed pin still runs, but
 the replay can misalign (a harness's request pattern changes between versions -- codex
@@ -36,6 +36,22 @@ from agency.utils.provenance import harness_binary_version
 from tests.product_space import HARNESSES
 
 FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "bug_localization"
+
+# Recipe for the image the opencode, grok, kimi and antigravity recordings were made in.
+# Build it on the instance's benchmark image: docker build --build-arg BASE_IMAGE=<image> -f - .
+BUG_LOCALIZATION_PYTHON_312_LAYER_RECIPE = """\
+# Adds a Python 3.12 conda environment and makes it the `python3` the in-container daemon
+# runs. The daemon starts with PATH=/usr/local/bin:/usr/bin:/bin, so the interpreter is
+# linked there. The testbed (3.6) environment is left as is.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+RUN conda create -y -n py312 python=3.12 && conda clean -afy
+ENV PATH=/opt/miniconda3/envs/py312/bin:${PATH}
+RUN ln -sf /opt/miniconda3/envs/py312/bin/python3 /usr/local/bin/python3
+RUN env PATH=/usr/local/bin:/usr/bin:/bin python3 --version | grep -q '^Python 3\\.12\\.' \\
+ && env PATH=/usr/local/bin:/usr/bin:/bin python3 -c "import tomllib, sys; print('python3 ok', sys.version.split()[0])" \\
+ && test -n "$(rg --files --glob '**/*.py' /workspace | head -1)"
+"""
 
 
 def _warn_on_provenance_drift(harness: str, recording: Path) -> None:
