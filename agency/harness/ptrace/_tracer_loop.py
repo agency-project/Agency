@@ -150,6 +150,18 @@ def _is_thread_group_leader(pid: int) -> bool:
     return True
 
 
+def _is_traced_by_current_thread(task: int) -> bool:
+    """Whether *task* is currently ptrace-attached to the calling thread."""
+    try:
+        with open(f"/proc/{task}/status", encoding="utf-8") as status_file:
+            for line in status_file:
+                if line.startswith("TracerPid:"):
+                    return int(line.split(":", 1)[1]) == threading.get_native_id()
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def _stop_task(pid: int) -> None:
     """Deliver a distinct stop to this TID, rather than the process signal queue.
 
@@ -758,12 +770,7 @@ class TracerLoop:
                 self._run_loop_body()
             except ChildProcessError:
                 # No traceable process remains: the tree's natural end.
-                with self._lock:
-                    pending = list(self._known_pids)
-                    if pending:
-                        self._exit_observation_lost = True
-                    for pid in pending:
-                        self._forget(pid, -1)
+                self._forget_every_known_pid(observation_lost=True)
                 break
             except BaseException as exc:
                 # A dead tracer must never leave the tree running: its seccomp
@@ -777,10 +784,42 @@ class TracerLoop:
                     "agproxy_ptrace tracer thread died; killing traced tree"
                 )
                 self._kill_tree_from_tracer()
-                with self._lock:
-                    for pid in list(self._known_pids):
-                        self._forget(pid, -1)
+                self._forget_every_known_pid()
                 break
+
+    def _spawned_task(self, pid: int) -> "int | None":
+        """The task created by the fork, vfork or clone whose event stop *pid* is
+        in, or None when the stop can no longer be read reliably.
+
+        A SIGKILL landing after the stop was reported lets the tracee run on to its
+        exit stop, whose event message is the exit code rather than a pid, or removes
+        the tracee altogether. Only a task this thread traces, or one already seen
+        through its own stops, is adopted; the real child is otherwise found later
+        from its first stop.
+        """
+        try:
+            task = pt.get_eventmsg(pid)
+        except pt.PtraceError as exc:
+            if exc.errno != errno.ESRCH:
+                raise
+            return None
+        with self._lock:
+            already_seen = (
+                task in self._known_pids
+                or task in self._unannounced_pids
+                or task in self._exited_unannounced
+            )
+        return task if already_seen or _is_traced_by_current_thread(task) else None
+
+    def _forget_every_known_pid(self, *, observation_lost: bool = False) -> None:
+        """Drop every tracked pid with an unknown exit status. `_forget` takes
+        `_lock` itself, so it must be called with the lock released."""
+        with self._lock:
+            pending = list(self._known_pids)
+            if pending and observation_lost:
+                self._exit_observation_lost = True
+        for pid in pending:
+            self._forget(pid, -1)
 
     def _run_loop_body(self) -> None:
         """One turn of the trace loop's wait/dispatch cycle. Runs on the
@@ -922,15 +961,16 @@ class TracerLoop:
                         pt.PTRACE_EVENT_VFORK,
                         pt.PTRACE_EVENT_CLONE,
                     ):
-                        new_pid = pt.get_eventmsg(pid)
-                        if pid in self._gpu_holders:
-                            self._gpu_holders.add(new_pid)
-                        if event == pt.PTRACE_EVENT_VFORK:
-                            self._vfork_blocked_parents[new_pid] = pid
-                        self._remember_spawn(
-                            new_pid,
-                            is_process=None if event == pt.PTRACE_EVENT_CLONE else True,
-                        )
+                        new_pid = self._spawned_task(pid)
+                        if new_pid is not None:
+                            if pid in self._gpu_holders:
+                                self._gpu_holders.add(new_pid)
+                            if event == pt.PTRACE_EVENT_VFORK:
+                                self._vfork_blocked_parents[new_pid] = pid
+                            self._remember_spawn(
+                                new_pid,
+                                is_process=None if event == pt.PTRACE_EVENT_CLONE else True,
+                            )
                         self._restart(pid)
                     elif sig == signal.SIGTRAP and event == pt.PTRACE_EVENT_EXEC:
                         self._commit_exec(pid)
