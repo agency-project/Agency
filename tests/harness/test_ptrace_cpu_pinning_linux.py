@@ -244,7 +244,7 @@ class TestOverTheDaemonsSocket:
             jail.destroy()
 
 
-_BURN_ON_THREE_PROCESSES = """
+_BURN_ON_THREE_PROCESSES = r"""
 import resource, subprocess, sys, time
 burn = "import time; t = time.time()\nwhile time.time() - t < 1.5: pass"
 started = time.time()
