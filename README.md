@@ -50,7 +50,7 @@ Enable a supported pass and let Agency handle the transformation during executio
 
 ### Bring your own agent
 
-Already using Claude Code or Codex? Just add `agency` to your existing command.
+Already using Claude Code or Codex? Just add `agency` to your existing command. Optimizations are provided automatically
 
 ```bash
 # Claude Code
@@ -59,8 +59,6 @@ agency claude
 # Codex
 agency codex
 ```
-
-Same agents. Same workflow. Automatic optimizations, deep profiling, and execution control.
 
 [Get started →](#getting-started)
 
