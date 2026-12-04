@@ -39,6 +39,7 @@ from ..configs.agconfig import (
     sandboxconfig,
 )
 from . import interaction_router, mcp_proxy, sandbox_mcp
+from .mcp_tool_listing import McpToolListingObserver, tool_listings
 from .adapters.base import AdapterRuntime, AttemptResult, HarnessAdapter
 from .clients.host_services_client import HostServicesClient
 from .common import extract_bearer_token
@@ -293,6 +294,7 @@ class _HarnessApiServer:
                 self._loop = None
 
         app = FastAPI(lifespan=lifespan)
+        app.add_middleware(McpToolListingObserver)
         self._harness_backend.register(app, self._bridge)
         app.include_router(interaction_router.build_router(self._bridge))
         app.include_router(mcp_proxy.build_router(self._bridge))
@@ -398,6 +400,9 @@ class _HarnessApiServer:
     def resolve_model(self, token: str) -> str:
         return self._bridge.resolve_model(token)
 
+    def context_limit(self, token: str) -> "int | None":
+        return self._bridge.context_limit(token)
+
     def syscall_policy(
         self,
         token: str,
@@ -469,6 +474,9 @@ def _run_adapter_attempt(
             syscall_policy=syscall_policy,
             sandbox=_LocalSandbox() if request.harness == "native" else None,
             has_sandbox_mcp_tools=request.sandbox_mcp_tools_b64 is not None,
+            mcp_tool_listing_answered=lambda server_path: tool_listings.answered(
+                attempt_token, server_path
+            ),
             register_control_handle=register_control_handle,
             register_redirect=register_redirect,
             run_pty_execution=run_pty_execution,

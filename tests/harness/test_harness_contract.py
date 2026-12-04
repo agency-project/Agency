@@ -12,6 +12,7 @@ free of harness-specific code.
 
 from __future__ import annotations
 
+import importlib
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -22,16 +23,14 @@ from agency.configs.agconfig import agconfig, harnessadapterconfig
 from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
 from agency.harness.adapters.pty.driver import driver_for
 from agency.harness.adapters.pty.execution import PtyExecution
+from tests.product_space import HARNESSES, PTY_HARNESSES, adapter_class
 
 STAND_IN = "/stand-in/harness-cli"
 
-# Every harness Agency supports, except native: it is not a PTY dialect
-# (its "CLI" is Agency's own react loop in a subprocess, covered by the
-# native-specific files and test_daemon_seam.py).
-PTY_HARNESSES = ("claude_code", "codex", "grok", "kimi", "opencode")
-
-# Every harness Agency supports, including native.
-ALL_HARNESSES = ("native", *PTY_HARNESSES)
+# The harness sets come from the product's registry (tests/product_space.py):
+# PTY_HARNESSES run a terminal session; native is Agency's own react loop, so
+# none of the PTY driver contracts apply to it.
+ALL_HARNESSES = HARNESSES
 
 
 def _runtime(**overrides) -> AdapterRuntime:
@@ -48,9 +47,15 @@ def _runtime(**overrides) -> AdapterRuntime:
 
 def _patch_context_limit(monkeypatch, value):
     """Point every adapter's context-limit lookup at one deterministic value."""
-    for module in ("base", "claude_code", "codex", "grok", "kimi", "opencode"):
+    modules = {
+        "agency.harness.adapters.base",
+        *(adapter_class(harness).__module__ for harness in HARNESSES),
+    }
+    for module in modules:
+        if not hasattr(importlib.import_module(module), "fetch_context_limit"):
+            continue
         monkeypatch.setattr(
-            f"agency.harness.adapters.{module}.fetch_context_limit",
+            f"{module}.fetch_context_limit",
             lambda *args, **kwargs: value,
         )
 

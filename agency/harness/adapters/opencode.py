@@ -111,6 +111,7 @@ OPENCODE_MAX_RESERVE = 32_000
 
 
 class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
+    _WIRE_DIALECT = "C"
     _DEFAULT_BINARY = "opencode"
     _HARNESS = "opencode"
     _PTY_DRIVER = OpencodeDriver

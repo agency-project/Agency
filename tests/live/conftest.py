@@ -15,7 +15,21 @@ counts and derived cost is printed at the end and appended under
 from __future__ import annotations
 
 
+import pytest
+
 from tests.live.usage_ledger import LEDGER
+from tests.product_space import LIVE_LLM_TARGETS
+
+
+@pytest.fixture(params=LIVE_LLM_TARGETS, ids=lambda target: target.id)
+def live_target(request):
+    """Every live (backend, model) target: each live test runs once on each."""
+    return request.param
+
+
+@pytest.fixture
+def backend_name(live_target) -> str:
+    return live_target.backend
 
 
 def pytest_sessionfinish(session, exitstatus):

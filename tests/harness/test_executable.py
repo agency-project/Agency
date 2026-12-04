@@ -8,6 +8,7 @@ from agency.configs.agconfig import agconfig, agentconfig, harnessadapterconfig
 from agency.harness import executable, pins
 from agency.harness.adapters.base import HarnessAdapter
 from agency.harness.adapters.pty.driver import driver_for
+from tests.product_space import EXTERNAL_HARNESSES, PTY_HARNESSES
 
 
 def config_for(harness="claude_code", binary="/custom/cli"):
@@ -21,7 +22,7 @@ def install(path, contents=b"executable"):
     return path
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex", "grok", "kimi", "opencode"])
+@pytest.mark.parametrize("harness", EXTERNAL_HARNESSES)
 def test_default_is_the_pinned_install_in_the_agency_directory(harness, tmp_path, monkeypatch):
     monkeypatch.setenv(pins.HOME_ENV, str(tmp_path))
     config = config_for(harness, None)
@@ -32,7 +33,7 @@ def test_default_is_the_pinned_install_in_the_agency_directory(harness, tmp_path
     assert executable.external_binary(harness, config_for(harness, "/custom/cli")) == "/custom/cli"
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex", "grok", "kimi", "opencode"])
+@pytest.mark.parametrize("harness", EXTERNAL_HARNESSES)
 def test_adapters_and_pty_drivers_run_the_managed_install_never_path(
     harness, tmp_path, monkeypatch
 ):
@@ -49,15 +50,18 @@ def test_adapters_and_pty_drivers_run_the_managed_install_never_path(
         agconfig=adapter.agconfig,
         model="m",
         has_sandbox_mcp_tools=False,
+        mcp_tool_listing_answered=lambda server_path: True,
     )
     with pytest.raises(pins.HarnessNotInstalled):
         adapter.binary()
-    with pytest.raises(pins.HarnessNotInstalled):
-        driver_for(adapter, runtime, first, None, None, 4)
+    if harness in PTY_HARNESSES:
+        with pytest.raises(pins.HarnessNotInstalled):
+            driver_for(adapter, runtime, first, None, None, 4)
     binary = install(pins.install_dir(harness) / pins.BINARY_RELPATH[harness])
     assert adapter.binary() == str(binary)
-    driver = driver_for(adapter, runtime, second, None, None, 4)
-    assert driver.argv[0] == str(binary)
+    if harness in PTY_HARNESSES:
+        driver = driver_for(adapter, runtime, second, None, None, 4)
+        assert driver.argv[0] == str(binary)
 
 
 def test_native_does_not_discover_or_mount_external_files():
@@ -130,7 +134,7 @@ def test_missing_host_installation_is_an_error_not_an_image_fallback(tmp_path):
         executable.resolve_harness_binary("claude_code", config)
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex", "grok", "kimi", "opencode"])
+@pytest.mark.parametrize("harness", EXTERNAL_HARNESSES)
 def test_binary_path_must_be_absolute_and_path_is_never_searched(harness, tmp_path, monkeypatch):
     install(tmp_path / "cli")
     monkeypatch.setenv("PATH", str(tmp_path))

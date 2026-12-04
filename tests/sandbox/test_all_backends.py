@@ -6,14 +6,15 @@ lifecycle half is test_all_backends_lifecycle.py); the shared harness
 (_Box, fixtures, helpers) lives in test_all_backends_common.py. Each test
 is parametrized over ``sandbox_kind`` (chroot, docker, podman) and only
 uses the public ``agSandbox`` facade, so the same assertion holds for all
-backends. A backend that is not usable on the host skips itself. Where a
+backends. A backend that is not usable on the host fails. Where a
 backend genuinely cannot honour part of the contract the test calls
-``box.requires("<capability>")`` so the gap shows up as a skip with a
-reason instead of the test being dropped.
+``box.requires("<capability>")`` so a backend without it asserts its absence
+instead of the test being dropped.
 """
 
 from tests.sandbox.test_all_backends_common import (  # noqa: F401
     _HEARTBEAT_LOOP,
+    ABSENCE_PROBES,
     _Box,
     backend_view,
     box,
@@ -41,6 +42,7 @@ from pathlib import Path  # noqa: F401
 from unittest.mock import MagicMock  # noqa: F401
 
 import pytest  # noqa: F401
+from tests.product_space import SANDBOXES  # noqa: F401
 
 from agency.orchestrator.agresources import (  # noqa: F401
     MIN_CPUS,
@@ -49,6 +51,7 @@ from agency.orchestrator.agresources import (  # noqa: F401
 )
 from tests.sandbox.conftest import (  # noqa: F401
     BACKEND_CAPABILITIES,
+    CapabilityAbsent,
     CAPABILITY_DESCRIPTIONS,
     CONTAINER_BACKENDS,
     backend_class,  # noqa: F401
@@ -66,18 +69,21 @@ from tests.sandbox.conftest import (  # noqa: F401
 
 class TestCapabilityTable:
     def test_every_backend_has_a_well_formed_entry(self):
-        assert set(BACKEND_CAPABILITIES) == {"chroot", "docker", "podman"}
+        assert set(BACKEND_CAPABILITIES) == set(SANDBOXES)
         for kind, capabilities in BACKEND_CAPABILITIES.items():
             assert capabilities <= set(CAPABILITY_DESCRIPTIONS), kind
 
     def test_container_backends_are_one_family(self):
-        assert BACKEND_CAPABILITIES["docker"] == BACKEND_CAPABILITIES["podman"]
-        assert set(CONTAINER_BACKENDS) == {"docker", "podman"}
+        families = {BACKEND_CAPABILITIES[kind] for kind in CONTAINER_BACKENDS}
+        assert len(families) == 1
 
-    def test_requires_skips_with_a_reason_naming_backend_and_capability(self):
-        with pytest.raises(pytest.skip.Exception, match=r"chroot.*network_namespace"):
+    def test_requires_names_backend_and_capability_when_absent(self):
+        with pytest.raises(CapabilityAbsent, match=r"chroot.*network_namespace"):
             requires("chroot", "network_namespace")
-        requires("docker", "network_namespace")  # present: must not skip
+        requires("docker", "network_namespace")  # present: must not raise
+
+    def test_every_capability_has_an_absence_probe(self):
+        assert set(ABSENCE_PROBES) == set(CAPABILITY_DESCRIPTIONS)
 
     def test_unknown_capability_is_an_error_not_a_silent_pass(self):
         with pytest.raises(KeyError):

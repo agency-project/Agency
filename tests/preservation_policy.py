@@ -15,6 +15,8 @@ Dialect keys:
     C -- OpenAI Chat Completions (native/grok/kimi/opencode harnesses;
          openai, vllm, bedrock-openai backends)
     B -- Bedrock Converse (backend only)
+    G -- Gemini generateContent (antigravity harness only; no backend speaks
+         it, so it is not in DIALECTS and has no policy cell)
 
 Policy values per (family, dialect, direction):
     PRESERVED     round-trips losslessly

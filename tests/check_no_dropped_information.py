@@ -50,6 +50,7 @@ MESSAGE_FILES = (
     "agency/llm/response_check.py",
     "agency/engine/host_servers/llm_handler_server.py",
     "agency/harness/adapters/claude_code.py",
+    "agency/harness/adapters/gemini_api.py",
     "agency/harness/adapters/codex.py",
     "agency/harness/adapters/grok.py",
     "agency/harness/adapters/kimi.py",

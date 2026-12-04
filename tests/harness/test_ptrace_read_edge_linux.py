@@ -9,9 +9,9 @@ import pytest
 
 import agency.harness.ptrace._ctypes_defs as ctypes_defs
 from agency.configs.agconfig import agconfig
-from agency.harness.ptrace.supervisor import agProxyPtrace, ptrace_available
+from agency.harness.ptrace.supervisor import agProxyPtrace
 
-pytestmark = pytest.mark.skipif(not ptrace_available(), reason="requires Linux x86_64 ptrace")
+pytestmark = pytest.mark.usefixtures("ptrace_required")
 
 _CHILD = textwrap.dedent(
     """

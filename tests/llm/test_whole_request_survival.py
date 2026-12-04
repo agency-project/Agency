@@ -21,6 +21,7 @@ import pytest
 from agency.configs.agconfig import agconfig, llmconfig
 from agency.llm.agllm import agllm
 from agency.llm.message_store import MessageStore, split_request_envelope
+from tests.product_space import HARNESSES, wire_dialect
 
 # One harness emission per wire dialect, shaped exactly like the real CLIs.
 CODEX_REQUEST = {
@@ -67,6 +68,58 @@ OPENCODE_REQUEST = {
     "session_id": "opencode-session-9",
 }
 
+# Claude Code's Anthropic Messages request.
+CLAUDE_CODE_REQUEST = {
+    "model": "claude-sonnet-5-5",
+    "system": [{"type": "text", "text": "You are a coding agent."}],
+    "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+    "tools": [
+        {
+            "name": "shell",
+            "description": "Run a command",
+            "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+        }
+    ],
+    "tool_choice": {"type": "auto"},
+    "max_tokens": 8192,
+    "stream": True,
+    "thinking": {"type": "enabled", "budget_tokens": 2048},
+    "metadata": {"user_id": "user_claude_session_5"},
+}
+
+# Antigravity's Gemini generateContent request: the model rides in the URL, so
+# the body holds only content, tools and settings.
+ANTIGRAVITY_REQUEST = {
+    "systemInstruction": {"parts": [{"text": "You are a coding agent."}]},
+    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+    "tools": [
+        {
+            "functionDeclarations": [
+                {
+                    "name": "shell",
+                    "description": "Run a command",
+                    "parametersJsonSchema": {
+                        "type": "object",
+                        "properties": {"cmd": {"type": "string"}},
+                    },
+                }
+            ]
+        }
+    ],
+    "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+    "generationConfig": {"temperature": 0.2, "thinkingConfig": {"includeThoughts": True}},
+    "safetySettings": [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF"}],
+    "session_id": "agy-session-3",
+}
+
+# One emission per wire dialect, shaped exactly like the real CLIs'.
+DIALECT_REQUESTS = {
+    "A": CLAUDE_CODE_REQUEST,
+    "R": CODEX_REQUEST,
+    "C": OPENCODE_REQUEST,
+    "G": ANTIGRAVITY_REQUEST,
+}
+
 BACKEND_CONFIGS = [
     ("anthropic", dict(provider="anthropic", model="claude-sonnet-5-5")),
     ("openai", dict(provider="openai", base_url="http://x/v1", model="gpt-6")),
@@ -84,6 +137,14 @@ BACKEND_CONFIGS = [
 # not dropped) or consumes (replaced by Agency). Everything else must ride.
 CODEX_READ_FIELDS = {"model", "instructions", "input", "tools", "tool_choice", "stream"}
 OPENCODE_READ_FIELDS = {"model", "messages", "tools", "tool_choice", "stream"}
+ANTIGRAVITY_READ_FIELDS = {"contents", "systemInstruction", "tools", "toolConfig"}
+CLAUDE_CODE_READ_FIELDS = {"model", "system", "messages", "tools", "tool_choice", "stream"}
+DIALECT_READ_FIELDS = {
+    "A": CLAUDE_CODE_READ_FIELDS,
+    "R": CODEX_READ_FIELDS,
+    "C": OPENCODE_READ_FIELDS,
+    "G": ANTIGRAVITY_READ_FIELDS,
+}
 
 
 def _random_json_value(rng: random.Random, depth: int = 0):
@@ -137,7 +198,7 @@ def _flatten(value):
 
 @pytest.mark.parametrize("seed", range(16))
 @pytest.mark.parametrize("backend_name", [name for name, _ in BACKEND_CONFIGS])
-@pytest.mark.parametrize("harness", ["codex", "opencode"])
+@pytest.mark.parametrize("harness", HARNESSES)
 def test_whole_harness_request_survives_to_every_backend(harness, backend_name, seed):
     """Every field the harness emitted rides to the provider wire: unknown
     body fields verbatim, read fields in their translated form, consumed
@@ -145,10 +206,10 @@ def test_whole_harness_request_survives_to_every_backend(harness, backend_name, 
     rng = random.Random(
         f"{harness}:{backend_name}:{seed}".encode() if isinstance(seed, str) else seed
     )
-    request = copy.deepcopy(CODEX_REQUEST if harness == "codex" else OPENCODE_REQUEST)
+    request = copy.deepcopy(DIALECT_REQUESTS[wire_dialect(harness)])
     unknown = _random_unknown_fields(rng, rng.randrange(1, 5))
     request.update(unknown)
-    read_fields = CODEX_READ_FIELDS if harness == "codex" else OPENCODE_READ_FIELDS
+    read_fields = DIALECT_READ_FIELDS[wire_dialect(harness)]
 
     adapter = _adapter(harness)
     agency_context = adapter._format_context_harness_to_agency(request, {}, {})
@@ -178,6 +239,10 @@ def test_whole_harness_request_survives_to_every_backend(harness, backend_name, 
             assert envelope["consumed"][key] == request[key], (
                 f"consumed field {key!r} original not recorded"
             )
+    # Gemini-only settings have no slot on another wire: recorded, never replayed.
+    for key in ("generationConfig", "safetySettings"):
+        if key in request:
+            assert envelope["consumed"][key] == request[key], f"{key!r} original not recorded"
 
     # Every backend egress carries the unknown fields onto its wire.
     name, cfg = next((n, c) for n, c in BACKEND_CONFIGS if n == backend_name)
@@ -190,7 +255,7 @@ def test_whole_harness_request_survives_to_every_backend(harness, backend_name, 
 
 
 @pytest.mark.parametrize("seed", range(8))
-@pytest.mark.parametrize("harness", ["codex", "opencode"])
+@pytest.mark.parametrize("harness", HARNESSES)
 def test_harness_request_headers_and_query_ride(harness, seed):
     """Non-credential headers and query params ride to OpenAI-family wires."""
     rng = random.Random(seed)
@@ -200,7 +265,7 @@ def test_harness_request_headers_and_query_ride(harness, seed):
         "user-agent": "codex/0.154.0",
     }
     query = {"beta": "responses=v1", "extra_param": "v2"}
-    request = copy.deepcopy(CODEX_REQUEST if harness == "codex" else OPENCODE_REQUEST)
+    request = copy.deepcopy(DIALECT_REQUESTS[wire_dialect(harness)])
 
     adapter = _adapter(harness)
     agency_context = adapter._format_context_harness_to_agency(request, headers, query)
@@ -224,8 +289,34 @@ def test_harness_request_headers_and_query_ride(harness, seed):
             )
 
 
+# The raw result a backend of the harness's own wire dialect recorded in the
+# response's metadata block, with one field no translation knows.
+_PROVIDER_ENVELOPES = {
+    "A": {"type": "message", "id": "msg_xyz", "future_env": "keep-me"},
+    "R": {
+        "native_responses": {
+            "response": {
+                "id": "resp_xyz",
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "answer"}],
+                    }
+                ],
+                "future_env": "keep-me",
+            }
+        }
+    },
+    "C": {"id": "chatcmpl-xyz", "object": "chat.completion", "future_env": "keep-me"},
+    "G": {"id": "chatcmpl-xyz", "object": "chat.completion", "future_env": "keep-me"},
+}
+
+
 @pytest.mark.parametrize("seed", range(8))
-@pytest.mark.parametrize("harness", ["codex", "opencode"])
+@pytest.mark.parametrize("harness", HARNESSES)
 def test_response_envelope_unknown_fields_reach_the_harness(harness, seed):
     """Unknown fields of the agency response ride to the harness response,
     and the provider's raw envelope fields ride with them."""
@@ -241,11 +332,7 @@ def test_response_envelope_unknown_fields_reach_the_harness(harness, seed):
                     "index": 1,
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
                     "stop_reason": "stop",
-                    "data": {
-                        "id": "chatcmpl-xyz",
-                        "object": "chat.completion",
-                        "future_env": "keep-me",
-                    },
+                    "data": _PROVIDER_ENVELOPES[wire_dialect(harness)],
                 },
             ],
         },
@@ -258,5 +345,5 @@ def test_response_envelope_unknown_fields_reach_the_harness(harness, seed):
     rendered = _flatten(out)
     for key, value in unknown_response_fields.items():
         assert key in rendered, f"response field {key!r} lost"
-    assert "keep-me" in rendered or harness == "codex", "provider envelope field lost"
+    assert "keep-me" in rendered, "provider envelope field lost"
     assert "answer" in rendered

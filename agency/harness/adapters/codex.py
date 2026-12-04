@@ -449,6 +449,35 @@ def _sse(event_type: str, data: dict) -> str:
     return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
 
 
+_TITLE_PROMPT_MARKER = "Generate a concise, single-line task title"
+# Codex asks for the title as JSON with one "title" field of at most 36 characters.
+_TITLE_ANSWER = json.dumps({"title": "Agency task"})
+
+
+def _last_user_text(raw_request: dict) -> str:
+    raw_input = raw_request.get("input")
+    if isinstance(raw_input, str):
+        return raw_input
+    for item in reversed(raw_input if isinstance(raw_input, list) else []):
+        if isinstance(item, dict) and item.get("role") == "user":
+            return _responses_content_to_text(item.get("content"))
+    return ""
+
+
+def is_title_request(raw_request: dict, headers) -> bool:
+    """Whether a request is Codex naming its thread: a call with no tools that Codex marks
+    as coming from its title thread, or whose last user text is the title instruction."""
+    if raw_request.get("tools"):
+        return False
+    try:
+        metadata = json.loads(headers.get("x-codex-turn-metadata") or "{}")
+    except ValueError:
+        metadata = {}
+    if isinstance(metadata, dict) and metadata.get("thread_source") == "thread_title":
+        return True
+    return _last_user_text(raw_request).startswith(_TITLE_PROMPT_MARKER)
+
+
 def _provider_error_response(exc):
     from fastapi.responses import JSONResponse, Response
 
@@ -588,6 +617,7 @@ class CodexDriver(_HookPtyDriver):
 
 
 class CodexAdapter(HarnessAdapter):
+    _WIRE_DIALECT = "R"
     _CONFIG_HOME_IN_USER_DATA = True
     _DEFAULT_BINARY = "codex"
     _HARNESS = "codex"
@@ -691,6 +721,9 @@ class CodexAdapter(HarnessAdapter):
                 return _auth_error()
             body = await request.json()
             model = router.resolve_model(token)
+            if is_title_request(body, request.headers):
+                # Agency owns session titles, so Codex's title request never reaches the model.
+                return self._title_response(body, model)
             native = self.agconfig.llm.provider == "openai_responses"
             if not native:
                 await self._report_untranslated_fields(router, token, body)
@@ -733,6 +766,25 @@ class CodexAdapter(HarnessAdapter):
                     status_code=502,
                 )
             return JSONResponse(payload)
+
+    def _title_response(self, body: dict, model: str):
+        from fastapi.responses import JSONResponse, StreamingResponse
+
+        title = {
+            "type": "done",
+            "message": {
+                "role": "assistant",
+                "blocks": [{"type": "text", "index": 0, "text": _TITLE_ANSWER}],
+            },
+            "stop_reason": "stop",
+            "usage": {},
+        }
+        if body.get("stream"):
+            return StreamingResponse(
+                self._format_agency_stream_to_harness(iter([title]), model, tool_routes={}),
+                media_type="text/event-stream",
+            )
+        return JSONResponse(self._format_context_agency_to_harness(title, model, tool_routes={}))
 
     async def _report_untranslated_fields(self, router, token, body: dict) -> None:
         """Say once, in the agent's own log, which request fields Codex set
@@ -903,8 +955,14 @@ class CodexAdapter(HarnessAdapter):
         from ...llm.responses_native import response_fields
 
         native = response_fields(agency_response["message"])
+        extras = {
+            key: value
+            for key, value in agency_response.items()
+            if key not in ("message", "usage", "stop_reason", "structured_output_complete")
+        }
         if native is not None and "response" in native:
-            return native["response"]
+            # The provider's own response, plus every field Agency added to it.
+            return {**extras, **native["response"]}
         response = {
             "id": f"resp_{uuid.uuid4().hex}",
             "object": "response",
@@ -912,9 +970,7 @@ class CodexAdapter(HarnessAdapter):
             "usage": _responses_usage(agency_response.get("usage")),
         }
         # Every other field of the agency response rides under its own name.
-        for key, value in agency_response.items():
-            if key not in ("message", "usage", "stop_reason", "structured_output_complete"):
-                response[key] = value
+        response.update(extras)
         reason = _incomplete_reason(agency_response.get("stop_reason"))
         if reason is not None:
             # A cut-off turn carries no output items: whatever was generated
@@ -1034,4 +1090,4 @@ class CodexAdapter(HarnessAdapter):
             return
 
 
-__all__ = ["CodexAdapter", "codex_available"]
+__all__ = ["CodexAdapter", "codex_available", "is_title_request"]

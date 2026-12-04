@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from tests.product_space import CONTAINER_SANDBOXES
 
 from agency.configs.agconfig import agconfig
 from agency.sandbox import checkpoint as cp
@@ -52,7 +53,7 @@ def test_benchmark_accepts_docker_and_podman_cow_layouts():
     )
     validate_checkpoint_comparison = runner.validate_checkpoint_comparison
 
-    for runtime in ("docker", "podman"):
+    for runtime in CONTAINER_SANDBOXES:
         validate_checkpoint_comparison(
             {
                 "checkpoint_backend": "cow_zfs",

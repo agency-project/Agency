@@ -7,9 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from agency.configs.agconfig import agconfig
-from agency.harness.ptrace.supervisor import agProxyPtrace, ptrace_available
+from agency.harness.ptrace.supervisor import agProxyPtrace
 
-pytestmark = pytest.mark.skipif(not ptrace_available(), reason="requires Linux x86_64 ptrace")
+pytestmark = pytest.mark.usefixtures("ptrace_required")
 
 
 def wait_for(predicate, timeout=8):

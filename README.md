@@ -71,7 +71,7 @@ Agency provides a sandboxed execution environment, Python API, supported agent h
 
 | Layer | Supported options |
 | --- | --- |
-| Agent harnesses | Native, Claude Code, Codex, OpenCode, Grok, Kimi |
+| Agent harnesses | Native, Claude Code, Codex, OpenCode, Grok, Kimi, Antigravity CLI |
 | Model backends | OpenAI Chat Completions / Responses, Anthropic, Amazon Bedrock, OpenAI-compatible endpoints (including vLLM) |
 | Environment | Linux sandboxes using Docker or Podman, with configurable resources and mounts |
 
@@ -96,7 +96,7 @@ See [configuration and requirements](docs/guides/configuration.md).
 git clone https://github.com/agency-project/agency.git
 cd agency
 uv sync --locked --python 3.12
-agency install-harnesses codex
+uv run agency install-harnesses codex
 
 export OPENAI_API_KEY="your-api-key"
 export OPENAI_MODEL="gpt-6-luna"

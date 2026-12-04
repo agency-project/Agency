@@ -8,8 +8,8 @@ is parametrized over ``sandbox_kind`` (chroot, docker, podman) and only
 uses the public ``agSandbox`` facade, so the same assertion holds for all
 backends. A backend that is not usable on the host skips itself. Where a
 backend genuinely cannot honour part of the contract the test calls
-``box.requires("<capability>")`` so the gap shows up as a skip with a
-reason instead of the test being dropped.
+``box.requires("<capability>")`` so a backend without it asserts its absence
+instead of the test being dropped.
 """
 
 from tests.sandbox.test_all_backends_common import (  # noqa: F401
@@ -66,6 +66,19 @@ from tests.sandbox.conftest import (  # noqa: F401
 # ---------------------------------------------------------------------------
 
 
+_HOST_CPUS = os.cpu_count() or 1
+_HOST_MEMORY_MIB = (
+    int(open("/proc/meminfo", encoding="utf-8").readline().split()[1]) // 1024  # kB -> MiB
+)
+# Caps from the smallest a sandbox takes up to everything the host has, so the
+# tests use as much CPU and memory as the machine provides.
+HOST_CPU_CAPS = sorted({0.5, 1, max(1, _HOST_CPUS // 2), _HOST_CPUS})
+HOST_MEMORY_CAPS = [
+    pytest.param(f"{mib}m", mib * 2**20, id=f"{mib}MiB")
+    for mib in sorted({512, _HOST_MEMORY_MIB // 4, _HOST_MEMORY_MIB // 2, _HOST_MEMORY_MIB})
+]
+
+
 class TestResourceLimits:
     def test_update_limits_cpu_before_start(self, sb):
         sb.update_limits(cpus=2.0)
@@ -85,11 +98,9 @@ class TestResourceLimits:
         sb = box.sandbox(agconfig=box.config(idle_cpus=1, idle_memory="512m"))
         assert ok(sb, "echo configured") == "configured"
 
-    @pytest.mark.parametrize("cpu_cap", [0.5, 1, 3])
+    @pytest.mark.parametrize("cpu_cap", HOST_CPU_CAPS, ids=lambda cap: f"{cap}cpus")
     def test_cpu_cap_is_applied_and_enforced(self, box, cpu_cap):
         box.requires("cgroup_limits")
-        if cpu_cap > (os.cpu_count() or 0):
-            pytest.skip(f"host has fewer than {cpu_cap} CPUs")
         sb = box.sandbox(agconfig=box.config(idle_cpus=cpu_cap))
         require_enforced(box, sb, "cpu")
         ok(sb, "true")
@@ -123,16 +134,9 @@ class TestResourceLimits:
         sb.update_limits(cpus=1.0)
         assert effective_limits(sb, box.kind) == (1.0, 256 * 2**20)
 
-    @pytest.mark.parametrize(
-        ("memory", "expected_bytes"),
-        [("512m", 512 * 2**20), ("1g", 2**30), ("3g", 3 * 2**30)],
-        ids=["0.5gb", "1gb", "3gb"],
-    )
+    @pytest.mark.parametrize(("memory", "expected_bytes"), HOST_MEMORY_CAPS)
     def test_memory_cap_is_applied(self, box, memory, expected_bytes):
         box.requires("cgroup_limits")
-        host_memory = int(open("/proc/meminfo", encoding="utf-8").readline().split()[1]) * 1024
-        if expected_bytes > host_memory:
-            pytest.skip(f"host has less than {memory} of memory")
         sb = box.sandbox(agconfig=box.config(idle_memory=memory))
         require_enforced(box, sb, "memory")
         ok(sb, "true")
@@ -551,8 +555,6 @@ class TestPtraceInSandbox:
     def _probe(self, sb, mode: str) -> None:
         sb.write_file("/workspace/ptrace_probe.py", _PTRACE_PROBE)
         out, rc = sb.exec(f"python3 /workspace/ptrace_probe.py {mode}")
-        if rc == 77:
-            pytest.skip("the ptrace supervisor (and so this probe) is x86_64-only")
         assert rc == 0 and "ptrace-ok" in out, f"ptrace probe {mode!r} failed (rc={rc}): {out}"
 
     def test_a_forked_child_can_ptrace_traceme(self, sb):

@@ -638,6 +638,7 @@ class ClaudeDriver(PtyDriver):
 
 
 class ClaudeCodeAdapter(HarnessAdapter):
+    _WIRE_DIALECT = "A"
     _DEFAULT_BINARY = "claude"
     _HARNESS = "claude_code"
     _PTY_DRIVER = ClaudeDriver

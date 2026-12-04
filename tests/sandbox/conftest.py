@@ -14,9 +14,9 @@ Tier 3 -- sandbox-wide:       test_all_backends.py (the ``agSandbox`` contract:
 
 Fixtures
 --------
-``sandbox_kind``      chroot | docker | podman. Real-backend runs skip
-                      themselves when that backend is unusable on this host.
-``container_kind``    docker | podman, with the same skipping.
+``sandbox_kind``      every registered backend. Real-backend runs fail when that
+                      backend is unusable on this host.
+``container_kind``    every container backend, failing the same way.
 ``container_runtime`` docker | podman and NEVER skips: for mock-based tier-2
                       tests that never touch a daemon.
 ``backend_kind``      chroot | docker | podman and NEVER skips: for mock-based
@@ -34,8 +34,9 @@ Helpers (import from ``tests.sandbox.conftest``)
                              call mocked; returns the ``run`` argv.
 ``make_cow_backend(runtime)``  container backend wired for cow_zfs + CRIU
                              fast-resume, runtime/storage calls mocked.
-``requires(kind, *caps)``    skip with a visible reason when *kind* lacks a
-                             capability (see ``BACKEND_CAPABILITIES``).
+``requires(kind, *caps)``    end the test as a pass when *kind* lacks a
+                             capability; ``box.requires`` asserts the absence
+                             first (see ``BACKEND_CAPABILITIES``).
 """
 
 from __future__ import annotations
@@ -51,13 +52,16 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-ALL_BACKENDS = ("chroot", "docker", "podman")
-CONTAINER_BACKENDS = ("docker", "podman")
+from tests.product_space import CONTAINER_SANDBOXES, SANDBOXES, sandbox_class
+
+# The sandbox backends come from the product's registry (tests/product_space.py).
+ALL_BACKENDS = SANDBOXES
+CONTAINER_BACKENDS = CONTAINER_SANDBOXES
 
 # What each backend can honour. A tier-3 test whose contract only some
 # backends can satisfy calls ``requires(kind, "<capability>")`` so the gap
-# shows up as a skip with a reason in the test output, rather than the test
-# being dropped or written for one backend only.
+# is asserted instead: the test passes only when the backend really lacks the
+# capability (ABSENCE_PROBES), so a backend gaining or losing one fails.
 CAPABILITY_DESCRIPTIONS = {
     "network_namespace": "own network namespace (host loopback unreachable from the sandbox)",
     "pid_namespace": "own PID namespace (host processes invisible to the sandbox)",
@@ -100,15 +104,31 @@ def has_capability(kind: str, capability: str) -> bool:
     return capability in BACKEND_CAPABILITIES[kind]
 
 
+class CapabilityAbsent(Exception):
+    """*kind* lacks a capability the running test exercises. The test has
+    already asserted the absence (see ABSENCE_PROBES), so it passes."""
+
+
 def requires(kind: str, *capabilities: str) -> None:
-    """Skip the calling test (with a reason naming the backend and the
-    missing capability) unless *kind* has every one of *capabilities*."""
+    """Gate a test body on capabilities: return when *kind* has them all,
+    else raise CapabilityAbsent, which ends the test as a pass. Callers that
+    have a sandbox factory use ``box.requires``, which first asserts that the
+    capability really is absent."""
     for capability in capabilities:
         if not has_capability(kind, capability):
-            pytest.skip(
+            raise CapabilityAbsent(
                 f"{kind} backend lacks capability {capability!r}: "
                 f"{CAPABILITY_DESCRIPTIONS[capability]}"
             )
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    if call.excinfo is not None and call.excinfo.errisinstance(CapabilityAbsent):
+        report = outcome.get_result()
+        report.outcome = "passed"
+        report.longrepr = None
 
 
 @functools.lru_cache(maxsize=None)
@@ -128,17 +148,10 @@ def backend_available(kind: str) -> bool:
     raise ValueError(f"unknown sandbox backend {kind!r}")
 
 
-def _skip_unavailable(kinds):
-    return [
-        pytest.param(
-            kind,
-            id=kind,
-            marks=pytest.mark.skipif(
-                not backend_available(kind), reason=f"{kind} backend not usable on this host"
-            ),
-        )
-        for kind in kinds
-    ]
+def _require_available(kind: str) -> None:
+    """Fail, never skip, when *kind* cannot run a sandbox on this host."""
+    if not backend_available(kind):
+        pytest.fail(f"the {kind} sandbox backend is not usable on this host")
 
 
 def make_sandbox(kind: str, *, agconfig=None, probe: bool = True, **kwargs):
@@ -170,35 +183,15 @@ def make_backend(kind: str, **kwargs):
     etc. and never issue a real ``docker``/``podman`` call."""
     name = f"{kind}-test-{uuid.uuid4().hex[:8]}"
     defaults = dict(agname=name, name=name, checkpoint_image=None, mounts={}, agconfig=None)
-    if kind == "chroot":
-        from agency.sandbox.chroot import _ChrootBackend as cls
-    else:
+    if kind in CONTAINER_BACKENDS:
         defaults["base_image"] = "docker.io/library/python:3.12-slim"
-        if kind == "docker":
-            from agency.sandbox.docker import _DockerBackend as cls
-        elif kind == "podman":
-            from agency.sandbox.podman import _PodmanBackend as cls
-        else:
-            raise ValueError(f"unknown sandbox backend {kind!r}")
     defaults.update(kwargs)
-    return cls(defaults.pop("agname"), **defaults)
+    return sandbox_class(kind)(defaults.pop("agname"), **defaults)
 
 
 def backend_class(kind: str):
     """The backend class for *kind* (for its static image helpers)."""
-    if kind == "chroot":
-        from agency.sandbox.chroot import _ChrootBackend
-
-        return _ChrootBackend
-    if kind == "docker":
-        from agency.sandbox.docker import _DockerBackend
-
-        return _DockerBackend
-    if kind == "podman":
-        from agency.sandbox.podman import _PodmanBackend
-
-        return _PodmanBackend
-    raise ValueError(f"unknown sandbox backend {kind!r}")
+    return sandbox_class(kind)
 
 
 def checkpoint_exists(kind: str, tag: str) -> bool:
@@ -281,15 +274,17 @@ def make_cow_backend(runtime: str = "podman"):
     return backend, state
 
 
-@pytest.fixture(params=_skip_unavailable(ALL_BACKENDS))
+@pytest.fixture(params=ALL_BACKENDS)
 def sandbox_kind(request) -> str:
-    """Every sandbox backend; one that is unusable on this host skips."""
+    """Every sandbox backend; one that is unusable on this host fails."""
+    _require_available(request.param)
     return request.param
 
 
-@pytest.fixture(params=_skip_unavailable(CONTAINER_BACKENDS))
+@pytest.fixture(params=CONTAINER_BACKENDS)
 def container_kind(request) -> str:
-    """docker and podman; one that is unusable on this host skips."""
+    """Every container backend; one that is unusable on this host fails."""
+    _require_available(request.param)
     return request.param
 
 

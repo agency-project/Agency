@@ -1,0 +1,12 @@
+{
+  "instance_id": "django__django-11066",
+  "harness": "grok",
+  "backend": "litellm",
+  "model": "claude-sonnet-5-5",
+  "max_steps": 60,
+  "status": "ok",
+  "reasoning": "RenameContentType._rename() in django/contrib/contenttypes/management/__init__.py (line 27) calls content_type.save(update_fields={'model'}) inside transaction.atomic(using=db). The save() call has no using argument, so the write goes through the router and can reach the default database instead of db (schema_editor.connection.alias). Changing it to content_type.save(using=db, update_fields={'model'}) fixes it. This is the only place that needs to change.",
+  "reported_files": [
+    "django/contrib/contenttypes/management/__init__.py"
+  ]
+}

@@ -42,7 +42,8 @@ from typing import Callable
 from ...observability.profiler import agprof
 from . import _ctypes_defs as pt
 from . import _seccomp_filter
-from .time_ctrl import TimeController
+from ._exec_environment import apply_environment_overrides
+from .time_ctrl import ScratchMappingError, TimeController
 
 
 @dataclass
@@ -62,14 +63,10 @@ class SeccompStop:
 @dataclass
 class StopDecision:
     kind: str  # "allow" | "deny" | "rewrite"
-    new_args: "list[str] | None" = None
-    # Complete replacement environment for an exec-family "rewrite" --
-    # independent of new_args (either, both, or neither may be set on the
-    # same decision). The full dict, already merged with whatever the
-    # process would otherwise have seen -- this module injects it verbatim,
-    # it does not merge (see supervisor.py's syscall_hook, which builds
-    # this from the original envp plus overrides).
-    new_envp: "dict[str, str] | None" = None
+    # Variables an exec-family "rewrite" sets in the new image, replacing any
+    # entry of the same name. They are applied when the kernel reports the
+    # exec, to the new image's own stack.
+    env_overrides: "dict[str, str] | None" = None
     # Correlates this admission with its later completion report (see
     # syscall_exit_hook below) -- opaque to this module, just threaded
     # through from whatever syscall_hook's own policy.check() returned.
@@ -148,6 +145,18 @@ def _is_thread_group_leader(pid: int) -> bool:
     except (OSError, ValueError):
         return True
     return True
+
+
+def _is_traced_by_current_thread(task: int) -> bool:
+    """Whether *task* is currently ptrace-attached to the calling thread."""
+    try:
+        with open(f"/proc/{task}/status", encoding="utf-8") as status_file:
+            for line in status_file:
+                if line.startswith("TracerPid:"):
+                    return int(line.split(":", 1)[1]) == threading.get_native_id()
+    except (OSError, ValueError):
+        pass
+    return False
 
 
 def _stop_task(pid: int) -> None:
@@ -293,6 +302,8 @@ class TracerLoop:
         self._unannounced_pids: "set[int]" = set()
         self._exited_unannounced: "set[int]" = set()
         self._pending_exec_paths: "dict[int, str | None]" = {}
+        # pid -> variables to set in the image its pending exec creates.
+        self._pending_exec_environment: "dict[int, dict[str, str]]" = {}
         # pid -> (SeccompStop, call_id) for an admitted syscall resumed with
         # PTRACE_SYSCALL instead of PTRACE_CONT, awaiting its matching
         # syscall-exit-stop. Only populated when _syscall_exit_hook is set.
@@ -341,6 +352,14 @@ class TracerLoop:
         self._spawn_log: "list[int]" = []
         self._exec_log: "list[tuple[int, str | None]]" = []
         self._exit_log: "list[tuple[int, int]]" = []
+
+    def _kill_task_without_scratch_mapping(self, pid: int, error: ScratchMappingError) -> None:
+        """Kill a task whose image would run with timers that are not virtualized."""
+        logging.getLogger(__name__).error("killing pid %d: %s", pid, error)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
     # -- registration: replay-safe, a callback registered after some events
     #    have already happened still gets to see all of them -------------
@@ -758,12 +777,7 @@ class TracerLoop:
                 self._run_loop_body()
             except ChildProcessError:
                 # No traceable process remains: the tree's natural end.
-                with self._lock:
-                    pending = list(self._known_pids)
-                    if pending:
-                        self._exit_observation_lost = True
-                    for pid in pending:
-                        self._forget(pid, -1)
+                self._forget_every_known_pid(observation_lost=True)
                 break
             except BaseException as exc:
                 # A dead tracer must never leave the tree running: its seccomp
@@ -777,10 +791,42 @@ class TracerLoop:
                     "agproxy_ptrace tracer thread died; killing traced tree"
                 )
                 self._kill_tree_from_tracer()
-                with self._lock:
-                    for pid in list(self._known_pids):
-                        self._forget(pid, -1)
+                self._forget_every_known_pid()
                 break
+
+    def _spawned_task(self, pid: int) -> "int | None":
+        """The task created by the fork, vfork or clone whose event stop *pid* is
+        in, or None when the stop can no longer be read reliably.
+
+        A SIGKILL landing after the stop was reported lets the tracee run on to its
+        exit stop, whose event message is the exit code rather than a pid, or removes
+        the tracee altogether. Only a task this thread traces, or one already seen
+        through its own stops, is adopted; the real child is otherwise found later
+        from its first stop.
+        """
+        try:
+            task = pt.get_eventmsg(pid)
+        except pt.PtraceError as exc:
+            if exc.errno != errno.ESRCH:
+                raise
+            return None
+        with self._lock:
+            already_seen = (
+                task in self._known_pids
+                or task in self._unannounced_pids
+                or task in self._exited_unannounced
+            )
+        return task if already_seen or _is_traced_by_current_thread(task) else None
+
+    def _forget_every_known_pid(self, *, observation_lost: bool = False) -> None:
+        """Drop every tracked pid with an unknown exit status. `_forget` takes
+        `_lock` itself, so it must be called with the lock released."""
+        with self._lock:
+            pending = list(self._known_pids)
+            if pending and observation_lost:
+                self._exit_observation_lost = True
+        for pid in pending:
+            self._forget(pid, -1)
 
     def _run_loop_body(self) -> None:
         """One turn of the trace loop's wait/dispatch cycle. Runs on the
@@ -808,8 +854,7 @@ class TracerLoop:
             everything_parked = (
                 bool(pending)
                 and self._pause_requested
-                and self._known_pids
-                <= self._parked_pids | set(self._vfork_blocked_parents.values())
+                and self._known_pids <= self._stopped_tasks()
             )
             # Tasks parked inside a syscall stop cannot run injected syscalls.
             injectable_pids = [
@@ -832,8 +877,9 @@ class TracerLoop:
             if env_overrides is None:
                 decision = StopDecision(kind="deny")
             else:
-                merged_envp = {**(stop.envp or {}), **env_overrides}
-                decision = StopDecision("rewrite", new_envp=merged_envp, call_id=decision.call_id)
+                decision = StopDecision(
+                    "rewrite", env_overrides=dict(env_overrides), call_id=decision.call_id
+                )
                 self._gpu_holders.add(pid)
             self._finish_seccomp_stop(pid, stop, regs, decision)
             if self._paused_by_gpu_wait and not self._gpu_waiting:
@@ -922,22 +968,27 @@ class TracerLoop:
                         pt.PTRACE_EVENT_VFORK,
                         pt.PTRACE_EVENT_CLONE,
                     ):
-                        new_pid = pt.get_eventmsg(pid)
-                        if pid in self._gpu_holders:
-                            self._gpu_holders.add(new_pid)
-                        if event == pt.PTRACE_EVENT_VFORK:
-                            self._vfork_blocked_parents[new_pid] = pid
-                        self._remember_spawn(
-                            new_pid,
-                            is_process=None if event == pt.PTRACE_EVENT_CLONE else True,
-                        )
+                        new_pid = self._spawned_task(pid)
+                        if new_pid is not None:
+                            if pid in self._gpu_holders:
+                                self._gpu_holders.add(new_pid)
+                            if event == pt.PTRACE_EVENT_VFORK:
+                                self._vfork_blocked_parents[new_pid] = pid
+                            if self._time is not None:
+                                self._time.on_spawn(pid, new_pid)
+                            self._remember_spawn(
+                                new_pid,
+                                is_process=None if event == pt.PTRACE_EVENT_CLONE else True,
+                            )
                         self._restart(pid)
                     elif sig == signal.SIGTRAP and event == pt.PTRACE_EVENT_EXEC:
                         self._commit_exec(pid)
                         self._vfork_blocked_parents.pop(pid, None)
-                        if self._time is not None:
+                        if self._apply_exec_environment(pid) and self._time is not None:
                             try:
                                 self._time.on_exec(pid)
+                            except ScratchMappingError as error:
+                                self._kill_task_without_scratch_mapping(pid, error)
                             except OSError:
                                 pass  # an unreadable stack just leaves this image on the real clock
                         self._restart(pid)
@@ -1005,6 +1056,15 @@ class TracerLoop:
                     # The task exited between its last wait status and pause.
                     pass
 
+    def _stopped_tasks(self) -> "set[int]":
+        """Tasks that cannot run anything: those parked, and each vfork parent asleep in
+        the kernel until its child execs or exits. Call with the lock held.
+
+        A pause that reaches the child before its exec leaves the parent unable to park,
+        since the signal it holds is only delivered once the child lets it wake.
+        """
+        return self._parked_pids | set(self._vfork_blocked_parents.values())
+
     def _control_snapshot(self) -> dict:
         """Observe tracer-owned tasks, never infer application from sent signals."""
         with self._lock:
@@ -1016,7 +1076,7 @@ class TracerLoop:
                 local = "exited"
             elif not known or self._pending_clone_pids:
                 local = "pending"
-            elif known <= self._held_pids and known <= parked:
+            elif known <= self._held_pids and known <= self._stopped_tasks():
                 local = "suspended"
             elif (
                 not (known & self._held_pids)
@@ -1040,10 +1100,10 @@ class TracerLoop:
         timeout, or if resume() cancelled the pause while waiting."""
         with self._state_changed:
             self._state_changed.wait_for(
-                lambda: not self._pause_requested or self._known_pids <= self._parked_pids,
+                lambda: not self._pause_requested or self._known_pids <= self._stopped_tasks(),
                 timeout,
             )
-            return self._pause_requested and self._known_pids <= self._parked_pids
+            return self._pause_requested and self._known_pids <= self._stopped_tasks()
 
     def _attach_initial(self, pid):
         if not self._seize_mode:
@@ -1171,49 +1231,19 @@ class TracerLoop:
             regs2 = pt.get_regs(pid)
             regs2.rax = ctypes.c_ulonglong((-_EPERM) & 0xFFFFFFFFFFFFFFFF).value
             pt.set_regs(pid, regs2)
-        elif decision.kind == "rewrite" and (decision.new_args or decision.new_envp):
-            if nr not in (pt.SYSCALL_NUMBERS["execve"], pt.SYSCALL_NUMBERS["execveat"]):
-                # `rewrite` only injects a new path+argv/envp into the
-                # exec-family argument registers. Path redirection for
-                # openat/open is deliberately NOT done this way (see the
-                # design doc: raw pointer rewriting for file paths is
-                # fragile and agsandbox's mount mechanism already solves
-                # "this path resolves somewhere else" properly) --
-                # silently falls through to allow rather than corrupting
-                # unrelated registers.
-                pass
-            else:
-                if decision.new_args:
-                    path_addr, argv_addr = pt.inject_argv(
-                        pid, regs.rsp, decision.new_args[0], decision.new_args
-                    )
-                    if nr == pt.SYSCALL_NUMBERS["execve"]:
-                        regs.rdi = path_addr
-                        regs.rsi = argv_addr
-                    else:
-                        regs.rsi = path_addr
-                        regs.rdx = argv_addr
-                if decision.new_envp:
-                    envp_addr = pt.inject_envp(pid, regs.rsp, decision.new_envp)
-                    if nr == pt.SYSCALL_NUMBERS["execve"]:
-                        regs.rdx = envp_addr
-                    else:
-                        regs.r10 = envp_addr
-                pt.set_regs(pid, regs)
         if is_exec:
             # The syscall entry is only a candidate: exec can still fail
             # (ENOENT, EACCES, malformed image, ...). Commit it only if the
-            # kernel later reports PTRACE_EVENT_EXEC. A rewrite changes the
-            # kernel pathname but never makes argv[0] authoritative.
+            # kernel later reports PTRACE_EVENT_EXEC.
             with self._lock:
                 if decision.kind == "deny":
                     self._pending_exec_paths.pop(pid, None)
                 else:
-                    self._pending_exec_paths[pid] = (
-                        decision.new_args[0]
-                        if decision.kind == "rewrite" and decision.new_args
-                        else stop.path
-                    )
+                    self._pending_exec_paths[pid] = stop.path
+                if decision.kind == "rewrite" and decision.env_overrides:
+                    self._pending_exec_environment[pid] = dict(decision.env_overrides)
+                else:
+                    self._pending_exec_environment.pop(pid, None)
         if decision.kind != "deny" and self._syscall_exit_hook is not None:
             # Request the matching syscall-exit-stop instead of resuming
             # freely, so the return value and duration can be reported. A
@@ -1227,8 +1257,46 @@ class TracerLoop:
         else:
             self._restart(pid)
 
+    def _apply_exec_environment(self, pid: int) -> bool:
+        """Apply the variables staged for *pid*'s exec to its new image; False if it was killed.
+
+        The image has not run yet, so a failed edit is fatal for it rather than letting
+        it start with an unscoped environment."""
+        with self._lock:
+            overrides = self._pending_exec_environment.pop(pid, None)
+            others_staged = bool(self._pending_exec_environment)
+        if overrides is None and others_staged:
+            # A non-leader thread that execs takes over the leader's pid at this stop.
+            try:
+                former_pid = pt.get_eventmsg(pid)
+            except pt.PtraceError:
+                former_pid = None
+            if former_pid not in (None, pid):
+                with self._lock:
+                    overrides = self._pending_exec_environment.pop(former_pid, None)
+        if not overrides:
+            return True
+        try:
+            apply_environment_overrides(pid, overrides)
+        except (OSError, ValueError, struct.error) as exc:
+            logging.getLogger(__name__).warning(
+                "killing pid %d: could not apply environment overrides to its new image: %r",
+                pid,
+                exc,
+            )
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            return False
+        return True
+
     def _handle_syscall_exit_stop(self, pid: int, pending: tuple) -> None:
         stop, call_id = pending
+        if stop.syscall_nr in (pt.SYSCALL_NUMBERS["execve"], pt.SYSCALL_NUMBERS["execveat"]):
+            # Only a failed exec reaches this exit stop; its staged variables are void.
+            with self._lock:
+                self._pending_exec_environment.pop(pid, None)
         try:
             regs = pt.get_regs(pid)
             return_value = ctypes.c_longlong(regs.rax).value
@@ -1327,6 +1395,7 @@ class TracerLoop:
             self._state_changed.notify_all()
             self._pending_clone_pids.discard(pid)
             self._pending_exec_paths.pop(pid, None)
+            self._pending_exec_environment.pop(pid, None)
             self._pending_syscall_exit.pop(pid, None)
             self._gpu_waiting.pop(pid, None)
             self._vfork_blocked_parents.pop(pid, None)
@@ -1335,6 +1404,8 @@ class TracerLoop:
             self._resume_unobserved.discard(pid)
             self._parked_restarts.pop(pid, None)
             self._pause_stop_pids.discard(pid)
+            if self._time is not None:
+                self._time.on_exit(pid)
             if pid == self.root_pid:
                 self._returncode = exit_code
             was_process = pid in self._process_pids

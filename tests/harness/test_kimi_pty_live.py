@@ -12,13 +12,9 @@ from agency.configs.agconfig import agconfig
 from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
 from agency.harness.adapters.pty.driver import driver_for
 from agency.harness.adapters.pty.execution import PtyExecution
-from agency.harness.ptrace.supervisor import ptrace_available
 from tests.harness_installs import require_harness
 
-pytestmark = pytest.mark.skipif(
-    not ptrace_available(),
-    reason="requires Linux x86_64 ptrace",
-)
+pytestmark = pytest.mark.usefixtures("ptrace_required")
 
 REPLY = "hello from the synthetic model"
 

@@ -4,10 +4,12 @@ directory chrooted into via an unprivileged user+mount namespace
 `rootlesskit --net=none` on hosts that deny it to bare `unshare` -- see
 `_unshare_prefix_candidates()`), needing no root/sudo/setcap.
 
-What this gets you: each agent sees only its own writable workspace plus a
-read-only view of the host's own interpreters/system libraries (bin, lib,
-usr, ...) bind-mounted in -- it cannot read or write anything on the host
-outside that. "Committing"/"restoring" is a plain directory copy
+What this gets you: each agent runs in its own complete root filesystem,
+copied from a shared template (see `chroot_template.py`), so it owns its
+system directories and can write anywhere inside its jail. It cannot read or
+write anything on the host outside that, apart from the host's /proc, the
+device files and the caller-configured mounts bound in by `_setup_lines()`.
+"Committing"/"restoring" is a plain directory copy
 (`cp -a --reflink=auto`, so it's a true point-in-time copy, not a hardlink
 clone that a later in-place write would silently corrupt) instead of an
 image layer.
@@ -43,6 +45,10 @@ chroot-detection refusing access, not a mount/permission/namespace issue
 this backend's code can route around -- nothing short of not chrooting at
 all (defeating the entire point of this backend) fixes it. Untested against
 AMD/ROCm, which may not carry the same restriction.
+
+(The module's notes below on /proc: a fresh procfs and a plain bind of the host's
+are refused, but `mount --rbind /proc` works, so the jail does see the host's
+/proc; see `_setup_lines()`.)
 
 Background-process tracking is PGID-only here -- there is no baseline-diff
 or before/after BGPIDS mechanism the way docker/podman (and an earlier
@@ -283,12 +289,6 @@ _CHROOT_STATE_ROOT = agency_tmp_dir() / agency_run_dir_name() / "sandboxes"
 _CHROOT_JAILS_DIR = _CHROOT_STATE_ROOT / "jails"
 _CHROOT_SNAPSHOTS_DIR = _CHROOT_STATE_ROOT / "snapshots"
 
-# Host directories formerly bind-mounted read-only into every jail. The
-# jail now owns a full filesystem copied from the shared template
-# (chroot_template.py), so these are no longer mounted; kept only because
-# checkpoint/restore paths and tests reference the tuple.
-_CHROOT_RO_BASE_DIRS = ("bin", "sbin", "lib", "lib32", "lib64", "usr", "etc")
-
 # /dev cannot be bind-mounted as a whole directory (devtmpfs bind-mounting
 # is refused from a nested unprivileged user namespace -- see module
 # docstring), so the jail gets individual per-file bind mounts of just these
@@ -456,6 +456,9 @@ class _ChrootBackend(agsandbox_backend):
         self._watched_pids: dict[int, float] = {}
         self._daemon_pids: set[int] = set()
         self._ptrace_managed_pids: set[int] = set()  # see ingest_ptrace_pids() in base.py
+        # Read by shared base-class code; None means no baseline was captured,
+        # which is always the case here (tracking is by process group).
+        self._baseline_pids: "set[int] | None" = None
         self._started = False
         # Process-group ids captured from _exec_with_pid_tracking()'s own
         # invocations (see _run_unshared()) -- backs _has_pending_background_work()
@@ -815,10 +818,11 @@ class _ChrootBackend(agsandbox_backend):
         directories is mounted -- only device files, the caller-configured
         mounts, and the fixed directory skeleton below.
 
-        Does not attempt to mount /proc inside the jail -- see module
-        docstring for why that's refused by the kernel for both a fresh
-        instance and a bind mount, and how PID tracking works around it
-        instead (`_read_proc_table()`/`_exec_with_pid_tracking()`).
+        /proc is the host's, mounted with --rbind: a fresh procfs, or a plain
+        --bind of the host's, is refused in a namespace that owns no PID
+        namespace, but a recursive bind is allowed. PID tracking still reads the
+        host's /proc from outside the jail (`_read_proc_table()`/
+        `_exec_with_pid_tracking()`).
         """
         root = str(self._root)
         lines: "list[str]" = []
@@ -875,7 +879,11 @@ class _ChrootBackend(agsandbox_backend):
                     f"mount -o remount,bind,ro {shlex.quote(jail_path)} 2>/dev/null || true"
                 )
         lines.append(f"mkdir -p {shlex.quote(root + '/workspace')}")
-        lines.append(f"mkdir -p {shlex.quote(root + '/proc')}")  # left empty, see module docstring
+        # The host's /proc, since there is no PID namespace to own a fresh one.
+        # Runtimes read /proc/self/exe (Bun aborts without it, Node and Codex
+        # warn), and the harness daemon reads its own /proc/self/stat.
+        lines.append(f"mkdir -p {shlex.quote(root + '/proc')}")
+        lines.append(f"mount --rbind /proc {shlex.quote(root + '/proc')}")
         lines.append(f"mkdir -p {shlex.quote(root + '/tmp')}")
         return lines
 

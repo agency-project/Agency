@@ -9,6 +9,9 @@ ahead of time, so the daemon also works when the sandbox has no network).
 
 from __future__ import annotations
 
+import tomllib
+from pathlib import Path
+
 # System packages installed with the base system's own package manager
 # (apt for the Debian-family images and filesystem templates in use).
 SANDBOX_SYSTEM_PACKAGES = (
@@ -20,21 +23,64 @@ SANDBOX_SYSTEM_PACKAGES = (
     "libstdc++6",
 )
 
-# Python packages baked into every sandbox: the harness daemon's required
-# packages (agency/harness/daemon.py) plus the native harness imports.
-SANDBOX_PYTHON_PACKAGES = (
-    # Editing this tuple changes the toolset digest in prepared image names:
-    # update the expected digest in test_tag_includes_base_id_and_toolset_digest.
-    "fastapi",
-    "uvicorn",
-    "openai",
-    "httpx",
-    "mcp",
-    "pyseccomp",
-    "cloudpickle",
-    "pyte",
-    "httpx2",
-    "html2text",
+
+def _agency_file(packaged_name: str, checkout_name: str) -> Path:
+    """A file Agency ships beside its code: a wheel carries a copy, a source checkout the original."""
+    here = Path(__file__).resolve()
+    for path in (here.parents[1] / "harness" / packaged_name, here.parents[2] / checkout_name):
+        if path.is_file():
+            return path
+    raise RuntimeError(f"Agency's {checkout_name} was not found")
+
+
+def _locked_runtime_requirements(lock: dict) -> "tuple[str, ...]":
+    """Every package Agency needs at runtime, pinned to its version in ``uv.lock``.
+
+    Indirect packages are included, and a package needed only on some platforms or
+    Python versions keeps that condition as a marker, for pip to evaluate in the sandbox."""
+    packages = {package["name"]: package for package in lock["package"]}
+    if "agency" not in packages:
+        raise RuntimeError("uv.lock has no entry for agency itself")
+    # Per package: the extras requested of it, and the markers along each path to it.
+    extras: "dict[str, set[str]]" = {}
+    paths: "dict[str, set[tuple[str, ...]]]" = {}
+    pending = [(dependency, ()) for dependency in packages["agency"].get("dependencies", [])]
+    while pending:
+        dependency, conditions = pending.pop()
+        name = dependency["name"]
+        if dependency.get("marker"):
+            conditions = tuple(sorted({*conditions, dependency["marker"]}))
+        requested = set(dependency.get("extra", []))
+        if conditions in paths.get(name, set()) and requested <= extras.get(name, set()):
+            continue
+        paths.setdefault(name, set()).add(conditions)
+        extras.setdefault(name, set()).update(requested)
+        package = packages[name]
+        edges = list(package.get("dependencies", []))
+        for extra in extras[name]:
+            edges += package.get("optional-dependencies", {}).get(extra, [])
+        pending += [(edge, conditions) for edge in edges]
+    requirements = []
+    for name in sorted(paths):
+        requirement = name
+        if extras[name]:
+            requirement += "[" + ",".join(sorted(extras[name])) + "]"
+        requirement += "==" + packages[name]["version"]
+        if () not in paths[name]:
+            requirement += " ; " + " or ".join(
+                "(" + " and ".join(f"({marker})" for marker in path) + ")"
+                for path in sorted(paths[name])
+            )
+        requirements.append(requirement)
+    return tuple(requirements)
+
+
+# Python packages baked into every sandbox: everything Agency itself needs at
+# runtime, at the exact versions in uv.lock, so the daemon runs what the host
+# is developed and tested with. Entries are pip requirement strings, not bare
+# names, and must be shell-quoted when placed on a command line.
+SANDBOX_PYTHON_PACKAGES = _locked_runtime_requirements(
+    tomllib.loads(_agency_file("_uv.lock", "uv.lock").read_text())
 )
 
 __all__ = ["SANDBOX_SYSTEM_PACKAGES", "SANDBOX_PYTHON_PACKAGES"]

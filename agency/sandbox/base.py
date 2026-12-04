@@ -37,6 +37,19 @@ from . import pid_diagnostics
 
 from ..configs.agconfig import agconfig as agconfig_cls
 
+
+def registered_backends() -> "dict[str, type]":
+    """Every sandbox backend Agency supports, by its `sandbox.backend` name
+    ("auto" picks one of these). The one place a new backend is registered: the
+    shared tests enumerate this dict. Imported lazily: the backends import this
+    module to subclass `agsandbox_backend`."""
+    from .chroot import _ChrootBackend
+    from .docker import _DockerBackend
+    from .podman import _PodmanBackend
+
+    return {"chroot": _ChrootBackend, "docker": _DockerBackend, "podman": _PodmanBackend}
+
+
 if TYPE_CHECKING:
     from ..orchestrator.agresources import agResourcePool
 
@@ -239,7 +252,7 @@ class agsandbox_backend(AgSandboxBackendFields):
         else:
             raise ValueError(
                 f"Unknown agsandbox_backend.backend {requested!r} "
-                f"(expected 'auto', 'docker', 'podman', or 'chroot')"
+                f"(expected 'auto' or one of {', '.join(map(repr, registered_backends()))})"
             )
 
         if runtime == "chroot":

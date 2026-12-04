@@ -2,7 +2,7 @@
 
 Unlike live_backends.py (adapter/backend translation layers against real
 providers), these tests run the REAL harness CLIs -- claude, codex, opencode,
-grok, kimi, and the native loop -- through the complete product path: a real
+grok, kimi, agy, and the native loop -- through the complete product path: a real
 docker sandbox, the engine's own harness-daemon launcher (ptrace supervision,
 config-home materialization), the host server manager (LLM handler server
 with staging, patching, affinity injection and recording), and the live
@@ -53,13 +53,13 @@ from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.agdatalogger import agDataLogger
 from agency.sandbox.agsandbox import agSandbox
 from tests.harness_installs import container_image_problem, require_harness
-from tests.live.live_backends import LIVE_BACKENDS, _backend_config
+from tests.live.live_backends import _backend_config
+from tests.product_space import CONTAINER_SANDBOXES, EXTERNAL_HARNESSES, HARNESSES
 
 pytestmark = [pytest.mark.timeout(900)]
 
 IMAGE = os.environ.get("AGENCY_TEST_HARNESS_IMAGE", "docker.io/library/python:3.12-slim")
 
-LIVE_HARNESSES = ["native", "claude_code", "codex", "opencode", "grok", "kimi"]
 
 _INSTRUCTION = (
     "You are a live test probe. Reply to the user with exactly the token "
@@ -67,39 +67,23 @@ _INSTRUCTION = (
 )
 
 
-def _docker_available() -> "str | None":
-    problem = container_image_problem("docker", IMAGE)
-    if problem and "returned non-zero" in str(problem):
-        # This host's docker group membership is via `sg docker`; the whole
-        # pytest run must be launched under it for the sandbox calls to work.
-        return f'docker unusable from this shell ({problem}); run pytest under `sg docker -c "..."`'
-    return problem
-
-
 def _harness_binary(harness: str) -> "str | None":
-    """The pinned CLI for a PTY harness; None for native (no external CLI)."""
-    if harness == "native":
-        return None
-    try:
-        return str(require_harness(harness))
-    except Exception:
-        return None
+    """The pinned CLI of an external harness (failing the test if it is not
+    installed); None for a harness with no external CLI."""
+    return str(require_harness(harness)) if harness in EXTERNAL_HARNESSES else None
 
 
-@pytest.mark.parametrize("backend_name", LIVE_BACKENDS)
-@pytest.mark.parametrize("harness", LIVE_HARNESSES)
-def test_live_full_loop_harness_attempt(harness, backend_name, tmp_path):
-    """One real harness attempt in a real sandbox against one real backend:
-    the complete product-space cell."""
-    cfg = _backend_config(backend_name)
-    if cfg is None:
-        pytest.skip(f"{backend_name} credentials not in environment")
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_live_full_loop_harness_attempt(harness, product_sandbox, live_target, tmp_path):
+    """One real harness attempt in a real sandbox against one real backend and
+    model: the complete product-space cell."""
+    backend_name = live_target.backend
+    cfg = _backend_config(live_target.backend, live_target.model)
     binary = _harness_binary(harness)
-    if harness != "native" and binary is None:
-        pytest.skip(f"{harness} CLI not installed")
-    problem = _docker_available()
-    if problem:
-        pytest.skip(f"docker sandbox unavailable: {problem}")
+    if product_sandbox in CONTAINER_SANDBOXES:
+        problem = container_image_problem(product_sandbox, IMAGE)
+        if problem:
+            pytest.fail(problem)
 
     from tests.live.usage_ledger import instrument_backend
 
@@ -113,7 +97,7 @@ def test_live_full_loop_harness_attempt(harness, backend_name, tmp_path):
         # profiling feature, not needed for a live attempt.
         ptraceconfig(time_control=False),
         dataloggerconfig(db_path=str(tmp_path / "agent.db")),
-        sandboxconfig(backend="docker", base_image=IMAGE),
+        sandboxconfig(backend=product_sandbox, base_image=IMAGE),
         # uds_path deliberately unset: HostServerManager allocates it inside
         # the per-run gateway dir that agSandbox bind-mounts into the
         # container -- a tmp_path socket would be invisible to the daemon.
@@ -149,15 +133,20 @@ def test_live_full_loop_harness_attempt(harness, backend_name, tmp_path):
     try:
         # The agency package must be importable inside the sandbox for the
         # daemon bootstrap; same install the harness tests use.
-        out, rc = sandbox.exec(
-            "pip install -q " + " ".join(_REQUIRED_HARNESS_PACKAGES), workdir="/", timeout=600
-        )
-        assert rc == 0, out
+        if product_sandbox in CONTAINER_SANDBOXES:
+            out, rc = sandbox.exec(
+                "pip install -q " + " ".join(_REQUIRED_HARNESS_PACKAGES),
+                workdir="/",
+                timeout=600,
+            )
+            assert rc == 0, out
         manager = HostServerManager(
             ag, sandbox, skill, SimpleNamespace(), request_id="live-full", context=context
         )
         live_backend = manager.llm_handler_server._backend
-        instrument_backend(live_backend, backend_name, f"full_loop[{harness}-{backend_name}]")
+        instrument_backend(
+            live_backend, live_target.id, f"full_loop[{product_sandbox}-{harness}-{live_target.id}]"
+        )
         dispatched: "list[dict]" = []
         original_dispatch = live_backend.dispatch
         original_dispatch_stream = live_backend.dispatch_stream

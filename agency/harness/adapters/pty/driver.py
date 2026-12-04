@@ -146,6 +146,10 @@ class PtyDriver:
     def ready(self, handle):
         raise NotImplementedError
 
+    def startup_wait_description(self, handle):
+        """What a launch that never became ready was waiting for."""
+        return "startup input"
+
     def prompt_matches(self, prompt, expected):
         return prompt == expected
 

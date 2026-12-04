@@ -2,7 +2,6 @@
 
 from types import SimpleNamespace
 from unittest.mock import Mock
-import sys
 
 import pytest
 
@@ -31,9 +30,6 @@ def test_closing_payload_preserves_opening_timestamp_and_parent():
 
 
 @pytest.mark.parametrize("failure", [False, True])
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="agprof requires Linux /proc/cgroups"
-)
 def test_remote_lifecycle_spans_keep_start_parent_and_outcome(tmp_path, failure):
     logger = Mock()
     server = HostInteractionServer(SimpleNamespace(policy=SimpleNamespace()), logger, "smoke")

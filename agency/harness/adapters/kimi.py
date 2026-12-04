@@ -255,8 +255,15 @@ class KimiDriver(PtyDriver):
                 }
             elif kind == "Stop":
                 # Stop reports no turn of its own; completed() refuses to honour
-                # this until the transcript shows that turn actually ended.
-                output = {"kind": "stop", "turn_id": self._last_turn_id, "text": ""}
+                # this until the transcript shows that turn actually ended. A
+                # turn the user cancelled also runs it, but that is an
+                # interrupt, not an answer.
+                kind = (
+                    "interrupt"
+                    if self._turn_end_reason(self._last_turn_id) == "cancelled"
+                    else "stop"
+                )
+                output = {"kind": kind, "turn_id": self._last_turn_id, "text": ""}
             elif kind == "Interrupt":
                 output = {"kind": "interrupt", "turn_id": self._turn(payload.get("turn_id"))}
             elif kind in {"StopFailure", "SessionEnd"}:
@@ -280,10 +287,17 @@ class KimiDriver(PtyDriver):
         events = []
         for row in self._rows():
             if row.get("type") == "turn.ended":
-                events.append(
-                    {"kind": "stop", "turn_id": self._turn(row.get("turnId")), "text": ""}
-                )
+                kind = "interrupt" if row.get("reason") == "cancelled" else "stop"
+                events.append({"kind": kind, "turn_id": self._turn(row.get("turnId")), "text": ""})
         return events
+
+    def _turn_end_reason(self, turn):
+        """Why *turn* ended according to the transcript, or None if it has not."""
+        reason = None
+        for row in self._rows():
+            if row.get("type") == "turn.ended" and self._turn(row.get("turnId")) == turn:
+                reason = row.get("reason")
+        return reason
 
     def completed(self, event):
         super().completed(event)
@@ -340,6 +354,7 @@ _KIMI_TRIGGER_RATIO = 0.85
 
 
 class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
+    _WIRE_DIALECT = "C"
     _DEFAULT_BINARY = "kimi"
     _HARNESS = "kimi"
     _PTY_DRIVER = KimiDriver

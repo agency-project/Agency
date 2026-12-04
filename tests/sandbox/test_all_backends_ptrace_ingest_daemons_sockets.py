@@ -9,8 +9,8 @@ is parametrized over ``sandbox_kind`` (chroot, docker, podman) and only
 uses the public ``agSandbox`` facade, so the same assertion holds for all
 backends. A backend that is not usable on the host skips itself. Where a
 backend genuinely cannot honour part of the contract the test calls
-``box.requires("<capability>")`` so the gap shows up as a skip with a
-reason instead of the test being dropped.
+``box.requires("<capability>")`` so a backend without it asserts its absence
+instead of the test being dropped.
 """
 
 from tests.sandbox.test_all_backends_common import (  # noqa: F401
@@ -72,33 +72,34 @@ class TestIngestPtracePids:
     sandbox's own /proc scan shows, since a harness's ptrace events are
     authoritative and generally describe a different PID namespace."""
 
-    @pytest.fixture(autouse=True)
-    def _require_capability(self, box):
+    def test_ingested_pid_appears_live(self, box, sb):
         box.requires("ptrace_ingest")
-
-    def test_ingested_pid_appears_live(self, sb):
         sb._backend.ingest_ptrace_pids(spawned={999001})
         assert 999001 in sb.get_live_pids()
 
-    def test_ingested_pid_that_exited_is_removed(self, sb):
+    def test_ingested_pid_that_exited_is_removed(self, box, sb):
+        box.requires("ptrace_ingest")
         sb._backend.ingest_ptrace_pids(spawned={999002})
         assert 999002 in sb.get_live_pids()
         sb._backend.ingest_ptrace_pids(exited={999002})
         assert 999002 not in sb.get_live_pids()
 
-    def test_ptrace_pid_is_not_pruned_by_proc_scan_absence(self, sb):
+    def test_ptrace_pid_is_not_pruned_by_proc_scan_absence(self, box, sb):
+        box.requires("ptrace_ingest")
         sb._backend.ingest_ptrace_pids(spawned={999003})
         for _ in range(3):
             assert 999003 in sb.get_live_pids()
 
-    def test_ingest_coexists_with_a_real_exec_tracked_pid(self, sb):
+    def test_ingest_coexists_with_a_real_exec_tracked_pid(self, box, sb):
+        box.requires("ptrace_ingest")
         sb.exec("sleep 30 &")
         sb._backend.ingest_ptrace_pids(spawned={999004})
         live = sb.get_live_pids()
         assert 999004 in live
         assert len(live) >= 2  # the real sleep + the injected ptrace pid
 
-    def test_release_daemon_also_clears_a_ptrace_managed_pid(self, sb):
+    def test_release_daemon_also_clears_a_ptrace_managed_pid(self, box, sb):
+        box.requires("ptrace_ingest")
         sb._backend.ingest_ptrace_pids(spawned={999005})
         sb.release_daemon(999005)
         assert 999005 not in sb.get_live_pids()

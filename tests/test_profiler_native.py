@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+
+from tests.product_space import HARNESSES, adapter_class, wire_dialect
 from fastapi.testclient import TestClient
 
 from agency.agpolicy import agpolicy
@@ -192,7 +194,19 @@ print(json.dumps(samples))
     assert any("pathlib" in s["name"] for s in samples)
 
 
-@pytest.mark.parametrize("engine", ["native", "claude_code", "codex", "opencode", "grok"])
+# Each wire dialect's generation route and a minimal request body for it.
+DIALECT_REQUESTS = {
+    "A": ("/v1/messages", {"messages": [{"role": "user", "content": "hello"}]}),
+    "R": ("/v1/responses", {"input": "hello"}),
+    "C": ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hello"}]}),
+    "G": (
+        "/v1beta/models/gemini-4-carbon:generateContent",
+        {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]},
+    ),
+}
+
+
+@pytest.mark.parametrize("engine", HARNESSES)
 def test_common_harness_profile_contract_matches_golden(engine, monkeypatch, tmp_path):
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
     with agprof.session(tmp_path, sample_hz=0, auto_functions=False):
@@ -219,9 +233,8 @@ def test_common_harness_profile_contract_matches_golden(engine, monkeypatch, tmp
     assert summary["tool_metrics"]["latency"]["p95_ms"] is None
 
 
-@pytest.mark.parametrize("engine", ["native", "claude_code", "codex", "opencode", "grok"])
+@pytest.mark.parametrize("engine", HARNESSES)
 def test_adapter_http_dispatch_reaches_real_profiler(engine, monkeypatch, tmp_path):
-    import importlib
     from fastapi import FastAPI
     from agency.configs.agconfig import agconfig, llmconfig
     from agency.engine.host_servers.llm_handler_server import LlmHandlerServer
@@ -231,14 +244,6 @@ def test_adapter_http_dispatch_reaches_real_profiler(engine, monkeypatch, tmp_pa
         def record_llm_exchange(self, *args, **kwargs):
             pass
 
-    classes = {
-        "native": "NativeAdapter",
-        "claude_code": "ClaudeCodeAdapter",
-        "codex": "CodexAdapter",
-        "opencode": "OpenCodeAdapter",
-        "grok": "GrokAdapter",
-    }
-    module = importlib.import_module("agency.harness.adapters." + engine)
     config = agconfig(llmconfig(model="fixture-model", base_url="http://x/v1"))
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
     with agprof.session(tmp_path, sample_hz=0, auto_functions=False):
@@ -260,27 +265,21 @@ def test_adapter_http_dispatch_reaches_real_profiler(engine, monkeypatch, tmp_pa
             bridge = SimpleNamespace(
                 validate_token=lambda token: token == "fixture-token",
                 resolve_model=lambda token: "fixture-model",
+                context_limit=lambda token: 200_000,
                 dispatch=lambda token, request: handler.dispatch(request),
             )
             app = FastAPI()
-            getattr(module, classes[engine])(config).register(app, bridge)
-            path = (
-                "/v1/responses"
-                if engine == "codex"
-                else "/v1/messages"
-                if engine == "claude_code"
-                else "/v1/chat/completions"
-            )
-            body = (
-                {"input": "hello"}
-                if engine == "codex"
-                else {"messages": [{"role": "user", "content": "hello"}]}
-            )
+            adapter_class(engine)(config).register(app, bridge)
+            path, body = DIALECT_REQUESTS[wire_dialect(engine)]
             with TestClient(app) as client:
                 response = client.post(
                     path,
                     json=body,
-                    headers={"Authorization": "Bearer fixture-token", "x-api-key": "fixture-token"},
+                    headers={
+                        "Authorization": "Bearer fixture-token",
+                        "x-api-key": "fixture-token",
+                        "x-goog-api-key": "fixture-token",
+                    },
                 )
             assert response.status_code == 200, response.text
             assert "done" in response.text

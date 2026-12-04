@@ -2,11 +2,16 @@
 
 While every task is parked the clock stands still: reads return real time minus the total
 frozen time, and timers armed in the kernel are disarmed for the freeze and re-armed after.
+
+The syscalls run inside a parked task and the rewritten deadlines need user memory. That
+memory is a private mapping this module injects into each new image at its exec event, never
+a region below the task's stack pointer, which other tasks or live data may occupy.
 """
 
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import re
 import struct
@@ -15,6 +20,12 @@ import time
 from . import _ctypes_defs as pt
 
 _SYSCALL = pt.SYSCALL_NUMBERS
+_PROT_READ_WRITE = 0x3
+_MAP_PRIVATE_ANONYMOUS = 0x22
+# One 64-byte slot per task: a 32-byte timer value and the 32-byte previous value it replaces.
+_SLOT_BYTES = 64
+_SCRATCH_MAPPING_BYTES = 1 << 16
+_SLOTS_PER_MAPPING = _SCRATCH_MAPPING_BYTES // _SLOT_BYTES
 _MONOTONIC_CLOCKS = frozenset({1, 4, 6, 7})
 _REALTIME_CLOCKS = frozenset({0, 5})
 _NS_PER_SECOND = 10**9
@@ -31,6 +42,35 @@ _RESTARTED_TIMED_WAITS = frozenset(
 )
 
 
+class ScratchMappingError(OSError):
+    """The scratch mapping of a new image could not be created."""
+
+
+class _ScratchMapping:
+    """An injected anonymous mapping and the task that owns each of its slots.
+
+    Every task that runs in the address space the mapping lives in, and in the copies
+    forked from it, shares this object, so slots stay unique across all of them."""
+
+    def __init__(self, base_address: int) -> None:
+        self.base_address = base_address
+        self._slot_of_task: "dict[int, int]" = {}
+        self._free_slots = list(range(_SLOTS_PER_MAPPING - 1, -1, -1))
+
+    def slot_address(self, task: int) -> "int | None":
+        slot = self._slot_of_task.get(task)
+        if slot is None:
+            if not self._free_slots:
+                return None
+            slot = self._slot_of_task[task] = self._free_slots.pop()
+        return self.base_address + slot * _SLOT_BYTES
+
+    def release(self, task: int) -> None:
+        slot = self._slot_of_task.pop(task, None)
+        if slot is not None:
+            self._free_slots.append(slot)
+
+
 class TimeController:
     """Owns the virtual clock offset and the timer bookkeeping for one traced tree."""
 
@@ -43,9 +83,56 @@ class TimeController:
         )
         self._frozen_at_ns = 0
         self._disarmed_timers: "list[tuple[int, int, int, int, int]]" = []
+        self._scratch_mapping_of_task: "dict[int, _ScratchMapping]" = {}
+
+    def on_spawn(self, parent: int, child: int) -> None:
+        """A task created without an exec runs in the parent's mapping or in a copy of it."""
+        mapping = self._scratch_mapping_of_task.get(parent)
+        if mapping is not None:
+            self._scratch_mapping_of_task[child] = mapping
+
+    def on_exit(self, pid: int) -> None:
+        mapping = self._scratch_mapping_of_task.pop(pid, None)
+        if mapping is not None:
+            mapping.release(pid)
 
     def on_exec(self, pid: int) -> None:
-        """Hide the vDSO from the new image so libc and Go fall back to real, trappable syscalls."""
+        """Give the new image its scratch mapping and hide its vDSO.
+
+        Without the vDSO, libc and Go fall back to real, trappable syscalls. Raises
+        ScratchMappingError if the mapping cannot be made, since the image would then run
+        with timers that are not virtualized."""
+        self.on_exit(pid)
+        try:
+            self._hide_vdso(pid)
+        finally:
+            self._map_scratch(pid)
+
+    def _map_scratch(self, pid: int) -> None:
+        arguments = (
+            0,
+            _SCRATCH_MAPPING_BYTES,
+            _PROT_READ_WRITE,
+            _MAP_PRIVATE_ANONYMOUS,
+            2**64 - 1,
+            0,
+        )
+        try:
+            address = self._run_syscall_in_task(pid, _SYSCALL["mmap"], arguments)
+        except (OSError, pt.PtraceError) as exc:
+            if exc.errno == errno.ESRCH:
+                return  # the task is already gone
+            raise ScratchMappingError(f"could not inject an mmap into pid {pid}: {exc!r}") from exc
+        if address <= 0:
+            name = errno.errorcode.get(-address, f"result {address}")
+            raise ScratchMappingError(f"the injected mmap failed in pid {pid}: {name}")
+        self._scratch_mapping_of_task[pid] = _ScratchMapping(address)
+
+    def _scratch_slot(self, pid: int) -> "int | None":
+        mapping = self._scratch_mapping_of_task.get(pid)
+        return None if mapping is None else mapping.slot_address(pid)
+
+    def _hide_vdso(self, pid: int) -> None:
         address = pt.get_regs(pid).rsp
         argument_count = struct.unpack("<Q", pt.read_bytes(pid, address, 8))[0]
         address += 8 * (argument_count + 2)  # skip argc, argv[] and its NULL
@@ -98,7 +185,9 @@ class TimeController:
                 struct.pack_into(
                     "<qq", user_struct, deadline_offset, *divmod(real_ns, _NS_PER_SECOND)
                 )
-                scratch_address = (regs.rsp - 1024) & ~15
+                scratch_address = self._scratch_slot(pid)
+                if scratch_address is None:
+                    return  # no scratch memory: the wait keeps its virtual deadline
                 pt.write_bytes(pid, scratch_address, bytes(user_struct))
                 setattr(regs, pointer_register, scratch_address)
                 pt.set_regs(pid, regs)
@@ -120,7 +209,8 @@ class TimeController:
                 tgid = next(
                     int(line.split()[1]) for line in status_file if line.startswith("Tgid:")
                 )
-            injection_pid_by_tgid.setdefault(tgid, pid)
+            if pid in self._scratch_mapping_of_task:
+                injection_pid_by_tgid.setdefault(tgid, pid)
 
         self._disarmed_timers = []
         for tgid, pid in injection_pid_by_tgid.items():
@@ -187,21 +277,36 @@ class TimeController:
 
     def _inject(self, pid: int, syscall: int, selector: int, new_value: bytes) -> bytes:
         """Run one timer syscall inside parked task *pid*; return the timer's previous 32-byte value."""
-        saved_regs = pt.get_regs(pid)
-        scratch_address = (saved_regs.rsp - 4096) & ~15
+        scratch_address = self._scratch_slot(pid)
+        if scratch_address is None:
+            raise OSError(f"pid {pid} has no scratch slot")
         pt.write_bytes(pid, scratch_address, new_value)
+        old_address = scratch_address + 32
+        arguments = (
+            (selector, scratch_address, old_address, 0)
+            if syscall == _SYSCALL["setitimer"]
+            else (selector, 0, scratch_address, old_address)
+        )
+        self._run_syscall_in_task(pid, syscall, arguments)
+        return pt.read_bytes(pid, old_address, 32)
+
+    def _run_syscall_in_task(self, pid: int, syscall: int, arguments: "tuple[int, ...]") -> int:
+        """Run *syscall* inside parked task *pid* and return its signed result."""
+        saved_regs = pt.get_regs(pid)
         # Block every signal meanwhile: a pending one would push a handler frame onto the stack.
         previous_mask, all_signals = ctypes.c_uint64(), ctypes.c_uint64(2**64 - 1)
         pt.ptrace(pt.PTRACE_GETSIGMASK, pid, 8, ctypes.addressof(previous_mask))
         pt.ptrace(pt.PTRACE_SETSIGMASK, pid, 8, ctypes.addressof(all_signals))
         injected_regs = pt.get_regs(pid)
         injected_regs.rax, injected_regs.orig_rax = syscall, _NO_SYSCALL
-        old_address = scratch_address + 32
-        injected_regs.rdi, injected_regs.rsi, injected_regs.rdx, injected_regs.r10 = (
-            (selector, scratch_address, old_address, 0)
-            if syscall == _SYSCALL["setitimer"]
-            else (selector, 0, scratch_address, old_address)
-        )
+        (
+            injected_regs.rdi,
+            injected_regs.rsi,
+            injected_regs.rdx,
+            injected_regs.r10,
+            injected_regs.r8,
+            injected_regs.r9,
+        ) = (*arguments, 0, 0, 0, 0, 0, 0)[:6]
         with open(f"/proc/{pid}/mem", "r+b", buffering=0) as task_memory:
             task_memory.seek(saved_regs.rip)
             original_code = task_memory.read(2)
@@ -212,9 +317,16 @@ class TimeController:
                 for _ in range(6):
                     pt.ptrace(pt.PTRACE_SINGLESTEP, pid, 0, 0)
                     _, status = os.waitpid(pid, pt.WAIT_ALL)
-                    if (status >> 16) not in (pt.PTRACE_EVENT_SECCOMP, pt.PTRACE_EVENT_STOP):
+                    if (status >> 16) in (pt.PTRACE_EVENT_SECCOMP, pt.PTRACE_EVENT_STOP):
+                        continue
+                    stepped_regs = pt.get_regs(pid)
+                    if stepped_regs.rip == saved_regs.rip + 2:
                         break
-                previous_value = pt.read_bytes(pid, old_address, 32)
+                    # Stopped inside a syscall (the exec event): the step only finished it.
+                    pt.set_regs(pid, injected_regs)
+                else:
+                    raise OSError(f"injected syscall {syscall} did not run in pid {pid}")
+                result = ctypes.c_longlong(stepped_regs.rax).value
             finally:
                 task_memory.seek(saved_regs.rip)
                 task_memory.write(original_code)
@@ -229,4 +341,4 @@ class TimeController:
                 saved_regs.orig_rax = _NO_SYSCALL
                 pt.set_regs(pid, saved_regs)
                 pt.ptrace(pt.PTRACE_SETSIGMASK, pid, 8, ctypes.addressof(previous_mask))
-        return previous_value
+        return result

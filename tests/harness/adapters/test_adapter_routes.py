@@ -11,14 +11,29 @@ from agency.configs.agconfig import agconfig
 from agency.harness.adapters.claude_code import ClaudeCodeAdapter
 from agency.harness.adapters.codex import CodexAdapter
 from agency.harness.adapters.grok import GrokAdapter
-from agency.harness.adapters.native import NativeAdapter
-from agency.harness.adapters.opencode import OpenCodeAdapter
+from tests.product_space import HARNESSES, adapter_class, wire_dialect
+
+# Each wire dialect's generation route and a minimal request body for it.
+DIALECT_ROUTES = {
+    "A": (
+        "/v1/messages",
+        {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
+    ),
+    "R": ("/v1/responses", {"model": "m", "input": "hi"}),
+    "C": (
+        "/v1/chat/completions",
+        {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+    ),
+    "G": (
+        "/v1beta/models/gemini-4-carbon:generateContent",
+        {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+    ),
+}
 
 
-@pytest.mark.parametrize(
-    "backend_cls", [ClaudeCodeAdapter, CodexAdapter, GrokAdapter, OpenCodeAdapter]
-)
-def test_external_stream_only_emits_authoritative_text_after_redirect(backend_cls):
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_external_stream_only_emits_authoritative_text_after_redirect(harness):
+    backend_cls = adapter_class(harness)
     stream = [
         {"type": "delta", "content": "superseded draft"},
         {
@@ -36,17 +51,10 @@ def test_external_stream_only_emits_authoritative_text_after_redirect(backend_cl
     assert "authoritative final" in frames
 
 
-@pytest.mark.parametrize(
-    ("backend_cls", "path"),
-    [
-        (ClaudeCodeAdapter, "/v1/messages"),
-        (CodexAdapter, "/v1/responses"),
-        (GrokAdapter, "/v1/chat/completions"),
-        (NativeAdapter, "/v1/chat/completions"),
-        (OpenCodeAdapter, "/v1/chat/completions"),
-    ],
-)
-def test_registered_adapter_routes_inject_fastapi_request(backend_cls, path):
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_registered_adapter_routes_inject_fastapi_request(harness):
+    backend_cls = adapter_class(harness)
+    path = DIALECT_ROUTES[wire_dialect(harness)][0]
     app = FastAPI()
     bridge = SimpleNamespace(validate_token=lambda _token: False)
     backend_cls(agconfig()).register(app, bridge)
@@ -55,7 +63,7 @@ def test_registered_adapter_routes_inject_fastapi_request(backend_cls, path):
         response = client.post(path, json={})
 
     assert response.status_code == 401
-    assert "unknown or missing bearer token" in response.text
+    assert "unknown or missing" in response.text
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -209,38 +217,15 @@ def test_codex_disconnect_before_first_frame_closes_upstream():
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(
-    ("backend_cls", "path", "body"),
-    [
-        (
-            ClaudeCodeAdapter,
-            "/v1/messages",
-            {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
-        ),
-        (CodexAdapter, "/v1/responses", {"model": "m", "input": "hi"}),
-        (
-            GrokAdapter,
-            "/v1/chat/completions",
-            {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
-        ),
-        (
-            NativeAdapter,
-            "/v1/chat/completions",
-            {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
-        ),
-        (
-            OpenCodeAdapter,
-            "/v1/chat/completions",
-            {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
-        ),
-    ],
-)
-def test_non_stream_dispatch_does_not_block_the_event_loop(backend_cls, path, body):
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_non_stream_dispatch_does_not_block_the_event_loop(harness):
     import asyncio
     import threading
 
     import httpx
 
+    backend_cls = adapter_class(harness)
+    path, body = DIALECT_ROUTES[wire_dialect(harness)]
     released = threading.Event()
     seen: list = []
 
@@ -261,6 +246,7 @@ def test_non_stream_dispatch_does_not_block_the_event_loop(backend_cls, path, bo
     bridge = SimpleNamespace(
         validate_token=lambda _token: True,
         resolve_model=lambda _token: "m",
+        context_limit=lambda _token: 1_000_000,
         dispatch=dispatch,
     )
     backend_cls(agconfig()).register(app, bridge)

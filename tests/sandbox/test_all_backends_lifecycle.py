@@ -8,8 +8,8 @@ is parametrized over ``sandbox_kind`` (chroot, docker, podman) and only
 uses the public ``agSandbox`` facade, so the same assertion holds for all
 backends. A backend that is not usable on the host skips itself. Where a
 backend genuinely cannot honour part of the contract the test calls
-``box.requires("<capability>")`` so the gap shows up as a skip with a
-reason instead of the test being dropped.
+``box.requires("<capability>")`` so a backend without it asserts its absence
+instead of the test being dropped.
 """
 
 from tests.sandbox.test_all_backends_common import (  # noqa: F401
@@ -186,7 +186,7 @@ class TestIsolation:
         # container legitimately has its own /root/.bashrc, for example.
         probes = [name for name in entries if not name.startswith(".")][:5]
         if not probes:
-            pytest.skip("host home directory has no distinctive entries to probe for")
+            pytest.fail("host home directory has no distinctive entries to probe for")
         for name in probes:
             _, rc = sb.exec(f"test -e {home / name}")
             assert rc != 0, f"sandbox can see host home entry {home / name}"

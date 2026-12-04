@@ -137,16 +137,22 @@ def test_every_backend_class_is_in_the_contract_fixture():
     gemini/zai backends shipped that way and image/document handling was
     never checked on them). Enumerate the backend classes the factory can
     produce and require each to have a fixture row."""
+    import importlib
     import inspect
+    import pkgutil
 
     backend_classes = set()
-    for module_name in ("anthropic", "bedrock", "gemini", "zai", "openai", "openai_responses"):
-        module = __import__(f"agency.llm.{module_name}", fromlist=[module_name])
+    import agency.llm
+
+    for module_info in pkgutil.iter_modules(agency.llm.__path__):
+        module_name = module_info.name
+        module = importlib.import_module(f"agency.llm.{module_name}")
         for attr_name, attr in inspect.getmembers(module, inspect.isclass):
             from agency.llm.agllm import agllm as _agllm_base
 
             if (
                 issubclass(attr, _agllm_base)
+                and attr is not _agllm_base
                 and attr.__module__ == f"agency.llm.{module_name}"
                 and not attr.__name__.startswith("Mock")
             ):
@@ -516,10 +522,11 @@ def test_request_families_follow_the_preservation_policy(backend, family):
     expected = policy(family, "egress", dialect)
     if family == "own-dialect unknown block":
         marker, messages = OWN_UNKNOWN_BLOCKS[dialect]
-        if expected == DROPPED:
-            pytest.skip(f"{dialect} has no unknown-block round trip")
         rendered = _wire_text(_egress_request(backend, messages))
-        assert marker in rendered
+        if expected == DROPPED:
+            assert marker not in rendered, f"{dialect} now round-trips unknown blocks"
+        else:
+            assert marker in rendered
         return
     if family == "foreign-dialect block":
         # Zero dropped information: every dialect's foreign markers ride

@@ -7,9 +7,10 @@ import pytest
 
 from agency.configs.agconfig import agconfig, agentconfig, harnessadapterconfig
 from agency.harness import executable, install, pins
+from tests.product_space import EXTERNAL_HARNESSES
 
 ROOT = Path(__file__).resolve().parents[2]
-HARNESSES = ["claude_code", "codex", "grok", "kimi", "opencode"]
+HARNESSES = sorted(EXTERNAL_HARNESSES)
 
 
 def test_every_external_harness_is_pinned_and_installable():

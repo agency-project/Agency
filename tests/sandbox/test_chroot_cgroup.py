@@ -18,7 +18,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import agency.sandbox._chroot_cgroup as cg
-from agency.sandbox.chroot import chroot_available
 from tests.sandbox.conftest import make_backend
 
 
@@ -371,10 +370,13 @@ def _live_mechanism():
     return _factory
 
 
-live = pytest.mark.skipif(
-    not chroot_available() or not _live_mechanism(),
-    reason="needs usable user namespaces and a cgroup mechanism",
-)
+@pytest.fixture
+def chroot_cgroup_mechanism_required():
+    if not _live_mechanism():
+        pytest.fail("no usable cgroup mechanism for the chroot backend on this host")
+
+
+live = pytest.mark.usefixtures("chroot_required", "chroot_cgroup_mechanism_required")
 
 
 @live

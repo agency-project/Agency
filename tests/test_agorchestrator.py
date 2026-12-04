@@ -540,7 +540,6 @@ def test_request_spans_are_not_recorded_when_profiling_is_disabled(monkeypatch, 
 
 
 def test_profiler_routes_all_spans_to_agprofs_own_data_logger(monkeypatch, tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     monkeypatch.setattr(agprof, "_require_linux", lambda: None)
 
     def execute(self, *, context, **_kwargs):

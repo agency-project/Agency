@@ -476,3 +476,115 @@ def test_codex_compacts_at_90_percent_of_a_large_window(prompt, compacts, tmp_pa
     would compact at 245K."""
     requests, _ = _run_codex(tmp_path, "home", 400_000, prompt)
     assert _compacted(requests) is compacts
+
+
+# -- Antigravity -------------------------------------------------------------
+
+
+class _MockGemini:
+    """Gemini streamGenerateContent: one `run_command` call, then "done", every
+    reply reporting `prompt_tokens`. `compacted` is set by the first request
+    that asks for a continuation summary."""
+
+    def __init__(self, prompt_tokens: int):
+        mock = self
+        self.requests: "list[dict]" = []
+        self.compacted = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+                mock.requests.append(body)
+                if "continuation summary" in json.dumps(body.get("contents", [{}])[-1]):
+                    mock.compacted.set()
+                declared = [
+                    d["name"]
+                    for t in body.get("tools") or []
+                    for d in t.get("functionDeclarations", [])
+                ]
+                answered = any(
+                    "functionResponse" in part
+                    for content in body.get("contents", [])
+                    for part in content.get("parts", [])
+                )
+                if "run_command" in declared and not answered:
+                    parts = [
+                        {
+                            "functionCall": {
+                                "name": "run_command",
+                                "args": {"CommandLine": "true", "toolSummary": "noop"},
+                            }
+                        }
+                    ]
+                else:
+                    parts = [{"text": "done"}]
+                chunk = {
+                    "candidates": [
+                        {"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": prompt_tokens,
+                        "candidatesTokenCount": 10,
+                        "totalTokenCount": prompt_tokens + 10,
+                    },
+                }
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+@pytest.mark.parametrize("prompt_tokens,compacts", [(255_000, False), (260_000, True)])
+def test_antigravity_compacts_at_its_own_fixed_token_count(prompt_tokens, compacts, tmp_path):
+    """agy compacts on an absolute prompt size and takes no window from its
+    settings; antigravity.COMPACTION_TOKENS is the count the adapter scales to."""
+    from agency.harness.adapters.antigravity import _CLI_HOME, COMPACTION_TOKENS
+
+    assert 255_000 < COMPACTION_TOKENS < 260_000
+    api = _MockGemini(prompt_tokens)
+    (tmp_path / _CLI_HOME).mkdir(parents=True)
+    (tmp_path / _CLI_HOME / "settings.json").write_text(json.dumps({"modelProvider": "gemini"}))
+    process = subprocess.Popen(
+        [
+            str(require_harness("antigravity")),
+            "-p",
+            "run true once with your shell tool, then say done",
+            "--output-format",
+            "stream-json",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+        ],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path),
+            "TERM": "dumb",
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            "GEMINI_API_KEY": "x",
+            "GOOGLE_GEMINI_BASE_URL": api.url,
+        },
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        # With no compaction the run ends by itself; with it, agy keeps
+        # summarising a conversation that never shrinks, so stop at the first.
+        api.compacted.wait(timeout=60 if compacts else 30)
+    finally:
+        process.kill()
+        process.wait()
+        api.server.shutdown()
+    assert len(api.requests) >= 2
+    assert api.compacted.is_set() is compacts

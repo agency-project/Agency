@@ -23,6 +23,7 @@ from agency.configs.agconfig import (
     llmconfig,
 )
 from agency.engine import harness_daemon_launcher as launcher
+from tests.product_space import EXTERNAL_HARNESSES
 
 
 # A stand-in CLI that exists on this host: the launcher resolves and mounts the
@@ -408,7 +409,7 @@ def test_daemon_config_forwards_adapter_and_ptrace_settings_without_credentials(
     assert not any("secret" in json.dumps(section) for section in result.values())
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex", "grok", "kimi", "opencode"])
+@pytest.mark.parametrize("harness", EXTERNAL_HARNESSES)
 def test_all_external_harnesses_receive_a_resolved_absolute_binary_path(
     monkeypatch, tmp_path, harness
 ):

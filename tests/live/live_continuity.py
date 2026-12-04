@@ -44,14 +44,14 @@ from agency.llm.message_store import split_request_envelope
 from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.agdatalogger import agDataLogger
 from agency.sandbox.agsandbox import agSandbox
-from tests.harness_installs import require_harness
-from tests.live.live_backends import LIVE_BACKENDS, _backend_config
+from tests.harness_installs import container_image_problem, require_harness
+from tests.live.live_backends import _backend_config
+from tests.product_space import CONTAINER_SANDBOXES, EXTERNAL_HARNESSES, HARNESSES
 from tests.live.usage_ledger import instrument_backend
 
 pytestmark = [pytest.mark.timeout(900)]
 
 IMAGE = os.environ.get("AGENCY_TEST_HARNESS_IMAGE", "docker.io/library/python:3.12-slim")
-HARNESSES = ("native", "claude_code", "codex", "opencode", "grok", "kimi")
 
 _INSTRUCTION = (
     "You are a live test probe. Follow the user's instruction exactly and "
@@ -63,35 +63,23 @@ _MARKER_SECOND = "CONTINUITY-SECOND-{token}"
 
 
 def _harness_binary(harness):
-    if harness == "native":
-        return None
-    try:
-        return str(require_harness(harness))
-    except Exception:
-        return None
+    """The pinned CLI of an external harness (failing the test if it is not
+    installed); None for a harness with no external CLI."""
+    return str(require_harness(harness)) if harness in EXTERNAL_HARNESSES else None
 
 
-def _docker_problem():
-    from tests.harness_installs import container_image_problem
-
-    return container_image_problem("docker", IMAGE)
-
-
-@pytest.mark.parametrize("backend_name", LIVE_BACKENDS)
 @pytest.mark.parametrize("harness", HARNESSES)
-def test_live_second_invocation_resumes_the_first(harness, backend_name, tmp_path):
+def test_live_second_invocation_resumes_the_first(harness, product_sandbox, live_target, tmp_path):
     """Two attempts on one conversation: the second must carry the first's
     session identity and history, and file state written in the first turn
     must still be readable in the second."""
-    cfg = _backend_config(backend_name)
-    if cfg is None:
-        pytest.skip(f"{backend_name} credentials not in environment")
+    backend_name = live_target.backend
+    cfg = _backend_config(live_target.backend, live_target.model)
     binary = _harness_binary(harness)
-    if harness != "native" and binary is None:
-        pytest.skip(f"{harness} CLI not installed")
-    problem = _docker_problem()
-    if problem:
-        pytest.skip(f"docker sandbox unavailable: {problem}")
+    if product_sandbox in CONTAINER_SANDBOXES:
+        problem = container_image_problem(product_sandbox, IMAGE)
+        if problem:
+            pytest.fail(problem)
 
     marker_first = _MARKER_FIRST.format(token=uuid.uuid4().hex[:8].upper())
     marker_second = _MARKER_SECOND.format(token=uuid.uuid4().hex[:8].upper())
@@ -101,7 +89,7 @@ def test_live_second_invocation_resumes_the_first(harness, backend_name, tmp_pat
         agentconfig(harness=harness),
         ptraceconfig(time_control=False),
         dataloggerconfig(db_path=str(tmp_path / "agent.db")),
-        sandboxconfig(backend="docker", base_image=IMAGE),
+        sandboxconfig(backend=product_sandbox, base_image=IMAGE),
     )
     if binary is not None:
         config.harness_adapter.binary_path = binary
@@ -133,15 +121,22 @@ def test_live_second_invocation_resumes_the_first(harness, backend_name, tmp_pat
         # sandbox; pre-install it the same way live_full_loop does.
         from agency.harness.daemon import _REQUIRED_HARNESS_PACKAGES
 
-        out, rc = sandbox.exec(
-            "pip install -q " + " ".join(_REQUIRED_HARNESS_PACKAGES), workdir="/", timeout=600
-        )
-        assert rc == 0, out
+        if product_sandbox in CONTAINER_SANDBOXES:
+            out, rc = sandbox.exec(
+                "pip install -q " + " ".join(_REQUIRED_HARNESS_PACKAGES),
+                workdir="/",
+                timeout=600,
+            )
+            assert rc == 0, out
         manager = HostServerManager(
             ag, sandbox, skill, SimpleNamespace(), request_id="live-cont", context=context
         )
         live_backend = manager.llm_handler_server._backend
-        instrument_backend(live_backend, backend_name, f"continuity[{harness}-{backend_name}]")
+        instrument_backend(
+            live_backend,
+            live_target.id,
+            f"continuity[{product_sandbox}-{harness}-{live_target.id}]",
+        )
         original_dispatch = live_backend.dispatch
         original_dispatch_stream = live_backend.dispatch_stream
 

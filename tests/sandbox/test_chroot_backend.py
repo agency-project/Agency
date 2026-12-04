@@ -31,18 +31,14 @@ import pytest
 
 import agency.sandbox.chroot as _chroot_mod
 from agency.sandbox.chroot import (
-    _CHROOT_RO_BASE_DIRS,
     _CHROOT_SNAPSHOTS_DIR,
     _ChrootBackend,
     _chroot_gpu_dev_paths,
     _sanitize_tag,
-    chroot_available,
 )
 from tests.sandbox.conftest import make_backend
 
-chroot = pytest.mark.skipif(
-    not chroot_available(), reason="unprivileged user namespaces not usable"
-)
+chroot = pytest.mark.usefixtures("chroot_required")
 
 
 def _make_backend(**kwargs):
@@ -333,7 +329,7 @@ class TestChrootSnapshots:
 
         template = chroot_template_dir()
         if template is None:
-            pytest.skip("chroot filesystem template not available on this host")
+            pytest.fail("chroot filesystem template not available on this host")
         return template
 
     @staticmethod
@@ -1090,8 +1086,11 @@ class TestRunUnshared:
             seen["args"], seen["kw"] = args, kw
             return proc
 
-        with patch.object(
-            _chroot_mod, "_chroot_unshare_prefix", return_value=prefix or ["unshare"]
+        # A host's cgroup mechanism would add its own subprocess calls to the
+        # patched Popen; the argv under test is the one without it.
+        with (
+            patch.object(sb, "_cgroup_driver", return_value=None),
+            patch.object(_chroot_mod, "_chroot_unshare_prefix", return_value=prefix or ["unshare"]),
         ):
             with patch.object(_chroot_mod.subprocess, "Popen", popen):
                 result = sb._run_unshared("echo hi", timeout=kwargs.pop("timeout", 5), **kwargs)
@@ -1194,9 +1193,10 @@ def _lines(sb=None):
 class TestJailSetupLines:
     def test_no_host_system_directory_is_mounted_into_the_jail(self):
         """The jail owns a full filesystem copied from the shared template;
-        host system directories must never be mounted over it."""
+        host system directories must never be mounted over it. The one
+        exception is /proc, which has no copy to own."""
         _sb, lines = _lines()
-        system_mounts = [l for l in lines if re.match(r"mount --rbind /(?!dev/)", l)]
+        system_mounts = [l for l in lines if re.match(r"mount --rbind /(?!dev/|proc )", l)]
         assert system_mounts == []
 
     def test_a_bare_bind_is_never_used_for_directories(self):
@@ -1247,11 +1247,11 @@ class TestJailSetupLines:
         root = str(sb._root)
         assert f"mkdir -p {root}/dev/shm" in lines and f"chmod 1777 {root}/dev/shm" in lines
 
-    def test_proc_is_left_as_an_empty_directory_and_never_mounted(self):
+    def test_the_host_proc_is_rbind_mounted_and_no_fresh_procfs_is_mounted(self):
         sb, lines = _lines()
-        joined = "\n".join(lines)
         assert f"mkdir -p {sb._root}/proc" in lines
-        assert "-t proc" not in joined and "/proc " not in joined.replace(f"{sb._root}/proc", "")
+        assert f"mount --rbind /proc {sb._root}/proc" in lines
+        assert "-t proc" not in "\n".join(lines)
 
     def test_workspace_and_tmp_exist_in_every_jail(self):
         sb, lines = _lines()
@@ -1381,27 +1381,43 @@ class TestJailFilesystem:
         yield sb
         sb.destroy()
 
-    @pytest.mark.parametrize("base", _CHROOT_RO_BASE_DIRS)
-    def test_system_directories_are_writable_own_copies_not_host_mounts(self, sb, base):
-        """The jail owns its filesystem (a template copy), so system
-        directories accept writes and stay isolated from the host: a file
-        created inside the jail must not appear on the host."""
-        sb._ensure_started()
-        jail_dir = sb._root / base
-        if not jail_dir.is_dir():
-            pytest.skip(f"/{base} does not exist in the template")
-        marker = f"agency-write-probe-{uuid.uuid4().hex[:8]}"
-        output, rc = sb.exec(f"touch /{base}/{marker} && echo rc=0")
-        assert rc == 0, f"write to /{base} failed inside the jail: {output}"
-        assert "rc=0" in output, output
+    def test_system_directories_are_writable_own_copies_not_host_mounts(self, sb):
+        """The jail owns its filesystem (a template copy), so every top-level
+        directory the template provides accepts writes and stays isolated
+        from the host and from the shared template: a file created inside
+        the jail must not appear in either."""
         from agency.sandbox.chroot_template import chroot_template_dir
 
-        assert not (chroot_template_dir() / base / marker).exists(), (
-            f"file written inside the jail leaked to the template's /{base}"
+        sb._ensure_started()
+        template = chroot_template_dir()
+        # Directories the jail setup mounts or creates itself, so their
+        # contents are not the template copy's own.
+        setup_managed = {"dev", "proc", "workspace"}
+        top_level_names = sorted(
+            entry.name for entry in sb._root.iterdir() if entry.name not in setup_managed
         )
-        assert not (Path("/") / base / marker).exists(), (
-            f"file written inside the jail leaked to the host's /{base}"
-        )
+        probed: "list[str]" = []
+        failures: "list[str]" = []
+        for name in top_level_names:
+            marker = f"agency-write-probe-{uuid.uuid4().hex[:8]}"
+            # Resolved from inside the jail, so a symlink (the merged /usr
+            # layout) is followed from the jail's root and entries that are
+            # not directories there are skipped.
+            output, rc = sb.exec(f"test -d /{name} || exit 3; touch /{name}/{marker} && echo rc=0")
+            if rc == 3:
+                continue
+            probed.append(name)
+            if rc != 0 or "rc=0" not in output:
+                failures.append(f"write to /{name} failed inside the jail: {output}")
+            if (template / name / marker).exists():
+                failures.append(f"file written inside the jail leaked to the template's /{name}")
+            # lexists, not Path.exists: a host directory this user cannot search
+            # (such as /root) raises PermissionError there, and nothing unprivileged
+            # could have written into it from the jail either.
+            if os.path.lexists(f"/{name}/{marker}"):
+                failures.append(f"file written inside the jail leaked to the host's /{name}")
+        assert probed, "the jail has no writable top-level system directories to probe"
+        assert not failures, "\n".join(failures)
 
     def test_an_existing_system_file_is_isolated_from_the_host(self, sb):
         output, _rc = sb.exec("echo jail-only-line >> /etc/passwd; echo rc=$?")
@@ -1446,9 +1462,14 @@ class TestJailFilesystem:
         assert rc == 0
         assert not os.path.exists(f"/dev/shm/{name}")
 
-    def test_proc_is_an_empty_directory_inside_the_jail(self, sb):
-        output, rc = sb.exec("ls -A /proc | wc -l")
-        assert (rc, output.strip()) == (0, "0")
+    def test_the_jail_sees_a_working_proc_for_its_own_process(self, sb):
+        """Bun aborts without /proc/self/exe and the harness daemon reads its
+        own /proc/self/stat; the jail has no PID namespace, so /proc is the host's."""
+        output, rc = sb.exec("readlink /proc/self/exe && cut -d' ' -f1 /proc/self/stat; echo $$")
+        assert rc == 0
+        exe, stat_pid, shell_pid = output.split()
+        assert exe.startswith("/")
+        assert stat_pid.isdigit()
 
     def test_inside_root_is_the_host_user_so_files_are_owned_by_the_host_user(self, sb):
         output, rc = sb.exec("id -u && echo data > /workspace/owned.txt")
@@ -1515,3 +1536,86 @@ class TestPublishTemplate:
         assert (tmp_path / "root" / "new-marker").is_file()
         assert not (tmp_path / "root" / "old-marker").exists()
         assert sorted(p.name for p in tmp_path.iterdir()) == ["root"]
+
+
+class TestTemplatePythonPin:
+    """The jail's python3 is a pinned standalone CPython on top of the host release's system."""
+
+    @staticmethod
+    def _build_with_recorded_commands(monkeypatch, tmp_path):
+        """Run the template build with every subprocess call recorded. The base
+        system step reports success; the tool-installation step fails, which
+        ends the build."""
+        from agency.sandbox import chroot_template
+
+        calls = []
+        staging = tmp_path / "templates" / "staging"
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            if "debootstrap" in command:
+                (staging / "usr" / "bin").mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+            if "chroot" in command:
+                return subprocess.CompletedProcess(command, 1, b"", b"stopped")
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        monkeypatch.setattr(chroot_template, "_templates_dir", lambda: tmp_path / "templates")
+        monkeypatch.setattr(
+            chroot_template,
+            "_release_field",
+            lambda field: {"ID": "ubuntu", "VERSION_CODENAME": "jammy"}[field],
+        )
+        monkeypatch.setattr(chroot_template.subprocess, "run", fake_run)
+        assert chroot_template._build_template_dir(60) is None
+        return calls
+
+    def test_debootstrap_builds_the_hosts_own_release(self, monkeypatch, tmp_path):
+        calls = self._build_with_recorded_commands(monkeypatch, tmp_path)
+        bootstrap = next(call for call in calls if "debootstrap" in call)
+        assert "jammy" in bootstrap
+        assert "--include=python3" in bootstrap
+
+    def test_the_standalone_python_is_installed_and_checked_before_the_packages_are_baked(
+        self, monkeypatch, tmp_path
+    ):
+        from agency.sandbox import chroot_template
+
+        calls = self._build_with_recorded_commands(monkeypatch, tmp_path)
+        script = next(call for call in calls if "chroot" in call)[-1]
+        check = f"sys.version_info[:2] == {chroot_template._JAIL_PYTHON_VERSION}"
+        assert f"uv=={chroot_template._JAIL_UV_VERSION}" in script
+        assert "uv python install 3.12" in script
+        assert script.index("uv python install") < script.index(check)
+        assert script.index(check) < script.rindex("/usr/local/bin/python3 -m pip install")
+
+    def test_the_standalone_pythons_externally_managed_marker_is_removed_before_the_bake(
+        self, monkeypatch, tmp_path
+    ):
+        calls = self._build_with_recorded_commands(monkeypatch, tmp_path)
+        script = next(call for call in calls if "chroot" in call)[-1]
+        removal = "rm -f /opt/python/*/lib/python*/EXTERNALLY-MANAGED"
+        assert script.index("uv python install") < script.index(removal)
+        assert script.index(removal) < script.rindex("/usr/local/bin/python3 -m pip install")
+
+    def test_the_check_resolves_python3_the_way_the_harness_daemon_does(
+        self, monkeypatch, tmp_path
+    ):
+        calls = self._build_with_recorded_commands(monkeypatch, tmp_path)
+        script = next(call for call in calls if "chroot" in call)[-1]
+        assert "env PATH=/usr/local/bin:/usr/bin:/bin python3 -c" in script
+
+    def test_the_unversioned_python_wrapper_runs_the_pinned_interpreter(self):
+        from agency.sandbox import chroot_template
+
+        assert "/usr/local/bin/python3" in chroot_template._PYTHON_WRAPPER
+
+    @pytest.mark.parametrize(
+        ("pin", "other_value"), [("_JAIL_PYTHON_VERSION", (3, 13)), ("_JAIL_UV_VERSION", "0.0.1")]
+    )
+    def test_changing_a_pin_gets_a_different_marker(self, monkeypatch, pin, other_value):
+        from agency.sandbox import chroot_template
+
+        before = chroot_template._template_marker_name()
+        monkeypatch.setattr(chroot_template, pin, other_value)
+        assert chroot_template._template_marker_name() != before

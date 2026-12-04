@@ -1,8 +1,19 @@
 # Data needed for the integration test
 
-Frozen recordings of `django__django-11066` from
-[bug_localization](https://github.com/agency-project/agency-benchmarks/tree/main/targeted/bug_localization),
-one per harness. Used by `tests/integration/test_replay_real_recording.py`.
+Frozen recordings of `django__django-11066`, one per registered harness. Used by
+`tests/integration/test_replay_real_recording.py`, which replays every harness on every sandbox
+and fails for a harness with no recording.
+
+`native`, `claude_code` and `codex` were frozen from
+[bug_localization](https://github.com/agency-project/agency-benchmarks/tree/main/targeted/bug_localization)'s
+own output. Every other harness is recorded by `record_recording.py` in this directory, which runs
+the test's own skill against the same image with a live LLM:
+
+```bash
+python tests/fixtures/bug_localization/record_recording.py <harness>
+```
+
+When a harness is registered, run that for it and commit the two files it writes.
 
 ## When to refresh
 
@@ -87,10 +98,18 @@ commit, Python version, and the harness binary's self-reported `--version`
 output). `test_replay_real_recording.py` compares the recording's harness
 version against the installed pin and **warns** on mismatch or on a missing
 stamp (pre-stamping recordings have none). Treat that warning as "re-record
-soon": positional replay can misalign across harness versions -- codex 0.172
-added a title-generation model request the 0.147-era recordings never saw, and
-replay served it a recorded conversation answer, which surfaced as a bogus
-"high demand" error in CI.
+soon": positional replay can misalign across harness versions, because a new
+version can send a model request the recording never saw.
+
+## Requests a harness adapter answers itself
+
+Replay hands the Nth recorded answer to the Nth model request, so a recording
+must hold only requests that reach the model. The claude_code, codex, grok and
+antigravity adapters answer their CLI's session-title request themselves, and
+opencode's title generation is turned off; grok's dashboard lines and
+antigravity's tool-safety reviews are answered by their adapters too. The `codex`
+recording was made while codex's title request still reached the model; that one
+exchange was removed from it, leaving the conversation's seven.
 
 ## Why `VACUUM INTO`
 

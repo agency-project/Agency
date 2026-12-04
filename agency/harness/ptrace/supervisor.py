@@ -58,12 +58,9 @@ TracerLoop = _load_tracer_loop
 @dataclass
 class _TraceDecision:
     kind: str
-    # Duck-typed against _tracer_loop.py's StopDecision -- that module reads
-    # .new_args/.new_envp off whatever syscall_hook returns, so both must
-    # exist here even though this class only ever populates new_envp today
-    # (GPU env scoping never also rewrites argv).
-    new_args: "list[str] | None" = None
-    new_envp: "dict[str, str] | None" = None
+    # Duck-typed against _tracer_loop.py's StopDecision, which reads these
+    # fields off whatever syscall_hook returns.
+    env_overrides: "dict[str, str] | None" = None
     call_id: "str | None" = None
     gpu_state: "str | None" = None
 
@@ -622,14 +619,12 @@ class agProxyPtrace:
             )
             gpu_state = decision[4] if isinstance(decision, tuple) and len(decision) > 4 else None
             if allowed and env_overrides:
-                # A GPU-scoping (or similar) env override only ever adds to
-                # the environment the process would otherwise have seen --
-                # merge onto the envp already captured at this trap, rather
-                # than replacing it outright.
+                # The tracer sets these in the new image once the kernel
+                # reports the exec; the rest of the environment is untouched.
                 return _TraceDecision(
                     kind="rewrite",
                     call_id=call_id,
-                    new_envp={**(stop.envp or {}), **env_overrides},
+                    env_overrides=dict(env_overrides),
                     gpu_state=gpu_state,
                 )
             return _TraceDecision(

@@ -9,8 +9,8 @@ is parametrized over ``sandbox_kind`` (chroot, docker, podman) and only
 uses the public ``agSandbox`` facade, so the same assertion holds for all
 backends. A backend that is not usable on the host skips itself. Where a
 backend genuinely cannot honour part of the contract the test calls
-``box.requires("<capability>")`` so the gap shows up as a skip with a
-reason instead of the test being dropped.
+``box.requires("<capability>")`` so a backend without it asserts its absence
+instead of the test being dropped.
 """
 
 from tests.sandbox.test_all_backends_common import (  # noqa: F401

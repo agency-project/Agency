@@ -13,6 +13,7 @@ test_hibernation_liveness.py.
 from __future__ import annotations
 
 import pytest
+from tests.product_space import CONTAINER_SANDBOXES, SANDBOXES
 from unittest.mock import patch
 
 from agency.sandbox import agsandbox_backend
@@ -232,10 +233,13 @@ class TestBackendForImageKind:
     def test_every_backend_class_declares_its_image_kind(self):
         from agency.sandbox import backend_for_image_kind
 
-        assert backend_for_image_kind("chroot").IMAGE_KIND == "chroot"
-        for runtime in ("docker", "podman"):
-            assert backend_for_image_kind("container", runtime).IMAGE_KIND == "container"
-            assert backend_for_image_kind("container", runtime)._runtime == runtime
+        for kind in SANDBOXES:
+            if kind in CONTAINER_SANDBOXES:
+                backend = backend_for_image_kind("container", kind)
+                assert backend._runtime == kind
+            else:
+                backend = backend_for_image_kind(kind)
+            assert backend.IMAGE_KIND == ("container" if kind in CONTAINER_SANDBOXES else kind)
 
 
 class TestBackendSerialization:

@@ -286,7 +286,7 @@ class TestOverlayDiffToTar:
         try:
             os.mknod(str(path), mode=0o644 | stat.S_IFCHR, device=os.makedev(0, 0))
         except (AttributeError, PermissionError, OSError) as exc:
-            pytest.skip(f"character-device whiteouts cannot be created on this host: {exc}")
+            pytest.fail(f"character-device whiteouts cannot be created on this host: {exc}")
 
     def test_regular_files_and_dirs_preserved(self, tmp_path):
         diff_dir = tmp_path / "diff"

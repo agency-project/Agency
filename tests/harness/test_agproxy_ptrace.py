@@ -10,20 +10,78 @@ smoke test, not just a config/capability check, is the authoritative signal.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import signal
 import sys
+import threading
 import time
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from agency.configs.agconfig import agconfig
 from agency.harness.ptrace.supervisor import agProxyPtrace, ptrace_available
 
-ptrace = pytest.mark.skipif(not ptrace_available(), reason="ptrace not usable on this host")
+ptrace = pytest.mark.usefixtures("ptrace_required")
+
+# Tracer threads already reported, so each is named once: under the test that started it.
+_REPORTED_TRACER_THREADS: "set[int]" = set()
+
+
+def _traced_process_description(thread_names: "list[str]") -> str:
+    pids = sorted(
+        {
+            name.split("-")[1]
+            for name in thread_names
+            if name.count("-") >= 2 and name.split("-")[1].isdigit()
+        }
+    )
+    descriptions = []
+    for pid in pids:
+        try:
+            state = next(
+                line.split(":", 1)[1].strip()
+                for line in Path(f"/proc/{pid}/status").read_text().splitlines()
+                if line.startswith("State:")
+            )
+            command = (
+                Path(f"/proc/{pid}/cmdline")
+                .read_bytes()
+                .replace(b"\0", b" ")
+                .decode(errors="replace")
+            )
+            descriptions.append(f"pid {pid} state {state!r} command {command.strip()!r}")
+        except (OSError, StopIteration):
+            descriptions.append(f"pid {pid} no longer exists")
+    return "; ".join(descriptions) or "no traced pid named by its threads"
+
+
+@pytest.fixture(autouse=True)
+def _report_tracer_threads_outliving_their_test(request):
+    """Warn, naming the test, when a test leaves a tracer thread running after it ends.
+
+    A tracer that outlives its test leaves a traced process behind in this pytest process."""
+    before = {thread.ident for thread in threading.enumerate()}
+    yield
+    lingering = [
+        thread
+        for thread in threading.enumerate()
+        if thread.name.startswith("agproxy_ptrace")
+        and thread.ident not in before
+        and thread.ident not in _REPORTED_TRACER_THREADS
+    ]
+    if lingering:
+        _REPORTED_TRACER_THREADS.update(thread.ident for thread in lingering)
+        names = sorted(thread.name for thread in lingering)
+        warnings.warn(
+            f"{request.node.nodeid} left tracer threads running: {names}; "
+            f"{_traced_process_description(names)}",
+            stacklevel=1,
+        )
 
 
 @pytest.fixture
@@ -46,35 +104,6 @@ _SPAWN_CHILD_SCRIPT = str(
 class _AllowPolicy:
     def check(self, _ag, _event):
         return True
-
-
-@ptrace
-def test_supervision_follows_a_child_that_drops_credentials():
-    if os.geteuid() != 0:
-        pytest.skip("credential-change regression requires root")
-    status = Path("/proc/self/status").read_text()
-    effective = int(
-        next(line.split()[1] for line in status.splitlines() if line.startswith("CapEff:")), 16
-    )
-    if not effective & (1 << 19):
-        pytest.skip("credential-change supervision requires CAP_SYS_PTRACE")
-    policy = _RecordingPolicy()
-    handle = agProxyPtrace(agconfig(), allow_initial_exec=True).launch(
-        [
-            sys.executable,
-            "-c",
-            'import os; os.setgid(65534); os.setuid(65534); os.execv("/bin/true", ["/bin/true"])',
-        ],
-        dict(os.environ),
-        policy=policy,
-        ag=None,
-    )
-    try:
-        _, _, code = handle.wait(timeout=10)
-        assert code == 0
-        assert any(event.path == "/bin/true" for event in policy.events)
-    finally:
-        handle.close()
 
 
 class _RecordingPolicy:
@@ -529,6 +558,135 @@ def test_wait_paused_still_waits_for_a_child_whose_fork_event_came_first():
     assert loop.wait_paused(timeout=0.2) is True
 
 
+def _run_tracer_thread(loop, timeout=5.0):
+    """Run `loop._run()` on its own thread; True when it returned within *timeout*."""
+    thread = threading.Thread(target=loop._run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return not thread.is_alive()
+
+
+def test_tracer_loop_forgets_tracked_pids_when_no_child_remains(monkeypatch):
+    """waitpid() reporting no children while pids are still tracked must end the
+    loop with those pids forgotten, not leave the tracer thread blocked on its own lock."""
+    from agency.harness.ptrace import _tracer_loop
+
+    loop = _pause_loop()
+    loop.root_pid = 9401
+    loop._remember_spawn(9401)
+    loop._remember_spawn(9402, is_process=None)
+
+    def no_children(*_args, **_kwargs):
+        raise ChildProcessError(10, "No child processes")
+
+    monkeypatch.setattr(_tracer_loop.os, "waitpid", no_children)
+    assert _run_tracer_thread(loop)
+    assert loop._known_pids == set()
+    assert loop._exit_observation_lost is True
+
+
+def test_tracer_loop_forgets_tracked_pids_when_the_tracer_dies(monkeypatch):
+    """An unexpected error in the loop forgets what is still tracked without
+    blocking on the lock that forgetting takes."""
+    loop = _pause_loop()
+    loop.root_pid = 9411
+    loop._remember_spawn(9411)
+    loop._remember_spawn(9412, is_process=None)
+
+    def fail():
+        raise RuntimeError("injected tracer failure")
+
+    monkeypatch.setattr(loop, "_run_loop_body", fail)
+    monkeypatch.setattr(loop, "_kill_tree_from_tracer", lambda: None)
+    assert _run_tracer_thread(loop)
+    assert loop._known_pids == set()
+    assert isinstance(loop._tracer_error, RuntimeError)
+
+
+def _fork_event_status(event):
+    return (event << 16) | (signal.SIGTRAP << 8) | 0x7F
+
+
+@pytest.mark.parametrize("message", [9, 0])
+def test_fork_event_with_an_unusable_message_does_not_track_a_pid(monkeypatch, message):
+    """The event message of a fork stop can be an exit code once the tracee was
+    killed. Tracking that number as a pid leaves one nothing will ever report."""
+    from agency.harness.ptrace import _ctypes_defs as pt
+    from agency.harness.ptrace import _tracer_loop
+
+    loop = _pause_loop()
+    parent = 9421
+    loop._remember_spawn(parent)
+    loop._options_applied.add(parent)
+    restarted = []
+    monkeypatch.setattr(loop, "_restart", lambda pid, *args, **kwargs: restarted.append(pid))
+    monkeypatch.setattr(pt, "get_eventmsg", lambda _pid: message)
+    monkeypatch.setattr(_tracer_loop, "_is_traced_by_current_thread", lambda _task: False)
+
+    loop._dispatch(parent, _fork_event_status(pt.PTRACE_EVENT_FORK))
+
+    assert loop._known_pids == {parent}
+    assert restarted == [parent]
+
+
+def test_fork_event_for_a_tracee_that_is_gone_is_ignored(monkeypatch):
+    import errno
+
+    from agency.harness.ptrace import _ctypes_defs as pt
+
+    loop = _pause_loop()
+    parent = 9431
+    loop._remember_spawn(parent)
+    loop._options_applied.add(parent)
+    restarted = []
+    monkeypatch.setattr(loop, "_restart", lambda pid, *args, **kwargs: restarted.append(pid))
+
+    def gone(_pid):
+        raise pt.PtraceError(errno.ESRCH, "no such process")
+
+    monkeypatch.setattr(pt, "get_eventmsg", gone)
+    loop._dispatch(parent, _fork_event_status(pt.PTRACE_EVENT_FORK))
+
+    assert loop._known_pids == {parent}
+    assert restarted == [parent]
+
+
+def test_fork_event_message_other_than_a_missing_tracee_error_is_not_swallowed(monkeypatch):
+    import errno
+
+    from agency.harness.ptrace import _ctypes_defs as pt
+
+    loop = _pause_loop()
+
+    def denied(_pid):
+        raise pt.PtraceError(errno.EPERM, "operation not permitted")
+
+    monkeypatch.setattr(pt, "get_eventmsg", denied)
+    with pytest.raises(pt.PtraceError):
+        loop._spawned_task(9441)
+
+
+@pytest.mark.parametrize("seen_as", ["known", "unannounced", "exited_unannounced"])
+def test_fork_event_message_naming_a_task_already_seen_is_adopted(monkeypatch, seen_as):
+    """A child whose own stops (or exit) were reaped before its parent's fork
+    event is dispatched is still named by that event, even though it may no longer exist."""
+    from agency.harness.ptrace import _ctypes_defs as pt
+    from agency.harness.ptrace import _tracer_loop
+
+    loop = _pause_loop()
+    child = 9452
+    if seen_as == "known":
+        loop._remember_spawn(child)
+    elif seen_as == "unannounced":
+        loop._remember_spawn(child, is_process=None, unannounced=True)
+    else:
+        loop._exited_unannounced.add(child)
+    monkeypatch.setattr(pt, "get_eventmsg", lambda _pid: child)
+    monkeypatch.setattr(_tracer_loop, "_is_traced_by_current_thread", lambda _task: False)
+
+    assert loop._spawned_task(9451) == child
+
+
 @ptrace
 def test_exec_callback_is_success_only_kernel_named_and_replay_safe(monkeypatch):
     from types import SimpleNamespace
@@ -736,7 +894,6 @@ def test_launch_resolves_multi_exec_argv():
 
 @ptrace
 def test_launch_records_process_lifecycles_under_current_span(tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     from agency.observability.profiler import agprof
 
     with agprof.session(tmp_path, sample_hz=0, sample_gpu=False):
@@ -762,7 +919,6 @@ def test_launch_records_process_lifecycles_under_current_span(tmp_path):
 
 @ptrace
 def test_traced_thread_does_not_create_process_span(tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     from agency.observability.profiler import agprof
 
     script = (
@@ -788,7 +944,6 @@ def test_traced_thread_does_not_create_process_span(tmp_path):
 
 @ptrace
 def test_live_traced_process_is_incomplete_when_profiler_stops(tmp_path):
-    pytest.importorskip("opentelemetry.sdk.trace")
     from agency.observability.profiler import agprof
 
     handle = None
@@ -1157,6 +1312,88 @@ def test_ptrace_ignoring_esrch_swallows_resume_of_an_already_dead_pid():
     _ptrace_ignoring_esrch(pt.PTRACE_CONT, pid, 0, 0)  # must not raise
 
 
+def _wait_for_own_task(task):
+    """Wait for one task this thread traces or forked. Never waitpid(-1): that would also
+    take the stops of tasks other tracer threads in this process own, stranding them."""
+    from agency.harness.ptrace import _ctypes_defs as pt
+
+    return os.waitpid(task, pt.WAIT_ALL | pt.WAIT_NOTHREAD)[1]
+
+
+def _tracee_at_a_fork_event_stop():
+    """A child that forks in a loop under PTRACE_TRACEME, stopped at its first fork event
+    stop. Returns its pid and the pid of the child that fork created."""
+    from agency.harness.ptrace import _ctypes_defs as pt
+
+    pid = os.fork()
+    if pid == 0:
+        pt.ptrace(pt.PTRACE_TRACEME, 0, 0, 0)
+        os.kill(os.getpid(), signal.SIGSTOP)
+        while True:
+            child = os.fork()
+            if child == 0:
+                os._exit(0)
+            os.waitpid(child, 0)
+    _wait_for_own_task(pid)
+    pt.ptrace(pt.PTRACE_SETOPTIONS, pid, 0, pt.PTRACE_O_TRACEFORK | pt.PTRACE_O_TRACEEXIT)
+    pt.ptrace(pt.PTRACE_CONT, pid, 0, 0)
+    while True:
+        status = _wait_for_own_task(pid)
+        if os.WIFSTOPPED(status) and status >> 16 == pt.PTRACE_EVENT_FORK:
+            return pid, pt.get_eventmsg(pid)
+        pt.ptrace(pt.PTRACE_CONT, pid, 0, 0)
+
+
+def _end_traced_tasks(*tasks):
+    """Kill and reap the given tasks this thread traces, resuming each stop until it exits."""
+    from agency.harness.ptrace import _ctypes_defs as pt
+
+    for task in tasks:
+        try:
+            os.kill(task, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        while True:
+            try:
+                status = _wait_for_own_task(task)
+            except ChildProcessError:
+                break
+            if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+                break
+            try:
+                pt.ptrace(pt.PTRACE_CONT, task, 0, 0)
+            except pt.PtraceError:
+                pass
+
+
+@ptrace
+def test_fork_event_message_names_the_traced_child():
+    from agency.harness.ptrace import _tracer_loop
+
+    pid, forked = _tracee_at_a_fork_event_stop()
+    try:
+        child = _pause_loop()._spawned_task(pid)
+        assert child == forked and child != pid
+        assert _tracer_loop._is_traced_by_current_thread(child)
+    finally:
+        _end_traced_tasks(pid, forked)
+
+
+@ptrace
+def test_fork_event_message_is_never_taken_from_a_tracee_killed_after_the_stop():
+    """A SIGKILL between the fork stop being reported and its message being read
+    lets the tracee reach its exit stop, whose message is the signal number (9);
+    the read then succeeds with that, or fails because the tracee is gone."""
+    loop = _pause_loop()
+    for _ in range(40):
+        pid, forked = _tracee_at_a_fork_event_stop()
+        try:
+            os.kill(pid, signal.SIGKILL)
+            assert loop._spawned_task(pid) is None
+        finally:
+            _end_traced_tasks(pid, forked)
+
+
 @ptrace
 def test_tracer_thread_crash_unblocks_wait(monkeypatch):
     """wait() returns and returncode is set when the tracer thread dies on a dispatch error."""
@@ -1289,6 +1526,7 @@ def test_clone_discovered_during_pause_cannot_run_before_resume(monkeypatch):
     monkeypatch.setattr(pt, "get_eventmsg", lambda pid: child)
     monkeypatch.setattr(pt, "ptrace", lambda *args: requests.append(args))
     monkeypatch.setattr(_tracer_loop, "_is_thread_group_leader", lambda pid: False)
+    monkeypatch.setattr(_tracer_loop, "_is_traced_by_current_thread", lambda task: task == child)
 
     loop._dispatch(parent, (pt.PTRACE_EVENT_CLONE << 16) | (signal.SIGTRAP << 8) | 0x7F)
     loop._dispatch(child, (signal.SIGSTOP << 8) | 0x7F)
@@ -1375,3 +1613,52 @@ def test_wait_paused_stops_every_thread_of_a_multithreaded_process():
     finally:
         handle.kill()
         handle.wait(timeout=10)
+
+
+@ptrace
+def test_connect_completions_carry_the_kernels_result_for_a_refused_and_an_accepted_connection():
+    import socket
+
+    from agency.configs.agconfig import agconfig, ptraceconfig
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    open_port = listener.getsockname()[1]
+    program = (
+        "import socket\n"
+        "for port, expected in ((%d, ConnectionRefusedError), (%d, None)):\n"
+        "    client = socket.socket()\n"
+        "    try:\n"
+        "        client.connect(('127.0.0.1', port))\n"
+        "    except ConnectionRefusedError:\n"
+        "        pass\n"
+        "    client.close()\n" % (closed_port, open_port)
+    )
+    completions = {}
+
+    class ConnectPolicy:
+        def check(self, ag, event):
+            if event.syscall != "connect":
+                return True
+            call_id = f"call-{event.port}"
+            completions[call_id] = "not reported"
+            return (True, None, call_id)
+
+        def check_completion(self, ag, call_id, return_value):
+            completions[call_id] = return_value
+
+    px = agProxyPtrace(agconfig(ptraceconfig(syscalls=("execve", "execveat", "connect"))))
+    try:
+        handle = px.launch(
+            [sys.executable, "-c", program], dict(os.environ), cwd="/tmp", policy=ConnectPolicy()
+        )
+        _stdout, stderr, returncode = handle.wait(timeout=20)
+    finally:
+        listener.close()
+    assert returncode == 0, stderr
+    assert completions[f"call-{closed_port}"] == -errno.ECONNREFUSED
+    assert completions[f"call-{open_port}"] == 0

@@ -46,14 +46,19 @@ from agency.harness.executable import harness_installation_mounts, resolve_harne
 from agency.harness.pins import HarnessNotInstalled
 from agency.llm.mock import _MockBackend
 from tests.exchange_helpers import record_exchange
-from tests.harness_installs import skip_or_fail
+from tests.harness_installs import fail_missing
 
-# golden_image is a conftest.py fixture (shared with tests/integration/); CONTAINER_BACKEND
-# is a plain constant, so it still needs a normal import.
-from .conftest import CONTAINER_BACKEND
+# product_sandbox and golden_image are conftest.py fixtures (shared with
+# tests/integration/): every test using them runs once on every sandbox.
+from tests.product_space import (
+    CONTAINER_SANDBOXES,
+    HARNESSES,
+    NATIVE_HARNESSES,
+)
 
-# for_config() currently uses these strings; there is no harness enum/registry.
-HARNESSES = ("native", "claude_code", "codex", "opencode", "grok", "kimi")
+# Harnesses with no terminal to interrupt: a redirect queues for the next
+# attempt instead of stopping the model request in flight.
+QUEUED_REDIRECT_HARNESSES = NATIVE_HARNESSES
 INPUT = "golden invocation input"
 QUEUED = "golden queued message"
 REDIRECT = "golden redirect"
@@ -64,11 +69,11 @@ WAIT_SECONDS = 90
 ARTIFACT_ROOT = Path(__file__).resolve().parents[1] / "artifacts" / "golden-execution"
 
 
-def _harness_problem(harness: str, image: str) -> "str | None":
+def _harness_problem(harness: str, image: str, sandbox: str) -> "str | None":
     """Why this harness can't run in `image` on this host, or None. Mirrors a
-    real launch: the host-resolved binary, its installation mounts, and the
-    `--version` start check Agency itself runs inside the sandbox."""
-    if harness == "native":
+    real launch: the host-resolved binary, its installation mounts, and (on a
+    container sandbox) the `--version` start check Agency itself runs inside it."""
+    if harness in NATIVE_HARNESSES:
         return None
     config = agconfig(agentconfig(harness=harness))
     try:
@@ -76,11 +81,13 @@ def _harness_problem(harness: str, image: str) -> "str | None":
         mounts = harness_installation_mounts(config)
     except (HarnessNotInstalled, ValueError) as exc:
         return str(exc)
+    if sandbox not in CONTAINER_SANDBOXES:
+        return None
     volumes = [arg for src, dst, mode in mounts.values() for arg in ("-v", f"{src}:{dst}:{mode}")]
     try:
         proc = subprocess.run(
             [
-                CONTAINER_BACKEND,
+                sandbox,
                 "run",
                 "--rm",
                 "-e",
@@ -107,17 +114,17 @@ def _harness_problem(harness: str, image: str) -> "str | None":
 
 
 @pytest.fixture
-def harness_ready(harness, golden_image):
-    problem = _harness_problem(harness, golden_image)
+def harness_ready(harness, golden_image, product_sandbox):
+    problem = _harness_problem(harness, golden_image, product_sandbox)
     if problem:
-        skip_or_fail(problem)
+        fail_missing(problem)
 
 
 @pytest.fixture
-def golden_profile(harness, golden_image):
+def golden_profile(harness, product_sandbox, golden_image):
     # Profiler sessions are process-local. Worker directories also protect
     # duplicate cases when xdist's --dist=each runs the matrix on every worker.
-    directory = ARTIFACT_ROOT / harness
+    directory = ARTIFACT_ROOT / product_sandbox / harness
     worker = os.environ.get("PYTEST_XDIST_WORKER")
     if worker:
         directory /= worker
@@ -217,36 +224,25 @@ class _GoldenReplay(_MockBackend):
 
 
 @pytest.mark.timeout(420)
-@pytest.mark.parametrize(
-    "harness",
-    [
-        pytest.param(
-            "kimi",
-            marks=pytest.mark.xfail(
-                reason="Kimi's interrupt handling ends the whole session (StopFailure: "
-                "session ended) instead of just the current turn, so the golden "
-                "redirect phase cannot complete. Tracked for a driver fix; all "
-                "other lifecycle phases pass up to that point.",
-                strict=True,
-            ),
-        ),
-        *(name for name in HARNESSES if name != "kimi"),
-    ],
-)
-def test_golden_execution(harness, golden_image, harness_ready, golden_profile, monkeypatch):
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_golden_execution(
+    harness, product_sandbox, golden_image, harness_ready, golden_profile, monkeypatch
+):
     # Keep the span in the call: pytest does not throw failures into yield fixtures.
-    with agprof.span(f"golden-execution:{harness}"):
-        _exercise_golden_lifecycle(harness, golden_image, golden_profile, monkeypatch)
+    with agprof.span(f"golden-execution:{product_sandbox}:{harness}"):
+        _exercise_golden_lifecycle(
+            harness, product_sandbox, golden_image, golden_profile, monkeypatch
+        )
 
 
-def _exercise_golden_lifecycle(harness, golden_image, directory, monkeypatch):
+def _exercise_golden_lifecycle(harness, sandbox, golden_image, directory, monkeypatch):
     replay = directory / "replay.sqlite3"
     # Re-running a case must not append exchanges from a previous execution.
     replay.unlink(missing_ok=True)
     _write_replay(replay)
     config = agconfig(
         agentconfig(harness=harness, log_dir=str(directory / "logs")),
-        sandboxconfig(backend=CONTAINER_BACKEND, base_image=golden_image),
+        sandboxconfig(backend=sandbox, base_image=golden_image),
         resourcesconfig(idle_cpus=None, idle_memory="2g"),
         llmconfig(
             provider="mock",
@@ -283,7 +279,7 @@ def _exercise_golden_lifecycle(harness, golden_image, directory, monkeypatch):
         with agprof.span("ag.run(): first"):
             result = ag.run(skill, agdata(instruction=INPUT), max_steps=4)
         assert backend.entered.wait(WAIT_SECONDS), "first model request never arrived"
-        if harness != "native":
+        if harness not in QUEUED_REDIRECT_HARNESSES:
             # The model request can precede native prompt acknowledgment. The
             # await span starts only after that acknowledgment enables controls.
             assert ready.wait(WAIT_SECONDS), "native prompt was not acknowledged"
@@ -303,7 +299,7 @@ def _exercise_golden_lifecycle(harness, golden_image, directory, monkeypatch):
 
         with agprof.span("ag.redirect(): active execution"):
             ag.redirect(result, REDIRECT)
-        if harness != "native":
+        if harness not in QUEUED_REDIRECT_HARNESSES:
             assert backend.interrupted.wait(5), "redirect did not interrupt the model stream"
         else:
             backend.release.set()
@@ -312,7 +308,7 @@ def _exercise_golden_lifecycle(harness, golden_image, directory, monkeypatch):
         assert result.to_dict() == {"answer": ANSWER}
         current_requests = list(backend.requests)
         assert all(FUTURE not in _text(r["messages"], "user") for r in current_requests)
-        if harness != "native":
+        if harness not in QUEUED_REDIRECT_HARNESSES:
             assert len(current_requests) >= 2
             assert REDIRECT in _text(current_requests[-1]["messages"], "user")
         else:

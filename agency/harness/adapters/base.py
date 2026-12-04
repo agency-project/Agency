@@ -91,6 +91,9 @@ class AdapterRuntime:
     syscall_policy: object
     sandbox: "AdapterSandbox | None" = None
     has_sandbox_mcp_tools: bool = False
+    # Whether the MCP server at a URL path has answered the CLI's tool listing in this
+    # attempt. Direct callers with no daemon in front of the CLI never wait on it.
+    mcp_tool_listing_answered: "Callable[[str], bool]" = lambda server_path: True
     # Called with this attempt's launch handle (agProxyPtraceHandle for every
     # adapter, native included) immediately after it starts, before the
     # adapter blocks on its own .wait() -- lets the daemon apply pause/
@@ -115,6 +118,9 @@ class HarnessAdapter:
     _DEFAULT_BINARY: ClassVar[str | None] = None
     # The agent.harness name (the key in the harness pins) of an external CLI.
     _HARNESS: ClassVar[str | None] = None
+    # The wire dialect the harness speaks to the gateway: "A" Anthropic Messages,
+    # "R" OpenAI Responses, "C" OpenAI Chat Completions, "G" Gemini generateContent.
+    _WIRE_DIALECT: ClassVar[str | None] = None
 
     # Fields with no viable fallback for a given agconfig.agent.harness --
     # checked eagerly by _validate_config() on every construction/
@@ -190,7 +196,11 @@ class HarnessAdapter:
         )["mcpServers"]
 
     @staticmethod
-    def for_config(harness: str, agconfig: "agconfig_cls") -> "HarnessAdapter":
+    def registered_adapters() -> "dict[str, type[HarnessAdapter]]":
+        """Every harness Agency supports, by its ``agent(harness=...)`` name.
+        The one place a new harness is registered: the shared tests enumerate
+        this dict, so a harness added here is covered by all of them."""
+        from .antigravity import AntigravityAdapter
         from .claude_code import ClaudeCodeAdapter
         from .codex import CodexAdapter
         from .grok import GrokAdapter
@@ -198,19 +208,22 @@ class HarnessAdapter:
         from .native import NativeAdapter
         from .opencode import OpenCodeAdapter
 
-        if harness == "native":
-            return NativeAdapter(agconfig)
-        if harness == "opencode":
-            return OpenCodeAdapter(agconfig)
-        if harness == "claude_code":
-            return ClaudeCodeAdapter(agconfig)
-        if harness == "codex":
-            return CodexAdapter(agconfig)
-        if harness == "grok":
-            return GrokAdapter(agconfig)
-        if harness == "kimi":
-            return KimiAdapter(agconfig)
-        raise ValueError(
-            f"Unknown harness {harness!r} -- set agent(harness=...) to one of "
-            f"'native', 'opencode', 'claude_code', 'codex', 'grok', 'kimi'"
-        )
+        return {
+            "native": NativeAdapter,
+            "opencode": OpenCodeAdapter,
+            "claude_code": ClaudeCodeAdapter,
+            "codex": CodexAdapter,
+            "grok": GrokAdapter,
+            "kimi": KimiAdapter,
+            "antigravity": AntigravityAdapter,
+        }
+
+    @staticmethod
+    def for_config(harness: str, agconfig: "agconfig_cls") -> "HarnessAdapter":
+        adapters = HarnessAdapter.registered_adapters()
+        if harness not in adapters:
+            raise ValueError(
+                f"Unknown harness {harness!r} -- set agent(harness=...) to one of "
+                + ", ".join(repr(name) for name in adapters)
+            )
+        return adapters[harness](agconfig)

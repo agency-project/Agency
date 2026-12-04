@@ -31,12 +31,14 @@ import agency.llm.openai_responses as openai_responses_llm
 import agency.llm.zai  # noqa: F401  (registers _ZaiBackend)
 from agency.configs.agconfig import agconfig
 from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
+from agency.harness.adapters.antigravity import COMPACTION_TOKENS, AntigravityAdapter
 from agency.harness.adapters.claude_code import (
     ClaudeDriver,
     _forward_usage_to_anthropic,
     claude_code_window_settings,
 )
 from agency.harness.adapters.codex import CODEX_UNKNOWN_MODEL_MAX_WINDOW, _responses_usage
+from agency.harness.adapters.gemini_api import _usage_to_gemini
 from agency.harness.adapters.openai_chat_completions import _forward_usage
 from agency.harness.adapters.pty.driver import driver_for
 from agency.llm.agllm import agllm
@@ -149,7 +151,8 @@ def test_prompt_tokens_is_the_whole_prompt_for_every_backend(backend):
 # Codex: total_tokens, with cached_tokens a part of input_tokens.
 # Grok: total_tokens. OpenCode: prompt_tokens + completion_tokens (AI SDK's
 # totalTokens). Kimi: prompt_tokens, top-level cached_tokens split out of it.
-# Native: prompt_tokens() itself.
+# Native: prompt_tokens() itself. Antigravity: usageMetadata.promptTokenCount, cachedContentTokenCount a
+# part of it.
 
 
 def _claude_code_view(usage):
@@ -175,7 +178,15 @@ def _chat_view(usage):
     return wire["prompt_tokens"]
 
 
+def _antigravity_view(usage):
+    wire = _usage_to_gemini(usage)
+    assert wire["totalTokenCount"] == wire["promptTokenCount"] + wire["candidatesTokenCount"]
+    assert wire.get("cachedContentTokenCount", 0) <= wire["promptTokenCount"]
+    return wire["promptTokenCount"]
+
+
 HARNESS_VIEW = {
+    "antigravity": _antigravity_view,
     "claude_code": _claude_code_view,
     "codex": _codex_view,
     "grok": _chat_view,
@@ -307,7 +318,17 @@ def _native_threshold(model, limit, tmp_path, monkeypatch):
     return int(limit * compaction.COMPACT_THRESHOLD)
 
 
+def _antigravity_threshold(model, limit, tmp_path, monkeypatch):
+    # agy 1.5.9 compacts when the prompt count it is told passes
+    # COMPACTION_TOKENS (test_context_window_live.py measures it); the
+    # adapter scales the counts it reports, so the real count that reaches it
+    # is COMPACTION_TOKENS / scale.
+    scale = AntigravityAdapter(agconfig())._usage_scale(limit)
+    return COMPACTION_TOKENS / scale
+
+
 THRESHOLD = {
+    "antigravity": _antigravity_threshold,
     "claude_code": _claude_code_threshold,
     "codex": _codex_threshold,
     "grok": _grok_threshold,
@@ -337,8 +358,6 @@ def _expected_range(harness, model, limit):
         if limit * 0.9 + 33_000 > 1_000_000:
             # --autocompact stops at 1M: Claude Code can't wait past 967K.
             return 1_000_000 - 33_000, 1_000_000 - 33_000
-        if model.startswith("claude-") and limit * 0.9 + 33_000 < 100_000:
-            pytest.skip("Claude Code's 100K minimum window binds; no Claude model is that small")
     if harness == "kimi":
         # Kimi's own behavior: min(0.85 * max, max - 50K reserve) -- the 50K
         # reserve binds below ~333K and pulls the trigger point lower.
@@ -496,3 +515,17 @@ def test_native_counts_what_came_after_at_the_measured_rate():
     messages.append({"role": "tool", "tool_call_id": "later", "content": "z" * 4_000})
     compaction.maybe_compact(messages, 10_000, llm, "m", None, measured=measured)
     assert llm.calls == 1
+
+
+@pytest.mark.parametrize("limit", [32_768, 131_072, 922_000])
+def test_antigravity_is_told_a_prompt_that_reaches_its_threshold_at_90_percent(limit):
+    usage = {"prompt_tokens": int(0.9 * limit), "completion_tokens": 10}
+    scale = AntigravityAdapter(agconfig())._usage_scale(limit)
+    told = _usage_to_gemini(usage, scale)["promptTokenCount"]
+    assert abs(told - COMPACTION_TOKENS) <= 0.001 * COMPACTION_TOKENS
+    cached = _usage_to_gemini({**usage, "cache_read_tokens": int(0.8 * limit)}, scale)
+    assert cached["cachedContentTokenCount"] <= cached["promptTokenCount"]
+
+
+def test_antigravity_usage_is_unscaled_without_a_known_limit():
+    assert AntigravityAdapter(agconfig())._usage_scale(None) == 1.0
