@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, AsyncIterator
 
 import httpx
 
+from ...native_harness.guarded_call import guarded_call, may_be_repeated
 from ..protocol import ATTEMPT_TOKEN_HEADER
 
 if TYPE_CHECKING:
@@ -128,17 +129,25 @@ class HostServicesClient:
         self.client.close()
         self.client = _host_http_client(self._uds_path, self._timeout_s)
 
+    def _get_repeatable(self, token: str, path: str) -> httpx.Response:
+        """A read-only host call, sent again after a dropped connection, timeout or 5xx answer."""
+
+        def attempt(_number: int) -> httpx.Response:
+            response = self.client.get(path, headers=self._attempt_headers(token))
+            response.raise_for_status()
+            return response
+
+        return guarded_call(attempt, retry_if=may_be_repeated)
+
     def resolve_model(self, token: str, *, mount: str = "llm") -> str:
-        resp = self.client.get(f"/{mount}/resolve_model", headers=self._attempt_headers(token))
-        resp.raise_for_status()
-        return resp.json()["model"]
+        return self._get_repeatable(token, f"/{mount}/resolve_model").json()["model"]
 
     def context_limit(self, token: str, *, mount: str = "llm") -> "int | None":
         """This agent's model's context window, for a caller that runs its
         own ReAct loop and needs to know when to compact (native_harness's
         `compaction.py`)."""
         try:
-            resp = self.client.get(f"/{mount}/context_limit", headers=self._attempt_headers(token))
+            resp = self._get_repeatable(token, f"/{mount}/context_limit")
             if resp.status_code != 200:
                 return None
             return resp.json().get("context_limit")

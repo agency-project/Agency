@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from agency.native_harness import llm_client
+from agency.native_harness import guarded_call, llm_client
 
 
 def client_with_responses(monkeypatch, responses, **kwargs):
@@ -23,8 +23,8 @@ def client_with_responses(monkeypatch, responses, **kwargs):
     client._client = httpx.Client(
         base_url="https://example.invalid", transport=httpx.MockTransport(reply)
     )
-    monkeypatch.setattr(llm_client.time, "sleep", delays.append)
-    monkeypatch.setattr(llm_client.random, "uniform", lambda low, high: low)
+    monkeypatch.setattr(guarded_call.time, "sleep", delays.append)
+    monkeypatch.setattr(guarded_call.random, "uniform", lambda low, high: low)
     return client, calls, delays, events
 
 
@@ -68,7 +68,7 @@ def test_default_and_quota_errors_are_not_retried(monkeypatch, kwargs, code):
 
 
 def test_valid_hint_beyond_deadline_is_never_shortened(monkeypatch):
-    monkeypatch.setattr(llm_client.time, "monotonic", lambda: 100)
+    monkeypatch.setattr(guarded_call.time, "monotonic", lambda: 100)
     client, calls, delays, _ = client_with_responses(
         monkeypatch, [limited(hint="1000")], retry_rate_limits=True, deadline=105
     )
@@ -87,10 +87,10 @@ def test_retry_attempts_are_bounded(monkeypatch):
 
 
 def test_retry_hint_milliseconds_and_http_date(monkeypatch):
-    assert llm_client._server_retry_delay({"retry-after-ms": "900"}) == 0.9
-    monkeypatch.setattr(llm_client.time, "time", lambda: 0)
-    assert llm_client._server_retry_delay({"retry-after": "Thu, 01 Jan 1970 00:00:03 GMT"}) == 3
-    assert llm_client._server_retry_delay({"retry-after": "nan"}) is None
+    assert guarded_call.server_retry_delay({"retry-after-ms": "900"}) == 0.9
+    monkeypatch.setattr(guarded_call.time, "time", lambda: 0)
+    assert guarded_call.server_retry_delay({"retry-after": "Thu, 01 Jan 1970 00:00:03 GMT"}) == 3
+    assert guarded_call.server_retry_delay({"retry-after": "nan"}) is None
 
 
 def test_stream_failure_after_a_chunk_is_not_retried(monkeypatch):

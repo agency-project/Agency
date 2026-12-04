@@ -20,6 +20,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+from .guarded_call import any_failure, guarded_call
+
 
 def _decode_tool_result(result) -> dict:
     """Recover a mapping from MCP structured content or JSON text content."""
@@ -98,7 +100,9 @@ async def _list_tools_async(url: str, headers: dict) -> list:
             ]
 
 
-async def _call_tool_async(url: str, headers: dict, tool_name: str, arguments: dict) -> dict:
+async def _call_tool_async(
+    url: str, headers: dict, tool_name: str, arguments: dict, request_sent: dict
+) -> dict:
     import httpx2
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
@@ -107,6 +111,7 @@ async def _call_tool_async(url: str, headers: dict, tool_name: str, arguments: d
     async with streamable_http_client(url, http_client=http_client) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
+            request_sent["value"] = True
             result = await session.call_tool(tool_name, arguments)
             return _decode_tool_result(result)
 
@@ -125,7 +130,11 @@ class McpToolset:
         schemas: "list[dict]" = []
         for _name, url, headers in self._servers:
             try:
-                tools = asyncio.run(_list_tools_async(url, headers))
+                # Listing tools changes nothing, so any failure may be tried again.
+                tools = guarded_call(
+                    lambda _number: asyncio.run(_list_tools_async(url, headers)),
+                    retry_if=any_failure,
+                )
             except Exception as e:
                 print(f"[native_harness] WARNING: MCP server {url!r} unreachable: {e}")
                 continue
@@ -141,8 +150,16 @@ class McpToolset:
         except (json.JSONDecodeError, TypeError):
             arguments = {}
         url, headers = self._tool_owner[tool_name]
+        request_sent = {"value": False}
+
+        def attempt(_number: int) -> dict:
+            request_sent["value"] = False
+            return asyncio.run(_call_tool_async(url, headers, tool_name, arguments, request_sent))
+
         try:
-            result = asyncio.run(_call_tool_async(url, headers, tool_name, arguments))
+            # A tool may have acted on a request that was sent, so only a failure to set up
+            # the session before it is tried again.
+            result = guarded_call(attempt, retry_if=lambda _exc: not request_sent["value"])
         except Exception as e:
             result = {"error": f"{type(e).__name__}: {e}"}
         return json.dumps(result)

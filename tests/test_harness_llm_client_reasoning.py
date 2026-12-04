@@ -61,7 +61,7 @@ def _error_chunk(transient):
 
 
 def _sequenced_client(bodies, monkeypatch):
-    monkeypatch.setattr("agency.native_harness.llm_client.time.sleep", lambda _s: None)
+    monkeypatch.setattr("agency.native_harness.guarded_call.time.sleep", lambda _s: None)
     calls = []
 
     def handler(request):

@@ -18,6 +18,7 @@ from fastapi import Request
 from .base import AdapterRuntime, AttemptResult, HarnessAdapter
 from .openai_chat_completions import CHAT_KEEPALIVE_FRAME, chat_error_frame
 from ...llm.message_store import with_tool_schema
+from ...native_harness.guarded_call import may_be_repeated
 from ..common import extract_bearer_token
 from ..executable import HARNESS_PATH
 from .streaming import start_streaming_response, stream_response
@@ -330,7 +331,17 @@ class NativeAdapter(HarnessAdapter):
                     {"error": {"message": "unknown or missing bearer token"}}, status_code=401
                 )
             body = await request.json()
-            model = router.resolve_model(token)
+            try:
+                model = await anyio.to_thread.run_sync(router.resolve_model, token)
+            except Exception as exc:
+                if not may_be_repeated(exc):
+                    raise
+                # The host stayed unreachable through the lookup's own retries; 503 lets the
+                # native harness's model client retry the whole request.
+                return JSONResponse(
+                    {"error": {"message": f"model lookup failed: {exc!r}", "transient": True}},
+                    status_code=503,
+                )
             agency_context = self._format_context_harness_to_agency(
                 body, request.headers, request.query_params
             )
