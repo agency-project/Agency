@@ -891,8 +891,7 @@ def test_host_syscall_policy_short_circuits_unhooked_syscalls_by_default():
     computed locally, without ever *waiting* on the host RPC (proven here by
     blocking that RPC until after the assertion on `decision` already ran).
     The same admission RPC still fires in the background for logging, and
-    its result must never gate the syscall. The syscall's real return value
-    is reported later, under the call id chosen with the decision."""
+    its result must never gate the syscall."""
     import threading
     from types import SimpleNamespace
 
@@ -907,14 +906,14 @@ def test_host_syscall_policy_short_circuits_unhooked_syscalls_by_default():
             self.check_calls = []
             self.complete_calls = []
 
-        def check_syscall_policy(self, token, syscall, call_id=None):
+        def check_syscall_policy(self, token, syscall):
             entered_rpc.set()
             assert release_rpc.wait(timeout=5), "test never released the blocked RPC"
-            self.check_calls.append((token, syscall, call_id))
-            return (True, None, call_id)
+            self.check_calls.append((token, syscall))
+            return (True, None, "call-1")
 
-        def complete_syscall_policy(self, token, call_id, return_value, error=None):
-            self.complete_calls.append((token, call_id, return_value, error))
+        def complete_syscall_policy(self, token, call_id, return_value):
+            self.complete_calls.append((token, call_id, return_value))
             completed.set()
 
     host_services = _FakeHostServices()
@@ -926,21 +925,16 @@ def test_host_syscall_policy_short_circuits_unhooked_syscalls_by_default():
     # they'd defeat the point of this short-circuit test.
     event = SimpleNamespace(syscall="open")
 
-    allowed, reason, call_id, env_overrides, gpu_state = policy.check(None, event)
+    decision = policy.check(None, event)
     # check() already returned even though the background RPC is still
     # blocked (or hasn't even started) -- proves it never waited on it.
-    assert (allowed, reason, env_overrides, gpu_state) == (True, None, None, None)
-    assert isinstance(call_id, str) and len(call_id) == 32
+    assert decision == (True, None, None, None, None)
 
     release_rpc.set()
     assert entered_rpc.wait(timeout=5)
-    # The admission alone completes nothing: the result belongs to the tracer.
-    assert host_services.complete_calls == []
-
-    policy.check_completion(None, call_id, 0)
     assert completed.wait(timeout=5)
-    assert host_services.check_calls == [("attempt-token", event, call_id)]
-    assert host_services.complete_calls == [("attempt-token", call_id, 0, None)]
+    assert host_services.check_calls == [("attempt-token", event)]
+    assert host_services.complete_calls == [("attempt-token", "call-1", None)]
 
 
 def test_host_syscall_policy_short_circuits_to_deny_when_default_to_deny_set():
@@ -970,15 +964,14 @@ def test_host_syscall_policy_logging_failure_never_raises():
     attempted = threading.Event()
 
     class _FakeHostServices:
-        def check_syscall_policy(self, token, syscall, call_id=None):
+        def check_syscall_policy(self, token, syscall):
             attempted.set()
             raise RuntimeError("host unreachable")
 
     policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
     event = SimpleNamespace(syscall="open")
 
-    allowed, reason, _call_id, env_overrides, gpu_state = policy.check(None, event)
-    assert (allowed, reason, env_overrides, gpu_state) == (True, None, None, None)
+    assert policy.check(None, event) == (True, None, None, None, None)
     assert attempted.wait(timeout=5)
 
 
