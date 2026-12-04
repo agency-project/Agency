@@ -14,7 +14,7 @@
 
 </div>
 
-Agency introduces the **Agentic Computational System (ACS)** — a unified systems layer for running, optimizing, profiling, and controlling AI agents.**Make the agents you already use cheaper, faster, more transparent, and more secure — without changing a single line of agent code.** 
+Agency introduces the **Agentic Computational System (ACS)** — a unified systems layer for running, optimizing, profiling, and controlling AI agents. **Make the agents you already use cheaper, faster, more transparent, and more secure — without changing a single line of agent code.** 
 
 Agency achieves this by interposing on agent execution, decoupling system-level optimizations, instrumentation, and policies from the underlying harness and model.
 
