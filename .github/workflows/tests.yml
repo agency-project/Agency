@@ -166,10 +166,11 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-  # Everything outside tests/sandbox and tests/harness, including the tests that start
-  # real chroot, docker and podman sandboxes, in two shards that each run with pytest-xdist
-  # (-n auto). The recorded-replay integration tests, which boot a sandbox per harness and
-  # backend, take as long as all the rest together, so they have a runner of their own.
+  # Everything outside tests/sandbox, tests/harness and tests/interactive, including the
+  # tests that start real chroot, docker and podman sandboxes, in two shards that each run
+  # with pytest-xdist (-n auto). The recorded-replay integration tests, which boot a sandbox
+  # per harness and backend, take as long as all the rest together, so they have a runner
+  # of their own. The interactive tests run in the job after this one.
   general:
     # Shown as "integration" and "general", one check per shard.
     name: ${{ matrix.shard }}
@@ -181,7 +182,7 @@ jobs:
           - shard: integration
             paths: tests/integration
           - shard: general
-            paths: tests --ignore=tests/sandbox --ignore=tests/harness --ignore=tests/integration
+            paths: tests --ignore=tests/sandbox --ignore=tests/harness --ignore=tests/integration --ignore=tests/interactive
     steps:
       - uses: actions/checkout@v4
 
@@ -255,3 +256,27 @@ jobs:
           path: failed-test-files
           retention-days: 14
           if-no-files-found: ignore
+
+  # Interactive CLI mode (`agency claude`, `agency codex`, ...): real ptrace
+  # launches, pseudo-terminals and Ctrl-Z job control against stand-in CLIs.
+  # Like the sandbox shards it runs serially on a runner of its own, never
+  # with xdist, but it needs no containers, sandbox backends or harness CLIs.
+  interactive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+
+      - name: Install dependencies
+        # The exact versions in uv.lock, the same ones every later `uv run` step uses.
+        run: uv sync --locked --extra dev --python 3.12
+
+      - name: Run pytest (interactive CLI mode)
+        run: uv run pytest -rs tests/interactive
