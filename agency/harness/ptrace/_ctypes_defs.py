@@ -132,6 +132,7 @@ SYSCALL_NUMBERS: dict[str, int] = {
     "connect": 42,
     "bind": 49,
     "sendto": 44,
+    "getsockopt": 55,
     "unlink": 87,
     "unlinkat": 263,
     "rename": 82,
@@ -292,6 +293,7 @@ def read_cstring(pid: int, addr: int, max_len: int = 4096) -> str:
 # sizeof(struct sockaddr_in6) -- the largest of the two shapes this decodes,
 # so a single capped read covers either one.
 _SOCKADDR_MAX_LEN = 28
+_UNIX_SOCKADDR_MAX_LEN = 110  # sizeof(struct sockaddr_un)
 
 
 def read_sockaddr(pid: int, addr: int, addrlen: int) -> "tuple[str | None, int | None]":
@@ -318,6 +320,25 @@ def read_sockaddr(pid: int, addr: int, addrlen: int) -> "tuple[str | None, int |
     if family == socket.AF_INET6 and len(raw) >= 24:
         return socket.inet_ntop(socket.AF_INET6, raw[8:24]), port
     return None, None
+
+
+def read_unix_socket_path(pid: int, addr: int, addrlen: int) -> "str | None":
+    """Decode a `struct sockaddr*` argument naming an AF_UNIX socket into its path.
+
+    An abstract socket (a name starting with a NUL byte) is shown as ``@name``. Returns
+    None for a null or unreadable address, any other address family, or an unnamed socket."""
+    if not addr or addrlen <= 2:
+        return None
+    try:
+        raw = read_bytes(pid, addr, min(addrlen, _UNIX_SOCKADDR_MAX_LEN))
+    except OSError:
+        return None
+    if len(raw) <= 2 or struct.unpack_from("<H", raw, 0)[0] != socket.AF_UNIX:
+        return None
+    name = raw[2:]
+    if name[:1] == b"\0":
+        return "@" + name[1:].decode("utf-8", errors="replace")
+    return name.split(b"\0", 1)[0].decode("utf-8", errors="replace") or None
 
 
 def resolve_argv(pid: int, argv_ptr: int, max_entries: int = 4096) -> list[str]:
