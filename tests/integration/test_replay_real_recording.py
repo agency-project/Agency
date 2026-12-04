@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+import time
 import warnings
 from pathlib import Path
 
@@ -29,6 +31,7 @@ import pytest
 
 from agency import Agent, agconfig, agdata, agskill
 from agency.configs.agconfig import agentconfig, llmconfig, sandboxconfig
+from agency.engine.host_servers.host_interaction_server import HostInteractionServer
 from agency.utils.provenance import harness_binary_version
 
 # product_sandbox and golden_image are conftest.py fixtures, picked up by name: the
@@ -109,17 +112,8 @@ def _tool_call_count(db_path: Path) -> int:
         conn.close()
 
 
-@pytest.mark.timeout(180)
-@pytest.mark.parametrize("harness", HARNESSES)
-def test_replays_a_real_recording_end_to_end(
-    harness, product_sandbox, golden_image, tmp_path
-) -> None:
-    fixture_dir = FIXTURES_DIR / harness
-    expected = json.loads((fixture_dir / "result.json").read_text())
-    recording = fixture_dir / "recording.sqlite3"
-    _warn_on_provenance_drift(harness, recording)
-
-    config = agconfig(
+def _replay_config(harness, product_sandbox, golden_image, tmp_path, recording) -> agconfig:
+    return agconfig(
         agentconfig(harness=harness, log_dir=str(tmp_path / "logs")),
         sandboxconfig(backend=product_sandbox, base_image=golden_image),
         llmconfig(
@@ -130,16 +124,75 @@ def test_replays_a_real_recording_end_to_end(
             timing_mode="instant",
         ),
     )
-    ag = Agent(agconfig=config)
-    result = ag.run(
-        _bug_localizer_skill(),
-        agdata(problem_statement="(replayed -- ignored)"),
-        max_steps=60,
-    ).wait()
 
+
+def _assert_replayed_like_the_recording(result, expected, tmp_path, recording) -> None:
     data = result.to_dict()
     assert "error" not in data, data.get("error")
     assert data["relevant_files"] == expected["reported_files"]
 
     own_log = next((tmp_path / "logs").glob("agent_*_data.sqlite3"))
     assert _tool_call_count(own_log) == _tool_call_count(recording)
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_replays_a_real_recording_end_to_end(
+    harness, product_sandbox, golden_image, tmp_path
+) -> None:
+    fixture_dir = FIXTURES_DIR / harness
+    expected = json.loads((fixture_dir / "result.json").read_text())
+    recording = fixture_dir / "recording.sqlite3"
+    _warn_on_provenance_drift(harness, recording)
+
+    ag = Agent(agconfig=_replay_config(harness, product_sandbox, golden_image, tmp_path, recording))
+    result = ag.run(
+        _bug_localizer_skill(),
+        agdata(problem_statement="(replayed -- ignored)"),
+        max_steps=60,
+    ).wait()
+
+    _assert_replayed_like_the_recording(result, expected, tmp_path, recording)
+
+
+# Longer than the 5 s request timeout of the policy hook the CLIs run before each tool.
+FROZEN_SECONDS = 7
+
+
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_a_frozen_harness_does_not_age_its_own_clocks(
+    harness, product_sandbox, golden_image, tmp_path, monkeypatch
+) -> None:
+    """The tree is paused while the admission of the first submit_output call is pending and
+    resumed after FROZEN_SECONDS. With time control the CLI's clocks stood still, so the
+    admission it was waiting on is still answered in time and the replay ends as it does
+    unpaused; a clock that kept running would time the admission out and lose the output."""
+    fixture_dir = FIXTURES_DIR / harness
+    expected = json.loads((fixture_dir / "result.json").read_text())
+    recording = fixture_dir / "recording.sqlite3"
+
+    ag = Agent(agconfig=_replay_config(harness, product_sandbox, golden_image, tmp_path, recording))
+    original_admission = HostInteractionServer.admit_tool_call
+    freeze_claimed = threading.Event()
+    frozen_for: "list[float]" = []
+
+    def admit_after_a_freeze(self, tool_name, *args, **kwargs):
+        if "submit_output" in tool_name and not freeze_claimed.is_set():
+            freeze_claimed.set()
+            started = time.monotonic()
+            ag.pause(timeout_s=30)
+            threading.Event().wait(FROZEN_SECONDS)
+            ag.resume()
+            frozen_for.append(time.monotonic() - started)
+        return original_admission(self, tool_name, *args, **kwargs)
+
+    monkeypatch.setattr(HostInteractionServer, "admit_tool_call", admit_after_a_freeze)
+    result = ag.run(
+        _bug_localizer_skill(),
+        agdata(problem_statement="(replayed -- ignored)"),
+        max_steps=60,
+    ).wait()
+
+    assert frozen_for and frozen_for[0] >= FROZEN_SECONDS, "the tree was never frozen"
+    _assert_replayed_like_the_recording(result, expected, tmp_path, recording)

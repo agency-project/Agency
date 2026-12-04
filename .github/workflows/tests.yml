@@ -148,6 +148,24 @@ jobs:
         # silently stopped running shows up in the log.
         run: uv run pytest -rs $(uv run python -c "from tests.ci_shards import sandbox_shard_files; print(' '.join(sandbox_shard_files('${{ matrix.shard }}')))")
 
+      - name: Collect the retained files of failed tests
+        # pytest keeps only failed tests' temp directories; copy their small logs out before the runner is discarded.
+        # The sqlite -wal and -shm files are included: they hold writes not yet merged into the database.
+        if: failure()
+        run: |
+          mkdir -p failed-test-files
+          find /tmp/pytest-of-* -type f \( -name '*.sqlite3*' -o -name '*.log' -o -name '*.json' -o -name '*.jsonl' -o -name '*.txt' \) -size -20M -print0 2>/dev/null | xargs -0 -r cp --parents -t failed-test-files
+          du -sh failed-test-files
+
+      - name: Upload the retained files of failed tests
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-test-files-${{ matrix.shard }}
+          path: failed-test-files
+          retention-days: 14
+          if-no-files-found: ignore
+
   # Everything outside tests/sandbox and tests/harness, including the tests that start
   # real chroot, docker and podman sandboxes. It runs in parallel with pytest-xdist (-n auto).
   general:
@@ -209,3 +227,21 @@ jobs:
 
       - name: Run pytest in parallel
         run: uv run pytest -rs -n auto tests --ignore=tests/sandbox --ignore=tests/harness
+
+      - name: Collect the retained files of failed tests
+        # pytest keeps only failed tests' temp directories; copy their small logs out before the runner is discarded.
+        # The sqlite -wal and -shm files are included: they hold writes not yet merged into the database.
+        if: failure()
+        run: |
+          mkdir -p failed-test-files
+          find /tmp/pytest-of-* -type f \( -name '*.sqlite3*' -o -name '*.log' -o -name '*.json' -o -name '*.jsonl' -o -name '*.txt' \) -size -20M -print0 2>/dev/null | xargs -0 -r cp --parents -t failed-test-files
+          du -sh failed-test-files
+
+      - name: Upload the retained files of failed tests
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-test-files-general
+          path: failed-test-files
+          retention-days: 14
+          if-no-files-found: ignore

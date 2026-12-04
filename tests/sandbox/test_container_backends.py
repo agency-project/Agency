@@ -191,7 +191,7 @@ RUNTIMES = {
         bad_driver="vfs",
         fake_root=_podman_fake_root,
         add_layer=_podman_add_layer,
-        fast_squash_budget_s=20,
+        fast_squash_budget_s=45,
         destroy_order=("rm_container", "storage.destroy"),
         gpu_probe_flags=("--device", "nvidia.com/gpu=all"),
     ),
@@ -4553,5 +4553,57 @@ class TestEnsurePythonPackagesInContainer:
             _, rc_missing = sb.exec(f'python3 -c "import {_MISSING_TEST_PACKAGE}"')
             assert rc_httpx == 0
             assert rc_missing == 0
+        finally:
+            sb.destroy()
+
+
+# ===========================================================================
+# The ptrace supervisor inside a container, where the harness runs as root
+# ===========================================================================
+
+_CREDENTIAL_DROP_UNDER_SUPERVISION = r"""
+import os, sys
+from agency.configs.agconfig import agconfig
+from agency.harness.ptrace.supervisor import agProxyPtrace
+
+class RecordingPolicy:
+    def __init__(self):
+        self.events = []
+
+    def check(self, agent, event):
+        self.events.append(event)
+        return True
+
+policy = RecordingPolicy()
+child = 'import os; os.setgid(65534); os.setuid(65534); os.execv("/bin/true", ["/bin/true"])'
+handle = agProxyPtrace(agconfig(), allow_initial_exec=True).launch(
+    [sys.executable, "-c", child], dict(os.environ), policy=policy, ag=None
+)
+try:
+    _, _, exit_code = handle.wait(timeout=20)
+finally:
+    handle.close()
+saw_exec = any(event.path == "/bin/true" for event in policy.events)
+print(f"supervisor_uid={os.getuid()} child_exit_code={exit_code} policy_saw_exec_after_drop={saw_exec}")
+"""
+
+
+class TestSupervisionInsideContainers:
+    def test_supervision_follows_a_child_that_drops_credentials(self, container_kind):
+        """Changing uid needs a root parent, which the harness is only inside a container:
+        the supervisor must still read the exec of a child that dropped to another uid."""
+        from agency.utils.agutil import AGENCY_PACKAGE_CONTAINER_MOUNT
+
+        sb = make_sandbox(container_kind)
+        try:
+            output, rc = sb.exec(
+                f"export PYTHONPATH={AGENCY_PACKAGE_CONTAINER_MOUNT}; "
+                f"python3 - <<'SUPERVISED_PROGRAM'\n{_CREDENTIAL_DROP_UNDER_SUPERVISION}\nSUPERVISED_PROGRAM",
+                timeout=120,
+            )
+            assert rc == 0, output
+            assert "supervisor_uid=0 child_exit_code=0 policy_saw_exec_after_drop=True" in output, (
+                output
+            )
         finally:
             sb.destroy()

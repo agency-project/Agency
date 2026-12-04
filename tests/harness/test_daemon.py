@@ -891,7 +891,8 @@ def test_host_syscall_policy_short_circuits_unhooked_syscalls_by_default():
     computed locally, without ever *waiting* on the host RPC (proven here by
     blocking that RPC until after the assertion on `decision` already ran).
     The same admission RPC still fires in the background for logging, and
-    its result must never gate the syscall."""
+    its result must never gate the syscall. The syscall's real return value
+    is reported later, under the call id chosen with the decision."""
     import threading
     from types import SimpleNamespace
 
@@ -906,14 +907,14 @@ def test_host_syscall_policy_short_circuits_unhooked_syscalls_by_default():
             self.check_calls = []
             self.complete_calls = []
 
-        def check_syscall_policy(self, token, syscall):
+        def check_syscall_policy(self, token, syscall, call_id=None):
             entered_rpc.set()
             assert release_rpc.wait(timeout=5), "test never released the blocked RPC"
-            self.check_calls.append((token, syscall))
-            return (True, None, "call-1")
+            self.check_calls.append((token, syscall, call_id))
+            return (True, None, call_id)
 
-        def complete_syscall_policy(self, token, call_id, return_value):
-            self.complete_calls.append((token, call_id, return_value))
+        def complete_syscall_policy(self, token, call_id, return_value, error=None):
+            self.complete_calls.append((token, call_id, return_value, error))
             completed.set()
 
     host_services = _FakeHostServices()
@@ -925,16 +926,120 @@ def test_host_syscall_policy_short_circuits_unhooked_syscalls_by_default():
     # they'd defeat the point of this short-circuit test.
     event = SimpleNamespace(syscall="open")
 
-    decision = policy.check(None, event)
+    allowed, reason, call_id, env_overrides, gpu_state = policy.check(None, event)
     # check() already returned even though the background RPC is still
     # blocked (or hasn't even started) -- proves it never waited on it.
-    assert decision == (True, None, None, None, None)
+    assert (allowed, reason, env_overrides, gpu_state) == (True, None, None, None)
+    assert isinstance(call_id, str) and len(call_id) == 32
 
     release_rpc.set()
     assert entered_rpc.wait(timeout=5)
+    # The admission alone completes nothing: the result belongs to the tracer.
+    assert host_services.complete_calls == []
+
+    policy.check_completion(None, call_id, 0)
     assert completed.wait(timeout=5)
-    assert host_services.check_calls == [("attempt-token", event)]
-    assert host_services.complete_calls == [("attempt-token", "call-1", None)]
+    assert host_services.check_calls == [("attempt-token", event, call_id)]
+    assert host_services.complete_calls == [("attempt-token", call_id, 0, None)]
+
+
+@pytest.mark.parametrize(
+    "return_value, expected_error",
+    [
+        (0, None),
+        (-111, "ECONNREFUSED"),
+        (-101, "ENETUNREACH"),
+        (-115, None),  # a non-blocking connect that has started is not a failure
+        (None, None),
+        (-99999, None),  # not an errno: nothing to name
+    ],
+)
+def test_background_admission_completion_reports_the_return_value_and_error_name(
+    return_value, expected_error
+):
+    import threading
+    from types import SimpleNamespace
+
+    from agency.harness.daemon import _HostSyscallPolicy
+
+    completed = threading.Event()
+    recorded = []
+
+    class _FakeHostServices:
+        def check_syscall_policy(self, token, syscall, call_id=None):
+            return (True, None, call_id)
+
+        def complete_syscall_policy(self, token, call_id, return_value, error=None):
+            recorded.append((return_value, error))
+            completed.set()
+
+    policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
+    call_id = policy.check(None, SimpleNamespace(syscall="connect"))[2]
+
+    policy.check_completion(None, call_id, return_value)
+
+    assert completed.wait(timeout=5)
+    assert recorded == [(return_value, expected_error)]
+
+
+def test_background_completion_is_sent_only_after_its_admission_was_recorded():
+    import threading
+    from types import SimpleNamespace
+
+    from agency.harness.daemon import _HostSyscallPolicy
+
+    release_admission = threading.Event()
+    completed = threading.Event()
+    order = []
+
+    class _FakeHostServices:
+        def check_syscall_policy(self, token, syscall, call_id=None):
+            assert release_admission.wait(timeout=5)
+            order.append("admitted")
+            return (True, None, call_id)
+
+        def complete_syscall_policy(self, token, call_id, return_value, error=None):
+            order.append(("completed", return_value, error))
+            completed.set()
+
+    policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
+    call_id = policy.check(None, SimpleNamespace(syscall="connect"))[2]
+    policy.check_completion(None, call_id, -111)  # reported while the admission is still running
+    assert order == []
+
+    release_admission.set()
+    assert completed.wait(timeout=5)
+    assert order == ["admitted", ("completed", -111, "ECONNREFUSED")]
+
+
+def test_background_completion_is_dropped_when_its_admission_was_never_recorded(monkeypatch):
+    import concurrent.futures
+    from types import SimpleNamespace
+
+    from agency.harness import daemon
+    from agency.harness.daemon import _HostSyscallPolicy
+
+    class _InlinePool:
+        def submit(self, function, *args):
+            future = concurrent.futures.Future()
+            future.set_result(function(*args))
+            return future
+
+    monkeypatch.setattr(daemon, "_SYSCALL_LOG_POOL", _InlinePool())
+    completions = []
+
+    class _FakeHostServices:
+        def check_syscall_policy(self, token, syscall, call_id=None):
+            raise RuntimeError("host unreachable")
+
+        def complete_syscall_policy(self, token, call_id, return_value, error=None):
+            completions.append(call_id)
+
+    policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
+    call_id = policy.check(None, SimpleNamespace(syscall="bind"))[2]
+    policy.check_completion(None, call_id, 0)
+
+    assert completions == []
 
 
 def test_host_syscall_policy_short_circuits_to_deny_when_default_to_deny_set():
@@ -964,14 +1069,15 @@ def test_host_syscall_policy_logging_failure_never_raises():
     attempted = threading.Event()
 
     class _FakeHostServices:
-        def check_syscall_policy(self, token, syscall):
+        def check_syscall_policy(self, token, syscall, call_id=None):
             attempted.set()
             raise RuntimeError("host unreachable")
 
     policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
     event = SimpleNamespace(syscall="open")
 
-    assert policy.check(None, event) == (True, None, None, None, None)
+    allowed, reason, _call_id, env_overrides, gpu_state = policy.check(None, event)
+    assert (allowed, reason, env_overrides, gpu_state) == (True, None, None, None)
     assert attempted.wait(timeout=5)
 
 

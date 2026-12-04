@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import uuid
@@ -35,6 +36,9 @@ _GPU_GATED_SYSCALLS = frozenset({"execve", "execveat"})
 # Recent syscall admissions kept by idempotency key, so a daemon that retries
 # an admission whose response was lost gets the original decision back.
 _ADMISSION_CACHE_LIMIT = 4096
+
+# A call id the daemon chose for a syscall it admits in the background; anything else is ignored.
+_CALLER_CHOSEN_CALL_ID = re.compile(r"[0-9a-f]{32}")
 
 
 class _SyscallAdmission:
@@ -456,15 +460,21 @@ class HostInteractionServer:
         )
 
     def admit_syscall(
-        self, syscall: "agsyscallevent", idempotency_key: "str | None" = None
+        self,
+        syscall: "agsyscallevent",
+        idempotency_key: "str | None" = None,
+        call_id: "str | None" = None,
     ) -> dict:
         """Admission + telemetry entry point for a syscall.
 
         Calls sharing an *idempotency_key* are one admission: a repeat returns
         the first call's decision instead of admitting (and, for an exec,
-        leasing GPUs) a second time."""
+        leasing GPUs) a second time. A well-formed *call_id* from the caller is
+        kept, so the caller can report the syscall's completion under it."""
+        if not (isinstance(call_id, str) and _CALLER_CHOSEN_CALL_ID.fullmatch(call_id)):
+            call_id = None
         if idempotency_key is None:
-            return self._admit_syscall(syscall)
+            return self._admit_syscall(syscall, call_id)
         with self._syscall_admissions_lock:
             admission = self._syscall_admissions.get(idempotency_key)
             first = admission is None
@@ -478,7 +488,7 @@ class HostInteractionServer:
                     del self._syscall_admissions[oldest]
         if first:
             try:
-                admission.result = self._admit_syscall(syscall)
+                admission.result = self._admit_syscall(syscall, call_id)
             except BaseException:
                 with self._syscall_admissions_lock:
                     self._syscall_admissions.pop(idempotency_key, None)
@@ -491,7 +501,7 @@ class HostInteractionServer:
                 raise RuntimeError("the first attempt at this syscall admission failed")
         return dict(admission.result)
 
-    def _admit_syscall(self, syscall: "agsyscallevent") -> dict:
+    def _admit_syscall(self, syscall: "agsyscallevent", call_id: "str | None" = None) -> dict:
         allowed, reason, env_overrides, gpu_state = self.check_syscall(syscall)
         call_id = self._record_admission(
             "syscall",
@@ -508,6 +518,7 @@ class HostInteractionServer:
             },
             allowed,
             reason,
+            call_id=call_id,
         )
         return {
             "allowed": allowed,
@@ -651,9 +662,10 @@ class HostInteractionServer:
         def _check_syscall(request: dict, http_request: Request) -> JSONResponse:
             request = dict(request)
             idempotency_key = request.pop("idempotency_key", None)
+            call_id = request.pop("call_id", None)
             return JSONResponse(
                 http_request.app.state.interaction_server.admit_syscall(
-                    agsyscallevent(**request), idempotency_key
+                    agsyscallevent(**request), idempotency_key, call_id
                 )
             )
 

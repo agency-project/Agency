@@ -10,6 +10,7 @@ smoke test, not just a config/capability check, is the authoritative signal.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -22,7 +23,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agency.configs.agconfig import agconfig
 from agency.harness.ptrace.supervisor import agProxyPtrace, ptrace_available
 
 ptrace = pytest.mark.usefixtures("ptrace_required")
@@ -48,35 +48,6 @@ _SPAWN_CHILD_SCRIPT = str(
 class _AllowPolicy:
     def check(self, _ag, _event):
         return True
-
-
-@ptrace
-def test_supervision_follows_a_child_that_drops_credentials():
-    if os.geteuid() != 0:
-        pytest.skip("credential-change regression requires root")
-    status = Path("/proc/self/status").read_text()
-    effective = int(
-        next(line.split()[1] for line in status.splitlines() if line.startswith("CapEff:")), 16
-    )
-    if not effective & (1 << 19):
-        pytest.skip("credential-change supervision requires CAP_SYS_PTRACE")
-    policy = _RecordingPolicy()
-    handle = agProxyPtrace(agconfig(), allow_initial_exec=True).launch(
-        [
-            sys.executable,
-            "-c",
-            'import os; os.setgid(65534); os.setuid(65534); os.execv("/bin/true", ["/bin/true"])',
-        ],
-        dict(os.environ),
-        policy=policy,
-        ag=None,
-    )
-    try:
-        _, _, code = handle.wait(timeout=10)
-        assert code == 0
-        assert any(event.path == "/bin/true" for event in policy.events)
-    finally:
-        handle.close()
 
 
 class _RecordingPolicy:
@@ -1575,3 +1546,97 @@ def test_wait_paused_stops_every_thread_of_a_multithreaded_process():
     finally:
         handle.kill()
         handle.wait(timeout=10)
+
+
+@ptrace
+def test_connect_completions_carry_the_kernels_result_for_a_refused_and_an_accepted_connection():
+    import socket
+
+    from agency.configs.agconfig import agconfig, ptraceconfig
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    open_port = listener.getsockname()[1]
+    program = (
+        "import socket\n"
+        "for port, expected in ((%d, ConnectionRefusedError), (%d, None)):\n"
+        "    client = socket.socket()\n"
+        "    try:\n"
+        "        client.connect(('127.0.0.1', port))\n"
+        "    except ConnectionRefusedError:\n"
+        "        pass\n"
+        "    client.close()\n" % (closed_port, open_port)
+    )
+    completions = {}
+
+    class ConnectPolicy:
+        def check(self, ag, event):
+            if event.syscall != "connect":
+                return True
+            call_id = f"call-{event.port}"
+            completions[call_id] = "not reported"
+            return (True, None, call_id)
+
+        def check_completion(self, ag, call_id, return_value):
+            completions[call_id] = return_value
+
+    px = agProxyPtrace(agconfig(ptraceconfig(syscalls=("execve", "execveat", "connect"))))
+    try:
+        handle = px.launch(
+            [sys.executable, "-c", program], dict(os.environ), cwd="/tmp", policy=ConnectPolicy()
+        )
+        _stdout, stderr, returncode = handle.wait(timeout=20)
+    finally:
+        listener.close()
+    assert returncode == 0, stderr
+    assert completions[f"call-{closed_port}"] == -errno.ECONNREFUSED
+    assert completions[f"call-{open_port}"] == 0
+
+
+@ptrace
+def test_a_task_that_ends_inside_an_admitted_syscall_reports_an_unknown_result():
+    from agency.harness.ptrace import _tracer_loop
+
+    reported = []
+    loop = _tracer_loop.TracerLoop(
+        (),
+        lambda stop: _tracer_loop.StopDecision(kind="allow"),
+        syscall_exit_hook=lambda stop, call_id, return_value: reported.append(
+            (stop.syscall, call_id, return_value)
+        ),
+    )
+    stop = _tracer_loop.SeccompStop(
+        pid=9911, syscall="connect", syscall_nr=42, argv=None, envp=None, path=None, timestamp=0.0
+    )
+    loop._remember_spawn(9911)
+    loop._pending_syscall_exit[9911] = (stop, "call-9911")
+
+    loop._forget(9911, -9)
+
+    assert reported == [("connect", "call-9911", None)]
+    assert 9911 not in loop._pending_syscall_exit
+
+
+@ptrace
+def test_a_failing_exit_hook_never_stops_the_tracer_from_forgetting_a_task():
+    from agency.harness.ptrace import _tracer_loop
+
+    def failing_hook(stop, call_id, return_value):
+        raise RuntimeError("telemetry down")
+
+    loop = _tracer_loop.TracerLoop(
+        (), lambda stop: _tracer_loop.StopDecision(kind="allow"), syscall_exit_hook=failing_hook
+    )
+    stop = _tracer_loop.SeccompStop(
+        pid=9912, syscall="connect", syscall_nr=42, argv=None, envp=None, path=None, timestamp=0.0
+    )
+    loop._remember_spawn(9912)
+    loop._pending_syscall_exit[9912] = (stop, "call-9912")
+
+    loop._forget(9912, -9)
+
+    assert 9912 not in loop.live_pids()

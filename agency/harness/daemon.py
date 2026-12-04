@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import base64
 import concurrent.futures
+import errno
 import json
 import os
 import signal
@@ -84,6 +85,15 @@ _HOST_CALL_RETRY_DELAYS_S = (0.05, 0.2, 0.8)
 _retry_wait = time.sleep
 
 
+def _syscall_error_name(return_value: "int | None") -> "str | None":
+    """The errno name of a failed syscall's return value, or None when it did not fail.
+
+    EINPROGRESS is how a non-blocking connect normally starts, so it is not a failure."""
+    if return_value is None or not -4095 <= return_value < 0 or -return_value == errno.EINPROGRESS:
+        return None
+    return errno.errorcode.get(-return_value, f"errno {-return_value}")
+
+
 class _HostSyscallPolicy:
     """Ptrace policy adapter backed by the host interaction service.
 
@@ -95,11 +105,11 @@ class _HostSyscallPolicy:
     still fires for those, just in the background and with its result
     discarded, purely so the admission still gets logged (tool_call/
     agent_state events, the "SYSCALL" line) exactly like a hooked call's
-    does. Its returned ``call_id`` (the host stashes it as a pending call
-    awaiting completion) is immediately closed out with an "unknown"
-    outcome, since nothing here ever observes the syscall's real return
-    value for an admission that was never actually gated on that host
-    round-trip.
+    does. The call id is chosen here, so the tracer can report the
+    syscall's real return value under it when the syscall returns; that
+    completion is sent in the background too, after the admission. A
+    syscall denied by default never runs, so its admission is closed out
+    at once with an "unknown" outcome.
 
     ``execve``/``execveat`` are always forced onto the real synchronous
     path regardless of ``hooked_syscalls`` -- the host uses exactly this
@@ -123,6 +133,9 @@ class _HostSyscallPolicy:
         self._attempt_token = attempt_token
         self._default_to_deny = default_to_deny
         self._hooked_syscalls = hooked_syscalls or frozenset()
+        # call id -> the background admission whose completion the tracer has not reported yet.
+        self._background_admissions: "dict[str, concurrent.futures.Future]" = {}
+        self._background_admissions_lock = threading.Lock()
 
     def record_file_access(self, payload):
         self._host_services.record_file_access(self._attempt_token, payload)
@@ -161,8 +174,16 @@ class _HostSyscallPolicy:
                 file=sys.stderr,
             )
             return False, reason, None, None, None
-        _SYSCALL_LOG_POOL.submit(self._log_admission_best_effort, syscall)
-        return (not self._default_to_deny, None, None, None, None)
+        if self._default_to_deny:
+            # A denied syscall never runs, so there is no result to wait for.
+            _SYSCALL_LOG_POOL.submit(self._log_denied_admission_best_effort, syscall)
+            return (False, None, None, None, None)
+        # The tracer reports the syscall's real result under this id when it returns.
+        call_id = uuid.uuid4().hex
+        admission = _SYSCALL_LOG_POOL.submit(self._log_admission_best_effort, syscall, call_id)
+        with self._background_admissions_lock:
+            self._background_admissions[call_id] = admission
+        return (True, None, call_id, None, None)
 
     def wait_for_gpus(self, pid: int) -> "dict[str, str] | None":
         return self._host_services.wait_for_gpus(self._attempt_token, pid)
@@ -170,7 +191,17 @@ class _HostSyscallPolicy:
     def gpu_holder_exited(self, pid: int) -> None:
         _SYSCALL_LOG_POOL.submit(self._host_services.gpu_holder_exited, self._attempt_token, pid)
 
-    def _log_admission_best_effort(self, syscall) -> None:
+    def _log_admission_best_effort(self, syscall, call_id: str) -> "str | None":
+        """Record the admission under *call_id*; the host call id, or None if it was not recorded."""
+        try:
+            _allowed, _reason, host_call_id, *_ = self._host_services.check_syscall_policy(
+                self._attempt_token, syscall, call_id=call_id
+            )
+        except Exception:
+            return None  # best-effort logging only -- never affects the syscall's outcome
+        return host_call_id
+
+    def _log_denied_admission_best_effort(self, syscall) -> None:
         try:
             _allowed, _reason, call_id, *_ = self._host_services.check_syscall_policy(
                 self._attempt_token, syscall
@@ -186,16 +217,43 @@ class _HostSyscallPolicy:
         except Exception:  # noqa: S110 - best-effort logging cleanup only, never the syscall's outcome
             pass
 
-    def check_completion(self, _agent, call_id: "str | None", return_value: int) -> None:
+    def _complete_background_admission(
+        self, admission: "concurrent.futures.Future", return_value: "int | None"
+    ) -> None:
+        host_call_id = admission.result()
+        if not host_call_id:
+            return
+        try:
+            self._host_services.complete_syscall_policy(
+                self._attempt_token,
+                host_call_id,
+                return_value,
+                **self._error_argument(return_value),
+            )
+        except Exception:  # noqa: S110 - best-effort logging only, never the syscall's outcome
+            pass
+
+    @staticmethod
+    def _error_argument(return_value: "int | None") -> dict:
+        error = _syscall_error_name(return_value)
+        return {} if error is None else {"error": error}
+
+    def check_completion(self, _agent, call_id: "str | None", return_value: "int | None") -> None:
         # A denied (never admitted) syscall has no call_id -- the ptrace
         # exit-hook only fires for admitted syscalls anyway (see
         # _tracer_loop.py), but stay defensive here too.
         if not call_id:
             return
+        with self._background_admissions_lock:
+            admission = self._background_admissions.pop(call_id, None)
+        if admission is not None:
+            # The admission was logged in the background; so is its completion, after it.
+            _SYSCALL_LOG_POOL.submit(self._complete_background_admission, admission, return_value)
+            return
         for delay in (*_HOST_CALL_RETRY_DELAYS_S, None):
             try:
                 self._host_services.complete_syscall_policy(
-                    self._attempt_token, call_id, return_value
+                    self._attempt_token, call_id, return_value, **self._error_argument(return_value)
                 )
                 return
             except Exception as exc:

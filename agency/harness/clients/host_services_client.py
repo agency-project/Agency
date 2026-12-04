@@ -163,6 +163,23 @@ class HostServicesClient:
         )
         response.raise_for_status()
 
+    def record_hook_admission_failure(self, payload: dict) -> None:
+        """Record why a policy hook's admission request did not get a normal answer.
+
+        Uses the active attempt's host credential, because the failure may be that the
+        hook's own credential was not accepted."""
+        with self._attempt_token_lock:
+            upstream = self._upstream_attempt_token
+        if upstream is None:
+            raise RuntimeError("no active upstream attempt token")
+        response = self.client.post(
+            "/interaction/record_event",
+            json={"type": "hook_admission_failure", "payload": payload},
+            headers={ATTEMPT_TOKEN_HEADER: upstream},
+            timeout=2,
+        )
+        response.raise_for_status()
+
     def check_tool_policy(
         self,
         token: str,
@@ -215,13 +232,18 @@ class HostServicesClient:
         response.raise_for_status()
 
     def check_syscall_policy(
-        self, token: str, syscall: "agsyscallevent", idempotency_key: "str | None" = None
+        self,
+        token: str,
+        syscall: "agsyscallevent",
+        idempotency_key: "str | None" = None,
+        call_id: "str | None" = None,
     ) -> "tuple[bool, str | None, str | None, dict[str, str] | None, str | None]":
         response = self.client.post(
             "/interaction/check_syscall",
             json={
                 **asdict(syscall),
                 **({"idempotency_key": idempotency_key} if idempotency_key else {}),
+                **({"call_id": call_id} if call_id else {}),
             },
             headers=self._attempt_headers(token),
             timeout=None,
