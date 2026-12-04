@@ -50,6 +50,7 @@ import os
 import shlex
 import sqlite3
 from pathlib import Path
+from urllib.parse import urlparse
 
 from .. import agharness
 from .base import AdapterRuntime, AttemptResult, HarnessAdapter, fetch_context_limit
@@ -153,6 +154,7 @@ class AntigravityDriver(PtyDriver):
             runtime.token,
             has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
         )["mcpServers"]
+        self._mcp_tool_listing_answered = runtime.mcp_tool_listing_answered
         self.env.update(
             {
                 "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
@@ -182,9 +184,28 @@ class AntigravityDriver(PtyDriver):
         settings["trustedWorkspaces"] = list(dict.fromkeys([self.cwd, os.path.realpath(self.cwd)]))
         path.write_text(json.dumps(settings))
 
-    def ready(self, handle):
+    def _prompt_shown(self, handle) -> bool:
         lines, _x, y, _generation = handle.terminal_screen()
         return lines[y].strip() == ">" and any("? for shortcuts" in line for line in lines)
+
+    def _unlisted_mcp_servers(self) -> "list[str]":
+        return [
+            name
+            for name, server in self._installed_mcp_servers.items()
+            if not self._mcp_tool_listing_answered(urlparse(server["url"]).path)
+        ]
+
+    def ready(self, handle):
+        # agy loads its MCP servers in the background after its prompt appears, and fixes
+        # its tools and instructions when it builds its first request. A prompt submitted
+        # before every server has answered the tool listing runs without that server's tools.
+        return self._prompt_shown(handle) and not self._unlisted_mcp_servers()
+
+    def startup_wait_description(self, handle):
+        unlisted = self._unlisted_mcp_servers() if self._prompt_shown(handle) else []
+        if unlisted:
+            return "the tool listing of its MCP servers: " + ", ".join(unlisted)
+        return super().startup_wait_description(handle)
 
     def prompt_matches(self, prompt, expected):
         if isinstance(prompt, str) and expected is not None:

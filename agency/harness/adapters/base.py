@@ -91,6 +91,9 @@ class AdapterRuntime:
     syscall_policy: object
     sandbox: "AdapterSandbox | None" = None
     has_sandbox_mcp_tools: bool = False
+    # Whether the MCP server at a URL path has answered the CLI's tool listing in this
+    # attempt. Direct callers with no daemon in front of the CLI never wait on it.
+    mcp_tool_listing_answered: "Callable[[str], bool]" = lambda server_path: True
     # Called with this attempt's launch handle (agProxyPtraceHandle for every
     # adapter, native included) immediately after it starts, before the
     # adapter blocks on its own .wait() -- lets the daemon apply pause/

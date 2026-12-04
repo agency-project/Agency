@@ -77,6 +77,8 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
     "harness_everything_else": [
         "tests/harness/test_agproxy_ptrace.py",
         "tests/harness/test_daemon.py",
+        "tests/harness/test_connection_outcome_linux.py",
+        "tests/harness/test_mcp_tool_listing.py",
         "tests/harness/test_executable.py",
         "tests/harness/test_harness_permission_hook.py",
         "tests/harness/test_host_client_routes.py",
@@ -85,6 +87,8 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_sandbox_mcp.py",
         "tests/harness/test_time_ctrl_linux.py",
         "tests/harness/test_time_ctrl_scratch_memory_linux.py",
+        "tests/harness/test_time_ctrl_degraded_reporting_linux.py",
+        "tests/harness/test_pause_with_vfork_parent_linux.py",
         "tests/harness/test_exec_environment.py",
         "tests/harness/test_exec_environment_linux.py",
         "tests/harness/test_protocol.py",

@@ -13,6 +13,7 @@ import base64
 import concurrent.futures
 import errno
 import json
+import logging
 import os
 import signal
 import socket
@@ -40,6 +41,7 @@ from ..configs.agconfig import (
     sandboxconfig,
 )
 from . import interaction_router, mcp_proxy, sandbox_mcp
+from .mcp_tool_listing import McpDiscoveryObserver, tool_listings
 from .adapters.base import AdapterRuntime, AttemptResult, HarnessAdapter
 from .clients.host_services_client import HostServicesClient
 from .common import extract_bearer_token
@@ -139,6 +141,30 @@ class _HostSyscallPolicy:
 
     def record_file_access(self, payload):
         self._host_services.record_file_access(self._attempt_token, payload)
+
+    def record_connection_outcome(self, payload):
+        """Record, in the background and best effort, how a started connect turned out."""
+        _SYSCALL_LOG_POOL.submit(self._record_connection_outcome_best_effort, payload)
+
+    def _record_connection_outcome_best_effort(self, payload) -> None:
+        try:
+            self._host_services.record_connection_outcome(self._attempt_token, payload)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "recording a connection outcome failed", exc_info=True
+            )
+
+    def record_time_control_event(self, payload):
+        """Record, in the background and best effort, a task time control could not serve."""
+        _SYSCALL_LOG_POOL.submit(self._record_time_control_event_best_effort, payload)
+
+    def _record_time_control_event_best_effort(self, payload) -> None:
+        try:
+            self._host_services.record_time_control_degraded(self._attempt_token, payload)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "recording a time-control event failed", exc_info=True
+            )
 
     def check(self, _agent, syscall):
         if syscall.syscall in self._hooked_syscalls or syscall.syscall in self._ALWAYS_SYNCHRONOUS:
@@ -351,6 +377,12 @@ class _HarnessApiServer:
                 self._loop = None
 
         app = FastAPI(lifespan=lifespan)
+        app.add_middleware(
+            McpDiscoveryObserver,
+            recorder=lambda token, payload: self._bridge.record_mcp_discovery_request(
+                token, payload
+            ),
+        )
         self._harness_backend.register(app, self._bridge)
         app.include_router(interaction_router.build_router(self._bridge))
         app.include_router(mcp_proxy.build_router(self._bridge))
@@ -530,6 +562,9 @@ def _run_adapter_attempt(
             syscall_policy=syscall_policy,
             sandbox=_LocalSandbox() if request.harness == "native" else None,
             has_sandbox_mcp_tools=request.sandbox_mcp_tools_b64 is not None,
+            mcp_tool_listing_answered=lambda server_path: tool_listings.answered(
+                attempt_token, server_path
+            ),
             register_control_handle=register_control_handle,
             register_redirect=register_redirect,
             run_pty_execution=run_pty_execution,

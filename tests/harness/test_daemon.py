@@ -1272,3 +1272,65 @@ def test_harness_manager_reads_the_config_port_list_when_no_argument_is_given():
         assert manager._harness_api._port == 19441
     finally:
         manager._harness_api.stop()
+
+
+@pytest.mark.parametrize("host_available", [True, False])
+def test_time_control_events_are_recorded_with_the_host_and_never_raise(
+    monkeypatch, host_available
+):
+    import concurrent.futures
+
+    from agency.harness import daemon
+    from agency.harness.daemon import _HostSyscallPolicy
+
+    class _InlinePool:
+        def submit(self, function, *args):
+            future = concurrent.futures.Future()
+            future.set_result(function(*args))
+            return future
+
+    monkeypatch.setattr(daemon, "_SYSCALL_LOG_POOL", _InlinePool())
+    recorded = []
+
+    class _FakeHostServices:
+        def record_time_control_degraded(self, token, payload):
+            if not host_available:
+                raise RuntimeError("host unreachable")
+            recorded.append((token, payload))
+
+    policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
+    payload = {"operation": "scratch_mapping", "pid": 7, "reason": "ENOMEM"}
+    policy.record_time_control_event(payload)
+    assert recorded == ([("attempt-token", payload)] if host_available else [])
+
+
+def test_connection_outcomes_are_recorded_with_the_host_and_never_raise(monkeypatch):
+    import concurrent.futures
+
+    from agency.harness import daemon
+    from agency.harness.daemon import _HostSyscallPolicy
+
+    class _InlinePool:
+        def submit(self, function, *args):
+            future = concurrent.futures.Future()
+            future.set_result(function(*args))
+            return future
+
+    monkeypatch.setattr(daemon, "_SYSCALL_LOG_POOL", _InlinePool())
+    recorded = []
+
+    class _FakeHostServices:
+        available = True
+
+        def record_connection_outcome(self, token, payload):
+            if not self.available:
+                raise RuntimeError("host unreachable")
+            recorded.append((token, payload))
+
+    host = _FakeHostServices()
+    policy = _HostSyscallPolicy(host, "attempt-token")
+    payload = {"call_id": "call-1", "outcome": "ECONNREFUSED"}
+    policy.record_connection_outcome(payload)
+    host.available = False
+    policy.record_connection_outcome(payload)
+    assert recorded == [("attempt-token", payload)]

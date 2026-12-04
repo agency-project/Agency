@@ -30,7 +30,7 @@ from pathlib import Path
 import pytest
 
 from agency import Agent, agconfig, agdata, agskill
-from agency.configs.agconfig import agentconfig, llmconfig, sandboxconfig
+from agency.configs.agconfig import agentconfig, llmconfig, ptraceconfig, sandboxconfig
 from agency.engine.host_servers.host_interaction_server import HostInteractionServer
 from agency.utils.provenance import harness_binary_version
 
@@ -112,8 +112,11 @@ def _tool_call_count(db_path: Path) -> int:
         conn.close()
 
 
-def _replay_config(harness, product_sandbox, golden_image, tmp_path, recording) -> agconfig:
-    return agconfig(
+def _replay_config(
+    harness, product_sandbox, golden_image, tmp_path, recording, time_control=None
+) -> agconfig:
+    """The replay's configuration; *time_control* None keeps the default ptrace setting."""
+    sections = [
         agentconfig(harness=harness, log_dir=str(tmp_path / "logs")),
         sandboxconfig(backend=product_sandbox, base_image=golden_image),
         llmconfig(
@@ -123,7 +126,10 @@ def _replay_config(harness, product_sandbox, golden_image, tmp_path, recording) 
             replay_db_path=str(recording),
             timing_mode="instant",
         ),
-    )
+    ]
+    if time_control is not None:
+        sections.append(ptraceconfig(time_control=time_control))
+    return agconfig(*sections)
 
 
 def _assert_replayed_like_the_recording(result, expected, tmp_path, recording) -> None:
@@ -157,22 +163,56 @@ def test_replays_a_real_recording_end_to_end(
 
 # Longer than the 5 s request timeout of the policy hook the CLIs run before each tool.
 FROZEN_SECONDS = 7
+# How long the host holds back its answer after the tree resumes. A hook whose clock jumped
+# over its request timeout during the freeze sees the timeout before any answer reaches it.
+ANSWER_DELAY_AFTER_RESUME_SECONDS = 1
+
+# Without time control the output of the call under admission is lost for these harnesses: the
+# CLI gives up waiting for the host's answer while the tree is frozen. Native keeps its output
+# (its client waits up to 300 s); grok gives up on the admission but still runs the call.
+HARNESSES_THAT_LOSE_OUTPUT_WITHOUT_TIME_CONTROL = frozenset(
+    {"opencode", "claude_code", "codex", "kimi", "antigravity"}
+)
+# These report the completion of every call in an unfrozen replay, so a call admitted but never
+# completed means the CLI stopped waiting for its admission. The others leave some calls unreported.
+HARNESSES_REPORTING_EVERY_COMPLETION = frozenset(
+    {"native", "opencode", "claude_code", "antigravity"}
+)
 
 
-@pytest.mark.timeout(240)
-@pytest.mark.parametrize("harness", HARNESSES)
-def test_a_frozen_harness_does_not_age_its_own_clocks(
-    harness, product_sandbox, golden_image, tmp_path, monkeypatch
-) -> None:
+def _admitted_calls_that_never_completed(tmp_path: Path) -> "list[str]":
+    """The tools of calls the host admitted but whose completion the harness never reported:
+    the harness had stopped waiting for the admission's answer by the time it arrived."""
+    own_log = next((tmp_path / "logs").glob("agent_*_data.sqlite3"))
+    conn = sqlite3.connect(f"file:{own_log}?mode=ro", uri=True)
+    try:
+        admitted = {}
+        completed = set()
+        for kind, payload in conn.execute(
+            "SELECT type, payload FROM events WHERE type IN ('tool_call', 'tool_result')"
+        ):
+            event = json.loads(payload)
+            if kind == "tool_call":
+                admitted[event["call_id"]] = event["tool"]
+            else:
+                completed.add(event["call_id"])
+    finally:
+        conn.close()
+    return [tool for call_id, tool in admitted.items() if call_id not in completed]
+
+
+def _replay_with_the_tree_frozen_during_an_admission(
+    harness, product_sandbox, golden_image, tmp_path, monkeypatch, *, time_control
+):
     """The tree is paused while the admission of the first submit_output call is pending and
-    resumed after FROZEN_SECONDS. With time control the CLI's clocks stood still, so the
-    admission it was waiting on is still answered in time and the replay ends as it does
-    unpaused; a clock that kept running would time the admission out and lose the output."""
-    fixture_dir = FIXTURES_DIR / harness
-    expected = json.loads((fixture_dir / "result.json").read_text())
-    recording = fixture_dir / "recording.sqlite3"
-
-    ag = Agent(agconfig=_replay_config(harness, product_sandbox, golden_image, tmp_path, recording))
+    resumed after FROZEN_SECONDS; the host answers ANSWER_DELAY_AFTER_RESUME_SECONDS later.
+    Returns the replay's result, the seconds the tree stayed paused, and the recording."""
+    recording = FIXTURES_DIR / harness / "recording.sqlite3"
+    ag = Agent(
+        agconfig=_replay_config(
+            harness, product_sandbox, golden_image, tmp_path, recording, time_control=time_control
+        )
+    )
     original_admission = HostInteractionServer.admit_tool_call
     freeze_claimed = threading.Event()
     frozen_for: "list[float]" = []
@@ -185,6 +225,7 @@ def test_a_frozen_harness_does_not_age_its_own_clocks(
             threading.Event().wait(FROZEN_SECONDS)
             ag.resume()
             frozen_for.append(time.monotonic() - started)
+            threading.Event().wait(ANSWER_DELAY_AFTER_RESUME_SECONDS)
         return original_admission(self, tool_name, *args, **kwargs)
 
     monkeypatch.setattr(HostInteractionServer, "admit_tool_call", admit_after_a_freeze)
@@ -193,6 +234,51 @@ def test_a_frozen_harness_does_not_age_its_own_clocks(
         agdata(problem_statement="(replayed -- ignored)"),
         max_steps=60,
     ).wait()
+    return result, frozen_for, recording
+
+
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_a_frozen_harness_does_not_age_its_own_clocks(
+    harness, product_sandbox, golden_image, tmp_path, monkeypatch
+) -> None:
+    """With time control the CLI's clocks stood still during the freeze, so the admission it
+    was waiting on is still answered in time and the replay ends as it does unpaused."""
+    expected = json.loads((FIXTURES_DIR / harness / "result.json").read_text())
+    result, frozen_for, recording = _replay_with_the_tree_frozen_during_an_admission(
+        harness, product_sandbox, golden_image, tmp_path, monkeypatch, time_control=True
+    )
 
     assert frozen_for and frozen_for[0] >= FROZEN_SECONDS, "the tree was never frozen"
+    if harness in HARNESSES_REPORTING_EVERY_COMPLETION:
+        assert _admitted_calls_that_never_completed(tmp_path) == [], (
+            "a harness-side wait gave up during the freeze"
+        )
     _assert_replayed_like_the_recording(result, expected, tmp_path, recording)
+
+
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_a_frozen_harness_loses_its_admission_wait_without_time_control(
+    harness, product_sandbox, golden_image, tmp_path, monkeypatch
+) -> None:
+    """The same freeze with time control off: the CLI's clock ran on, its wait for the host's
+    answer outlived its own timeout, and the output the call carried was never submitted.
+    Native and grok still deliver their output."""
+    expected = json.loads((FIXTURES_DIR / harness / "result.json").read_text())
+    result, frozen_for, recording = _replay_with_the_tree_frozen_during_an_admission(
+        harness, product_sandbox, golden_image, tmp_path, monkeypatch, time_control=False
+    )
+
+    assert frozen_for and frozen_for[0] >= FROZEN_SECONDS, "the tree was never frozen"
+    abandoned = _admitted_calls_that_never_completed(tmp_path)
+    if harness not in HARNESSES_THAT_LOSE_OUTPUT_WITHOUT_TIME_CONTROL:
+        _assert_replayed_like_the_recording(result, expected, tmp_path, recording)
+        if harness == "native":
+            assert abandoned == []
+    else:
+        # The CLI stopped waiting for the admission during the freeze, so the host's late
+        # answer reached nobody and the output the call carried was never submitted.
+        if harness in HARNESSES_REPORTING_EVERY_COMPLETION:
+            assert any("submit_output" in tool for tool in abandoned), abandoned
+        assert "submit_output was never called" in (result.to_dict().get("error") or "")

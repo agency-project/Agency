@@ -30,6 +30,7 @@ def _runtime(**overrides):
         token="tok",
         model="google/gemini-4-carbon",
         has_sandbox_mcp_tools=True,
+        mcp_tool_listing_answered=lambda server_path: True,
         agconfig=agconfig(),
     )
     values.update(overrides)

@@ -43,7 +43,7 @@ from ...observability.profiler import agprof
 from . import _ctypes_defs as pt
 from . import _seccomp_filter
 from ._exec_environment import apply_environment_overrides
-from .time_ctrl import TimeController
+from .time_ctrl import ScratchMappingError, TimeController
 
 
 @dataclass
@@ -58,6 +58,12 @@ class SeccompStop:
     address: "str | None" = None
     port: "int | None" = None
     file_access: "dict | None" = None
+    # The socket a connect or getsockopt acts on.
+    socket_fd: "int | None" = None
+    # For a getsockopt: (level, option name, address of the value it fills in), and the
+    # 32-bit value it returned, read before the program resumes.
+    socket_option: "tuple[int, int, int] | None" = None
+    socket_option_value: "int | None" = None
 
 
 @dataclass
@@ -216,7 +222,8 @@ def _resolve_syscall_args(
     elif syscall_nr in (pt.SYSCALL_NUMBERS["connect"], pt.SYSCALL_NUMBERS["bind"]):
         # int connect/bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen)
         address, port = pt.read_sockaddr(pid, regs.rsi, regs.rdx)
-        output = None, None, None, address, port
+        path = pt.read_unix_socket_path(pid, regs.rsi, regs.rdx) if address is None else None
+        output = None, None, path, address, port
     elif syscall_nr == pt.SYSCALL_NUMBERS["sendto"]:
         # ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
         #                const struct sockaddr *dest_addr, socklen_t addrlen)
@@ -245,6 +252,7 @@ class TracerLoop:
         time_realtime: bool = False,
         gpu_wait_hook: "Callable[[SeccompStop], dict[str, str] | None] | None" = None,
         gpu_exit_hook: "Callable[[int], None] | None" = None,
+        time_control_event_hook: "Callable[[dict], None] | None" = None,
     ) -> None:
         self._syscalls = tuple(syscalls)
         self._syscall_hook = syscall_hook
@@ -255,7 +263,13 @@ class TracerLoop:
         # as before this existed.
         self._syscall_exit_hook = syscall_exit_hook
         self._file_access = file_access
-        self._time = TimeController(time_realtime) if time_control else None
+        # Called with a description of each task time control could not serve.
+        self._time_control_event_hook = time_control_event_hook
+        self._time = (
+            TimeController(time_realtime, report=self._report_time_control)
+            if time_control
+            else None
+        )
         # An exec that needs GPUs waits parked while a worker thread asks the host, with the tree frozen.
         self._gpu_wait_hook = gpu_wait_hook
         self._gpu_exit_hook = gpu_exit_hook
@@ -352,6 +366,32 @@ class TracerLoop:
         self._spawn_log: "list[int]" = []
         self._exec_log: "list[tuple[int, str | None]]" = []
         self._exit_log: "list[tuple[int, int]]" = []
+
+    def _report_time_control(self, event: dict) -> None:
+        """Pass a time-control event to its hook; reporting must never disturb the tracer."""
+        if self._time_control_event_hook is None:
+            return
+        try:
+            self._time_control_event_hook(event)
+        except Exception:
+            logging.getLogger(__name__).exception("recording a time-control event failed")
+
+    def _kill_task_without_scratch_mapping(self, pid: int, error: ScratchMappingError) -> None:
+        """Kill a task whose image would run with timers that are not virtualized."""
+        logging.getLogger(__name__).error("killing pid %d: %s", pid, error)
+        self._report_time_control(
+            {
+                "operation": "scratch_mapping",
+                "pid": pid,
+                "executable": _kernel_executable_path(pid),
+                "reason": str(error),
+                "action": "the process was killed",
+            }
+        )
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
     # -- registration: replay-safe, a callback registered after some events
     #    have already happened still gets to see all of them -------------
@@ -846,8 +886,7 @@ class TracerLoop:
             everything_parked = (
                 bool(pending)
                 and self._pause_requested
-                and self._known_pids
-                <= self._parked_pids | set(self._vfork_blocked_parents.values())
+                and self._known_pids <= self._stopped_tasks()
             )
             # Tasks parked inside a syscall stop cannot run injected syscalls.
             injectable_pids = [
@@ -980,6 +1019,8 @@ class TracerLoop:
                         if self._apply_exec_environment(pid) and self._time is not None:
                             try:
                                 self._time.on_exec(pid)
+                            except ScratchMappingError as error:
+                                self._kill_task_without_scratch_mapping(pid, error)
                             except OSError:
                                 pass  # an unreadable stack just leaves this image on the real clock
                         self._restart(pid)
@@ -1047,6 +1088,15 @@ class TracerLoop:
                     # The task exited between its last wait status and pause.
                     pass
 
+    def _stopped_tasks(self) -> "set[int]":
+        """Tasks that cannot run anything: those parked, and each vfork parent asleep in
+        the kernel until its child execs or exits. Call with the lock held.
+
+        A pause that reaches the child before its exec leaves the parent unable to park,
+        since the signal it holds is only delivered once the child lets it wake.
+        """
+        return self._parked_pids | set(self._vfork_blocked_parents.values())
+
     def _control_snapshot(self) -> dict:
         """Observe tracer-owned tasks, never infer application from sent signals."""
         with self._lock:
@@ -1058,7 +1108,7 @@ class TracerLoop:
                 local = "exited"
             elif not known or self._pending_clone_pids:
                 local = "pending"
-            elif known <= self._held_pids and known <= parked:
+            elif known <= self._held_pids and known <= self._stopped_tasks():
                 local = "suspended"
             elif (
                 not (known & self._held_pids)
@@ -1082,10 +1132,10 @@ class TracerLoop:
         timeout, or if resume() cancelled the pause while waiting."""
         with self._state_changed:
             self._state_changed.wait_for(
-                lambda: not self._pause_requested or self._known_pids <= self._parked_pids,
+                lambda: not self._pause_requested or self._known_pids <= self._stopped_tasks(),
                 timeout,
             )
-            return self._pause_requested and self._known_pids <= self._parked_pids
+            return self._pause_requested and self._known_pids <= self._stopped_tasks()
 
     def _attach_initial(self, pid):
         if not self._seize_mode:
@@ -1169,6 +1219,14 @@ class TracerLoop:
             address=address,
             port=port,
         )
+        if name in ("connect", "getsockopt"):
+            stop.socket_fd = ctypes.c_int(regs.rdi).value
+        if name == "getsockopt":
+            stop.socket_option = (
+                ctypes.c_int(regs.rsi).value,
+                ctypes.c_int(regs.rdx).value,
+                regs.r10,
+            )
         if self._file_access and name in ("read", "pread64", "readv"):
             from .file_access import fd_metadata
 
@@ -1282,6 +1340,14 @@ class TracerLoop:
         try:
             regs = pt.get_regs(pid)
             return_value = ctypes.c_longlong(regs.rax).value
+            if return_value == 0 and stop.socket_option is not None:
+                # Read before the restart: the program may overwrite the value at once.
+                try:
+                    stop.socket_option_value = struct.unpack(
+                        "<i", pt.read_bytes(pid, stop.socket_option[2], 4)
+                    )[0]
+                except (OSError, struct.error):
+                    pass
         except OSError:
             # Tracee may have raced ahead to exit between the exit-stop
             # notification and this GETREGS -- best-effort, skip reporting

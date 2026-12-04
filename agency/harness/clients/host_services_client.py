@@ -163,6 +163,36 @@ class HostServicesClient:
         )
         response.raise_for_status()
 
+    def record_mcp_discovery_request(self, token: str, payload: dict) -> None:
+        """Record one discovery request a harness CLI made to an MCP server, and its answer."""
+        response = self.client.post(
+            "/interaction/record_event",
+            json={"type": "mcp_discovery_request", "payload": payload},
+            headers=self._attempt_headers(token),
+            timeout=2,
+        )
+        response.raise_for_status()
+
+    def record_connection_outcome(self, token: str, payload: dict) -> None:
+        """Record how a connect that returned before its result was known turned out."""
+        response = self.client.post(
+            "/interaction/record_event",
+            json={"type": "connection_outcome", "payload": payload},
+            headers=self._attempt_headers(token),
+            timeout=2,
+        )
+        response.raise_for_status()
+
+    def record_time_control_degraded(self, token: str, payload: dict) -> None:
+        """Record a task that time control could not serve, or a process it killed."""
+        response = self.client.post(
+            "/interaction/record_event",
+            json={"type": "time_control_degraded", "payload": payload},
+            headers=self._attempt_headers(token),
+            timeout=2,
+        )
+        response.raise_for_status()
+
     def record_hook_admission_failure(self, payload: dict) -> None:
         """Record why a policy hook's admission request did not get a normal answer.
 

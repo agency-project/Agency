@@ -11,10 +11,12 @@ a region below the task's stack pointer, which other tasks or live data may occu
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import re
 import struct
 import time
+from typing import Callable
 
 from . import _ctypes_defs as pt
 
@@ -39,6 +41,10 @@ _ABSOLUTE_DEADLINE = {
 _RESTARTED_TIMED_WAITS = frozenset(
     _SYSCALL[name] for name in ("poll", "nanosleep", "futex", "restart_syscall", "clock_nanosleep")
 )
+
+
+class ScratchMappingError(OSError):
+    """The scratch mapping of a new image could not be created."""
 
 
 class _ScratchMapping:
@@ -69,7 +75,11 @@ class _ScratchMapping:
 class TimeController:
     """Owns the virtual clock offset and the timer bookkeeping for one traced tree."""
 
-    def __init__(self, virtualize_realtime: bool = False) -> None:
+    def __init__(
+        self,
+        virtualize_realtime: bool = False,
+        report: "Callable[[dict], None] | None" = None,
+    ) -> None:
         self.paused_ns = 0
         self.frozen = False
         self.virtualize_realtime = virtualize_realtime
@@ -79,6 +89,22 @@ class TimeController:
         self._frozen_at_ns = 0
         self._disarmed_timers: "list[tuple[int, int, int, int, int]]" = []
         self._scratch_mapping_of_task: "dict[int, _ScratchMapping]" = {}
+        # Called with a description whenever time control skips a task it could not serve.
+        self._report = report
+        self._reported: "set[tuple[int, str]]" = set()
+
+    def _report_skipped(self, pid: int, operation: str, reason: str) -> None:
+        """Report once per task and operation; a skipped trap would otherwise repeat on every wait."""
+        if self._report is None or (pid, operation) in self._reported:
+            return
+        self._reported.add((pid, operation))
+        try:
+            executable = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            executable = None
+        self._report(
+            {"operation": operation, "pid": pid, "executable": executable, "reason": reason}
+        )
 
     def on_spawn(self, parent: int, child: int) -> None:
         """A task created without an exec runs in the parent's mapping or in a copy of it."""
@@ -90,12 +116,14 @@ class TimeController:
         mapping = self._scratch_mapping_of_task.pop(pid, None)
         if mapping is not None:
             mapping.release(pid)
+        self._reported = {key for key in self._reported if key[0] != pid}
 
     def on_exec(self, pid: int) -> None:
         """Give the new image its scratch mapping and hide its vDSO.
 
-        Without the vDSO, libc and Go fall back to real, trappable syscalls. A failed
-        mapping leaves the image without scratch memory, so its timers are not virtualized."""
+        Without the vDSO, libc and Go fall back to real, trappable syscalls. Raises
+        ScratchMappingError if the mapping cannot be made, since the image would then run
+        with timers that are not virtualized."""
         self.on_exit(pid)
         try:
             self._hide_vdso(pid)
@@ -113,15 +141,24 @@ class TimeController:
         )
         try:
             address = self._run_syscall_in_task(pid, _SYSCALL["mmap"], arguments)
-        except (OSError, pt.PtraceError):
-            return
+        except (OSError, pt.PtraceError) as exc:
+            if exc.errno == errno.ESRCH:
+                return  # the task is already gone
+            raise ScratchMappingError(f"could not inject an mmap into pid {pid}: {exc!r}") from exc
         if address <= 0:
-            return
+            name = errno.errorcode.get(-address, f"result {address}")
+            raise ScratchMappingError(f"the injected mmap failed in pid {pid}: {name}")
         self._scratch_mapping_of_task[pid] = _ScratchMapping(address)
 
-    def _scratch_slot(self, pid: int) -> "int | None":
+    def _scratch_slot(self, pid: int, operation: str) -> "int | None":
         mapping = self._scratch_mapping_of_task.get(pid)
-        return None if mapping is None else mapping.slot_address(pid)
+        if mapping is None:
+            self._report_skipped(pid, operation, "the task has no scratch mapping")
+            return None
+        address = mapping.slot_address(pid)
+        if address is None:
+            self._report_skipped(pid, operation, "the scratch mapping has no free slot")
+        return address
 
     def _hide_vdso(self, pid: int) -> None:
         address = pt.get_regs(pid).rsp
@@ -176,7 +213,7 @@ class TimeController:
                 struct.pack_into(
                     "<qq", user_struct, deadline_offset, *divmod(real_ns, _NS_PER_SECOND)
                 )
-                scratch_address = self._scratch_slot(pid)
+                scratch_address = self._scratch_slot(pid, "absolute_deadline_rewrite")
                 if scratch_address is None:
                     return  # no scratch memory: the wait keeps its virtual deadline
                 pt.write_bytes(pid, scratch_address, bytes(user_struct))
@@ -189,6 +226,7 @@ class TimeController:
     def freeze(self, injectable_pids: "list[int]") -> None:
         """Stop the clock. Call with every task parked; *injectable_pids* are those parked outside a syscall."""
         injection_pid_by_tgid: "dict[int, int]" = {}
+        unmapped_pid_by_tgid: "dict[int, int]" = {}
         for pid in injectable_pids:
             regs = pt.get_regs(pid)
             restart_code = -ctypes.c_longlong(regs.rax).value
@@ -202,6 +240,11 @@ class TimeController:
                 )
             if pid in self._scratch_mapping_of_task:
                 injection_pid_by_tgid.setdefault(tgid, pid)
+            else:
+                unmapped_pid_by_tgid.setdefault(tgid, pid)
+        for tgid, pid in unmapped_pid_by_tgid.items():
+            if tgid not in injection_pid_by_tgid:
+                self._scratch_slot(pid, "freeze_timers")  # reports why its timers are not frozen
 
         self._disarmed_timers = []
         for tgid, pid in injection_pid_by_tgid.items():
@@ -268,9 +311,9 @@ class TimeController:
 
     def _inject(self, pid: int, syscall: int, selector: int, new_value: bytes) -> bytes:
         """Run one timer syscall inside parked task *pid*; return the timer's previous 32-byte value."""
-        scratch_address = self._scratch_slot(pid)
+        scratch_address = self._scratch_slot(pid, "freeze_timers")
         if scratch_address is None:
-            raise OSError(f"pid {pid} has no scratch mapping")
+            raise OSError(f"pid {pid} has no scratch slot")
         pt.write_bytes(pid, scratch_address, new_value)
         old_address = scratch_address + 32
         arguments = (

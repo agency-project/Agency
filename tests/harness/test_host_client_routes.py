@@ -781,3 +781,38 @@ def test_recording_a_hook_failure_needs_an_active_attempt():
             bridge.record_hook_admission_failure({"stage": "token_rejected"})
     finally:
         bridge.close()
+
+
+@pytest.mark.parametrize(
+    "method, event_type",
+    [
+        ("record_mcp_discovery_request", "mcp_discovery_request"),
+        ("record_connection_outcome", "connection_outcome"),
+        ("record_time_control_degraded", "time_control_degraded"),
+    ],
+)
+def test_a_recorded_event_is_posted_with_its_type_payload_and_attempt_token(method, event_type):
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.path, json.loads(request.content), dict(request.headers)))
+        return httpx.Response(200, json={"ok": True})
+
+    bridge = _bridge(handler)
+    try:
+        getattr(bridge, method)("token", {"detail": 1})
+    finally:
+        bridge.close()
+    ((path, body, headers),) = seen
+    assert path == "/interaction/record_event"
+    assert body == {"type": event_type, "payload": {"detail": 1}}
+    assert ATTEMPT_TOKEN_HEADER.lower() in headers
+
+
+def test_a_recorded_event_the_host_refuses_raises_to_the_caller():
+    bridge = _bridge(lambda request: httpx.Response(500, json={"error": "down"}))
+    try:
+        with pytest.raises(httpx.HTTPStatusError):
+            bridge.record_mcp_discovery_request("token", {})
+    finally:
+        bridge.close()

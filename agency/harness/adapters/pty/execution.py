@@ -221,6 +221,8 @@ class PtyExecution:
             if now >= deadline:
                 lines, _, _, _ = self.handle.terminal_screen()
                 detail = "\n".join(line.rstrip() for line in lines if line.strip())[-2000:]
+                if callable(description):
+                    description = description()
                 message = f"{self.driver.name} timed out waiting for {description}"
                 raise RuntimeError(f"{message}\n{detail}" if detail else message)
             time.sleep(self.POLL_INTERVAL_S)
@@ -353,7 +355,9 @@ class PtyExecution:
             self.runtime.register_control_handle(self.handle)
             with phase("harness:startup_ready"):
                 self._wait_until(
-                    lambda: self.driver.ready(self.handle), "startup input", self.START_TIMEOUT
+                    lambda: self.driver.ready(self.handle),
+                    lambda: self.driver.startup_wait_description(self.handle),
+                    self.START_TIMEOUT,
                 )
             with phase("harness:submit"):
                 self._submit(prompt, "run")
