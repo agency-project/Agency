@@ -13,7 +13,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from agency.harness.adapters.antigravity import AntigravityDriver
-from agency.harness.mcp_tool_listing import McpDiscoveryObserver, McpToolListings
+from agency.harness.mcp_tool_listing import McpRequestObserver, McpToolListings
 
 TOOL_LISTING = {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}
 LISTING_RESULT = {"jsonrpc": "2.0", "id": 3, "result": {"tools": [{"name": "submit_output"}]}}
@@ -30,7 +30,7 @@ def _client(listings, response):
             Route("/sandbox/mcp", serve, methods=["POST"]),
         ]
     )
-    return TestClient(McpDiscoveryObserver(app, listings))
+    return TestClient(McpRequestObserver(app, listings))
 
 
 def _post(client, body, *, token="attempt-token", path="/mcp"):
@@ -150,13 +150,18 @@ class _Recorder:
     def __init__(self, fail=False):
         self.calls = []
         self.fail = fail
-        self.recorded = threading.Event()
+        self._changed = threading.Condition()
 
     def __call__(self, token, payload):
-        self.calls.append((token, payload))
-        self.recorded.set()
+        with self._changed:
+            self.calls.append((token, payload))
+            self._changed.notify_all()
         if self.fail:
             raise RuntimeError("host unreachable")
+
+    def wait_for(self, count, timeout=5):
+        with self._changed:
+            return self._changed.wait_for(lambda: len(self.calls) >= count, timeout)
 
 
 def _recording_client(recorder, response):
@@ -166,24 +171,26 @@ def _recording_client(recorder, response):
 
     app = Starlette(
         routes=[
-            Route("/mcp", serve, methods=["POST"]),
+            Route("/mcp", serve, methods=["GET", "POST"]),
             Route("/sandbox/mcp", serve, methods=["POST"]),
         ]
     )
-    return TestClient(McpDiscoveryObserver(app, McpToolListings(), recorder))
+    return TestClient(McpRequestObserver(app, McpToolListings(), recorder))
 
 
-def test_a_discovery_request_is_recorded_with_its_server_method_status_and_answer():
+def test_a_tool_listing_is_recorded_with_its_server_method_status_answer_and_tool_names():
     recorder = _Recorder()
     client = _recording_client(recorder, lambda request: JSONResponse(LISTING_RESULT))
     _post(client, TOOL_LISTING)
-    assert recorder.recorded.wait(5)
+    assert recorder.wait_for(1)
     ((token, payload),) = recorder.calls
     assert token == "attempt-token"
     assert payload["server"] == "agency" and payload["path"] == "/mcp"
-    assert payload["methods"] == ["tools/list"]
+    assert payload["http_method"] == "POST" and payload["methods"] == ["tools/list"]
     assert payload["http_status"] == 200 and payload["outcome"] == "result"
-    assert payload["seconds_to_respond"] >= 0
+    assert payload["answer_complete"] is True and payload["seconds_to_respond"] >= 0
+    assert payload["listed_tool_names"] == ["submit_output"]
+    assert payload["listing_answer_truncated"] is False
 
 
 def test_the_sandbox_server_is_named_and_an_error_answer_is_told_apart():
@@ -191,21 +198,42 @@ def test_the_sandbox_server_is_named_and_an_error_answer_is_told_apart():
     error = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "not found"}}
     client = _recording_client(recorder, lambda request: JSONResponse(error))
     _post(client, {"jsonrpc": "2.0", "id": 1, "method": "server/discover"}, path="/sandbox/mcp")
-    assert recorder.recorded.wait(5)
+    assert recorder.wait_for(1)
     payload = recorder.calls[0][1]
     assert payload["server"] == "agency-sandbox" and payload["methods"] == ["server/discover"]
     assert payload["outcome"] == "error"
+    assert "listed_tool_names" not in payload
 
 
-def test_an_answer_framed_as_an_event_stream_is_classified_from_its_first_chunk():
+def test_the_tool_names_of_a_listing_framed_as_an_event_stream_are_recorded():
     recorder = _Recorder()
     framed = b"event: message\ndata: " + json.dumps(LISTING_RESULT).encode() + b"\n\n"
     client = _recording_client(
         recorder, lambda request: Response(framed, media_type="text/event-stream")
     )
     _post(client, TOOL_LISTING)
-    assert recorder.recorded.wait(5)
-    assert recorder.calls[0][1]["outcome"] == "result"
+    assert recorder.wait_for(1)
+    payload = recorder.calls[0][1]
+    assert payload["outcome"] == "result"
+    assert payload["listed_tool_names"] == ["submit_output"]
+
+
+def test_the_tool_names_of_every_listing_in_a_batch_answer_are_recorded():
+    recorder = _Recorder()
+    second = {"jsonrpc": "2.0", "id": 4, "result": {"tools": [{"name": "read_file"}]}}
+    client = _recording_client(recorder, lambda request: JSONResponse([LISTING_RESULT, second]))
+    _post(client, [TOOL_LISTING, {"jsonrpc": "2.0", "id": 4, "method": "tools/list"}])
+    assert recorder.wait_for(1)
+    assert recorder.calls[0][1]["listed_tool_names"] == ["submit_output", "read_file"]
+
+
+def test_a_listing_answer_longer_than_the_kept_size_is_marked_truncated(monkeypatch):
+    monkeypatch.setattr("agency.harness.mcp_tool_listing._TOOL_LISTING_RESPONSE_BYTES", 40)
+    recorder = _Recorder()
+    client = _recording_client(recorder, lambda request: JSONResponse(LISTING_RESULT))
+    _post(client, TOOL_LISTING)
+    assert recorder.wait_for(1)
+    assert recorder.calls[0][1]["listing_answer_truncated"] is True
 
 
 def test_a_subscription_stream_is_recorded_when_it_opens():
@@ -215,25 +243,57 @@ def test_a_subscription_stream_is_recorded_when_it_opens():
         lambda request: Response(b"event: ping\n\n", media_type="text/event-stream"),
     )
     _post(client, {"jsonrpc": "2.0", "id": 2, "method": "subscriptions/listen"})
-    assert recorder.recorded.wait(5)
+    assert recorder.wait_for(1)
     assert recorder.calls[0][1]["outcome"] == "stream_opened"
 
 
-def test_only_discovery_methods_are_recorded_once_per_request():
+def test_every_request_is_recorded_once_notifications_and_tool_calls_included():
     recorder = _Recorder()
     client = _recording_client(recorder, lambda request: JSONResponse(LISTING_RESULT))
     _post(client, {"jsonrpc": "2.0", "id": 4, "method": "tools/call"})
-    _post(client, {"jsonrpc": "2.0", "method": "notifications/initialized"})
     _post(client, [TOOL_LISTING, {"jsonrpc": "2.0", "id": 5, "method": "initialize"}])
-    assert recorder.recorded.wait(5)
-    assert [call[1]["methods"] for call in recorder.calls] == [["tools/list", "initialize"]]
+    assert recorder.wait_for(2)
+    assert sorted(call[1]["methods"] for call in recorder.calls) == [
+        ["tools/call"],
+        ["tools/list", "initialize"],
+    ]
+
+
+def test_a_notification_answered_without_a_body_is_recorded():
+    recorder = _Recorder()
+    client = _recording_client(recorder, lambda request: Response(status_code=202))
+    _post(client, {"jsonrpc": "2.0", "method": "notifications/roots/list_changed"})
+    assert recorder.wait_for(1)
+    payload = recorder.calls[0][1]
+    assert payload["methods"] == ["notifications/roots/list_changed"]
+    assert payload["http_status"] == 202 and payload["outcome"] == "no_body"
+
+
+def test_a_client_answer_to_a_server_request_is_recorded_with_the_id_it_answers():
+    recorder = _Recorder()
+    client = _recording_client(recorder, lambda request: Response(status_code=202))
+    _post(client, {"jsonrpc": "2.0", "id": 7, "result": {"roots": []}})
+    assert recorder.wait_for(1)
+    payload = recorder.calls[0][1]
+    assert payload["methods"] == [] and payload["answers_to_server_request_ids"] == [7]
+
+
+def test_a_get_request_is_recorded_with_its_http_method():
+    recorder = _Recorder()
+    client = _recording_client(recorder, lambda request: Response(status_code=405))
+    client.get("/mcp", headers={"Authorization": "Bearer attempt-token"})
+    assert recorder.wait_for(1)
+    payload = recorder.calls[0][1]
+    assert payload["http_method"] == "GET" and payload["http_status"] == 405
 
 
 def test_a_request_without_a_token_is_not_recorded():
     recorder = _Recorder()
     client = _recording_client(recorder, lambda request: JSONResponse(LISTING_RESULT))
     _post(client, TOOL_LISTING, token=None)
-    assert not recorder.recorded.wait(0.3)
+    _post(client, TOOL_LISTING)
+    assert recorder.wait_for(1)
+    assert [call[0] for call in recorder.calls] == ["attempt-token"]
 
 
 def test_a_recorder_that_fails_does_not_disturb_the_exchange_or_the_listing_note():
@@ -245,10 +305,10 @@ def test_a_recorder_that_fails_does_not_disturb_the_exchange_or_the_listing_note
         return JSONResponse(LISTING_RESULT)
 
     client = TestClient(
-        McpDiscoveryObserver(
+        McpRequestObserver(
             Starlette(routes=[Route("/mcp", serve, methods=["POST"])]), listings, recorder
         )
     )
     assert _post(client, TOOL_LISTING).status_code == 200
-    assert recorder.recorded.wait(5)
+    assert recorder.wait_for(1)
     assert listings.answered("attempt-token", "/mcp")

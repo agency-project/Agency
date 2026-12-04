@@ -28,6 +28,10 @@ def _discard_control_handle(_handle: object) -> None:
     return
 
 
+def _discard_cli_log(_payload: dict) -> None:
+    return
+
+
 def _run_one_pty_execution(_key: object, factory: Callable[[], object], prompt: str):
     return factory().run(prompt)
 
@@ -107,6 +111,8 @@ class AdapterRuntime:
     run_pty_execution: "Callable[[object, Callable[[], object], str], AttemptResult]" = (
         _run_one_pty_execution
     )
+    # Records a part of the log the harness CLI wrote itself in the per-agent data log.
+    record_cli_log: "Callable[[dict], None]" = _discard_cli_log
 
 
 class HarnessAdapter:

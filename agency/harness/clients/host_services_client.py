@@ -163,13 +163,23 @@ class HostServicesClient:
         )
         response.raise_for_status()
 
-    def record_mcp_discovery_request(self, token: str, payload: dict) -> None:
-        """Record one discovery request a harness CLI made to an MCP server, and its answer."""
+    def record_mcp_request(self, token: str, payload: dict) -> None:
+        """Record one request a harness CLI made to an MCP server, and its answer."""
         response = self.client.post(
             "/interaction/record_event",
-            json={"type": "mcp_discovery_request", "payload": payload},
+            json={"type": "mcp_request", "payload": payload},
             headers=self._attempt_headers(token),
             timeout=2,
+        )
+        response.raise_for_status()
+
+    def record_harness_cli_log(self, token: str, payload: dict) -> None:
+        """Record a part of the log a harness CLI wrote itself."""
+        response = self.client.post(
+            "/interaction/record_event",
+            json={"type": "harness_cli_log", "payload": payload},
+            headers=self._attempt_headers(token),
+            timeout=10,
         )
         response.raise_for_status()
 

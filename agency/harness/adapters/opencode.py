@@ -50,6 +50,10 @@ class OpencodeDriver(PtyDriver):
         if self.session_id:
             self.argv += ["--session", self.session_id]
 
+    def cli_log_files(self):
+        # OpenCode writes its own log files into its data directory.
+        return sorted((self.root / "data" / "opencode" / "log").glob("*.log"))
+
     def ready(self, handle):
         lines, _x, y, _generation = handle.terminal_screen()
         current = lines[y].strip()

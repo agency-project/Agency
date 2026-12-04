@@ -41,7 +41,7 @@ from ..configs.agconfig import (
     sandboxconfig,
 )
 from . import interaction_router, mcp_proxy, sandbox_mcp
-from .mcp_tool_listing import McpDiscoveryObserver, tool_listings
+from .mcp_tool_listing import McpRequestObserver, tool_listings
 from .adapters.base import AdapterRuntime, AttemptResult, HarnessAdapter
 from .clients.host_services_client import HostServicesClient
 from .common import extract_bearer_token
@@ -378,10 +378,8 @@ class _HarnessApiServer:
 
         app = FastAPI(lifespan=lifespan)
         app.add_middleware(
-            McpDiscoveryObserver,
-            recorder=lambda token, payload: self._bridge.record_mcp_discovery_request(
-                token, payload
-            ),
+            McpRequestObserver,
+            recorder=lambda token, payload: self._bridge.record_mcp_request(token, payload),
         )
         self._harness_backend.register(app, self._bridge)
         app.include_router(interaction_router.build_router(self._bridge))
@@ -491,6 +489,9 @@ class _HarnessApiServer:
     def context_limit(self, token: str) -> "int | None":
         return self._bridge.context_limit(token)
 
+    def record_harness_cli_log(self, token: str, payload: dict) -> None:
+        self._bridge.record_harness_cli_log(token, payload)
+
     def syscall_policy(
         self,
         token: str,
@@ -531,6 +532,8 @@ def _run_adapter_attempt(
     register_redirect: "Callable[[Callable[[str], bool]], None]",
     run_pty_execution=None,
     local_attempt_token: "str | None" = None,
+    *,
+    record_harness_cli_log: "Callable[[str, dict], None] | None" = None,
 ) -> HarnessAttemptResult:
     attempt_token = local_attempt_token or request.attempt_token
     if not isinstance(attempt_token, str) or not attempt_token:
@@ -568,6 +571,11 @@ def _run_adapter_attempt(
             register_control_handle=register_control_handle,
             register_redirect=register_redirect,
             run_pty_execution=run_pty_execution,
+            **(
+                {"record_cli_log": lambda payload: record_harness_cli_log(attempt_token, payload)}
+                if record_harness_cli_log is not None
+                else {}
+            ),
         )
         result: AttemptResult = adapter.run_daemon_attempt(
             runtime,
@@ -973,8 +981,15 @@ class HarnessManager:
                 runner = lambda key, factory, prompt: self._run_pty_execution(
                     (policy_key, key), factory, prompt
                 )
-                return _run_adapter_attempt(*arguments, runner, local_token)
-            return _run_adapter_attempt(*arguments)
+                return _run_adapter_attempt(
+                    *arguments,
+                    runner,
+                    local_token,
+                    record_harness_cli_log=self._harness_api.record_harness_cli_log,
+                )
+            return _run_adapter_attempt(
+                *arguments, record_harness_cli_log=self._harness_api.record_harness_cli_log
+            )
         except Exception as exc:
             return HarnessAttemptResult(ok=False, error_message=f"{type(exc).__name__}: {exc}")
 

@@ -786,7 +786,8 @@ def test_recording_a_hook_failure_needs_an_active_attempt():
 @pytest.mark.parametrize(
     "method, event_type",
     [
-        ("record_mcp_discovery_request", "mcp_discovery_request"),
+        ("record_mcp_request", "mcp_request"),
+        ("record_harness_cli_log", "harness_cli_log"),
         ("record_connection_outcome", "connection_outcome"),
         ("record_time_control_degraded", "time_control_degraded"),
     ],
@@ -813,6 +814,6 @@ def test_a_recorded_event_the_host_refuses_raises_to_the_caller():
     bridge = _bridge(lambda request: httpx.Response(500, json={"error": "down"}))
     try:
         with pytest.raises(httpx.HTTPStatusError):
-            bridge.record_mcp_discovery_request("token", {})
+            bridge.record_mcp_request("token", {})
     finally:
         bridge.close()

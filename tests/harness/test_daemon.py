@@ -217,6 +217,38 @@ def test_adapter_session_blob_crosses_daemon_protocol(monkeypatch, sandbox_paylo
     assert base64.b64decode(result.session_blob_b64) == b"updated session state"
 
 
+def test_an_adapter_records_its_cli_log_under_the_attempt_token(monkeypatch):
+    recorded = []
+
+    class FakeAdapter(HarnessAdapter):
+        def run_daemon_attempt(self, runtime, **kwargs):
+            runtime.record_cli_log({"text": "started"})
+            return AttemptResult(ok=True)
+
+    monkeypatch.setattr(
+        HarnessAdapter,
+        "for_config",
+        classmethod(lambda cls, name, config: FakeAdapter(config)),
+    )
+    request = HarnessAttemptRequest(
+        prompt=PromptPayload("system", "user"), harness="fake", attempt_token="attempt-one"
+    )
+
+    daemon._run_adapter_attempt(
+        request,
+        agconfig(),
+        "http://127.0.0.1:8766",
+        "model",
+        "agent-1",
+        object(),
+        lambda handle: None,
+        lambda handler: None,
+        record_harness_cli_log=lambda token, payload: recorded.append((token, payload)),
+    )
+
+    assert recorded == [("attempt-one", {"text": "started"})]
+
+
 def test_daemon_dispatch_selects_adapter_from_request(monkeypatch):
     request = HarnessAttemptRequest(
         prompt=PromptPayload("system", "user"),
@@ -261,6 +293,9 @@ def test_daemon_dispatch_selects_adapter_from_request(monkeypatch):
             self.events.append(("policy", token))
             return policy
 
+        def record_harness_cli_log(self, token, payload):
+            self.events.append(("cli_log", token))
+
     manager._harness_api = HarnessApi()
     manager._attempt_handler = manager._run_adapter_request
 
@@ -273,6 +308,8 @@ def test_daemon_dispatch_selects_adapter_from_request(monkeypatch):
         syscall_policy,
         register_control_handle,
         register_redirect,
+        *,
+        record_harness_cli_log,
     ):
         seen.append((got_request, config, base_url, model, engine_name, syscall_policy))
         return expected
@@ -484,6 +521,7 @@ def _adapter_request_manager(*, bootstrapped: bool):
             "base_url": "http://127.0.0.1:8766",
             "resolve_model": (lambda self, token: "model") if bootstrapped else _unexpected,
             "syscall_policy": (lambda self, token, **kw: object()) if bootstrapped else _unexpected,
+            "record_harness_cli_log": lambda self, token, payload: None,
         },
     )()
     return manager
