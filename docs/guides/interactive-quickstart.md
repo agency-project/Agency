@@ -23,11 +23,11 @@ Agency's options go before the command; everything after the command is the
 CLI's.
 
 ```sh
+export AGENCY_API_KEY_INPUT="your-api-key"
 uv run agency \
   --llmconfig.provider=openai \
   --llmconfig.model=gpt-6-luna \
   --llmconfig.base_url=https://router.example/v1 \
-  --llmconfig.api_key=$ROUTER_KEY \
   claude --resume
 ```
 
@@ -43,6 +43,12 @@ field's type: numbers, `true`/`false`, `none`, and JSON for lists and objects.
 | `--NAMESPACE.FIELD=VALUE` | Any agconfig field |
 
 `--llmconfig.model` is required.
+
+Give the model API key in the `AGENCY_API_KEY_INPUT` environment variable, which
+keeps it out of your shell history and the process list. It is used when
+`--llmconfig.api_key` is not given, which takes precedence. Agency removes the
+variable from its environment at launch, so the CLI, its tools and the dashboard
+never see it.
 
 ## 2. What you get
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from agency import cli
@@ -78,6 +80,43 @@ def test_the_cli_arguments_reach_the_config_unchanged():
 def test_a_model_is_required():
     with pytest.raises(entry.UsageError, match="--llmconfig.model"):
         entry.build_config(entry.parse_arguments(["claude"]))
+
+
+def _api_key_after(monkeypatch, *arguments, environment_value=None):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    if environment_value is not None:
+        monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, environment_value)
+    config = entry.build_config(
+        entry.parse_arguments(["--llmconfig.model=m", *arguments, "claude"])
+    )
+    return config.llm.api_key
+
+
+def test_the_api_key_comes_from_the_environment_when_no_option_gives_one(monkeypatch):
+    assert _api_key_after(monkeypatch, environment_value="key-from-environment") == (
+        "key-from-environment"
+    )
+
+
+def test_an_api_key_option_takes_precedence_over_the_environment(monkeypatch):
+    key = _api_key_after(
+        monkeypatch, "--llmconfig.api_key=key-from-option", environment_value="key-from-environment"
+    )
+    assert key == "key-from-option"
+
+
+@pytest.mark.parametrize("environment_value", [None, ""])
+def test_without_a_key_anywhere_the_api_key_stays_unset(monkeypatch, environment_value):
+    assert _api_key_after(monkeypatch, environment_value=environment_value) is None
+
+
+@pytest.mark.parametrize("environment_value", ["key-from-environment", ""])
+@pytest.mark.parametrize("arguments", [(), ("--llmconfig.api_key=key-from-option",)])
+def test_the_api_key_variable_is_removed_from_the_environment(
+    monkeypatch, arguments, environment_value
+):
+    _api_key_after(monkeypatch, *arguments, environment_value=environment_value)
+    assert entry.API_KEY_ENVIRONMENT_VARIABLE not in os.environ
 
 
 def test_the_command_chooses_the_harness():

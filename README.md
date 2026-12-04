@@ -129,8 +129,9 @@ the command; everything after the command is the CLI's.
 
 ```bash
 uv run agency install-harnesses claude_code codex grok kimi opencode
+export AGENCY_API_KEY_INPUT="your-api-key"
 uv run agency --llmconfig.provider=openai --llmconfig.model=gpt-6-luna \
-  --llmconfig.base_url=https://router.example/v1 --llmconfig.api_key=$KEY \
+  --llmconfig.base_url=https://router.example/v1 \
   claude --resume
 ```
 
