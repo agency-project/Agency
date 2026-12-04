@@ -6,7 +6,7 @@
   <img alt="Agency logo" src="docs/assets/agency_light_v2.png" width="500">
 </picture>
 
-Live debugging and systems profiling for AI agents.
+Live debugging and systems profiling 
 
 [Getting Started](docs/getting-started.md) · [Documentation](docs/api/index.md) · [Examples](examples/README.md) · [Contributing](CONTRIBUTING.md)
 
