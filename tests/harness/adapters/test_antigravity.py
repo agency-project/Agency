@@ -147,12 +147,6 @@ def test_the_launch_enters_the_interactive_ui_with_the_policy_settings(tmp_path)
     assert "--conversation" not in driver.argv
 
 
-def test_the_launch_writes_its_own_log_inside_the_isolated_home(tmp_path):
-    driver = _driver(tmp_path)
-    assert driver.argv[driver.argv.index("--log-file") + 1] == str(driver.cli_log_path)
-    assert driver.cli_log_path.parent == tmp_path
-
-
 def test_the_launch_directory_is_trusted(tmp_path):
     driver = _driver(tmp_path)
     driver.cwd = "/elsewhere"

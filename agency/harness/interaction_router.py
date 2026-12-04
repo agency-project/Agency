@@ -12,8 +12,6 @@ full design."""
 from __future__ import annotations
 
 import asyncio
-import logging
-import time
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Request
@@ -24,73 +22,30 @@ from .common import extract_bearer_token
 if TYPE_CHECKING:
     from .clients.host_services_client import HostServicesClient
 
-_LOGGER = logging.getLogger(__name__)
-
-
-async def _record_admission_failure(bridge: "HostServicesClient", payload: dict) -> None:
-    """Best effort: if the host cannot be reached either, only this process's log has it."""
-    try:
-        await asyncio.to_thread(bridge.record_hook_admission_failure, payload)
-    except Exception as exc:  # noqa: BLE001 - recording a failure must never become another one
-        _LOGGER.warning(
-            "could not record a hook admission failure (%s): %r", payload.get("stage"), exc
-        )
-
 
 def build_router(bridge: "HostServicesClient") -> APIRouter:
     router = APIRouter()
 
     @router.post("/agpolicy/check_tool")
     async def agpolicy_check_tool(request: Request):
-        started = time.monotonic()
         token = extract_bearer_token(request)
         if not token or not bridge.validate_token(token):
-            reason = "unknown or missing bearer token"
-            await _record_admission_failure(
-                bridge, {"stage": "token_rejected", "reason": reason, "tool_name": None}
+            return JSONResponse(
+                {"decision": "deny", "reason": "unknown or missing bearer token"}, status_code=401
             )
-            return JSONResponse({"decision": "deny", "reason": reason}, status_code=401)
-        tool_name = None
-        try:
-            body = await request.json()
-            tool_name = body.get("tool_name", "")
-            decision = await asyncio.to_thread(
-                bridge.check_tool_policy,
-                token,
-                tool_name,
-                body.get("tool_input") or {},
-                **({"annotation": body["annotation"]} if "annotation" in body else {}),
-                **(
-                    {"model_tool_call_id": body["model_tool_call_id"]}
-                    if body.get("model_tool_call_id")
-                    else {}
-                ),
-            )
-        except Exception as exc:  # noqa: BLE001 - every failure becomes a recorded, explained deny
-            reason = f"admission failed in the harness manager: {type(exc).__name__}: {exc}"
-            _LOGGER.warning("denying tool %r: %s", tool_name, reason, exc_info=True)
-            await _record_admission_failure(
-                bridge,
-                {
-                    "stage": "host_call_failed",
-                    "reason": reason,
-                    "tool_name": tool_name,
-                    "seconds_waited": round(time.monotonic() - started, 3),
-                },
-            )
-            return JSONResponse({"decision": "deny", "reason": reason})
-        if await request.is_disconnected():
-            await _record_admission_failure(
-                bridge,
-                {
-                    "stage": "hook_gone_before_answer",
-                    "reason": "the hook closed its connection before the answer was sent",
-                    "tool_name": tool_name,
-                    "seconds_waited": round(time.monotonic() - started, 3),
-                    "host_decision": decision.get("decision"),
-                    "call_id": decision.get("call_id"),
-                },
-            )
+        body = await request.json()
+        decision = await asyncio.to_thread(
+            bridge.check_tool_policy,
+            token,
+            body.get("tool_name", ""),
+            body.get("tool_input") or {},
+            **({"annotation": body["annotation"]} if "annotation" in body else {}),
+            **(
+                {"model_tool_call_id": body["model_tool_call_id"]}
+                if body.get("model_tool_call_id")
+                else {}
+            ),
+        )
         return JSONResponse(decision)
 
     @router.post("/agpolicy/complete_tool")

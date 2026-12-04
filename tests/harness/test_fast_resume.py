@@ -96,12 +96,9 @@ def test_persistent_adapter_uses_the_restored_process_token(monkeypatch):
             seen.append(("policy", token))
             return object()
 
-        def record_harness_cli_log(self, token, payload):
-            seen.append(("cli_log", token))
-
     manager._harness_api = HarnessApi()
 
-    def run_adapter(*args, record_harness_cli_log):
+    def run_adapter(*args):
         seen.append(("adapter", args[-1]))
         return HarnessAttemptResult(ok=True)
 

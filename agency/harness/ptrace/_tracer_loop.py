@@ -58,12 +58,6 @@ class SeccompStop:
     address: "str | None" = None
     port: "int | None" = None
     file_access: "dict | None" = None
-    # The socket a connect or getsockopt acts on.
-    socket_fd: "int | None" = None
-    # For a getsockopt: (level, option name, address of the value it fills in), and the
-    # 32-bit value it returned, read before the program resumes.
-    socket_option: "tuple[int, int, int] | None" = None
-    socket_option_value: "int | None" = None
 
 
 @dataclass
@@ -222,8 +216,7 @@ def _resolve_syscall_args(
     elif syscall_nr in (pt.SYSCALL_NUMBERS["connect"], pt.SYSCALL_NUMBERS["bind"]):
         # int connect/bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen)
         address, port = pt.read_sockaddr(pid, regs.rsi, regs.rdx)
-        path = pt.read_unix_socket_path(pid, regs.rsi, regs.rdx) if address is None else None
-        output = None, None, path, address, port
+        output = None, None, None, address, port
     elif syscall_nr == pt.SYSCALL_NUMBERS["sendto"]:
         # ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
         #                const struct sockaddr *dest_addr, socklen_t addrlen)
@@ -245,14 +238,13 @@ class TracerLoop:
         syscalls: "list[str] | tuple[str, ...]",
         syscall_hook: "Callable[[SeccompStop], StopDecision]",
         poll_interval_s: float = 0.002,
-        syscall_exit_hook: "Callable[[SeccompStop, str | None, int | None], None] | None" = None,
+        syscall_exit_hook: "Callable[[SeccompStop, str | None, int], None] | None" = None,
         file_access: bool = False,
         checkpointable: bool = False,
         time_control: bool = False,
         time_realtime: bool = False,
         gpu_wait_hook: "Callable[[SeccompStop], dict[str, str] | None] | None" = None,
         gpu_exit_hook: "Callable[[int], None] | None" = None,
-        time_control_event_hook: "Callable[[dict], None] | None" = None,
     ) -> None:
         self._syscalls = tuple(syscalls)
         self._syscall_hook = syscall_hook
@@ -263,13 +255,7 @@ class TracerLoop:
         # as before this existed.
         self._syscall_exit_hook = syscall_exit_hook
         self._file_access = file_access
-        # Called with a description of each task time control could not serve.
-        self._time_control_event_hook = time_control_event_hook
-        self._time = (
-            TimeController(time_realtime, report=self._report_time_control)
-            if time_control
-            else None
-        )
+        self._time = TimeController(time_realtime) if time_control else None
         # An exec that needs GPUs waits parked while a worker thread asks the host, with the tree frozen.
         self._gpu_wait_hook = gpu_wait_hook
         self._gpu_exit_hook = gpu_exit_hook
@@ -367,27 +353,9 @@ class TracerLoop:
         self._exec_log: "list[tuple[int, str | None]]" = []
         self._exit_log: "list[tuple[int, int]]" = []
 
-    def _report_time_control(self, event: dict) -> None:
-        """Pass a time-control event to its hook; reporting must never disturb the tracer."""
-        if self._time_control_event_hook is None:
-            return
-        try:
-            self._time_control_event_hook(event)
-        except Exception:
-            logging.getLogger(__name__).exception("recording a time-control event failed")
-
     def _kill_task_without_scratch_mapping(self, pid: int, error: ScratchMappingError) -> None:
         """Kill a task whose image would run with timers that are not virtualized."""
         logging.getLogger(__name__).error("killing pid %d: %s", pid, error)
-        self._report_time_control(
-            {
-                "operation": "scratch_mapping",
-                "pid": pid,
-                "executable": _kernel_executable_path(pid),
-                "reason": str(error),
-                "action": "the process was killed",
-            }
-        )
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -1219,14 +1187,6 @@ class TracerLoop:
             address=address,
             port=port,
         )
-        if name in ("connect", "getsockopt"):
-            stop.socket_fd = ctypes.c_int(regs.rdi).value
-        if name == "getsockopt":
-            stop.socket_option = (
-                ctypes.c_int(regs.rsi).value,
-                ctypes.c_int(regs.rdx).value,
-                regs.r10,
-            )
         if self._file_access and name in ("read", "pread64", "readv"):
             from .file_access import fd_metadata
 
@@ -1340,14 +1300,6 @@ class TracerLoop:
         try:
             regs = pt.get_regs(pid)
             return_value = ctypes.c_longlong(regs.rax).value
-            if return_value == 0 and stop.socket_option is not None:
-                # Read before the restart: the program may overwrite the value at once.
-                try:
-                    stop.socket_option_value = struct.unpack(
-                        "<i", pt.read_bytes(pid, stop.socket_option[2], 4)
-                    )[0]
-                except (OSError, struct.error):
-                    pass
         except OSError:
             # Tracee may have raced ahead to exit between the exit-stop
             # notification and this GETREGS -- best-effort, skip reporting
@@ -1444,7 +1396,7 @@ class TracerLoop:
             self._pending_clone_pids.discard(pid)
             self._pending_exec_paths.pop(pid, None)
             self._pending_exec_environment.pop(pid, None)
-            unreported_syscall = self._pending_syscall_exit.pop(pid, None)
+            self._pending_syscall_exit.pop(pid, None)
             self._gpu_waiting.pop(pid, None)
             self._vfork_blocked_parents.pop(pid, None)
             self._options_applied.discard(pid)
@@ -1463,15 +1415,6 @@ class TracerLoop:
             callbacks = list(self._exit_callbacks) if was_process else []
         for cb in callbacks:
             cb(pid, exit_code)
-        if unreported_syscall is not None and self._syscall_exit_hook is not None:
-            # The task ended inside an admitted syscall, so its result is unknown.
-            stop, call_id = unreported_syscall
-            try:
-                self._syscall_exit_hook(stop, call_id, None)
-            except Exception:  # noqa: BLE001 - telemetry about a dead task never stops the tracer
-                logging.getLogger(__name__).warning(
-                    "could not report the unfinished %s of pid %d", stop.syscall, pid, exc_info=True
-                )
         if pid in self._gpu_holders:
             self._gpu_holders.discard(pid)
             if self._gpu_exit_hook is not None:

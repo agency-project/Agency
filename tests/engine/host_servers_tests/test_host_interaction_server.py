@@ -400,48 +400,6 @@ def test_build_app_check_syscall_route_denies_when_hook_raises():
     assert "boom" in body["reason"]
 
 
-def _connect_request(**extra):
-    return {
-        "syscall": "connect",
-        "pid": 1,
-        "tid": 1,
-        "argv": None,
-        "envp": None,
-        "path": None,
-        "timestamp": 0.0,
-        **extra,
-    }
-
-
-def test_build_app_check_syscall_route_keeps_a_well_formed_caller_chosen_call_id():
-    logger = _FakeDataLogger()
-    client = TestClient(_make_server(data_logger=logger).build_app())
-    call_id = "0123456789abcdef0123456789abcdef"
-
-    response = client.post("/check_syscall", json=_connect_request(call_id=call_id))
-    assert response.json()["call_id"] == call_id
-    client.post(
-        "/complete_syscall",
-        json={"call_id": call_id, "return_value": -111, "error": "ECONNREFUSED"},
-    )
-
-    recorded = {kind: payload for kind, payload, *_ in logger.events if kind.startswith("syscall")}
-    assert recorded["syscall_call"]["call_id"] == call_id
-    assert recorded["syscall_result"]["call_id"] == call_id
-    assert recorded["syscall_result"]["return_value"] == -111
-    assert recorded["syscall_result"]["error"] == "ECONNREFUSED"
-
-
-def test_build_app_check_syscall_route_ignores_a_malformed_call_id():
-    client = TestClient(_make_server().build_app())
-
-    for malformed in ("short", "G" * 32, "A" * 32, 123, ["a" * 32]):
-        response = client.post("/check_syscall", json=_connect_request(call_id=malformed))
-        returned = response.json()["call_id"]
-        assert returned != malformed
-        assert isinstance(returned, str) and len(returned) == 32
-
-
 # ---------------------------------------------------------------------------
 # record_event / record_span
 # ---------------------------------------------------------------------------

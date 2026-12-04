@@ -217,38 +217,6 @@ def test_adapter_session_blob_crosses_daemon_protocol(monkeypatch, sandbox_paylo
     assert base64.b64decode(result.session_blob_b64) == b"updated session state"
 
 
-def test_an_adapter_records_its_cli_log_under_the_attempt_token(monkeypatch):
-    recorded = []
-
-    class FakeAdapter(HarnessAdapter):
-        def run_daemon_attempt(self, runtime, **kwargs):
-            runtime.record_cli_log({"text": "started"})
-            return AttemptResult(ok=True)
-
-    monkeypatch.setattr(
-        HarnessAdapter,
-        "for_config",
-        classmethod(lambda cls, name, config: FakeAdapter(config)),
-    )
-    request = HarnessAttemptRequest(
-        prompt=PromptPayload("system", "user"), harness="fake", attempt_token="attempt-one"
-    )
-
-    daemon._run_adapter_attempt(
-        request,
-        agconfig(),
-        "http://127.0.0.1:8766",
-        "model",
-        "agent-1",
-        object(),
-        lambda handle: None,
-        lambda handler: None,
-        record_harness_cli_log=lambda token, payload: recorded.append((token, payload)),
-    )
-
-    assert recorded == [("attempt-one", {"text": "started"})]
-
-
 def test_daemon_dispatch_selects_adapter_from_request(monkeypatch):
     request = HarnessAttemptRequest(
         prompt=PromptPayload("system", "user"),
@@ -293,9 +261,6 @@ def test_daemon_dispatch_selects_adapter_from_request(monkeypatch):
             self.events.append(("policy", token))
             return policy
 
-        def record_harness_cli_log(self, token, payload):
-            self.events.append(("cli_log", token))
-
     manager._harness_api = HarnessApi()
     manager._attempt_handler = manager._run_adapter_request
 
@@ -308,8 +273,6 @@ def test_daemon_dispatch_selects_adapter_from_request(monkeypatch):
         syscall_policy,
         register_control_handle,
         register_redirect,
-        *,
-        record_harness_cli_log,
     ):
         seen.append((got_request, config, base_url, model, engine_name, syscall_policy))
         return expected
@@ -521,7 +484,6 @@ def _adapter_request_manager(*, bootstrapped: bool):
             "base_url": "http://127.0.0.1:8766",
             "resolve_model": (lambda self, token: "model") if bootstrapped else _unexpected,
             "syscall_policy": (lambda self, token, **kw: object()) if bootstrapped else _unexpected,
-            "record_harness_cli_log": lambda self, token, payload: None,
         },
     )()
     return manager
@@ -981,105 +943,6 @@ def test_host_syscall_policy_short_circuits_unhooked_syscalls_by_default():
     assert host_services.complete_calls == [("attempt-token", call_id, 0, None)]
 
 
-@pytest.mark.parametrize(
-    "return_value, expected_error",
-    [
-        (0, None),
-        (-111, "ECONNREFUSED"),
-        (-101, "ENETUNREACH"),
-        (-115, None),  # a non-blocking connect that has started is not a failure
-        (None, None),
-        (-99999, None),  # not an errno: nothing to name
-    ],
-)
-def test_background_admission_completion_reports_the_return_value_and_error_name(
-    return_value, expected_error
-):
-    import threading
-    from types import SimpleNamespace
-
-    from agency.harness.daemon import _HostSyscallPolicy
-
-    completed = threading.Event()
-    recorded = []
-
-    class _FakeHostServices:
-        def check_syscall_policy(self, token, syscall, call_id=None):
-            return (True, None, call_id)
-
-        def complete_syscall_policy(self, token, call_id, return_value, error=None):
-            recorded.append((return_value, error))
-            completed.set()
-
-    policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
-    call_id = policy.check(None, SimpleNamespace(syscall="connect"))[2]
-
-    policy.check_completion(None, call_id, return_value)
-
-    assert completed.wait(timeout=5)
-    assert recorded == [(return_value, expected_error)]
-
-
-def test_background_completion_is_sent_only_after_its_admission_was_recorded():
-    import threading
-    from types import SimpleNamespace
-
-    from agency.harness.daemon import _HostSyscallPolicy
-
-    release_admission = threading.Event()
-    completed = threading.Event()
-    order = []
-
-    class _FakeHostServices:
-        def check_syscall_policy(self, token, syscall, call_id=None):
-            assert release_admission.wait(timeout=5)
-            order.append("admitted")
-            return (True, None, call_id)
-
-        def complete_syscall_policy(self, token, call_id, return_value, error=None):
-            order.append(("completed", return_value, error))
-            completed.set()
-
-    policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
-    call_id = policy.check(None, SimpleNamespace(syscall="connect"))[2]
-    policy.check_completion(None, call_id, -111)  # reported while the admission is still running
-    assert order == []
-
-    release_admission.set()
-    assert completed.wait(timeout=5)
-    assert order == ["admitted", ("completed", -111, "ECONNREFUSED")]
-
-
-def test_background_completion_is_dropped_when_its_admission_was_never_recorded(monkeypatch):
-    import concurrent.futures
-    from types import SimpleNamespace
-
-    from agency.harness import daemon
-    from agency.harness.daemon import _HostSyscallPolicy
-
-    class _InlinePool:
-        def submit(self, function, *args):
-            future = concurrent.futures.Future()
-            future.set_result(function(*args))
-            return future
-
-    monkeypatch.setattr(daemon, "_SYSCALL_LOG_POOL", _InlinePool())
-    completions = []
-
-    class _FakeHostServices:
-        def check_syscall_policy(self, token, syscall, call_id=None):
-            raise RuntimeError("host unreachable")
-
-        def complete_syscall_policy(self, token, call_id, return_value, error=None):
-            completions.append(call_id)
-
-    policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
-    call_id = policy.check(None, SimpleNamespace(syscall="bind"))[2]
-    policy.check_completion(None, call_id, 0)
-
-    assert completions == []
-
-
 def test_host_syscall_policy_short_circuits_to_deny_when_default_to_deny_set():
     from types import SimpleNamespace
 
@@ -1310,65 +1173,3 @@ def test_harness_manager_reads_the_config_port_list_when_no_argument_is_given():
         assert manager._harness_api._port == 19441
     finally:
         manager._harness_api.stop()
-
-
-@pytest.mark.parametrize("host_available", [True, False])
-def test_time_control_events_are_recorded_with_the_host_and_never_raise(
-    monkeypatch, host_available
-):
-    import concurrent.futures
-
-    from agency.harness import daemon
-    from agency.harness.daemon import _HostSyscallPolicy
-
-    class _InlinePool:
-        def submit(self, function, *args):
-            future = concurrent.futures.Future()
-            future.set_result(function(*args))
-            return future
-
-    monkeypatch.setattr(daemon, "_SYSCALL_LOG_POOL", _InlinePool())
-    recorded = []
-
-    class _FakeHostServices:
-        def record_time_control_degraded(self, token, payload):
-            if not host_available:
-                raise RuntimeError("host unreachable")
-            recorded.append((token, payload))
-
-    policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
-    payload = {"operation": "scratch_mapping", "pid": 7, "reason": "ENOMEM"}
-    policy.record_time_control_event(payload)
-    assert recorded == ([("attempt-token", payload)] if host_available else [])
-
-
-def test_connection_outcomes_are_recorded_with_the_host_and_never_raise(monkeypatch):
-    import concurrent.futures
-
-    from agency.harness import daemon
-    from agency.harness.daemon import _HostSyscallPolicy
-
-    class _InlinePool:
-        def submit(self, function, *args):
-            future = concurrent.futures.Future()
-            future.set_result(function(*args))
-            return future
-
-    monkeypatch.setattr(daemon, "_SYSCALL_LOG_POOL", _InlinePool())
-    recorded = []
-
-    class _FakeHostServices:
-        available = True
-
-        def record_connection_outcome(self, token, payload):
-            if not self.available:
-                raise RuntimeError("host unreachable")
-            recorded.append((token, payload))
-
-    host = _FakeHostServices()
-    policy = _HostSyscallPolicy(host, "attempt-token")
-    payload = {"call_id": "call-1", "outcome": "ECONNREFUSED"}
-    policy.record_connection_outcome(payload)
-    host.available = False
-    policy.record_connection_outcome(payload)
-    assert recorded == [("attempt-token", payload)]

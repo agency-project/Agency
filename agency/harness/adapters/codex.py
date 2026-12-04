@@ -491,10 +491,6 @@ def _provider_error_response(exc):
     return None
 
 
-# Where, under its home, Codex is told to write its own log file.
-CODEX_LOG_DIRECTORY = "log"
-
-
 class CodexDriver(_HookPtyDriver):
     name = "codex"
     require_completion_signal = True
@@ -530,7 +526,6 @@ class CodexDriver(_HookPtyDriver):
             runtime.token,
             has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
         )["mcpServers"]
-        self.cli_log_path = self.root / CODEX_LOG_DIRECTORY / "codex-tui.log"
         with (self.root / "config.toml").open("a") as config:
             config.write('\n[projects."/workspace"]\ntrust_level = "trusted"\n')
         self.env.update(CODEX_HOME=str(self.root), AGENCY_PROXY_API_KEY=runtime.token)
@@ -658,9 +653,6 @@ class CodexAdapter(HarnessAdapter):
         context_limit: "int | None" = None,
     ) -> None:
         toml_text = f'model = "{model}"\nmodel_provider = "{self._PROVIDER_NAME}"\n'
-        # Without a log directory Codex keeps its own log in a database, not a file.
-        log_directory = Path(config_home) / CODEX_LOG_DIRECTORY
-        toml_text += f"log_dir = {json.dumps(str(log_directory))}\n"
         for config_name, field in (
             ("model_reasoning_effort", "reasoning_effort"),
             ("model_reasoning_summary", "reasoning_summary"),

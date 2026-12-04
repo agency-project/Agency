@@ -49,15 +49,7 @@ class GrokDriver(_HookPtyDriver):
             has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
         )["mcpServers"]
         self.env["GROK_HOME"] = str(self.root)
-        self.cli_log_path = self.root / "grok_debug.log"
-        self.argv += [
-            "--no-alt-screen",
-            "--always-approve",
-            "--no-memory",
-            "--no-plan",
-            "--debug-file",
-            str(self.cli_log_path),
-        ]
+        self.argv += ["--no-alt-screen", "--always-approve", "--no-memory", "--no-plan"]
         if not adapter.agconfig.harness_adapter.allow_subagents:
             self.argv += ["--no-subagents"]
         if max_steps is not None:

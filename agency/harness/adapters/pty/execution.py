@@ -18,10 +18,6 @@ from ..base import AttemptResult
 
 
 MAX_SESSION_BYTES = 64 * 1024 * 1024
-# A CLI's own log is recorded in parts of at most this many bytes.
-CLI_LOG_PART_BYTES = 1024 * 1024
-# What a recorded CLI log shows in place of the attempt token.
-CLI_LOG_TOKEN_PLACEHOLDER = "[attempt token]"
 
 
 def restore_session(root, harness, session_id, blob):
@@ -160,8 +156,6 @@ class PtyExecution:
         self._cleanup_callbacks = tuple(cleanup_callbacks)
         self._closed = False
         self._launched = False
-        # Bytes of each CLI log file already recorded, by path.
-        self._cli_log_recorded_bytes = {}
         self.INPUT_TIMEOUT = driver.INPUT_TIMEOUT
         self.START_TIMEOUT = driver.START_TIMEOUT
         self.ATTEMPT_TIMEOUT = driver.ATTEMPT_TIMEOUT
@@ -305,56 +299,6 @@ class PtyExecution:
                             output = False
         return output
 
-    def _record_cli_log(self):
-        """Record what the CLI added to its own logs since the last attempt; best effort."""
-        record = getattr(self.runtime, "record_cli_log", None)
-        files = getattr(self.driver, "cli_log_files", None)
-        if record is None or files is None:
-            return
-        try:
-            for path in files():
-                self._record_cli_log_file(path, record)
-        except Exception as exc:  # noqa: BLE001 - the log is evidence, never the attempt's outcome
-            print(f"[{self.driver.name}] WARNING: recording the CLI's own log failed: {exc!r}")
-
-    def _record_cli_log_file(self, path, record):
-        start = self._cli_log_recorded_bytes.get(path, 0)
-        try:
-            with open(path, "rb") as log:
-                log.seek(start)
-                data = log.read()
-        except FileNotFoundError:
-            return
-        # A debug log can echo the attempt token; it is replaced, never recorded.
-        token = getattr(self.runtime, "token", None)
-        token_bytes = token.encode() if token else b""
-        token_starts = []
-        if token_bytes:
-            found = data.find(token_bytes)
-            while found != -1:
-                token_starts.append(found)
-                found = data.find(token_bytes, found + 1)
-        begin = 0
-        while begin < len(data):
-            end = min(begin + CLI_LOG_PART_BYTES, len(data))
-            # A part never ends inside the token, so every copy of it is replaced.
-            for token_start in token_starts:
-                if token_start < end < token_start + len(token_bytes):
-                    end = token_start + len(token_bytes)
-            text = data[begin:end].decode("utf-8", errors="replace")
-            if token:
-                text = text.replace(token, CLI_LOG_TOKEN_PLACEHOLDER)
-            record(
-                {
-                    "harness": self.driver.name,
-                    "log_file": str(path.relative_to(self.driver.root)),
-                    "offset": start + begin,
-                    "text": text,
-                }
-            )
-            self._cli_log_recorded_bytes[path] = start + end
-            begin = end
-
     def close(self):
         from ...agharness import cleanup_config_home
 
@@ -491,7 +435,6 @@ class PtyExecution:
         finally:
             with self._lock:
                 self._active = False
-            self._record_cli_log()
             if not (keep_alive and completed):
                 with phase("harness:retire"):
                     self.close()

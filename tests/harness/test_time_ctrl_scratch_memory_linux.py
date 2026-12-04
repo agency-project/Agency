@@ -118,3 +118,27 @@ def test_freezing_never_writes_below_the_stack_of_a_task_with_a_small_stack(tmp_
             os.close(descriptor)
     assert returncode == 0, stderr
     assert "canary_bytes_modified=0" in stdout, stdout
+
+
+def test_a_process_whose_scratch_mapping_fails_is_killed(monkeypatch):
+    """Without its scratch mapping the image would run with timers that are not virtualized."""
+    import sys
+
+    from agency.harness.ptrace.time_ctrl import ScratchMappingError, TimeController
+
+    def failing_mapping(self, pid):
+        raise ScratchMappingError(f"the injected mmap failed in pid {pid}: ENOMEM")
+
+    monkeypatch.setattr(TimeController, "_map_scratch", failing_mapping)
+    handle = agProxyPtrace(
+        agconfig(ptraceconfig(time_control=True)), allow_initial_exec=True
+    ).launch(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        dict(os.environ),
+        policy=type("AllowAll", (), {"check": lambda self, _agent, _event: True})(),
+    )
+    try:
+        _, _, returncode = handle.wait(timeout=60)
+    finally:
+        handle.close()
+    assert returncode == -9
