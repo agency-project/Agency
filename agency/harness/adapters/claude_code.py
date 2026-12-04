@@ -427,6 +427,8 @@ class ClaudeDriver(PtyDriver):
         )
         if max_steps is not None:
             self.argv += ["--max-turns", str(max_steps)]
+        self.cli_log_path = self.root / "claude_debug.log"
+        self.argv += ["--debug-file", str(self.cli_log_path)]
         self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
         if self.context_limit is not None:
             # Otherwise Claude Code sizes auto-compaction for whatever it

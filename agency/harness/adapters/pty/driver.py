@@ -84,6 +84,8 @@ class PtyDriver:
     # Whether idling out the attempt is a failure (the CLI promises a native
     # completion signal) rather than evidence the CLI is done.
     require_completion_signal = False
+    # The log file the CLI writes itself, when _configure asks it for one.
+    cli_log_path = None
 
     def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
         self.root = root
@@ -139,6 +141,10 @@ class PtyDriver:
         the host could not supply one. How the dialect consumes it (model
         catalog, compaction window, provider limits) stays per-harness."""
         return self.context_limit
+
+    def cli_log_files(self):
+        """The log files the CLI writes itself, recorded after each attempt."""
+        return [self.cli_log_path] if self.cli_log_path is not None else []
 
     def prepare_launch(self):
         """Materialize any driver state that depends on the final working directory."""

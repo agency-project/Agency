@@ -21,6 +21,7 @@ equivalent.
 from __future__ import annotations
 
 import os
+import errno
 import logging
 import platform
 import re
@@ -397,6 +398,62 @@ def _isolated_profiler_callback(callback: Callable) -> Callable:
     return invoke
 
 
+def _thread_group_of(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as status:
+            for line in status:
+                if line.startswith("Tgid:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return pid
+
+
+class _ConnectionsInProgress:
+    """Follows non-blocking connects to the result the program itself reads.
+
+    A connect that returns EINPROGRESS says only that the attempt started. The program learns
+    the outcome by reading the socket's error (SO_ERROR) once the socket is writable; that
+    read, seen by the tracer, is the connect's outcome."""
+
+    _LIMIT = 1024
+    _SOL_SOCKET, _SO_ERROR = 1, 4
+
+    def __init__(self) -> None:
+        self._started: "dict[tuple[int, int], tuple]" = {}
+
+    def outcome(self, stop, call_id, return_value) -> "dict | None":
+        key_pid = _thread_group_of(stop.pid)
+        if stop.syscall == "connect":
+            if return_value == -errno.EINPROGRESS and stop.socket_fd is not None:
+                if len(self._started) >= self._LIMIT:
+                    self._started.pop(next(iter(self._started)))
+                self._started[(key_pid, stop.socket_fd)] = (stop, call_id)
+            return None
+        if (
+            stop.syscall != "getsockopt"
+            or stop.socket_option is None
+            or stop.socket_option[:2] != (self._SOL_SOCKET, self._SO_ERROR)
+            or stop.socket_option_value is None
+            or stop.socket_option_value in (errno.EINPROGRESS, errno.EALREADY)
+        ):
+            return None
+        started = self._started.pop((key_pid, stop.socket_fd), None)
+        if started is None:
+            return None
+        connect, connect_call_id = started
+        value = stop.socket_option_value
+        return {
+            "call_id": connect_call_id,
+            "syscall": "connect",
+            "address": connect.address,
+            "port": connect.port,
+            "path": connect.path,
+            "outcome": "connected" if value == 0 else errno.errorcode.get(value, f"errno {value}"),
+            "seconds_to_outcome": round(stop.timestamp - connect.timestamp, 3),
+        }
+
+
 class agProxyPtraceHandle:
     """A single launched, traced process tree. Returned by
     `agProxyPtrace.launch()`; not constructed directly."""
@@ -573,6 +630,11 @@ class agProxyPtrace:
             from .file_access import ACCESS_SYSCALLS, access_result
 
             syscalls = tuple(dict.fromkeys((*syscalls, *ACCESS_SYSCALLS)))
+        connection_outcome_reporter = getattr(policy, "record_connection_outcome", None)
+        if connection_outcome_reporter is not None:
+            # Observed only: the program's own check of a connection's result.
+            syscalls = tuple(dict.fromkeys((*syscalls, "getsockopt")))
+        observed_only_syscalls = frozenset(syscalls) - frozenset(original_syscalls)
         process_profiler = _ProcessLifecycleProfiler.for_active_session(
             ag,
             envp,
@@ -584,7 +646,7 @@ class agProxyPtrace:
         def syscall_hook(stop) -> _TraceDecision:
             nonlocal initial_exec_pending
             # Observer-only traps must not introduce new policy decisions.
-            if track_access and stop.syscall not in original_syscalls:
+            if stop.syscall in observed_only_syscalls:
                 return _TraceDecision(kind="allow")
             # Agency selected this exact root executable and argv.  Consume a
             # one-shot authorization for that launch without granting the
@@ -633,10 +695,24 @@ class agProxyPtrace:
 
         check_completion = getattr(policy, "check_completion", None)
         access_failures = 0
+        connections_in_progress = _ConnectionsInProgress()
+
+        def report_connection_outcome(stop, call_id, return_value) -> None:
+            outcome = connections_in_progress.outcome(stop, call_id, return_value)
+            if outcome is None:
+                return
+            try:
+                connection_outcome_reporter(outcome)
+            except Exception as exc:  # noqa: BLE001 - recording must never disturb the tracer
+                logging.getLogger(__name__).warning(
+                    "recording a connection outcome failed: %r", exc
+                )
 
         def syscall_exit_hook(stop, call_id, return_value) -> None:
             nonlocal access_failures
-            if track_access and stop.syscall in ACCESS_SYSCALLS:
+            if connection_outcome_reporter is not None and return_value is not None:
+                report_connection_outcome(stop, call_id, return_value)
+            if track_access and return_value is not None and stop.syscall in ACCESS_SYSCALLS:
                 payload = access_result(stop, return_value)
                 reporter = getattr(policy, "record_file_access", None)
                 if payload is not None and reporter is not None:
@@ -661,6 +737,9 @@ class agProxyPtrace:
         if self._agconfig is not None and self._agconfig.ptrace.time_control:
             loop_args["time_control"] = True
             loop_args["time_realtime"] = self._agconfig.ptrace.time_realtime
+            time_control_reporter = getattr(policy, "record_time_control_event", None)
+            if time_control_reporter is not None:
+                loop_args["time_control_event_hook"] = time_control_reporter
         wait_for_gpus = getattr(policy, "wait_for_gpus", None)
         if wait_for_gpus is not None:
             loop_args["gpu_wait_hook"] = lambda stop: wait_for_gpus(stop.pid)

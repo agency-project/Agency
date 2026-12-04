@@ -1092,6 +1092,147 @@ def test_retained_unified_pty_prepares_once_and_reuses_handle(runtime, tmp_path,
     handle.close.assert_called_once()
 
 
+def _retained_execution_writing_cli_log(runtime, tmp_path, monkeypatch, lines_per_attempt):
+    driver = FakeDriver(tmp_path)
+    driver.cli_log_path = tmp_path / "cli.log"
+    recorded = []
+    execution = PtyExecution(driver, replace(runtime, record_cli_log=recorded.append))
+    handle = Mock(returncode=None)
+    handle.terminal_screen.return_value = ([""], 0, 0, 0)
+    handle.is_paused.return_value = False
+    monkeypatch.setattr(
+        "agency.harness.ptrace.supervisor.agProxyPtrace.launch", Mock(return_value=handle)
+    )
+    lines = iter(lines_per_attempt)
+
+    def write(data):
+        if data == b"\r":
+            with driver.cli_log_path.open("a") as log:
+                log.write(next(lines))
+            driver.pending += [
+                {"kind": "submit", "turn_id": "turn", "prompt": execution._expected_prompt},
+                {"kind": "stop", "turn_id": "turn", "text": "done"},
+            ]
+
+    handle.write_terminal.side_effect = write
+    return execution, recorded
+
+
+def test_each_attempt_records_only_what_the_cli_added_to_its_own_log(
+    runtime, tmp_path, monkeypatch
+):
+    execution, recorded = _retained_execution_writing_cli_log(
+        runtime, tmp_path, monkeypatch, ["first attempt\n", "second attempt\n"]
+    )
+    try:
+        assert execution.run("first", keep_alive=True).ok
+        assert execution.run("second", keep_alive=True).ok
+    finally:
+        execution.close()
+    assert recorded == [
+        {"harness": "fake", "log_file": "cli.log", "offset": 0, "text": "first attempt\n"},
+        {"harness": "fake", "log_file": "cli.log", "offset": 14, "text": "second attempt\n"},
+    ]
+
+
+def test_a_cli_log_is_recorded_before_a_failed_launch_is_cleaned_up(runtime, tmp_path, monkeypatch):
+    execution, recorded = _retained_execution_writing_cli_log(runtime, tmp_path, monkeypatch, [])
+    execution.driver.is_ready = False
+    execution.START_TIMEOUT = 0.05
+    execution.driver.cli_log_path.write_text("waiting for tools\n")
+    with pytest.raises(RuntimeError):
+        execution.run("prompt")
+    assert [part["text"] for part in recorded] == ["waiting for tools\n"]
+    assert not tmp_path.exists()
+
+
+def test_a_cli_log_that_cannot_be_recorded_does_not_fail_the_attempt(
+    runtime, tmp_path, monkeypatch
+):
+    execution, _ = _retained_execution_writing_cli_log(runtime, tmp_path, monkeypatch, ["a line\n"])
+
+    def unreachable(payload):
+        raise RuntimeError("host unreachable")
+
+    execution.runtime = replace(execution.runtime, record_cli_log=unreachable)
+    assert execution.run("prompt").ok
+
+
+def test_the_attempt_token_is_replaced_in_a_recorded_cli_log(runtime, tmp_path, monkeypatch):
+    monkeypatch.setattr("agency.harness.adapters.pty.execution.CLI_LOG_PART_BYTES", 8)
+    line = f"Authorization: Bearer {runtime.token}\n"
+    execution, recorded = _retained_execution_writing_cli_log(
+        runtime, tmp_path, monkeypatch, [line]
+    )
+    assert execution.run("prompt").ok
+    text = "".join(part["text"] for part in recorded)
+    assert runtime.token not in text
+    assert text == "Authorization: Bearer [attempt token]\n"
+
+
+def test_each_cli_log_file_is_recorded_from_its_own_offset(runtime, tmp_path, monkeypatch):
+    execution, recorded = _retained_execution_writing_cli_log(
+        runtime, tmp_path, monkeypatch, ["first\n", "second\n"]
+    )
+    other = tmp_path / "logs" / "other.log"
+    other.parent.mkdir()
+    other.write_text("other log\n")
+    execution.driver.cli_log_files = lambda: [execution.driver.cli_log_path, other]
+    try:
+        assert execution.run("first", keep_alive=True).ok
+        assert execution.run("second", keep_alive=True).ok
+    finally:
+        execution.close()
+    assert [(part["log_file"], part["offset"], part["text"]) for part in recorded] == [
+        ("cli.log", 0, "first\n"),
+        ("logs/other.log", 0, "other log\n"),
+        ("cli.log", 6, "second\n"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "name, flag, relative_log_path",
+    [
+        ("claude_code", "--debug-file", "claude_debug.log"),
+        ("grok", "--debug-file", "grok_debug.log"),
+        ("codex", None, "log/codex-tui.log"),
+    ],
+)
+def test_a_cli_writes_its_own_log_inside_the_isolated_home(
+    name, flag, relative_log_path, runtime, tmp_path
+):
+    driver = driver_for(
+        HarnessAdapter.for_config(name, runtime.agconfig), runtime, tmp_path, None, None, 4
+    )
+    assert driver.cli_log_files() == [tmp_path / relative_log_path]
+    if flag is not None:
+        assert driver.argv[driver.argv.index(flag) + 1] == str(tmp_path / relative_log_path)
+
+
+def test_opencode_logs_are_every_log_file_in_its_data_directory(runtime, tmp_path):
+    driver = driver_for(
+        HarnessAdapter.for_config("opencode", runtime.agconfig), runtime, tmp_path, None, None, 4
+    )
+    log_directory = tmp_path / "data" / "opencode" / "log"
+    log_directory.mkdir(parents=True)
+    for name in ("opencode.log", "dev.log", "notes.txt"):
+        (log_directory / name).write_text("")
+    assert driver.cli_log_files() == [log_directory / "dev.log", log_directory / "opencode.log"]
+
+
+def test_a_cli_log_is_recorded_in_parts(runtime, tmp_path, monkeypatch):
+    monkeypatch.setattr("agency.harness.adapters.pty.execution.CLI_LOG_PART_BYTES", 4)
+    execution, recorded = _retained_execution_writing_cli_log(
+        runtime, tmp_path, monkeypatch, ["abcdefghij"]
+    )
+    assert execution.run("prompt").ok
+    assert [(part["offset"], part["text"]) for part in recorded] == [
+        (0, "abcd"),
+        (4, "efgh"),
+        (8, "ij"),
+    ]
+
+
 def test_stream_response_sends_keepalive_frames_while_upstream_is_silent():
     import asyncio
     from agency.harness.adapters.streaming import stream_response

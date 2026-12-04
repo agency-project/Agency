@@ -164,11 +164,14 @@ class AntigravityDriver(PtyDriver):
                 "AGPOLICY_HOOK_DIALECT": "antigravity",
             }
         )
+        self.cli_log_path = self.root / "antigravity_cli.log"
         self.argv += [
             "--model",
             cli_model_for(runtime.model),
             "--dangerously-skip-permissions",
             "--disable-slash-commands",
+            "--log-file",
+            str(self.cli_log_path),
         ]
         effort = runtime.agconfig.llm.reasoning_effort
         if effort in _EFFORTS:
