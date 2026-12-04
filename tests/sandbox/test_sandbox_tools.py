@@ -10,17 +10,61 @@ from packaging.utils import canonicalize_name
 
 from agency.harness.adapters.native import NATIVE_REQUIRED_PACKAGES
 from agency.harness.daemon import _REQUIRED_HARNESS_PACKAGES
-from agency.sandbox.sandbox_tools import SANDBOX_PYTHON_PACKAGES
+from agency.sandbox.sandbox_tools import SANDBOX_PYTHON_PACKAGES, _locked_runtime_requirements
 
 
 def _baked_package_names() -> "set[str]":
     return {canonicalize_name(Requirement(r).name) for r in SANDBOX_PYTHON_PACKAGES}
 
 
-def test_the_baked_packages_are_exactly_the_agency_project_dependencies():
+def test_every_agency_project_dependency_is_baked():
     pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
     declared = tomllib.loads(pyproject.read_text())["project"]["dependencies"]
-    assert list(SANDBOX_PYTHON_PACKAGES) == declared
+    assert {canonicalize_name(Requirement(r).name) for r in declared} <= _baked_package_names()
+
+
+def test_every_baked_package_is_pinned_to_its_version_in_uv_lock():
+    lock = tomllib.loads((Path(__file__).resolve().parents[2] / "uv.lock").read_text())
+    locked = {canonicalize_name(package["name"]): package["version"] for package in lock["package"]}
+    for requirement in map(Requirement, SANDBOX_PYTHON_PACKAGES):
+        assert str(requirement.specifier) == f"=={locked[canonicalize_name(requirement.name)]}"
+
+
+def test_a_package_needed_only_on_some_platforms_keeps_its_condition():
+    lock = {
+        "package": [
+            {"name": "agency", "version": "0", "dependencies": [{"name": "click"}]},
+            {
+                "name": "click",
+                "version": "8.0",
+                "dependencies": [{"name": "colorama", "marker": "sys_platform == 'win32'"}],
+            },
+            {"name": "colorama", "version": "0.4"},
+        ]
+    }
+    assert _locked_runtime_requirements(lock) == (
+        "click==8.0",
+        "colorama==0.4 ; ((sys_platform == 'win32'))",
+    )
+
+
+def test_an_extra_brings_in_its_own_packages_and_is_kept_on_the_requirement():
+    lock = {
+        "package": [
+            {
+                "name": "agency",
+                "version": "0",
+                "dependencies": [{"name": "botocore", "extra": ["crt"]}],
+            },
+            {
+                "name": "botocore",
+                "version": "1.0",
+                "optional-dependencies": {"crt": [{"name": "awscrt"}]},
+            },
+            {"name": "awscrt", "version": "0.3"},
+        ]
+    }
+    assert _locked_runtime_requirements(lock) == ("awscrt==0.3", "botocore[crt]==1.0")
 
 
 def test_every_package_the_daemon_requires_is_baked_into_the_sandbox():

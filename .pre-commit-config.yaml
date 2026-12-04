@@ -21,6 +21,13 @@ repos:
         args: ["--fix"]
       - id: ruff-format
 
+  # Fails when uv.lock no longer matches pyproject.toml, instead of rewriting it.
+  - repo: https://github.com/astral-sh/uv-pre-commit
+    rev: 0.8.17
+    hooks:
+      - id: uv-lock
+        args: ["--check"]
+
   - repo: local
     hooks:
       - id: check-cleanup-returns

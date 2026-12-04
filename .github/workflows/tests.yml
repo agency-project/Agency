@@ -72,10 +72,8 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Install dependencies
-        run: |
-          uv venv
-          uv pip install -e .
-          uv pip install -e ".[dev]"
+        # The exact versions in uv.lock, the same ones every later `uv run` step uses.
+        run: uv sync --locked --extra dev --python 3.12
 
       - name: Install harness CLIs
         # Each of the 11 shards downloads the same harness packages from
@@ -137,7 +135,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/agency-1001/chroot_filesystem_templates
-          key: agency-chroot-template-${{ runner.os }}-${{ hashFiles('agency/sandbox/sandbox_tools.py', 'agency/sandbox/chroot_template.py', 'pyproject.toml') }}
+          key: agency-chroot-template-${{ runner.os }}-${{ hashFiles('agency/sandbox/sandbox_tools.py', 'agency/sandbox/chroot_template.py', 'pyproject.toml', 'uv.lock') }}
           restore-keys: |
             agency-chroot-template-${{ runner.os }}-
 
@@ -173,14 +171,16 @@ jobs:
   # (-n auto). The recorded-replay integration tests, which boot a sandbox per harness and
   # backend, take as long as all the rest together, so they have a runner of their own.
   general:
+    # Shown as "integration" and "general", one check per shard.
+    name: ${{ matrix.shard }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - shard: integration_replays
+          - shard: integration
             paths: tests/integration
-          - shard: everything_else
+          - shard: general
             paths: tests --ignore=tests/sandbox --ignore=tests/harness --ignore=tests/integration
     steps:
       - uses: actions/checkout@v4
@@ -194,10 +194,8 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Install dependencies
-        run: |
-          uv venv
-          uv pip install -e .
-          uv pip install -e ".[dev]"
+        # The exact versions in uv.lock, the same ones every later `uv run` step uses.
+        run: uv sync --locked --extra dev --python 3.12
 
       - name: Install harness CLIs
         # Needed by test_golden_execution, which runs real containers with
@@ -228,7 +226,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/agency-1001/chroot_filesystem_templates
-          key: agency-chroot-template-${{ runner.os }}-${{ hashFiles('agency/sandbox/sandbox_tools.py', 'agency/sandbox/chroot_template.py', 'pyproject.toml') }}
+          key: agency-chroot-template-${{ runner.os }}-${{ hashFiles('agency/sandbox/sandbox_tools.py', 'agency/sandbox/chroot_template.py', 'pyproject.toml', 'uv.lock') }}
           restore-keys: |
             agency-chroot-template-${{ runner.os }}-
 
@@ -253,7 +251,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: failed-test-files-general-${{ matrix.shard }}
+          name: failed-test-files-${{ matrix.shard }}
           path: failed-test-files
           retention-days: 14
           if-no-files-found: ignore

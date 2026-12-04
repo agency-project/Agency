@@ -96,7 +96,7 @@ See [configuration and requirements](docs/guides/configuration.md).
 git clone https://github.com/agency-project/agency.git
 cd agency
 uv sync --locked --python 3.12
-agency install-harnesses codex
+uv run agency install-harnesses codex
 
 export OPENAI_API_KEY="your-api-key"
 export OPENAI_MODEL="gpt-6-luna"

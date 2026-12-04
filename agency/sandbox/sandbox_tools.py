@@ -24,29 +24,63 @@ SANDBOX_SYSTEM_PACKAGES = (
 )
 
 
-def _agency_project_dependencies() -> "tuple[str, ...]":
-    """The requirement strings of ``[project].dependencies`` in Agency's own
-    ``pyproject.toml``, exactly as written there (version specifiers and
-    extras included)."""
-    # A wheel carries a copy of pyproject.toml; a source checkout has it at the root.
+def _agency_file(packaged_name: str, checkout_name: str) -> Path:
+    """A file Agency ships beside its code: a wheel carries a copy, a source checkout the original."""
     here = Path(__file__).resolve()
-    for path in (
-        here.parents[1] / "harness" / "_pyproject.toml",
-        here.parents[2] / "pyproject.toml",
-    ):
-        try:
-            project = tomllib.loads(path.read_text()).get("project", {})
-        except (OSError, tomllib.TOMLDecodeError):
+    for path in (here.parents[1] / "harness" / packaged_name, here.parents[2] / checkout_name):
+        if path.is_file():
+            return path
+    raise RuntimeError(f"Agency's {checkout_name} was not found")
+
+
+def _locked_runtime_requirements(lock: dict) -> "tuple[str, ...]":
+    """Every package Agency needs at runtime, pinned to its version in ``uv.lock``.
+
+    Indirect packages are included, and a package needed only on some platforms or
+    Python versions keeps that condition as a marker, for pip to evaluate in the sandbox."""
+    packages = {package["name"]: package for package in lock["package"]}
+    if "agency" not in packages:
+        raise RuntimeError("uv.lock has no entry for agency itself")
+    # Per package: the extras requested of it, and the markers along each path to it.
+    extras: "dict[str, set[str]]" = {}
+    paths: "dict[str, set[tuple[str, ...]]]" = {}
+    pending = [(dependency, ()) for dependency in packages["agency"].get("dependencies", [])]
+    while pending:
+        dependency, conditions = pending.pop()
+        name = dependency["name"]
+        if dependency.get("marker"):
+            conditions = tuple(sorted({*conditions, dependency["marker"]}))
+        requested = set(dependency.get("extra", []))
+        if conditions in paths.get(name, set()) and requested <= extras.get(name, set()):
             continue
-        if project.get("name") == "agency" and project.get("dependencies"):
-            return tuple(str(requirement) for requirement in project["dependencies"])
-    raise RuntimeError("[project].dependencies is missing from Agency's pyproject.toml")
+        paths.setdefault(name, set()).add(conditions)
+        extras.setdefault(name, set()).update(requested)
+        package = packages[name]
+        edges = list(package.get("dependencies", []))
+        for extra in extras[name]:
+            edges += package.get("optional-dependencies", {}).get(extra, [])
+        pending += [(edge, conditions) for edge in edges]
+    requirements = []
+    for name in sorted(paths):
+        requirement = name
+        if extras[name]:
+            requirement += "[" + ",".join(sorted(extras[name])) + "]"
+        requirement += "==" + packages[name]["version"]
+        if () not in paths[name]:
+            requirement += " ; " + " or ".join(
+                "(" + " and ".join(f"({marker})" for marker in path) + ")"
+                for path in sorted(paths[name])
+            )
+        requirements.append(requirement)
+    return tuple(requirements)
 
 
-# Python packages baked into every sandbox: everything Agency itself depends
-# on, so a new dependency in pyproject.toml is baked in without editing this
-# module. Entries are pip requirement strings, not bare names, and must be
-# shell-quoted when placed on a command line.
-SANDBOX_PYTHON_PACKAGES = _agency_project_dependencies()
+# Python packages baked into every sandbox: everything Agency itself needs at
+# runtime, at the exact versions in uv.lock, so the daemon runs what the host
+# is developed and tested with. Entries are pip requirement strings, not bare
+# names, and must be shell-quoted when placed on a command line.
+SANDBOX_PYTHON_PACKAGES = _locked_runtime_requirements(
+    tomllib.loads(_agency_file("_uv.lock", "uv.lock").read_text())
+)
 
 __all__ = ["SANDBOX_SYSTEM_PACKAGES", "SANDBOX_PYTHON_PACKAGES"]

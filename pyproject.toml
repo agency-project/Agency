@@ -44,9 +44,11 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["agency"]
 
-# agency/harness/pins.py reads [tool.agency.harnesses] from this copy.
+# agency/harness/pins.py reads [tool.agency.harnesses] from this copy, and
+# agency/sandbox/sandbox_tools.py bakes the versions in the uv.lock copy.
 [tool.hatch.build.targets.wheel.force-include]
 "pyproject.toml" = "agency/harness/_pyproject.toml"
+"uv.lock" = "agency/harness/_uv.lock"
 
 # The external harness CLIs Agency is verified with. `agency install-harnesses`
 # installs exactly these into ~/.agency/harnesses (or $AGENCY_HARNESS_HOME),

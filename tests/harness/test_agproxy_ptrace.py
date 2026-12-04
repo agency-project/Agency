@@ -18,6 +18,7 @@ import signal
 import sys
 import threading
 import time
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,6 +27,61 @@ import pytest
 from agency.harness.ptrace.supervisor import agProxyPtrace, ptrace_available
 
 ptrace = pytest.mark.usefixtures("ptrace_required")
+
+# Tracer threads already reported, so each is named once: under the test that started it.
+_REPORTED_TRACER_THREADS: "set[int]" = set()
+
+
+def _traced_process_description(thread_names: "list[str]") -> str:
+    pids = sorted(
+        {
+            name.split("-")[1]
+            for name in thread_names
+            if name.count("-") >= 2 and name.split("-")[1].isdigit()
+        }
+    )
+    descriptions = []
+    for pid in pids:
+        try:
+            state = next(
+                line.split(":", 1)[1].strip()
+                for line in Path(f"/proc/{pid}/status").read_text().splitlines()
+                if line.startswith("State:")
+            )
+            command = (
+                Path(f"/proc/{pid}/cmdline")
+                .read_bytes()
+                .replace(b"\0", b" ")
+                .decode(errors="replace")
+            )
+            descriptions.append(f"pid {pid} state {state!r} command {command.strip()!r}")
+        except (OSError, StopIteration):
+            descriptions.append(f"pid {pid} no longer exists")
+    return "; ".join(descriptions) or "no traced pid named by its threads"
+
+
+@pytest.fixture(autouse=True)
+def _report_tracer_threads_outliving_their_test(request):
+    """Warn, naming the test, when a test leaves a tracer thread running after it ends.
+
+    A tracer that outlives its test leaves a traced process behind in this pytest process."""
+    before = {thread.ident for thread in threading.enumerate()}
+    yield
+    lingering = [
+        thread
+        for thread in threading.enumerate()
+        if thread.name.startswith("agproxy_ptrace")
+        and thread.ident not in before
+        and thread.ident not in _REPORTED_TRACER_THREADS
+    ]
+    if lingering:
+        _REPORTED_TRACER_THREADS.update(thread.ident for thread in lingering)
+        names = sorted(thread.name for thread in lingering)
+        warnings.warn(
+            f"{request.node.nodeid} left tracer threads running: {names}; "
+            f"{_traced_process_description(names)}",
+            stacklevel=1,
+        )
 
 
 @pytest.fixture

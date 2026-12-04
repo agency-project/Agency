@@ -14,9 +14,9 @@ files), and the harness side splits into the slow live-CLI PTY tier, the
 container-backed executable tests, ptrace/daemon/MCP/time control, and PTY
 fakes and adapters.
 
-Everything outside tests/sandbox and tests/harness runs in the separate
-"general" job with pytest-xdist, in two shards (tests/integration and the rest)
-named by directory in the workflow, so it needs no shard list.
+Everything outside tests/sandbox and tests/harness runs with pytest-xdist in
+two separate checks named by directory in the workflow, so it needs no shard
+list: "integration" (tests/integration) and "general" (the rest).
 """
 
 from __future__ import annotations
