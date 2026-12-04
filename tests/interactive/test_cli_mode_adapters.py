@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import logging
 import os
 import shlex
+import stat
 import sys
 import tomllib
 
@@ -518,6 +521,7 @@ def test_what_grok_keeps_in_agencys_home_survives_to_the_next_session(tmp_path, 
         assert (agency_home / "remembered.json").read_text() == "kept"
         assert (agency_home / "added_later").resolve() == (real_home / "added_later").resolve()
         assert not os.path.lexists(agency_home / "sessions")
+        assert TOKEN in (agency_home / "config.toml").read_text()
     finally:
         second.cleanup()
 
@@ -542,3 +546,78 @@ def test_a_second_session_at_the_same_time_gets_a_throwaway_home(tmp_path, monke
         assert third.env["GROK_HOME"] == str(agency_home)
     finally:
         third.cleanup()
+
+
+def _agency_home_of(tmp_path, harness):
+    return tmp_path / "home" / ".local/share/agency/cli_homes" / harness
+
+
+@pytest.mark.parametrize("harness", ["grok", "kimi"])
+def test_the_config_written_into_an_agency_home_is_readable_only_by_its_owner(
+    tmp_path, monkeypatch, harness
+):
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / "user-grok"))
+    monkeypatch.setenv("KIMI_CODE_HOME", str(tmp_path / "user-kimi"))
+    home = _agency_home_of(tmp_path, harness)
+    home.mkdir(parents=True)
+    # Leftovers with wider permissions than the new file must not decide its mode.
+    for leftover in ("config.toml", ".config.toml.pending"):
+        (home / leftover).write_text("stale")
+        (home / leftover).chmod(0o666)
+    adapter, config = _unpinned_adapter(harness, tmp_path)
+    previous_umask = os.umask(0)
+    try:
+        launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
+    finally:
+        os.umask(previous_umask)
+    try:
+        assert stat.S_IMODE((home / "config.toml").stat().st_mode) == 0o600
+        assert not (home / ".config.toml.pending").exists()
+    finally:
+        launch.cleanup()
+
+
+def test_grok_config_with_the_session_token_is_removed_when_the_session_ends(tmp_path, monkeypatch):
+    real_home = tmp_path / "user-grok"
+    (real_home / "sessions").mkdir(parents=True)
+    (real_home / "config.toml").write_text('theme = "dark"\n')
+    monkeypatch.setenv("GROK_HOME", str(real_home))
+    adapter, config = _unpinned_adapter("grok", tmp_path)
+    home = _agency_home_of(tmp_path, "grok")
+
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
+    assert TOKEN in (home / "config.toml").read_text()
+    (home / "remembered.json").write_text("kept")
+    launch.cleanup()
+
+    assert not (home / "config.toml").exists()
+    assert not any(
+        TOKEN in path.read_text()
+        for path in home.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    )
+    # What Grok keeps there, and the caller's own files, are untouched.
+    assert (home / "remembered.json").read_text() == "kept"
+    assert (real_home / "config.toml").read_text() == 'theme = "dark"\n'
+    assert (real_home / "sessions").is_dir()
+
+
+def test_a_config_that_cannot_be_removed_does_not_stop_the_rest_of_the_cleanup(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / "user-grok"))
+    adapter, config = _unpinned_adapter("grok", tmp_path)
+    home = _agency_home_of(tmp_path, "grok")
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
+    state_dir = launch.state_dir
+    # Unlinking a directory fails, standing in for any removal error.
+    (home / "config.toml").unlink()
+    (home / "config.toml").mkdir()
+
+    with caplog.at_level(logging.WARNING):
+        launch.cleanup()
+
+    assert "Could not remove" in caplog.text
+    assert not state_dir.exists()
+    with open(home.parent / "grok.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

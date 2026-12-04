@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -469,3 +470,105 @@ def test_catalog_discovers_custom_runs_and_marks_mock_recordings(monkeypatch, tm
     entries = investigator.catalog(str(real), 987654321)
     assert {entry["source"] for entry in entries} == {"recorded", "synthetic"}
     assert all(entry["duration"] == 0 for entry in entries)
+
+
+def _write_run_trace(runs_directory, run_name, summary=None):
+    profiler = runs_directory / run_name / "profiler"
+    profiler.mkdir(parents=True)
+    (profiler / "agprof.trace.json").write_text('{"traceEvents":[]}')
+    if summary is not None:
+        (profiler / "summary.json").write_text(json.dumps(summary))
+    return profiler
+
+
+def _empty_repository(monkeypatch, tmp_path):
+    from agency.observability.agwebui import investigator
+
+    repository = tmp_path.resolve() / "repository"
+    repository.mkdir()
+    monkeypatch.setattr(investigator, "ROOT", repository)
+    return investigator, repository
+
+
+def test_catalog_lists_the_runs_beside_the_current_run_outside_the_repository(
+    monkeypatch, tmp_path
+):
+    investigator, _ = _empty_repository(monkeypatch, tmp_path)
+    runs_directory = tmp_path.resolve() / "runs_outside_repository"
+    current = _write_run_trace(runs_directory, "run_current")
+    _write_run_trace(
+        runs_directory,
+        "run_earlier",
+        summary={"duration_ms": 2500, "coverage": {"engines": {"claude_code": {}}}},
+    )
+    _write_run_trace(runs_directory, "run_earliest")
+
+    entries = investigator.catalog(str(current))
+
+    trace_paths = [entry["path"] for entry in entries]
+    assert sorted(trace_paths) == sorted(
+        str(runs_directory / name / "profiler" / "agprof.trace.json")
+        for name in ("run_current", "run_earlier", "run_earliest")
+    )
+    assert len(set(entry["id"] for entry in entries)) == 3
+    by_run = {Path(entry["path"]).parent.parent.name: entry for entry in entries}
+    assert [name for name, entry in by_run.items() if entry["title"] == "Current run"] == [
+        "run_current"
+    ]
+    earlier = by_run["run_earlier"]
+    assert earlier["duration"] == 2.5
+    assert earlier["harness"] == "claude_code"
+    assert earlier["subtitle"] == "Configured profiler directory"
+
+
+def test_catalog_sibling_scan_matches_only_the_exact_run_layout(monkeypatch, tmp_path):
+    investigator, _ = _empty_repository(monkeypatch, tmp_path)
+    runs_directory = tmp_path.resolve() / "runs_outside_repository"
+    current = _write_run_trace(runs_directory, "run_current")
+    _write_run_trace(runs_directory, "run_matched")
+    unmatched_traces = [
+        runs_directory / "run_nested" / "inner" / "profiler" / "agprof.trace.json",
+        runs_directory / "run_other_folder" / "logs" / "agprof.trace.json",
+        runs_directory / "run_other_file" / "profiler" / "other.trace.json",
+        runs_directory / "profiler" / "agprof.trace.json",
+        runs_directory / "agprof.trace.json",
+    ]
+    for trace in unmatched_traces:
+        trace.parent.mkdir(parents=True, exist_ok=True)
+        trace.write_text('{"traceEvents":[]}')
+    (runs_directory / "stray_file.txt").write_text("not a run")
+
+    entries = investigator.catalog(str(current))
+
+    assert sorted(entry["path"] for entry in entries) == sorted(
+        str(runs_directory / name / "profiler" / "agprof.trace.json")
+        for name in ("run_current", "run_matched")
+    )
+
+
+@pytest.mark.parametrize("runs_directory_name", ["agency_runs", "runs"])
+def test_catalog_lists_each_run_once_when_the_runs_directory_is_in_the_repository(
+    monkeypatch, tmp_path, runs_directory_name
+):
+    investigator, repository = _empty_repository(monkeypatch, tmp_path)
+    runs_directory = repository / runs_directory_name
+    current = _write_run_trace(runs_directory, "run_current")
+    _write_run_trace(runs_directory, "run_earlier")
+
+    entries = investigator.catalog(str(current))
+
+    assert sorted(entry["path"] for entry in entries) == sorted(
+        str(runs_directory / name / "profiler" / "agprof.trace.json")
+        for name in ("run_current", "run_earlier")
+    )
+    by_run = {Path(entry["path"]).parent.parent.name: entry for entry in entries}
+    assert by_run["run_current"]["title"] == "Current run"
+    assert by_run["run_earlier"]["title"] != "Current run"
+    assert by_run["run_earlier"]["subtitle"] == f"{runs_directory_name}/run_earlier/profiler"
+
+
+def test_catalog_with_a_profile_directory_that_does_not_exist_lists_nothing(monkeypatch, tmp_path):
+    investigator, _ = _empty_repository(monkeypatch, tmp_path)
+    missing = tmp_path.resolve() / "absent_runs" / "run_current" / "profiler"
+
+    assert investigator.catalog(str(missing)) == []

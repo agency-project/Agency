@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime
 import fcntl
 import json
+import logging
 import os
 import re
 import shlex
@@ -121,7 +122,8 @@ def home_with_replaced_files(
     of the caller's *real_home* is linked, so sessions, credentials and caches
     stay shared, except the *unshared* names that would tie the CLI to another
     running instance. *replacements* maps file names to the text they get
-    instead. Anything else already in *private_home* is left as it is."""
+    instead, readable only by the owner. Anything else already in *private_home*
+    is left as it is."""
     private_home.mkdir(parents=True, exist_ok=True)
     for entry in private_home.iterdir():
         stale = entry.is_symlink() and (
@@ -139,7 +141,11 @@ def home_with_replaced_files(
             target.symlink_to(entry)
     for name, text in replacements.items():
         pending = private_home / f".{name}.pending"
-        pending.write_text(text)
+        pending.unlink(missing_ok=True)
+        # Created owner-only, so the text is never readable by others, even briefly.
+        descriptor = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w") as stream:
+            stream.write(text)
         os.replace(pending, private_home / name)
     return private_home
 
@@ -160,6 +166,19 @@ def cli_home(name: str, state_dir: Path, cleanups: "list[Callable[[], None]]") -
         return state_dir / f"{name}-home"
     cleanups.append(lock.close)
     return root / name
+
+
+def discard_at_cleanup(path: Path, cleanups: "list[Callable[[], None]]") -> None:
+    """Delete *path* when the session's cleanups run. Added after the home's
+    lock, it runs before the lock is released, so no later session can race it."""
+
+    def discard() -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logging.getLogger(__name__).warning("Could not remove %s: %s", path, type(exc).__name__)
+
+    cleanups.append(discard)
 
 
 def policy_environment(runtime, state_dir: Path) -> "dict[str, str]":
