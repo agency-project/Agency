@@ -268,7 +268,8 @@ class TestChrootDestroyRetry:
         backend._watched_pids = {}
         backend._checkpoint_image = None
         backend._accumulator_dir = None
-        backend._root = tmp_path / "sandbox"
+        backend._jail_dir = tmp_path / "sandbox"
+        (backend._jail_dir / "root").mkdir(parents=True)
         backend.rm_container.side_effect = [RuntimeError("removal failed"), None]
         with pytest.raises(RuntimeError, match="removal failed"):
             _ChrootBackend.destroy(backend)
@@ -277,6 +278,7 @@ class TestChrootDestroyRetry:
         _ChrootBackend.destroy(backend)
         assert backend._destroyed
         assert backend.rm_container.call_count == 2
+        assert not backend._jail_dir.exists()
 
 
 class TestChrootStopAndRemove:
@@ -1296,6 +1298,10 @@ class TestConfiguredMountFailureIsFatal:
     """A configured mount (for example the harness gateway) that fails to
     mount must stop the jail command loudly, not run on without it."""
 
+    _FAIL_ONLY_THE_GATEWAY_MOUNT = (
+        'case "$*" in *host_gateway*) echo "mount: permission denied" >&2; exit 32;; esac'
+    )
+
     @staticmethod
     def _run_setup(tmp_path, mount_stub_body):
         bin_dir = tmp_path / "bin"
@@ -1315,7 +1321,7 @@ class TestConfiguredMountFailureIsFatal:
         )
 
     def test_a_failed_configured_mount_stops_the_script_and_reports_why(self, tmp_path):
-        result = self._run_setup(tmp_path, "echo 'mount: permission denied' >&2; exit 32")
+        result = self._run_setup(tmp_path, self._FAIL_ONLY_THE_GATEWAY_MOUNT)
         assert result.returncode == 97
         assert "command-ran" not in result.stdout
         assert "agency jail setup: mount" in result.stderr
@@ -1326,6 +1332,13 @@ class TestConfiguredMountFailureIsFatal:
         assert result.returncode == 0
         assert result.stdout == "command-ran\n"
         assert result.stderr == ""
+
+    def test_a_failed_workspace_mount_stops_the_script_and_reports_why(self, tmp_path):
+        stub_body = 'case "$*" in *workspace*) echo "mount: busy" >&2; exit 32;; esac'
+        result = self._run_setup(tmp_path, stub_body)
+        assert result.returncode == 97
+        assert "command-ran" not in result.stdout
+        assert "/jail/workspace failed: mount: busy" in result.stderr
 
     def test_a_failing_dev_bind_alone_does_not_stop_the_script(self, tmp_path):
         stub_body = 'case "$*" in *--rbind*) exit 0;; *) echo noise >&2; exit 1;; esac'
@@ -1381,20 +1394,20 @@ class TestJailFilesystem:
         yield sb
         sb.destroy()
 
-    def test_system_directories_are_writable_own_copies_not_host_mounts(self, sb):
-        """The jail owns its filesystem (a template copy), so every top-level
-        directory the template provides accepts writes and stays isolated
-        from the host and from the shared template: a file created inside
-        the jail must not appear in either."""
+    def test_system_directories_are_writable_and_isolated_from_the_template_and_host(self, sb):
+        """The jail owns its filesystem (an overlay over the shared template, or
+        a copy), so every top-level directory the template provides accepts
+        writes and stays isolated from the host and from the shared template:
+        a file created inside the jail must not appear in either."""
         from agency.sandbox.chroot_template import chroot_template_dir
 
         sb._ensure_started()
         template = chroot_template_dir()
         # Directories the jail setup mounts or creates itself, so their
-        # contents are not the template copy's own.
+        # contents are not the template's own.
         setup_managed = {"dev", "proc", "workspace"}
         top_level_names = sorted(
-            entry.name for entry in sb._root.iterdir() if entry.name not in setup_managed
+            entry.name for entry in template.iterdir() if entry.name not in setup_managed
         )
         probed: "list[str]" = []
         failures: "list[str]" = []
@@ -1619,3 +1632,351 @@ class TestTemplatePythonPin:
         before = chroot_template._template_marker_name()
         monkeypatch.setattr(chroot_template, pin, other_value)
         assert chroot_template._template_marker_name() != before
+
+
+# ---------------------------------------------------------------------------
+# The jail root as an overlay over the shared template: only what the agent
+# writes outside /workspace is stored per jail.
+# ---------------------------------------------------------------------------
+
+
+def _small_template(path: Path) -> Path:
+    (path / "usr" / "bin").mkdir(parents=True)
+    (path / "usr" / "bin" / "tool").write_text("tool")
+    (path / "bin").symlink_to("usr/bin")
+    return path
+
+
+@pytest.fixture
+def overlay_jail(monkeypatch, tmp_path):
+    """A backend that materializes against a tiny template with overlay mounts on."""
+    template = _small_template(tmp_path / "template")
+    monkeypatch.setattr("agency.sandbox.chroot_template.chroot_template_dir", lambda: template)
+    monkeypatch.setattr(_chroot_mod, "chroot_template_is_shareable", lambda _template: True)
+    monkeypatch.setattr(_chroot_mod, "_overlay_mount_options", lambda: "userxattr,index=off")
+    sb = _make_backend()
+    yield sb, template
+    shutil.rmtree(sb._jail_dir, ignore_errors=True)
+
+
+class TestOverlayJailMaterialization:
+    def test_the_jail_holds_empty_overlay_layers_and_no_copy_of_the_template(self, overlay_jail):
+        sb, template = overlay_jail
+        sb._materialize_workspace(None)
+        assert list(sb._root.iterdir()) == []
+        assert list(sb._overlay_upper.iterdir()) == []
+        assert sb._overlay_work.is_dir() and sb._workspace.is_dir()
+        options = sb._overlay_options_file.read_text().strip()
+        assert options == (
+            f"lowerdir={template},upperdir={sb._overlay_upper},"
+            f"workdir={sb._overlay_work},userxattr,index=off"
+        )
+
+    def test_a_host_that_cannot_mount_an_overlay_gets_a_full_copy(self, overlay_jail, monkeypatch):
+        sb, _template = overlay_jail
+        monkeypatch.setattr(_chroot_mod, "_overlay_mount_options", lambda: None)
+        sb._materialize_workspace(None)
+        assert (sb._root / "usr" / "bin" / "tool").read_text() == "tool"
+        assert not sb._overlay_options_file.exists() and not sb._overlay_upper.exists()
+
+    def test_a_template_that_is_not_shareable_is_copied(self, overlay_jail, monkeypatch):
+        sb, _template = overlay_jail
+        monkeypatch.setattr(_chroot_mod, "chroot_template_is_shareable", lambda _template: False)
+        sb._materialize_workspace(None)
+        assert (sb._root / "usr" / "bin" / "tool").is_file()
+        assert not sb._overlay_options_file.exists()
+
+    def test_a_template_path_the_mount_options_cannot_hold_is_copied(self, monkeypatch, tmp_path):
+        template = _small_template(tmp_path / "with,comma")
+        monkeypatch.setattr("agency.sandbox.chroot_template.chroot_template_dir", lambda: template)
+        monkeypatch.setattr(_chroot_mod, "chroot_template_is_shareable", lambda _template: True)
+        monkeypatch.setattr(_chroot_mod, "_overlay_mount_options", lambda: "index=off")
+        sb = _make_backend()
+        try:
+            sb._materialize_workspace(None)
+            assert (sb._root / "usr" / "bin" / "tool").is_file()
+        finally:
+            shutil.rmtree(sb._jail_dir, ignore_errors=True)
+
+    def test_materializing_again_discards_the_previous_upper_layer(self, overlay_jail):
+        sb, _template = overlay_jail
+        sb._materialize_workspace(None)
+        (sb._overlay_upper / "etc").mkdir()
+        (sb._workspace / "kept.txt").write_text("old")
+        sb._materialize_workspace(None)
+        assert list(sb._overlay_upper.iterdir()) == []
+        assert list(sb._workspace.iterdir()) == []
+
+    def test_the_snapshot_goes_into_the_workspace_not_the_root(self, overlay_jail):
+        sb, _template = overlay_jail
+        snapshot = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag("agency/overlay-snapshot")
+        (snapshot / "sub").mkdir(parents=True)
+        (snapshot / "sub" / "f.txt").write_text("snap")
+        try:
+            sb._materialize_workspace("agency/overlay-snapshot")
+        finally:
+            shutil.rmtree(snapshot, ignore_errors=True)
+        assert (sb._workspace / "sub" / "f.txt").read_text() == "snap"
+        assert list(sb._root.iterdir()) == []
+
+    def test_destroy_removes_an_overlay_work_directory_that_cannot_be_listed(self, overlay_jail):
+        sb, _template = overlay_jail
+        sb._materialize_workspace(None)
+        inner = sb._overlay_work / "work"
+        inner.mkdir()
+        inner.chmod(0)
+        sb.destroy()
+        assert not sb._jail_dir.exists()
+
+
+class TestOverlayJailSetupLines:
+    def test_the_overlay_is_mounted_first_and_the_workspace_before_any_configured_mount(
+        self, overlay_jail, tmp_path
+    ):
+        sb, template = overlay_jail
+        sb._mounts = {"data": (str(tmp_path / "data"), "/workspace/data", "rw")}
+        sb._materialize_workspace(None)
+        lines = sb._setup_lines()
+        options = sb._overlay_options_file.read_text().strip()
+        assert lines[0].startswith(f"__mount_err=$(mount -t overlay overlay -o {options} ")
+        assert f" {sb._root} 2>&1) || " in lines[0]
+        i_workspace = _index_of_mount(lines, f"{sb._workspace} {sb._root}/workspace")
+        i_data = _index_of_mount(lines, f"{tmp_path / 'data'} {sb._root}/workspace/data")
+        assert 0 < i_workspace < i_data
+
+    def test_a_copy_jail_has_no_overlay_mount(self):
+        sb, lines = _lines()
+        assert not any("-t overlay" in line for line in lines)
+
+    def test_a_mount_point_behind_a_template_symlink_is_resolved_through_the_layers(
+        self, overlay_jail, tmp_path
+    ):
+        sb, template = overlay_jail
+        (template / "usr" / "run").mkdir()
+        (template / "var").mkdir()
+        (template / "var" / "run").symlink_to("/usr/run")
+        sb._mounts = {"gateway": ("/host/gw", "/var/run/gw", "rw")}
+        sb._materialize_workspace(None)
+        lines = sb._setup_lines()
+        assert f"mkdir -p {sb._root}/usr/run/gw" in lines
+
+    def test_the_upper_layer_takes_precedence_when_resolving_a_mount_point(
+        self, overlay_jail, tmp_path
+    ):
+        sb, template = overlay_jail
+        (template / "var").mkdir()
+        (template / "var" / "run").symlink_to("/usr/run")
+        sb._mounts = {"gateway": ("/host/gw", "/var/run/gw", "rw")}
+        sb._materialize_workspace(None)
+        (sb._overlay_upper / "var" / "run").mkdir(parents=True)
+        lines = sb._setup_lines()
+        assert f"mkdir -p {sb._root}/var/run/gw" in lines
+
+
+class TestLayeredJailHostPath:
+    def test_a_symlink_in_a_lower_layer_is_followed(self, tmp_path):
+        upper, lower = tmp_path / "upper", tmp_path / "lower"
+        upper.mkdir()
+        (lower / "var").mkdir(parents=True)
+        (lower / "var" / "run").symlink_to("/run")
+        resolved = _chroot_mod._jail_host_path(tmp_path / "root", "/var/run/gw", (upper, lower))
+        assert resolved == str(tmp_path / "root" / "run" / "gw")
+
+    def test_an_entry_in_the_upper_layer_hides_the_lower_symlink(self, tmp_path):
+        upper, lower = tmp_path / "upper", tmp_path / "lower"
+        (upper / "var" / "run").mkdir(parents=True)
+        (lower / "var").mkdir(parents=True)
+        (lower / "var" / "run").symlink_to("/run")
+        resolved = _chroot_mod._jail_host_path(tmp_path / "root", "/var/run/gw", (upper, lower))
+        assert resolved == str(tmp_path / "root" / "var" / "run" / "gw")
+
+
+class TestOverlayMountOptionsProbe:
+    @staticmethod
+    def _probe_with(monkeypatch, outcomes):
+        """Run the probe with *outcomes* as the exit codes of its mount attempts."""
+        monkeypatch.setattr(_chroot_mod, "chroot_available", lambda: True)
+        attempts = []
+
+        def run(args, **_kwargs):
+            attempts.append(args[-1])
+            return subprocess.CompletedProcess(args, outcomes[len(attempts) - 1])
+
+        monkeypatch.setattr(_chroot_mod.subprocess, "run", run)
+        return _chroot_mod._probe_overlay_mount_options(), attempts
+
+    def test_the_first_options_that_mount_are_used(self, monkeypatch):
+        options, attempts = self._probe_with(monkeypatch, [0])
+        assert options == "userxattr,index=off" and len(attempts) == 1
+        assert "userxattr,index=off" in attempts[0]
+
+    def test_options_without_userxattr_are_tried_when_the_first_fail(self, monkeypatch):
+        options, attempts = self._probe_with(monkeypatch, [1, 0])
+        assert options == "index=off" and len(attempts) == 2
+
+    def test_no_options_when_every_attempt_fails(self, monkeypatch):
+        options, _attempts = self._probe_with(monkeypatch, [1, 1])
+        assert options is None
+
+    def test_no_probe_where_unprivileged_namespaces_are_unavailable(self, monkeypatch):
+        monkeypatch.setattr(_chroot_mod, "chroot_available", lambda: False)
+        assert _chroot_mod._probe_overlay_mount_options() is None
+
+    def test_the_probe_leaves_nothing_behind(self, monkeypatch):
+        before = set(_chroot_mod._CHROOT_STATE_ROOT.glob("overlay_probe-*"))
+        self._probe_with(monkeypatch, [1, 1])
+        assert set(_chroot_mod._CHROOT_STATE_ROOT.glob("overlay_probe-*")) == before
+
+    def test_the_answer_is_probed_once_per_process(self, monkeypatch):
+        monkeypatch.setattr(_chroot_mod, "_overlay_options_cache", None)
+        calls = []
+        monkeypatch.setattr(
+            _chroot_mod, "_probe_overlay_mount_options", lambda: calls.append(1) or None
+        )
+        assert _chroot_mod._overlay_mount_options() is None
+        assert _chroot_mod._overlay_mount_options() is None
+        assert calls == [1]
+
+
+def _overlay_unavailable() -> bool:
+    return not _chroot_mod.chroot_available() or _chroot_mod._overlay_mount_options() is None
+
+
+@chroot
+@pytest.mark.skipif(_overlay_unavailable(), reason="overlay mounts unusable in a user namespace")
+class TestOverlayJailInsideARealJail:
+    @pytest.fixture
+    def sb(self):
+        sb = _make_backend()
+        yield sb
+        sb.destroy()
+
+    def test_the_jail_root_is_an_overlay_that_stores_almost_nothing(self, sb):
+        sb._ensure_started()
+        assert sb._overlay_options_file.is_file() and list(sb._root.iterdir()) == []
+        stored = sum(f.stat().st_size for f in sb._jail_dir.rglob("*") if f.is_file())
+        assert stored < 1024 * 1024
+        output, rc = sb.exec("python3 -c 'print(6 * 7)'")
+        assert (rc, output.strip()) == (0, "42")
+
+    def test_a_write_outside_the_workspace_persists_across_execs_and_stays_in_the_upper_layer(
+        self, sb
+    ):
+        output, rc = sb.exec("echo kept > /etc/agency-overlay-probe && mkdir -p /opt/agency/x")
+        assert rc == 0, output
+        output, rc = sb.exec("cat /etc/agency-overlay-probe; test -d /opt/agency/x && echo dir")
+        assert (rc, output.split()) == (0, ["kept", "dir"])
+        assert (sb._overlay_upper / "etc" / "agency-overlay-probe").read_text() == "kept\n"
+
+    def test_a_file_removed_in_the_jail_stays_in_the_template(self, sb):
+        from agency.sandbox.chroot_template import chroot_template_dir
+
+        output, rc = sb.exec("rm /etc/hostname && test ! -e /etc/hostname && echo gone")
+        assert (rc, output.strip()) == (0, "gone"), output
+        output, rc = sb.exec("test ! -e /etc/hostname && echo still-gone")
+        assert (rc, output.strip()) == (0, "still-gone")
+        assert (chroot_template_dir() / "etc" / "hostname").exists()
+
+    def test_an_edit_of_a_template_file_does_not_change_the_template(self, sb):
+        from agency.sandbox.chroot_template import chroot_template_dir
+
+        template_passwd = (chroot_template_dir() / "etc" / "passwd").read_text()
+        output, rc = sb.exec("echo 'extra:x:1:1::/:/bin/sh' >> /etc/passwd && tail -n1 /etc/passwd")
+        assert (rc, output.strip()) == (0, "extra:x:1:1::/:/bin/sh")
+        assert (chroot_template_dir() / "etc" / "passwd").read_text() == template_passwd
+
+    def test_two_jails_share_the_template_without_seeing_each_others_writes(self, sb):
+        other = _make_backend()
+        try:
+            sb.exec("echo mine > /etc/agency-private")
+            output, rc = other.exec("test ! -e /etc/agency-private && echo isolated")
+            assert (rc, output.strip()) == (0, "isolated")
+        finally:
+            other.destroy()
+
+    def test_an_exec_runs_while_a_long_lived_process_holds_its_own_overlay_mount(self, sb):
+        sb.exec_detached("sleep 30")
+        output, rc = sb.exec("echo during > /etc/agency-concurrent && cat /etc/agency-concurrent")
+        assert (rc, output.strip()) == (0, "during"), output
+        sb.stop()
+
+    def test_workspace_files_are_seen_by_the_host_and_by_every_exec(self, sb):
+        sb.exec("echo from-jail > /workspace/shared.txt")
+        assert (sb._workspace / "shared.txt").read_text() == "from-jail\n"
+        (sb._workspace / "from_host.txt").write_text("from-host\n")
+        output, rc = sb.exec("cat /workspace/from_host.txt")
+        assert (rc, output.strip()) == (0, "from-host")
+
+    def test_restore_returns_the_workspace_to_the_snapshot_and_drops_upper_layer_writes(self, sb):
+        sb.exec("echo one > /workspace/f.txt && echo sys > /etc/agency-restore-probe")
+        assert sb.commit("agency/overlay-restore") is True
+        try:
+            sb.exec("echo two > /workspace/f.txt")
+            sb.restore("agency/overlay-restore")
+            output, rc = sb.exec(
+                "cat /workspace/f.txt; test ! -e /etc/agency-restore-probe && echo clean"
+            )
+            assert (rc, output.split()) == (0, ["one", "clean"])
+        finally:
+            _ChrootBackend.delete_image("agency/overlay-restore", force=True)
+
+    def test_a_jail_falls_back_to_a_copy_where_overlay_mounts_are_unusable(self, monkeypatch):
+        monkeypatch.setattr(_chroot_mod, "_overlay_mount_options", lambda: None)
+        copy_jail = _make_backend()
+        try:
+            output, rc = copy_jail.exec("echo copy > /etc/agency-copy && cat /etc/agency-copy")
+            assert (rc, output.strip()) == (0, "copy")
+            assert (copy_jail._root / "usr").is_dir() and not copy_jail._overlay_upper.exists()
+        finally:
+            copy_jail.destroy()
+
+
+class TestTemplateOwnership:
+    @pytest.fixture
+    def template_module(self, monkeypatch, tmp_path):
+        from agency.sandbox import chroot_template
+
+        monkeypatch.setattr(chroot_template, "_templates_dir", lambda: tmp_path)
+        monkeypatch.setattr(chroot_template, "_template_marker_name", lambda: ".ready-uid1-abc")
+        monkeypatch.setattr(chroot_template, "_MARKER_PREFIX", ".ready-")
+        return chroot_template
+
+    def test_a_template_becomes_shareable_once_its_files_have_one_owner(
+        self, template_module, tmp_path
+    ):
+        template = _small_template(tmp_path / "t")
+        assert not template_module.chroot_template_is_shareable(template)
+        template_module._make_template_shareable(template)
+        assert template_module.chroot_template_is_shareable(template)
+
+    def test_ownership_is_set_once_per_template(self, template_module, tmp_path, monkeypatch):
+        template = _small_template(tmp_path / "t")
+        template_module._make_template_shareable(template)
+        monkeypatch.setattr(
+            template_module.subprocess, "run", lambda *a, **k: pytest.fail("ran chown again")
+        )
+        template_module._make_template_shareable(template)
+
+    def test_a_failed_ownership_change_leaves_the_template_unshareable(
+        self, template_module, tmp_path, monkeypatch, capsys
+    ):
+        template = _small_template(tmp_path / "t")
+        monkeypatch.setattr(
+            template_module.subprocess,
+            "run",
+            lambda args, **k: subprocess.CompletedProcess(args, 1, stderr=b"not permitted"),
+        )
+        template_module._make_template_shareable(template)
+        assert not template_module.chroot_template_is_shareable(template)
+        assert "jails will copy it" in capsys.readouterr().err
+
+    def test_a_template_in_the_old_location_is_adopted_not_rebuilt(self, template_module, tmp_path):
+        legacy = _small_template(tmp_path / "root")
+        (legacy / ".ready-uid1-abc").write_text("ready\n")
+        adopted = template_module._existing_template_dir()
+        assert adopted == tmp_path / "root-uid1-abc"
+        assert (adopted / "usr" / "bin" / "tool").is_file() and not legacy.exists()
+
+    def test_each_template_build_has_its_own_directory(self, template_module, tmp_path):
+        assert template_module._template_directory_name(".ready-uid1-abc") == "root-uid1-abc"
+        assert template_module._existing_template_dir() is None

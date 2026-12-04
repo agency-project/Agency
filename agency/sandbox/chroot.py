@@ -5,14 +5,26 @@ directory chrooted into via an unprivileged user+mount namespace
 `_unshare_prefix_candidates()`), needing no root/sudo/setcap.
 
 What this gets you: each agent runs in its own complete root filesystem,
-copied from a shared template (see `chroot_template.py`), so it owns its
-system directories and can write anywhere inside its jail. It cannot read or
-write anything on the host outside that, apart from the host's /proc, the
+an overlay over one shared read-only template (see `chroot_template.py`), so it
+owns its system directories and can write anywhere inside its jail. The jail's
+own directory holds only what the agent writes outside /workspace (the overlay's
+upper layer); everything it only reads comes from the single shared template, so
+a jail costs no per-file copy. Where an overlay cannot be mounted in an
+unprivileged namespace (probed once, see `_overlay_mount_options()`) the jail
+holds a full copy of the template instead. /workspace is a separate host
+directory bound onto the jail's /workspace, in both cases. The agent cannot read
+or write anything on the host outside that, apart from the host's /proc, the
 device files and the caller-configured mounts bound in by `_setup_lines()`.
-"Committing"/"restoring" is a plain directory copy
+"Committing"/"restoring" is a plain directory copy of /workspace
 (`cp -a --reflink=auto`, so it's a true point-in-time copy, not a hardlink
 clone that a later in-place write would silently corrupt) instead of an
-image layer.
+image layer; restoring also gives the jail a fresh, empty upper layer.
+
+Each `exec()` is its own mount namespace, so each mounts its own overlay over
+the jail's shared upper layer. A long-lived process (the harness daemon) and a
+later `exec()` can therefore see a lower-layer file differently if one of them
+copied it up after the other first read it; /workspace and the configured mounts,
+which are plain host directories, are always seen consistently.
 
 What this does NOT get you, matching the scope this backend was built for
 (filesystem containment + independent per-agent installs, not defense
@@ -202,6 +214,7 @@ from .base import (
     agsandbox_backend,
     run_with_unkillable_child_grace,
 )
+from .chroot_template import chroot_template_is_shareable
 
 _chroot_available_cache: "bool | None" = None
 _chroot_available_lock = threading.Lock()
@@ -377,10 +390,27 @@ def _detect_chroot_gpu_dev_paths() -> "list[str]":
     return paths
 
 
-def _jail_host_path(root: Path, container_path: str) -> str:
+def _layered_symlink_target(layers: "tuple[Path, ...]", relative: "list[str]") -> "str | None":
+    """The target of *relative* if the topmost layer holding it holds a symlink."""
+    for layer in layers:
+        entry = layer.joinpath(*relative)
+        if entry.is_symlink():
+            return os.readlink(entry)
+        if os.path.lexists(entry):
+            return None
+    return None
+
+
+def _jail_host_path(
+    root: Path, container_path: str, layers: "tuple[Path, ...] | None" = None
+) -> str:
     """Host path of *container_path* as the jail itself resolves it: a symlink
     inside the jail (an absolute `/var/run -> /run`, say) is followed from the
-    jail's root, not the host's."""
+    jail's root, not the host's.
+
+    A jail's root is only assembled inside its namespace when it is an overlay, so
+    its host-side *layers* (upper first) are searched in order instead of *root*."""
+    layers = (root,) if layers is None else layers
     pending = [part for part in container_path.split("/") if part]
     resolved: "list[str]" = []
     hops = 0
@@ -392,16 +422,85 @@ def _jail_host_path(root: Path, container_path: str) -> str:
             if resolved:
                 resolved.pop()
             continue
-        candidate = root.joinpath(*resolved, part)
-        if hops < _MAX_JAIL_SYMLINK_HOPS and candidate.is_symlink():
+        target = (
+            _layered_symlink_target(layers, [*resolved, part])
+            if hops < _MAX_JAIL_SYMLINK_HOPS
+            else None
+        )
+        if target is not None:
             hops += 1
-            target = os.readlink(candidate)
             if target.startswith("/"):
                 resolved = []
             pending = [p for p in target.split("/") if p] + pending
             continue
         resolved.append(part)
     return str(root.joinpath(*resolved))
+
+
+# What the overlay mount options probe found for this host, wrapped so a
+# "not usable" answer (None) is cached too.
+_overlay_options_cache: "tuple[str | None] | None" = None
+_overlay_options_lock = threading.Lock()
+# Tried in order. userxattr is required for an unprivileged mount on newer kernels
+# and unknown to older ones; index=off lets every exec mount the one upper layer.
+_OVERLAY_OPTION_CANDIDATES = ("userxattr,index=off", "index=off")
+
+
+def _overlay_path_is_mountable(path: "Path | str") -> bool:
+    """Whether *path* can appear in overlay mount options, which have no escaping."""
+    return not any(char in str(path) for char in ",:\\")
+
+
+def _remove_jail_directory(jail_dir: Path) -> None:
+    """Delete a jail's directory, including an overlay work directory, whose own
+    inner directory is created with mode 0 and cannot be listed."""
+    overlay_work = jail_dir / "work" / "work"
+    if overlay_work.is_dir():
+        overlay_work.chmod(0o700)
+    shutil.rmtree(jail_dir, ignore_errors=True)
+
+
+def _probe_overlay_mount_options() -> "str | None":
+    """The overlay options that mount and copy a directory up in this host's jail
+    namespaces, or None when none does."""
+    if not chroot_available():
+        return None
+    probe = _CHROOT_STATE_ROOT / f"overlay_probe-{_uuid.uuid4().hex[:8]}"
+    if not _overlay_path_is_mountable(probe):
+        return None
+    try:
+        for name in ("lower/dir", "upper", "work", "merged"):
+            (probe / name).mkdir(parents=True)
+        (probe / "lower" / "dir" / "kept").write_text("x")
+        for options in _OVERLAY_OPTION_CANDIDATES:
+            layers = f"lowerdir={probe}/lower,upperdir={probe}/upper,workdir={probe}/work,{options}"
+            script = (
+                f"mount -t overlay overlay -o {shlex.quote(layers)} {probe}/merged && "
+                f"touch {probe}/merged/dir/new && rm {probe}/merged/dir/kept"
+            )
+            proc = subprocess.run(
+                [*_chroot_unshare_prefix(), "--user", "--map-root-user", "--mount"]
+                + ["--", "sh", "-c", script],
+                capture_output=True,
+                timeout=agconfig_cls().sandbox.inspect_timeout_s,
+            )
+            if proc.returncode == 0:
+                return options
+        return None
+    except Exception as e:
+        print(f"[agsandbox_backend] chroot overlay probe failed: {e}")
+        return None
+    finally:
+        _remove_jail_directory(probe)
+
+
+def _overlay_mount_options() -> "str | None":
+    """The overlay options usable for jails on this host, probed once per process."""
+    global _overlay_options_cache
+    with _overlay_options_lock:
+        if _overlay_options_cache is None:
+            _overlay_options_cache = (_probe_overlay_mount_options(),)
+        return _overlay_options_cache[0]
 
 
 def _sanitize_tag(tag: str) -> str:
@@ -478,8 +577,15 @@ class _ChrootBackend(agsandbox_backend):
         self._validate_config(self._agconfig)
         self._name = name
         self._mounts = mounts
-        self._root = _CHROOT_JAILS_DIR / name
-        self._workspace = self._root / "workspace"
+        self._jail_dir = _CHROOT_JAILS_DIR / name
+        # The chroot's root: a full copy, or an empty mount point the overlay is
+        # mounted onto inside each exec's namespace.
+        self._root = self._jail_dir / "root"
+        self._workspace = self._jail_dir / "workspace"
+        self._overlay_upper = self._jail_dir / "upper"
+        self._overlay_work = self._jail_dir / "work"
+        # Present exactly when the jail's root is an overlay; holds its mount options.
+        self._overlay_options_file = self._jail_dir / "overlay_mount_options"
         from .chroot_template import start_chroot_template_build
 
         start_chroot_template_build()
@@ -757,16 +863,49 @@ class _ChrootBackend(agsandbox_backend):
         """Create the jail's own filesystem on first use (restoring from
         `_checkpoint_image` if given); ground truth is the workspace's
         existence on disk, not a cached flag. The jail's system directories
-        come from the shared filesystem template -- a full copy per jail,
-        not host bind mounts -- so the sandbox owns its tools and can write
-        anywhere inside its root."""
+        come from the shared filesystem template -- an overlay over it, or a
+        full copy -- not host bind mounts, so the sandbox owns its tools and
+        can write anywhere inside its root."""
         if not self._workspace.is_dir():
             self._materialize_workspace(self._checkpoint_image)
 
+    def _overlay_options_for(self, template: Path) -> "str | None":
+        """The mount options for a jail overlay over *template*, or None when this
+        host or this template cannot be shared and the jail must hold a copy."""
+        options = _overlay_mount_options()
+        if options is None or not chroot_template_is_shareable(template):
+            return None
+        paths = (template, self._overlay_upper, self._overlay_work, self._root)
+        if not all(_overlay_path_is_mountable(path) for path in paths):
+            return None
+        return (
+            f"lowerdir={template},upperdir={self._overlay_upper},"
+            f"workdir={self._overlay_work},{options}"
+        )
+
+    def _jail_overlay_options(self) -> "str | None":
+        """The mount options of this jail's overlay root; None when its root is a copy."""
+        try:
+            return self._overlay_options_file.read_text().strip() or None
+        except OSError:
+            return None
+
+    def _jail_layers(self, overlay_options: "str | None") -> "tuple[Path, ...] | None":
+        """The host-side directories a jail's root is assembled from, upper first."""
+        if overlay_options is None:
+            return None
+        (lower,) = [
+            Path(option.removeprefix("lowerdir="))
+            for option in overlay_options.split(",")
+            if option.startswith("lowerdir=")
+        ]
+        return (self._overlay_upper, lower)
+
     def _materialize_workspace(self, tag: "str | None") -> None:
-        """Build the jail's filesystem: copy the shared template (a complete
-        root filesystem with the basic tool set), then lay *tag*'s workspace
-        snapshot over it, or start with an empty workspace."""
+        """Build the jail's filesystem: an overlay over the shared template (a
+        complete root filesystem with the basic tool set) or, where an overlay
+        cannot be mounted, a copy of it; then lay *tag*'s workspace snapshot into
+        the workspace, or start with an empty workspace."""
         from .chroot_template import chroot_template_dir
 
         template = chroot_template_dir()
@@ -778,19 +917,24 @@ class _ChrootBackend(agsandbox_backend):
                 "passwordless sudo for the sandbox user) so the one-time "
                 "template can be built, or use a container backend instead."
             )
-        if self._root.is_dir() and any(self._root.iterdir()):
-            shutil.rmtree(self._root, ignore_errors=True)
+        if self._jail_dir.is_dir() and any(self._jail_dir.iterdir()):
+            _remove_jail_directory(self._jail_dir)
         self._root.mkdir(parents=True, exist_ok=True)
-        print(
-            f"[agsandbox] Copying the sandbox filesystem template into the jail {self._name}...",
-            file=__import__("sys").stderr,
-            flush=True,
-        )
-        subprocess.run(
-            ["cp", "-a", "--reflink=auto", f"{template}/.", f"{self._root}/"],
-            check=True,
-        )
-        shutil.rmtree(self._root / "workspace", ignore_errors=True)
+        overlay_options = self._overlay_options_for(template)
+        if overlay_options is not None:
+            self._overlay_upper.mkdir()
+            self._overlay_work.mkdir()
+            self._overlay_options_file.write_text(overlay_options + "\n")
+        else:
+            print(
+                f"[agsandbox] Copying the sandbox filesystem template into the jail {self._name}...",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+            subprocess.run(
+                ["cp", "-a", "--reflink=auto", f"{template}/.", f"{self._root}/"],
+                check=True,
+            )
         self._workspace.mkdir(parents=True, exist_ok=True)
         snapshot_dir = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag) if tag else None
         if snapshot_dir is not None and snapshot_dir.is_dir():
@@ -813,10 +957,10 @@ class _ChrootBackend(agsandbox_backend):
         Shared by `_build_jail_script()` and `_exec_with_pid_tracking()` so
         the two entry points into a jail agree on what it looks like.
 
-        The jail's own filesystem comes from the shared template (copied at
-        start by `_materialize_workspace`), so nothing from the host system
-        directories is mounted -- only device files, the caller-configured
-        mounts, and the fixed directory skeleton below.
+        The jail's own filesystem comes from the shared template (overlaid or
+        copied at start by `_materialize_workspace`), so nothing from the host
+        system directories is mounted -- only the workspace, device files, the
+        caller-configured mounts, and the fixed directory skeleton below.
 
         /proc is the host's, mounted with --rbind: a fresh procfs, or a plain
         --bind of the host's, is refused in a namespace that owns no PID
@@ -826,6 +970,25 @@ class _ChrootBackend(agsandbox_backend):
         """
         root = str(self._root)
         lines: "list[str]" = []
+        overlay_options = self._jail_overlay_options()
+        if overlay_options is not None:
+            lines.append(
+                self._checked_mount_line(
+                    f"mount -t overlay overlay -o {shlex.quote(overlay_options)} {shlex.quote(root)}",
+                    "overlay",
+                    root,
+                )
+            )
+        # Before anything else, so a configured mount under /workspace is not shadowed.
+        lines.append(f"mkdir -p {shlex.quote(root + '/workspace')}")
+        lines.append(
+            self._checked_mount_line(
+                f"mount --rbind {shlex.quote(str(self._workspace))} "
+                f"{shlex.quote(root + '/workspace')}",
+                str(self._workspace),
+                root + "/workspace",
+            )
+        )
         # /dev: individual per-file bind mounts of the device files most
         # programs assume exist, directly on a plain mkdir -- NOT inside an
         # intermediate tmpfs. A freshly created mount (tmpfs included) gets
@@ -864,21 +1027,20 @@ class _ChrootBackend(agsandbox_backend):
             lines.append(f"touch {shlex.quote(jail_dev)}")
             lines.append(f"mount --bind {shlex.quote(host_dev)} {shlex.quote(jail_dev)}")
         for host, container, mode in self._mounts.values():
-            jail_path = _jail_host_path(self._root, container)
+            jail_path = _jail_host_path(self._root, container, self._jail_layers(overlay_options))
             lines.append(f"mkdir -p {shlex.quote(jail_path)}")
             lines.append(f"mkdir -p {shlex.quote(host)}")
             # A configured mount that fails is fatal: running on without it
             # lets processes write into the bare jail directory instead.
             lines.append(
-                f"__mount_err=$(mount --rbind {shlex.quote(host)} {shlex.quote(jail_path)} 2>&1)"
-                f" || {{ printf 'agency jail setup: mount %s onto %s failed: %s\\n'"
-                f' {shlex.quote(host)} {shlex.quote(jail_path)} "$__mount_err" >&3; exit 97; }}'
+                self._checked_mount_line(
+                    f"mount --rbind {shlex.quote(host)} {shlex.quote(jail_path)}", host, jail_path
+                )
             )
             if mode == "ro":
                 lines.append(
                     f"mount -o remount,bind,ro {shlex.quote(jail_path)} 2>/dev/null || true"
                 )
-        lines.append(f"mkdir -p {shlex.quote(root + '/workspace')}")
         # The host's /proc, since there is no PID namespace to own a fresh one.
         # Runtimes read /proc/self/exe (Bun aborts without it, Node and Codex
         # warn), and the harness daemon reads its own /proc/self/stat.
@@ -886,6 +1048,15 @@ class _ChrootBackend(agsandbox_backend):
         lines.append(f"mount --rbind /proc {shlex.quote(root + '/proc')}")
         lines.append(f"mkdir -p {shlex.quote(root + '/tmp')}")
         return lines
+
+    @staticmethod
+    def _checked_mount_line(mount_command: str, what: str, target: str) -> str:
+        """A mount whose failure aborts the jail setup (exit 97) and is reported on fd 3."""
+        return (
+            f"__mount_err=$({mount_command} 2>&1)"
+            f" || {{ printf 'agency jail setup: mount %s onto %s failed: %s\\n'"
+            f' {shlex.quote(what)} {shlex.quote(target)} "$__mount_err" >&3; exit 97; }}'
+        )
 
     def _setup_script(self) -> str:
         """The setup lines as one silenced group. Its output must never reach
@@ -1180,8 +1351,8 @@ class _ChrootBackend(agsandbox_backend):
                     print(
                         f"[agsandbox_backend] WARNING: cgroup removal failed for {self._name}: {_e}"
                     )
-            if self._root.exists():
-                shutil.rmtree(self._root, ignore_errors=True)
+            if self._jail_dir.exists():
+                _remove_jail_directory(self._jail_dir)
             if self._checkpoint_image:
                 self.delete_image(self._checkpoint_image, force=True)
                 self._checkpoint_image = None
