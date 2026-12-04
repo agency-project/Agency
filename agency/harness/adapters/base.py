@@ -15,7 +15,10 @@ Every concrete adapter implements the sandbox-daemon
 
 from __future__ import annotations
 
+import os
+import shutil
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable, ClassVar, Protocol
 
 if TYPE_CHECKING:
@@ -61,6 +64,8 @@ class AttemptResult:
     session_id: "str | None" = None
     session_blob: "bytes | None" = None
     error_message: str = ""
+    # Only a CLI mode session reports one: the CLI's own exit status.
+    exit_code: "int | None" = None
 
 
 class AdapterSandbox(Protocol):
@@ -104,6 +109,10 @@ class AdapterRuntime:
     run_pty_execution: "Callable[[object, Callable[[], object], str], AttemptResult]" = (
         _run_one_pty_execution
     )
+    # In CLI mode the CLI owns the caller's terminal and the attempt ends when
+    # it exits. ``on_job_stop`` is called (from the tracer) when the CLI's
+    # process group is stopped from the keyboard.
+    on_job_stop: "Callable[[int], None]" = _discard_control_handle
 
 
 class HarnessAdapter:
@@ -163,6 +172,44 @@ class HarnessAdapter:
     ) -> AttemptResult:
         """Run one CLI attempt through the narrow sandbox-daemon seam."""
         raise NotImplementedError
+
+    def prepare_cli_mode(self, runtime: AdapterRuntime):
+        """The command that runs this harness's real CLI in the caller's own
+        project and terminal, with the caller's CLI settings still in effect.
+
+        The caller's environment is kept. Each harness contributes only its
+        ``cli_mode_overlay``: how its model traffic and tool hook reach Agency.
+        """
+        from .pty.cli_mode import CliModeCommand, new_state_dir, policy_environment
+
+        binary = self.binary()
+        state_dir = new_state_dir(f"agency-{self._HARNESS}-cli-mode-")
+        try:
+            overlay = self.cli_mode_overlay(
+                runtime,
+                state_dir,
+                binary,
+                fetch_context_limit(runtime.harness_base_url, runtime.token),
+            )
+            env = dict(os.environ)
+            for name in overlay.removed_env:
+                env.pop(name, None)
+            env.update(policy_environment(runtime, state_dir))
+            env.update(overlay.env)
+            argv = [binary, *overlay.argv, *runtime.agconfig.agent.cli_arguments]
+            return CliModeCommand(argv, env, os.getcwd(), state_dir, overlay.cleanups)
+        except BaseException:
+            shutil.rmtree(state_dir, ignore_errors=True)
+            raise
+
+    def cli_mode_overlay(
+        self,
+        runtime: AdapterRuntime,
+        state_dir: Path,
+        binary: str,
+        context_limit: "int | None",
+    ):
+        raise NotImplementedError(f"{self._HARNESS} has no CLI mode launch")
 
     def register(self, app, router) -> None:
         raise NotImplementedError

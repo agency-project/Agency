@@ -5,7 +5,11 @@ from dataclasses import asdict
 
 from fastapi.testclient import TestClient
 
-from agency.harness.protocol import HarnessAttemptRequest, HarnessAttemptResult, PromptPayload
+from agency.harness.protocol import (
+    HarnessAttemptRequest,
+    HarnessAttemptResult,
+    PromptPayload,
+)
 from agency.harness.servers.harness_interaction_server import HarnessInteractionServer
 
 
@@ -102,5 +106,6 @@ def test_harness_attempt_result_round_trips_through_json():
         "session_id": "session-123",
         "session_blob_b64": "c2Vzc2lvbiBzdGF0ZQ==",
         "error_message": "",
+        "exit_code": None,
     }
     assert HarnessAttemptResult(**decoded) == result

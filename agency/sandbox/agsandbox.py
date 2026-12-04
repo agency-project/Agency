@@ -211,6 +211,8 @@ class agSandbox:
 
     def current_real_gpu_ids(self) -> "list[int] | None":
         if self._virtual_gpu_count_requested <= 0:
+            if not self._backend.SCOPES_GPU_VISIBILITY:
+                return None
             return [] if self.agconfig.sandbox.gpu_passthrough else None
         return list(self._real_gpu_ids)
 

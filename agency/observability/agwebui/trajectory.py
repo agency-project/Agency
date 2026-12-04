@@ -649,7 +649,7 @@ class Trajectory:
         # UI/program startup includes setup and human input. Start elapsed
         # agent time only at an observed execution boundary; keep the original
         # trace origin so earlier resource samples and setup remain aligned.
-        if self.finished_at is None and (
+        if (self.finished_at is None or event["ts"] <= self.finished_at) and (
             kind in {"request_started", "skill_start", "tool_call"}
             or kind == "agent_state"
             and payload.get("state") in {"running", "waiting_llm"}
@@ -797,7 +797,18 @@ class Trajectory:
                     self._agent_status(agent, agent.get("execution_state", "unknown"))
             elif kind == "agent_state":
                 if event["ts"] >= agent.get("state_ts", 0):
-                    self._agent_status(agent, payload.get("state", "unknown"))
+                    state = payload.get("state", "unknown")
+                    if state == "agent_exit":
+                        code = payload.get("returncode")
+                        agent["returncode"] = code
+                        state = (
+                            "completed"
+                            if code == 0
+                            else "cancelled"
+                            if isinstance(code, int) and code < 0
+                            else "failed"
+                        )
+                    self._agent_status(agent, state)
                     agent["state_ts"] = event["ts"]
                 # The engine names the sandbox this agent executes in; resource
                 # series of that label are the agent's container measurements.

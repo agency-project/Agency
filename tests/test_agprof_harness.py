@@ -85,6 +85,12 @@ _BARE_POPEN_ALLOWLIST = {
         "agency/observability/agwebui/__init__.py",
         "agwebui.run",
     ): (1, "webui server process"),
+    # `agency claude` / `agency codex` on the host sandbox: the harness daemon
+    # starts as a child that keeps the caller's terminal and job.
+    ("agency/sandbox/host.py", "_HostBackend._container_exec_detached"): (
+        1,
+        "harness daemon child of a CLI mode session",
+    ),
 }
 
 

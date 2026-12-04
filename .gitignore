@@ -13,6 +13,7 @@ AGENT_INSTRUCTIONS/
 /artifacts
 /runs
 /analysis
+/experiments
 
 # Generated embedded Perfetto build
 agency/observability/agwebui/static/perfetto/

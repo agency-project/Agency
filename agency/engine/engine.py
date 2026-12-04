@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING, Callable
 
 import cloudpickle
 
-from ..harness.protocol import HarnessAttemptRequest, HarnessAttemptResult, PromptPayload
+from ..harness.protocol import (
+    HarnessAttemptRequest,
+    HarnessAttemptResult,
+    PromptPayload,
+)
 from ..observability.profiler import agprof
 from ..sandbox.agsandbox import agSandbox
 from .harness_daemon_launcher import ensure_harness_daemon
@@ -327,6 +331,9 @@ class AgentEngine:
                 # safe-boundary pause lasts longer than five minutes.
                 self._sandbox_interaction_client = handle.client(timeout_s=None)
 
+            if self.agconfig.agent.cli_mode:
+                return self._run_cli_mode_session(skill, max_steps)
+
             # Prefix retained host-only context that this harness session has
             # not incorporated yet.  Stateless harnesses have no advancing
             # cursor, so the same retained context remains available on later
@@ -420,6 +427,23 @@ class AgentEngine:
     # ------------------------------------------------------------------
     # internal
     # ------------------------------------------------------------------
+
+    def _run_cli_mode_session(self, skill, max_steps) -> "agdata":
+        """A CLI mode session: one attempt that lasts until the CLI exits.
+
+        There is no prompt, output schema or retry, and the CLI's own exit
+        status is the result, not a failure of the engine.
+        """
+        from ..agdata import agdata, agerror
+
+        attempt = self._run_attempt(
+            PromptPayload(system_instruction="", user_content=""),
+            max_steps=max_steps,
+            policy=skill.policy,
+        )
+        if attempt.exit_code is None:
+            return agerror(attempt.error_message or "CLI mode session did not start")
+        return agdata(exit_code=attempt.exit_code)
 
     def _build_prompt_payload(
         self,

@@ -122,12 +122,18 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
             "harness_api_ports": list(agconfig.sandbox.harness_api_ports),
         },
     }
-    if agconfig.agent.annotation_arm != "baseline" or agconfig.agent.native_trace_file:
+    if (
+        agconfig.agent.annotation_arm != "baseline"
+        or agconfig.agent.native_trace_file
+        or agconfig.agent.cli_mode
+    ):
         config["agent"] = {
             "annotation_arm": agconfig.agent.annotation_arm,
             "native_trace_file": agconfig.agent.native_trace_file,
             "experiment_run_id": agconfig.agent.experiment_run_id,
             "experiment_agent_id": agconfig.agent.experiment_agent_id,
+            "cli_mode": agconfig.agent.cli_mode,
+            "cli_arguments": list(agconfig.agent.cli_arguments),
         }
     return config
 
@@ -291,6 +297,77 @@ def _register_daemon(sandbox, handle):
         )
 
 
+def _launch_host_daemon(
+    sandbox,
+    handle: DaemonHandle,
+    engine_name: str,
+    harness: str,
+    config_json: str,
+    log_path: str,
+    handles: dict,
+    progress_source,
+    timeout_s: float,
+    *,
+    harness_api_ports: "list[int] | None" = None,
+) -> DaemonHandle:
+    """Start the daemon as a child of this process on the host.
+
+    It keeps this process's terminal and job, so a CLI it launches in CLI mode
+    can use that terminal; its own prints go to *log_path*. It runs this
+    process's interpreter and package, so nothing is installed.
+    """
+    import os
+    import sys
+
+    from ..utils.agutil import agency_package_dir
+
+    # Let the kernel pick an ephemeral port unless the config supplies its own
+    # candidate ports (forwarded via --config-json).
+    port_argument = "" if harness_api_ports else " --harness-api-port 0"
+    command = (
+        f"exec env AGENCY_DAEMON_LOG={shlex.quote(log_path)} "
+        f"PYTHONPATH={shlex.quote(str(agency_package_dir()))} "
+        # runpy warns before the daemon can move its output to the log, and
+        # that stderr is the terminal a CLI is about to use in CLI mode.
+        f"{shlex.quote(sys.executable)} -W ignore::RuntimeWarning -m agency.harness.daemon "
+        f"--sandbox-uds {shlex.quote(handle.container_sandbox_uds_path)} "
+        f"--host-uds {shlex.quote(handle.container_host_uds_path)} "
+        f"--engine-name {shlex.quote(engine_name)} "
+        f"--harness {shlex.quote(harness)} "
+        f"--config-json {shlex.quote(config_json)}"
+        f"{port_argument}"
+    )
+    if progress_source is not None:
+        progress_source.bootstrap_failure = None
+    workdir = os.getcwd()
+    sandbox.exec_detached(command, workdir=workdir)
+    deadline = time.monotonic() + timeout_s
+    exit_code = None
+    poll_client = handle.client(timeout_s=0.5)
+    try:
+        while time.monotonic() < deadline:
+            if _is_ready(handle, client=poll_client):
+                _register_daemon(sandbox, handle)
+                handles[engine_name] = handle
+                return handle
+            exit_code = sandbox._backend.detached_exit_code()
+            if exit_code is not None:
+                break
+            time.sleep(0.05)
+    finally:
+        poll_client.close()
+    try:
+        log_tail = Path(log_path).read_text(errors="replace")[-4000:]
+    except OSError as exc:
+        log_tail = f"could not read daemon log: {exc}"
+    reason = (
+        f"exited with status {exit_code}"
+        if exit_code is not None
+        else f"did not become ready at {handle.sandbox_uds_path!r} within {timeout_s}s"
+    )
+    raise RuntimeError(f"Harness Manager {reason}. Log ({log_path}):\n{log_tail}")
+
+
 def ensure_harness_daemon(
     sandbox: "agSandbox",
     host_uds_path: str,
@@ -330,13 +407,16 @@ def ensure_harness_daemon(
         _register_daemon(sandbox, existing)
         return existing
 
+    on_host = getattr(sandbox._backend, "HOST_PATHS_ARE_SANDBOX_PATHS", False)
     host_path = Path(host_uds_path)
     sandbox_path = _sandbox_socket_path(host_uds_path)
     handle = DaemonHandle(
         host_uds_path=str(host_path),
         sandbox_uds_path=str(sandbox_path),
-        container_host_uds_path=_container_socket_path(host_path),
-        container_sandbox_uds_path=_container_socket_path(sandbox_path),
+        container_host_uds_path=str(host_path) if on_host else _container_socket_path(host_path),
+        container_sandbox_uds_path=(
+            str(sandbox_path) if on_host else _container_socket_path(sandbox_path)
+        ),
         engine_name=engine_name,
     )
     daemon_config = _daemon_config(config if config.sandbox.checkpoint_fast_resume else agconfig)
@@ -347,13 +427,30 @@ def ensure_harness_daemon(
     harness_python = config.sandbox.harness_python_path or "python3"
 
     log_path = _daemon_log_path(engine_name)
-    if config.sandbox.checkpoint_zfs_parent:
+    if on_host:
+        log_path = str(_host_daemon_log_path(sandbox, engine_name))
+        _preclaim_host_daemon_log(sandbox, engine_name)
+    elif config.sandbox.checkpoint_zfs_parent:
         # Keep the open log descriptor inside the snapshotted filesystem so
         # CRIU never has to restore a host-owned bind-file handle. Already
         # unique per container -- no shared-mount collision to avoid here.
         log_path = "/var/log/agency-daemon.log"
     else:
         _preclaim_host_daemon_log(sandbox, engine_name)
+
+    if on_host:
+        return _launch_host_daemon(
+            sandbox,
+            handle,
+            engine_name,
+            harness,
+            config_json,
+            log_path,
+            handles,
+            progress_source,
+            timeout_s,
+            harness_api_ports=config.sandbox.harness_api_ports,
+        )
 
     bootstrap = _package_bootstrap_command(
         harness_python,

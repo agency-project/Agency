@@ -18,8 +18,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 
-# The directories the general CI job ignores -- exactly the ones the shard
-# job must cover.
+# The directories the shard job must cover. The general job also ignores
+# tests/interactive, but its own job runs that directory whole, so it needs no list.
 SHARDED_DIRS = ("tests/sandbox", "tests/harness")
 
 

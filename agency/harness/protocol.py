@@ -48,6 +48,7 @@ class HarnessAttemptResult:
     # Base64-encoded adapter session state paired with ``session_id``.
     session_blob_b64: "str | None" = None
     error_message: str = ""
+    exit_code: "int | None" = None
 
 
 __all__ = [
