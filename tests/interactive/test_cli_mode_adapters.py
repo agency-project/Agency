@@ -10,12 +10,15 @@ import shlex
 import stat
 import sys
 import tomllib
+from pathlib import Path
 
 import pytest
 
 from agency.configs.agconfig import agconfig
 from agency.harness.adapters import base as base_module
 from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
+
+from tests.cli_live import cli_table
 
 from .helpers import write_fake_cli
 
@@ -552,19 +555,25 @@ def _agency_home_of(tmp_path, harness):
     return tmp_path / "home" / ".local/share/agency/cli_homes" / harness
 
 
-@pytest.mark.parametrize("harness", ["grok", "kimi"])
 def test_the_config_written_into_an_agency_home_is_readable_only_by_its_owner(
-    tmp_path, monkeypatch, harness
+    tmp_path, monkeypatch, cli_harness
 ):
     monkeypatch.setenv("GROK_HOME", str(tmp_path / "user-grok"))
     monkeypatch.setenv("KIMI_CODE_HOME", str(tmp_path / "user-kimi"))
-    home = _agency_home_of(tmp_path, harness)
-    home.mkdir(parents=True)
+    home = _agency_home_of(tmp_path, cli_harness)
+    adapter, config, _ = _adapter(cli_harness, tmp_path)
+    first = adapter.prepare_cli_mode(_runtime(config, tmp_path))
+    first.cleanup()
+    if not home.is_dir():
+        # A harness that runs in the caller's own home has none of Agency's.
+        homes = home.parent
+        assert not homes.exists() or not any(homes.iterdir()), cli_harness
+        return
     # Leftovers with wider permissions than the new file must not decide its mode.
     for leftover in ("config.toml", ".config.toml.pending"):
+        (home / leftover).unlink(missing_ok=True)
         (home / leftover).write_text("stale")
         (home / leftover).chmod(0o666)
-    adapter, config = _unpinned_adapter(harness, tmp_path)
     previous_umask = os.umask(0)
     try:
         launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
@@ -661,3 +670,95 @@ def test_a_config_that_cannot_be_read_does_not_stop_the_rest_of_the_cleanup(
     assert not state_dir.exists()
     with open(home.parent / "grok.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+# ---------------------------------------------------------------------------
+# What every harness with a CLI mode launch has in common
+# ---------------------------------------------------------------------------
+
+
+def _what_agency_gives_the_cli(launch) -> str:
+    """The arguments, the environment Agency added and the files it wrote into
+    the directories that environment names, as text. The hook's own variables
+    are left out: they name the gateway and the token for every harness and
+    would hide a CLI that is not given them."""
+    parts = list(launch.argv)
+    for name, value in launch.env.items():
+        if name.startswith("AGPOLICY_") or os.environ.get(name) == value:
+            continue
+        parts.append(value)
+        if os.path.isdir(value):
+            parts += [
+                path.read_text(errors="ignore")
+                for path in Path(value).rglob("*")
+                if path.is_file() and not path.is_symlink()
+            ]
+    return "\n".join(parts)
+
+
+def test_every_launch_runs_the_binary_in_the_workspace_with_the_callers_arguments(
+    tmp_path, cli_harness
+):
+    adapter, config, binary = _adapter(cli_harness, tmp_path)
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    launch = adapter.prepare_cli_mode(
+        _runtime(config, workspace, cli_args=("--some-flag", "some-value"))
+    )
+    try:
+        assert launch.cwd == str(workspace)
+        assert launch.argv[0] == str(binary)
+        assert launch.argv[-2:] == ["--some-flag", "some-value"]
+    finally:
+        launch.cleanup()
+
+
+def test_every_launch_keeps_the_callers_environment_and_adds_the_policy_environment(
+    tmp_path, monkeypatch, cli_harness
+):
+    monkeypatch.setenv("SOME_USER_VARIABLE", "kept")
+    adapter, config, _ = _adapter(cli_harness, tmp_path)
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
+    try:
+        assert launch.env["SOME_USER_VARIABLE"] == "kept"
+        assert launch.env["AGPOLICY_BASE_URL"] == BASE_URL
+        assert launch.env["AGPOLICY_TOKEN"] == TOKEN
+        assert launch.env["AGPOLICY_STATE_DIR"] == str(launch.state_dir)
+        assert launch.env["AGPOLICY_NATIVE_APPROVALS"] == "1"
+    finally:
+        launch.cleanup()
+
+
+def test_every_launch_gives_the_cli_the_gateway_the_session_token_and_the_model(
+    tmp_path, cli_harness
+):
+    adapter, config, _ = _adapter(cli_harness, tmp_path)
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
+    try:
+        given = _what_agency_gives_the_cli(launch)
+    finally:
+        launch.cleanup()
+    for name, needle in (("gateway address", BASE_URL), ("token", TOKEN), ("model", "my-model")):
+        assert needle in given, f"{cli_harness}: the CLI is not given the {name}"
+
+
+def test_no_launch_bypasses_the_clis_own_approvals(tmp_path, cli_harness):
+    adapter, config, _ = _adapter(cli_harness, tmp_path)
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
+    try:
+        skipped_approvals = set(
+            cli_table.one_prompt_arguments(cli_harness, "prompt", run_tools=True)
+        ) - set(cli_table.one_prompt_arguments(cli_harness, "prompt"))
+        assert not skipped_approvals & set(launch.argv)
+        assert not [argument for argument in launch.argv if argument.startswith("--dangerously-")]
+    finally:
+        launch.cleanup()
+
+
+def test_every_launch_removes_its_private_state_when_it_is_cleaned_up(tmp_path, cli_harness):
+    adapter, config, _ = _adapter(cli_harness, tmp_path)
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
+    state_dir = launch.state_dir
+    assert state_dir.is_dir()
+    launch.cleanup()
+    assert not state_dir.exists()

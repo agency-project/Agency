@@ -42,7 +42,7 @@ def _plain_environment(home: Path, project: Path) -> "dict[str, str]":
 
 
 def run_without_agency(
-    command: str,
+    harness: str,
     cli_arguments: "list[str]",
     *,
     project: Path,
@@ -54,7 +54,7 @@ def run_without_agency(
     key, model = overrides["api_key"], overrides["model"]
     environment = _plain_environment(home, project)
     arguments = list(cli_arguments)
-    if command == "claude":
+    if harness == "claude_code":
         arguments += ["--model", model]
         environment.update(
             ANTHROPIC_BASE_URL=base_url,
@@ -62,7 +62,7 @@ def run_without_agency(
             DISABLE_AUTOUPDATER="1",
             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
         )
-    elif command == "codex":
+    elif harness == "codex":
         provider = f'{{name="router", base_url="{base_url}/v1", env_key="ROUTER_KEY", wire_api="responses"}}'
         arguments = [
             arguments[0],
@@ -75,14 +75,14 @@ def run_without_agency(
             *arguments[1:],
         ]
         environment["ROUTER_KEY"] = key
-    elif command == "grok":
+    elif harness == "grok":
         (home / ".grok").mkdir(parents=True, exist_ok=True)
         (home / ".grok" / "config.toml").write_text(
             'auto_update = false\n[models]\ndefault = "router"\n[model.router]\n'
             f'model = "{model}"\nbase_url = "{base_url}/v1"\napi_key = "{key}"\n'
             'api_backend = "chat_completions"\ncontext_window = 200000\n'
         )
-    elif command == "kimi":
+    elif harness == "kimi":
         environment.update(
             KIMI_MODEL_NAME=model,
             KIMI_MODEL_API_KEY=key,
@@ -91,7 +91,7 @@ def run_without_agency(
             KIMI_MODEL_CAPABILITIES="tool_use",
             KIMI_CODE_NO_AUTO_UPDATE="1",
         )
-    else:
+    elif harness == "opencode":
         provider_config = OpenCodeAdapter._opencode_provider_config(
             OpenCodeAdapter.__new__(OpenCodeAdapter), base_url, key, model, 200000
         )
@@ -99,8 +99,10 @@ def run_without_agency(
             OPENCODE_CONFIG_CONTENT=json.dumps(provider_config),
             OPENCODE_DISABLE_AUTOUPDATE="true",
         )
+    else:
+        raise NotImplementedError(f"no plain launch of {harness} is defined for the comparison")
     exit_status, shown, timed_out = run_on_pseudo_terminal(
-        [pinned_binary(command), *arguments], environment, project, timeout_s=timeout_s
+        [pinned_binary(harness), *arguments], environment, project, timeout_s=timeout_s
     )
     return Outcome(
         exit_status=exit_status,

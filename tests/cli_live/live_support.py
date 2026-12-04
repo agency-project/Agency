@@ -5,29 +5,26 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
-import pytest
-
-from tests.cli_live.cli_session import Outcome, pinned_binary, prepared_home, run_agency
-from tests.live.live_backends import LIVE_BACKENDS, _backend_config
+from tests.cli_live.cli_session import Outcome, prepared_home, run_agency
+from tests.harness_installs import require_harness
+from tests.live.live_backends import _backend_config
 from tests.live.usage_ledger import LEDGER
-
-ALL_BACKENDS = LIVE_BACKENDS
+from tests.product_space import LIVE_LLM_TARGETS, LiveLlmTarget
 
 # The backend the feature tests run on: one model that handles tool calls.
 FEATURE_BACKEND = "litellm"
+FEATURE_TARGET = next(target for target in LIVE_LLM_TARGETS if target.backend == FEATURE_BACKEND)
 
 
-def backend_overrides(backend_name: str) -> dict:
-    """The llmconfig fields of a live backend, or a skip without credentials."""
-    config = _backend_config(backend_name)
-    if config is None:
-        pytest.skip(f"{backend_name} credentials not in environment")
+def target_overrides(target: LiveLlmTarget) -> dict:
+    """The llmconfig fields of a live target. Missing credentials fail the test."""
+    config = _backend_config(target.backend, target.model)
     return {name: value for name, value in config.items() if value is not None}
 
 
-def require_cli(command: str) -> None:
-    if pinned_binary(command) is None:
-        pytest.skip(f"{command} is not installed; run `agency install-harnesses`")
+def require_cli(harness: str) -> str:
+    """The pinned install of *harness*. A missing install fails the test."""
+    return str(require_harness(harness))
 
 
 def new_marker(prefix: str = "OK") -> str:
@@ -46,7 +43,7 @@ class Workspace:
 
     def run(
         self,
-        command: str,
+        harness: str,
         cli_arguments: "list[str]",
         overrides: dict,
         *,
@@ -56,7 +53,7 @@ class Workspace:
         timeout_s: float = 300.0,
     ) -> Outcome:
         outcome = run_agency(
-            command,
+            harness,
             cli_arguments,
             project=self.project,
             home=self.home,

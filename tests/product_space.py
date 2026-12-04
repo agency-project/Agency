@@ -36,6 +36,13 @@ PTY_HARNESSES = tuple(
     name for name in EXTERNAL_HARNESSES if getattr(_ADAPTERS[name], "_PTY_DRIVER", None)
 )
 NATIVE_HARNESSES = tuple(name for name in HARNESSES if name not in EXTERNAL_HARNESSES)
+# External harnesses whose adapter can launch its CLI on the caller's terminal
+# (`agency <command>`); the rest have no CLI mode launch.
+CLI_MODE_HARNESSES = tuple(
+    name
+    for name in EXTERNAL_HARNESSES
+    if _ADAPTERS[name].cli_mode_overlay is not HarnessAdapter.cli_mode_overlay
+)
 
 # Sandboxes that run containers through a daemon, and the one that does not.
 CONTAINER_SANDBOXES = tuple(

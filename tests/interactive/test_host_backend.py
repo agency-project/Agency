@@ -11,6 +11,7 @@ import pytest
 from agency.configs.agconfig import agconfig, agentconfig, sandboxconfig
 from agency.sandbox.base import agsandbox_backend, backend_for_image_kind
 from agency.sandbox.host import _HostBackend
+from tests.product_space import SANDBOXES
 
 
 @pytest.fixture
@@ -136,7 +137,7 @@ def test_cli_mode_accepts_the_host_sandbox_chosen_explicitly():
     assert isinstance(_selected_backend(config), _HostBackend)
 
 
-@pytest.mark.parametrize("backend", ["docker", "podman", "chroot"])
+@pytest.mark.parametrize("backend", SANDBOXES)
 def test_cli_mode_rejects_every_sandbox_but_the_host(backend):
     config = agconfig(agentconfig(cli_mode=True), sandboxconfig(backend=backend))
     with pytest.raises(AssertionError, match="CLI mode runs on the host sandbox"):

@@ -19,18 +19,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agency.harness.pins import managed_binary
+from tests.cli_live.cli_table import COMMAND_OF_HARNESS
 from tests.cli_live.launch_agency import ARGUMENTS_VARIABLE, OVERRIDES_VARIABLE
 
 REPO = Path(__file__).resolve().parents[2]
-
-# agency command name -> the harness name pinned installs are keyed by.
-HARNESS_OF_COMMAND = {
-    "claude": "claude_code",
-    "codex": "codex",
-    "grok": "grok",
-    "kimi": "kimi",
-    "opencode": "opencode",
-}
 
 # What the CLIs ask a terminal before drawing; an unanswered query stalls some.
 _TERMINAL_QUERIES = (
@@ -93,8 +85,8 @@ class Outcome:
         return exchanges
 
 
-def pinned_binary(command: str) -> "str | None":
-    path = managed_binary(HARNESS_OF_COMMAND[command])
+def pinned_binary(harness: str) -> "str | None":
+    path = managed_binary(harness)
     return str(path) if path is not None else None
 
 
@@ -166,7 +158,7 @@ def run_on_pseudo_terminal(
 
 
 def run_agency(
-    command: str,
+    harness: str,
     cli_arguments: "list[str]",
     *,
     project: Path,
@@ -175,14 +167,14 @@ def run_agency(
     agency_options: "list[str] | None" = None,
     timeout_s: float = 300.0,
 ) -> Outcome:
-    """`agency [options] <command> <cli_arguments>` on a pseudo-terminal until
-    it exits. Returns what the terminal showed and the exit status."""
-    binary = pinned_binary(command)
+    """`agency [options] <command of harness> <cli_arguments>` on a pseudo-terminal
+    until it exits. Returns what the terminal showed and the exit status."""
+    binary = pinned_binary(harness)
     arguments = [
         f"--cwd={project}",
         f"--harnessadapterconfig.binary_path={binary}",
         *(agency_options or []),
-        command,
+        COMMAND_OF_HARNESS[harness],
         *cli_arguments,
     ]
     argv = [sys.executable, str(Path(__file__).parent / "launch_agency.py")]

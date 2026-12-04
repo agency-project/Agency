@@ -12,7 +12,23 @@ ledger (tests/live/usage_ledger.py) and is summarised at the end.
 
 from __future__ import annotations
 
+import pytest
+
+from tests.cli_live.cli_table import CLI_MODE_HARNESSES
 from tests.live.usage_ledger import LEDGER
+from tests.product_space import LIVE_LLM_TARGETS
+
+
+@pytest.fixture(params=CLI_MODE_HARNESSES)
+def cli_harness(request) -> str:
+    """Every harness that runs as a CLI: each live CLI test runs once on each."""
+    return request.param
+
+
+@pytest.fixture(params=LIVE_LLM_TARGETS, ids=lambda target: target.id)
+def live_target(request):
+    """Every live (backend, model) target: the matrix runs once on each."""
+    return request.param
 
 
 def pytest_sessionfinish(session, exitstatus):

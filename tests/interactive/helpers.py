@@ -31,13 +31,10 @@ raise SystemExit(7)
 
 
 def write_fake_cli(path: Path, harness: str, *, daemon_option: bool = True) -> Path:
-    pin = harness_pins()[harness]
-    if harness == "claude_code":
-        version = f"{pin} (Claude Code)"
-        help_text = "usage: claude"
-    else:
-        version = f"codex-cli {pin}"
-        help_text = "usage: codex\n  --no-daemon" if daemon_option else "usage: codex"
+    """A stand-in for *harness*'s CLI that reports its pinned version, so the
+    install check passes, and otherwise runs the body above."""
+    version = f"{harness} {harness_pins()[harness]}"
+    help_text = "usage: cli\n  --no-daemon" if daemon_option else "usage: cli"
     path.write_text(
         f"#!{sys.executable}\n"
         "import sys\n"
@@ -89,8 +86,11 @@ def agency_command(*arguments: str) -> "list[str]":
 
 
 def agency_environment(home: Path, **extra) -> "dict[str, str]":
+    # The caller's own CLI settings must not reach the session under test.
     env = {
-        k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC", "CODEX", "AGPOLICY"))
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("ANTHROPIC", "CODEX", "AGPOLICY", "XAI", "GROK", "KIMI", "OPENCODE"))
     }
     env.update(HOME=str(home), PYTHONPATH=str(REPO), **extra)
     return env
