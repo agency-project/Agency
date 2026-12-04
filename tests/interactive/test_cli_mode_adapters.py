@@ -577,20 +577,29 @@ def test_the_config_written_into_an_agency_home_is_readable_only_by_its_owner(
         launch.cleanup()
 
 
-def test_grok_config_with_the_session_token_is_removed_when_the_session_ends(tmp_path, monkeypatch):
+def test_only_the_session_token_is_removed_from_the_grok_config_when_the_session_ends(
+    tmp_path, monkeypatch
+):
     real_home = tmp_path / "user-grok"
     (real_home / "sessions").mkdir(parents=True)
     (real_home / "config.toml").write_text('theme = "dark"\n')
     monkeypatch.setenv("GROK_HOME", str(real_home))
     adapter, config = _unpinned_adapter("grok", tmp_path)
     home = _agency_home_of(tmp_path, "grok")
+    config_file = home / "config.toml"
 
     launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
-    assert TOKEN in (home / "config.toml").read_text()
+    expected = tomllib.loads(config_file.read_text())
+    assert expected["model"]["agency-proxy"]["api_key"] == TOKEN
+    # A change the CLI made to its config during the session.
+    config_file.write_text(config_file.read_text() + 'changed_in_session = "yes"\n')
     (home / "remembered.json").write_text("kept")
     launch.cleanup()
 
-    assert not (home / "config.toml").exists()
+    expected["model"]["agency-proxy"]["api_key"] = ""
+    expected["changed_in_session"] = "yes"
+    assert tomllib.loads(config_file.read_text()) == expected
+    assert stat.S_IMODE(config_file.stat().st_mode) == 0o600
     assert not any(
         TOKEN in path.read_text()
         for path in home.rglob("*")
@@ -602,7 +611,38 @@ def test_grok_config_with_the_session_token_is_removed_when_the_session_ends(tmp
     assert (real_home / "sessions").is_dir()
 
 
-def test_a_config_that_cannot_be_removed_does_not_stop_the_rest_of_the_cleanup(
+def test_the_token_is_removed_from_a_config_the_cli_rewrote_in_its_own_format(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / "user-grok"))
+    adapter, config = _unpinned_adapter("grok", tmp_path)
+    config_file = _agency_home_of(tmp_path, "grok") / "config.toml"
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
+    config_file.write_text(
+        f"# written by the CLI\n[model.agency-proxy]\napi_key = '{TOKEN}'\nbase_url = \"http://x\"\n"
+    )
+
+    launch.cleanup()
+
+    text = config_file.read_text()
+    assert TOKEN not in text
+    assert "# written by the CLI" in text
+    assert tomllib.loads(text)["model"]["agency-proxy"] == {"api_key": "", "base_url": "http://x"}
+
+
+def test_a_config_the_cli_deleted_is_not_recreated_by_the_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / "user-grok"))
+    adapter, config = _unpinned_adapter("grok", tmp_path)
+    config_file = _agency_home_of(tmp_path, "grok") / "config.toml"
+    launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
+    config_file.unlink()
+
+    launch.cleanup()
+
+    assert not config_file.exists()
+
+
+def test_a_config_that_cannot_be_read_does_not_stop_the_rest_of_the_cleanup(
     tmp_path, monkeypatch, caplog
 ):
     monkeypatch.setenv("GROK_HOME", str(tmp_path / "user-grok"))
@@ -610,14 +650,14 @@ def test_a_config_that_cannot_be_removed_does_not_stop_the_rest_of_the_cleanup(
     home = _agency_home_of(tmp_path, "grok")
     launch = adapter.prepare_cli_mode(_runtime(config, tmp_path))
     state_dir = launch.state_dir
-    # Unlinking a directory fails, standing in for any removal error.
+    # Reading a directory fails, standing in for any file error.
     (home / "config.toml").unlink()
     (home / "config.toml").mkdir()
 
     with caplog.at_level(logging.WARNING):
         launch.cleanup()
 
-    assert "Could not remove" in caplog.text
+    assert "Could not remove the session secret" in caplog.text
     assert not state_dir.exists()
     with open(home.parent / "grok.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

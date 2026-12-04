@@ -223,9 +223,9 @@ class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
         from .pty.cli_mode import (
             CliModeOverlay,
             cli_home,
-            discard_at_cleanup,
             home_with_replaced_files,
             merged_toml_text,
+            scrub_secret_at_cleanup,
             tool_hooks,
         )
 
@@ -255,8 +255,8 @@ class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
             {"config.toml": text},
             unshared=("leader.sock",),
         )
-        # This config.toml holds the session's gateway token, so it goes with the session.
-        discard_at_cleanup(home / "config.toml", overlay.cleanups)
+        # This config.toml holds the session's gateway token; only the token is removed.
+        scrub_secret_at_cleanup(home / "config.toml", runtime.token, overlay.cleanups)
         overlay.env["GROK_HOME"] = str(home)
         return overlay
 
