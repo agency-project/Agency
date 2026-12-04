@@ -1,4 +1,4 @@
- <div align="center">
+<div align="center">
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/agency_dark_v2.png">
@@ -6,80 +6,116 @@
   <img alt="Agency logo" src="docs/assets/agency_light_v2.png" width="500">
 </picture>
 
-Live debugging and systems profiling 
+<h3>The Agentic Computational System</h3>
 
-[Getting Started](docs/getting-started.md) · [Documentation](docs/api/index.md) · [Examples](examples/README.md) · [Contributing](CONTRIBUTING.md)
+<p><strong>Everything agents need beyond the model.</strong></p>
+
+[Getting Started](#getting-started) · [Documentation](docs/api/index.md) · [Paper](https://arxiv.org/abs/2611.12122) · [Examples](examples/README.md)
 
 </div>
 
-Agency is an open-source platform developed at [UC Berkeley Sky Computing Lab](https://sky.cs.berkeley.edu/) for **running, debugging, profiling, and controlling AI agents**.
+Agency introduces the **Agentic Computational System (ACS)** — a unified systems layer for running, optimizing, profiling, and controlling AI agents.**Make the agents you already use cheaper, faster, more transparent, and more secure — without changing a single line of agent code.** 
 
-As agents tackle longer tasks, invoke tools, and work in parallel, understanding what they're actually doing gets harder. Model traces only tell part of the story. What is an agent waiting for? Where is time being spent? Why is one run slower than another?
+Agency achieves this by interposing on agent execution, decoupling system-level optimizations, instrumentation, and policies from the underlying harness and model.
 
-Agency connects **LLM requests, tool calls, and system activity** in one place, giving you the visibility to investigate execution, find bottlenecks, and understand what changed.
+Developed at [UC Berkeley Sky Computing Lab](https://sky.cs.berkeley.edu/). [Architecture →](docs/architecture/index.md) | [Paper →](https://arxiv.org/abs/2611.12122)
 
-We are model and harness agnostic! Run Claude Code, Codex, OpenCode, or Agency's native harness with supported backends including OpenAI, Anthropic, Bedrock, and local models via vLLM. [Get started](#getting-started)
 
-<!-- TODO(release): Record multi-agent live execution, invocation inspection, and runtime control. -->
+## 3 minutes could save you 35% or more on your token bill
+
+Long-running agents repeatedly process growing contexts, accumulate redundant tool outputs, and spend model calls on work that could be handled by the system. Agency can reduce end-to-end LLM costs by **up to 35%**, while retaining **97% of baseline task accuracy on average** — **all without changing the model or rewriting the harness**.
+
+<!-- TODO: insert optimization overview diagram here -->
+<!-- Suggested figure: representative context before vs after Agency optimization.
+Left: growing context, repeated tool outputs, redundant execution history, more model calls.
+Right: compacted context, deduplicated outputs, fewer model calls.
+Include callouts: "Up to 35% lower token cost" and "97% relative task accuracy". -->
+DIAGRAM GOES HERE
+
+Think **LLVM optimization passes, but for AI agents**. Agency compiles agent data into a common intermediate representation of agent execution and applies enabled optimization passes at runtime, independently of the underlying harness and model.
+
+| Optimization pass | What it does |
+| --- | --- |
+| Tool output compaction | Removes redundant content from tool responses. |
+| Context garbage collection | Prunes context predicted to be no longer useful, while accounting for cache costs. |
+| Subtask stack machine | Compacts the execution history of completed subtasks. |
+| Metadata-assisted search | Uses filesystem metadata to reduce exploratory model calls. |
+| Tool call batching | Groups independent tool calls into fewer turns. |
+
+Enable a supported pass and let Agency handle the transformation during execution. **No model fine-tuning. No harness rewrites.**
+
+> [!TIP]
+> **Build your own optimization passes.**
+> Agency exposes extensible hooks over context, tool calls, and execution events through a shared abstraction, so you can implement an optimization once and reuse it across supported agents.
+
+### Bring your own agent
+
+Already using Claude Code or Codex? Just add `agency` to your existing command.
+
+```bash
+# Claude Code
+agency claude
+
+# Codex
+agency codex
+```
+
+Same agents. Same workflow. Automatic optimizations, deep profiling, and execution control.
+
+[Get started →](#getting-started)
+
+**Write an optimization once; reuse it across all compatible agents.**
+
+
+## See what your agent is doing, from tokens to syscalls.
+
+**Don't trust benchmarks? Benchmark your own workload.**
+
+Think **top + gdb for AI agents**. Agency brings model calls, tool activity, and operating-system telemetry together in a unified execution trace, connecting what your agent is doing at the model level with what it is doing on the machine.
+
+- **Live execution:** Inspect model requests, tool calls, outputs, failures, and waits as they happen. Pause, resume, or stop supported executions.
+- **Critical path profiling:** Identify which operations and dependencies determine completion time across parallel agents.
+- **System profiling:** Inspect token usage, model latency, tool durations, CPU, memory, I/O, and optional GPU metrics.
+- **Run comparisons:** Compare execution paths, costs, resource usage, and outcomes with and without optimizations.
+
 ![Agency Live Execution](docs/assets/agency-demo.webp)
 
-## What you can do with Agency
-
-### Live Execution — See what's happening
-
-Think **htop + gdb for AI agents**.
-
-Watch agents execute in real time. Inspect model requests, tool calls, outputs, failures, and waits across agents. Pause, resume, or stop supported executions directly from the dashboard.
-
-When execution finishes, the same view becomes a navigable history of everything that happened.
-
-### Critical Path — Find what's slowing you down
-
-See where wall-clock time actually goes.
-
-Trace model requests, tool calls, processes, and dependencies across agents. Identify the work determining completion time, distinguish parallel execution from waiting, and zoom into bottlenecks.
-
-Use the **Critical Path Profiler** after execution to investigate what held the run back.
-
-<!-- TODO(release): Record agent lanes, dependencies, critical path, and timeline zoom. -->
 ![Agency Critical Path Profiler](docs/assets/agency-critical.png)
 
-### Detailed Profiler — Go deeper
+Stop guessing where your tokens, time, and compute are going. Find the bottlenecks, optimize them, and measure the difference.
+## Your agents. Your infrastructure. Your rules.
 
-Dig into the measurements behind execution.
+Agents should not need to implement their own infrastructure or enforce every organizational policy themselves. Agency provides a common execution boundary for isolation, monitoring, and control.
 
-Explore LLM latency, token usage, tool durations, errors, retries, CPU, memory, I/O, and optional GPU metrics. Follow linked records from high-level activity down to individual events and processes.
+- **Sandboxing:** Run agents in isolated Linux containers with configurable resources and filesystem mounts.
+- **Execution control:** Pause, resume, or terminate supported executions and manage their lifecycle independently of the harness.
+- **Auditing:** Inspect recorded model requests, tool calls, and system events to understand what happened during a run.
+- **Policy and governance:** Agency's interception and routing interfaces provide a foundation for policies such as model-provider allowlists, tool restrictions, and resource limits.
 
-No invented numbers. Missing measurements stay missing.
-
-### Compare Runs — Understand what changed
-
-Compare completed runs side by side.
-
-Examine execution trajectories, model and tool activity, latency, resource usage, failures, and outcomes. Find where execution paths diverged and which measurements changed.
-
-Agency compares recorded evidence, without guessing at causes.
-
-<!-- TODO(release): Record two historical runs with trajectory and metric comparisons. -->
-![Agency Compare Runs](docs/assets/agency-compare.png)
 
 ## Underneath your agent stack
 
-Agency provides a sandboxed execution environment, Python API, supported agent harnesses, and integrated telemetry. Your application keeps control of its workflow and orchestration.
+Agency separates how you interact with an agent, which harness runs it, and which model powers it. Its execution layer exposes shared interfaces for observing and modifying supported interactions.
 
 ![Agency architecture](docs/assets/agency-architecture.svg)
 
 | Layer | Supported options |
 | --- | --- |
-| Agent harnesses | Native, Claude Code, Codex, OpenCode, Grok, Kimi, Antigravity CLI |
+| Agent interfaces | Python API; experimental existing Claude Code and Codex CLI sessions on Linux |
+| Workflow Orchestrated harnesses | Native, Claude Code, Codex, Antigravity, OpenCode, Grok, Kimi, DeepSeek |
+| CLI harnesses | Claude Code, Codex |
 | Model backends | OpenAI Chat Completions / Responses, Anthropic, Amazon Bedrock, OpenAI-compatible endpoints (including vLLM) |
-| Environment | Linux sandboxes using Docker or Podman, with configurable resources and mounts |
+| Execution environment | Linux sandboxes using Docker or Podman, with configurable resources and mounts |
 
-Compatibility depends on model capabilities, configuration, and external CLI versions. The external harness CLIs are installed at their pinned versions with **`agency install-harnesses`** (see [Configuration](docs/guides/configuration.md#agent-harnesses)).
+Compatibility depends on model capabilities, configuration, and external CLI versions. Install pinned external harnesses with `agency install-harnesses` (see [Configuration](docs/guides/configuration.md#agent-harnesses)).
 
-**Experimental:** Integration with existing Claude Code, Codex, Grok, Kimi and OpenCode CLI sessions on Linux is experimental. Profiling, interception, and execution controls may be limited. Python-orchestrated workflows currently provide the most complete experience.
+## Our vision
 
-See [configuration and requirements](docs/guides/configuration.md).
+Today, optimization, profiling, sandboxing, and execution policies are often implemented independently for each agent stack. An improvement to one harness does not automatically benefit the others.
+
+We envision a world where every agent runs on an Agentic Computational System, just as applications run on an operating system. Agent developers can focus on building capable agents, while systems developers build reusable optimizations, instrumentation, and execution policies independently of any particular harness or model.
+
+We want Agency to become an open, shared hub for these contributions — where an improvement developed for one agent can benefit an entire ecosystem.
 
 ## Getting started
 
@@ -104,9 +140,7 @@ export OPENAI_MODEL="gpt-6-luna"
 uv run python examples/quickstart.py
 ```
 
-This runs a native agent in an isolated sandbox. The configured model must support `reasoning_effort="none"`. Model API usage may incur charges.
-
-First startup requires network access for the sandbox image and dependencies.
+This runs a native agent in an isolated sandbox. The configured model must support `reasoning_effort="none"`. Model API usage may incur charges. First startup requires network access for the sandbox image and dependencies.
 
 ### Launch the dashboard
 
@@ -117,28 +151,9 @@ AGENCY_PROFILE=1 AGENCY_PROFILE_SCOPE=workload \
 
 Open [localhost:7860](http://localhost:7860/) for live execution and [localhost:7860/profiler](http://localhost:7860/profiler) for profiling.
 
-The dashboard binds to `0.0.0.0` by default; don't expose it to untrusted networks without appropriate access controls.
+The dashboard binds to `0.0.0.0` by default; do not expose it to untrusted networks without appropriate access controls.
 
-### Use a coding CLI in your terminal
-
-`agency claude`, `agency codex`, `agency grok`, `agency kimi` and
-`agency opencode` run the real CLI in your terminal and
-project through the same agent, orchestrator, engine and harness daemon as a
-managed run, on the host. Pick the model backend with agconfig options before
-the command; everything after the command is the CLI's.
-
-```bash
-uv run agency install-harnesses claude_code codex grok kimi opencode
-export AGENCY_API_KEY_INPUT="your-api-key"
-uv run agency --llmconfig.provider=openai --llmconfig.model=gpt-6-luna \
-  --llmconfig.base_url=https://router.example/v1 \
-  claude --resume
-```
-
-Agency prints nothing to your terminal. The dashboard is on 127.0.0.1 (7860, or
-the next free port). See the [interactive CLI tutorial](docs/guides/interactive-quickstart.md).
-
-For Python integration, see [`examples/quickstart.py`](examples/quickstart.py). You can configure the harness and model independently, define tasks with typed inputs and outputs, and collect execution records for later analysis.
+For Python integration, see [`examples/quickstart.py`](examples/quickstart.py). Configure the harness and model independently, define tasks with typed inputs and outputs, and collect execution records for analysis.
 
 ## Documentation
 
@@ -152,7 +167,7 @@ For Python integration, see [`examples/quickstart.py`](examples/quickstart.py). 
 
 ## Contributing
 
-Agency is open source. Contributions, bug reports, and feedback are welcome.
+Agency is open source. We welcome new optimization techniques, integrations, profiling tools, execution policies, bug reports, and feedback.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
 
