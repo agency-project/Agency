@@ -20,6 +20,7 @@ def install_trace_filter(
     syscalls: "list[str] | tuple[str, ...]",
     time_control: bool = False,
     time_realtime: bool = False,
+    cpu_pinning: bool = False,
 ) -> None:
     """Install a seccomp filter in the CALLING (traced) child, after
     PTRACE_TRACEME and before execve. The tracer must already have
@@ -27,10 +28,13 @@ def install_trace_filter(
     ENOSYS instead of trapping -- see agProxyPtrace.launch()'s SIGSTOP sync.
 
     With *time_control*, clock reads trap, and so do the timed waits that take an
-    absolute deadline; relative waits never trap (see time_ctrl.py)."""
+    absolute deadline; relative waits never trap (see time_ctrl.py). With *cpu_pinning*,
+    sched_setaffinity traps so a request can be kept inside the allowed CPUs."""
     filt = seccomp.SyscallFilter(defaction=seccomp.ALLOW)
     for name in syscalls:
         filt.add_rule(seccomp.TRACE(0), name)
+    if cpu_pinning:
+        filt.add_rule(seccomp.TRACE(0), "sched_setaffinity")
     if time_control:
         for name in ("clock_gettime", *(("gettimeofday", "time") if time_realtime else ())):
             filt.add_rule(seccomp.TRACE(0), name)

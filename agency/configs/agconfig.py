@@ -257,6 +257,12 @@ class sandboxconfig(confignamespace):
     harness_api_ports: "list[int]" = field(default_factory=list)
 
     backend: str = "auto"  # podman | docker | chroot | auto
+    # Chroot only: give each jail a full copy of the filesystem template instead
+    # of an overlay over the shared one (copies are always used where overlays fail).
+    chroot_copy_filesystem_template: bool = False
+    # Chroot only: where no cgroup CPU controller is usable, cap a sandbox's CPU limit by
+    # pinning its traced processes to that many CPUs (a count cap, not a time quota).
+    chroot_pin_cpus_without_cgroup: bool = True
     checkpoint_backend: str = "image_commit"  # image_commit | cow_zfs
     # Keep the idle harness process tree as a best-effort CRIU acceleration
     # layer.  The ZFS snapshot remains authoritative and is always captured;
@@ -429,6 +435,9 @@ class ptraceconfig(confignamespace):
     time_control: bool = True
     # Also freeze real-time clocks (Date.now(), time()); the sandbox's wall clock then lags the host's.
     time_realtime: bool = False
+    # Keep traced tasks on the CPUs the daemon is told to allow (the chroot backend's CPU
+    # cap where no cgroup CPU controller exists). Set by the launcher, not by callers.
+    cpu_pinning: bool = False
 
 
 @dataclass(slots=True)

@@ -43,6 +43,7 @@ from ...observability.profiler import agprof
 from . import _ctypes_defs as pt
 from . import _seccomp_filter
 from ._exec_environment import apply_environment_overrides
+from .cpu_affinity import cpu_affinity_cap
 from .time_ctrl import ScratchMappingError, TimeController
 
 
@@ -253,6 +254,7 @@ class TracerLoop:
         gpu_wait_hook: "Callable[[SeccompStop], dict[str, str] | None] | None" = None,
         gpu_exit_hook: "Callable[[int], None] | None" = None,
         time_control_event_hook: "Callable[[dict], None] | None" = None,
+        cpu_pinning: bool = False,
     ) -> None:
         self._syscalls = tuple(syscalls)
         self._syscall_hook = syscall_hook
@@ -270,6 +272,14 @@ class TracerLoop:
             if time_control
             else None
         )
+        # Tasks are kept on the CPUs the shared cap allows (cpu_affinity.py).
+        self._cpu_pinning = cpu_pinning
+        self._cpu_cap = cpu_affinity_cap
+        self._unrestricted_cpus = frozenset(os.sched_getaffinity(0)) if cpu_pinning else frozenset()
+        self._cpu_pin_ever_applied = False
+        self._cpu_pin_failure_logged = False
+        if cpu_pinning:
+            self._cpu_cap.register(self)
         # An exec that needs GPUs waits parked while a worker thread asks the host, with the tree frozen.
         self._gpu_wait_hook = gpu_wait_hook
         self._gpu_exit_hook = gpu_exit_hook
@@ -375,6 +385,62 @@ class TracerLoop:
             self._time_control_event_hook(event)
         except Exception:
             logging.getLogger(__name__).exception("recording a time-control event failed")
+
+    def _cpus_for_tasks(self) -> "frozenset[int] | None":
+        """The CPUs tasks must be on now, or None when nothing was ever capped."""
+        allowed = self._cpu_cap.allowed()
+        if allowed is None:
+            return self._unrestricted_cpus if self._cpu_pin_ever_applied else None
+        # A cap naming no CPU this daemon may use would fail every call; leave tasks as they are.
+        return (allowed & self._unrestricted_cpus) or None
+
+    def _pin_task(self, pid: int) -> None:
+        """Move one task onto the allowed CPUs; a task that is gone or refuses is left alone."""
+        if not self._cpu_pinning:
+            return
+        cpus = self._cpus_for_tasks()
+        if cpus is None:
+            return
+        try:
+            os.sched_setaffinity(pid, cpus)
+            self._cpu_pin_ever_applied = True
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            if not self._cpu_pin_failure_logged:
+                self._cpu_pin_failure_logged = True
+                logging.getLogger(__name__).warning(
+                    "could not pin pid %d to CPUs %s: %r", pid, sorted(cpus), exc
+                )
+
+    def apply_cpu_affinity(self) -> None:
+        """Apply the shared cap's current value to every task in the tree."""
+        with self._lock:
+            pids = list(self._known_pids)
+        for pid in pids:
+            self._pin_task(pid)
+
+    def _keep_affinity_request_inside_cap(self, pid: int, regs: "pt.UserRegsStruct") -> None:
+        """Rewrite a task's own sched_setaffinity mask, in its memory, to the allowed CPUs.
+
+        A request naming none of them gets the allowed set itself; requests for tasks
+        outside this tree are left alone."""
+        allowed = self._cpu_cap.allowed()
+        target, length, mask_address = ctypes.c_int(regs.rdi).value, regs.rsi, regs.rdx
+        with self._lock:
+            ours = target == 0 or target in self._known_pids
+        if allowed is None or not ours or mask_address == 0 or not 0 < length <= 1024:
+            return
+        try:
+            requested = int.from_bytes(pt.read_bytes(pid, mask_address, length), "little")
+            wanted = {cpu for cpu in range(length * 8) if requested >> cpu & 1}
+            kept = (wanted & allowed) or set(allowed)
+            if kept == wanted:
+                return
+            clamped = sum(1 << cpu for cpu in kept if cpu < length * 8)
+            pt.write_bytes(pid, mask_address, clamped.to_bytes(length, "little"))
+        except OSError:
+            pass  # a bad user pointer: the kernel will fail the call itself
 
     def _kill_task_without_scratch_mapping(self, pid: int, error: ScratchMappingError) -> None:
         """Kill a task whose image would run with timers that are not virtualized."""
@@ -789,6 +855,7 @@ class TracerLoop:
             self._syscalls,
             self._time is not None,
             self._time is not None and self._time.virtualize_realtime,
+            self._cpu_pinning,
         )
         try:
             os.execve(argv[0], argv, dict(envp))
@@ -1189,6 +1256,10 @@ class TracerLoop:
                 raise
             return  # the task died; waitpid reports its exit
         nr = regs.orig_rax
+        if self._cpu_pinning and nr == pt.SYSCALL_NUMBERS["sched_setaffinity"]:
+            self._keep_affinity_request_inside_cap(pid, regs)
+            self._restart(pid)
+            return
         if self._time is not None and nr in _TIME_TRAP_SYSCALLS:
             try:
                 self._time.on_trap(pid, regs)
@@ -1381,6 +1452,7 @@ class TracerLoop:
                 self._process_pids.add(pid)
                 self._spawn_log.append(pid)
             callbacks = list(self._spawn_callbacks) if is_process else []
+        self._pin_task(pid)
         for cb in callbacks:
             cb(pid)
 

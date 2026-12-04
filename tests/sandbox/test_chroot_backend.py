@@ -1386,11 +1386,15 @@ class TestBuildJailScript:
 
 @chroot
 class TestJailFilesystem:
-    """What the setup script produces, observed from inside a real jail."""
+    """What the setup script produces, observed from inside a real jail, for a jail whose
+    root is an overlay over the template and for one that holds a copy of it."""
 
-    @pytest.fixture
-    def sb(self):
+    @pytest.fixture(params=["overlay", "copy"])
+    def sb(self, request):
+        if request.param == "overlay" and _chroot_mod._overlay_mount_options() is None:
+            pytest.skip("overlay mounts are not usable in an unprivileged user namespace here")
         sb = _make_backend()
+        sb._agconfig.sandbox.chroot_copy_filesystem_template = request.param == "copy"
         yield sb
         sb.destroy()
 
@@ -1675,6 +1679,16 @@ class TestOverlayJailMaterialization:
     def test_a_host_that_cannot_mount_an_overlay_gets_a_full_copy(self, overlay_jail, monkeypatch):
         sb, _template = overlay_jail
         monkeypatch.setattr(_chroot_mod, "_overlay_mount_options", lambda: None)
+        sb._materialize_workspace(None)
+        assert (sb._root / "usr" / "bin" / "tool").read_text() == "tool"
+        assert not sb._overlay_options_file.exists() and not sb._overlay_upper.exists()
+
+    def test_the_config_flag_makes_a_jail_copy_the_template_where_an_overlay_would_work(
+        self, overlay_jail
+    ):
+        sb, _template = overlay_jail
+        assert sb._agconfig.sandbox.chroot_copy_filesystem_template is False
+        sb._agconfig.sandbox.chroot_copy_filesystem_template = True
         sb._materialize_workspace(None)
         assert (sb._root / "usr" / "bin" / "tool").read_text() == "tool"
         assert not sb._overlay_options_file.exists() and not sb._overlay_upper.exists()
@@ -1980,3 +1994,181 @@ class TestTemplateOwnership:
     def test_each_template_build_has_its_own_directory(self, template_module, tmp_path):
         assert template_module._template_directory_name(".ready-uid1-abc") == "root-uid1-abc"
         assert template_module._existing_template_dir() is None
+
+
+# ---------------------------------------------------------------------------
+# CPU limits by pinning, where no cgroup CPU controller can enforce them.
+# ---------------------------------------------------------------------------
+
+
+class TestCpuPinPlanner:
+    def test_cpuset_syntax_is_parsed(self):
+        from agency.sandbox._chroot_cpu_pinning import parse_cpu_list
+
+        assert parse_cpu_list("0-3,8") == {0, 1, 2, 3, 8}
+        assert parse_cpu_list(" 5 , 7-7 ") == {5, 7}
+        assert parse_cpu_list("") == set()
+
+    @pytest.mark.parametrize("bad", ["3-1", "a", "1-", "-2"])
+    def test_a_malformed_cpu_list_is_refused(self, bad):
+        from agency.sandbox._chroot_cpu_pinning import parse_cpu_list
+
+        with pytest.raises(ValueError):
+            parse_cpu_list(bad)
+
+    @pytest.mark.parametrize(
+        "limit,usable,expected",
+        [
+            (None, 8, None),
+            (0.5, 8, 1),
+            (0, 8, 1),
+            (1, 8, 1),
+            (1.2, 8, 2),
+            (7.0, 8, 7),
+            (8.0, 8, None),
+            (64.0, 8, None),
+        ],
+    )
+    def test_a_cpu_limit_becomes_a_whole_number_of_cpus_never_below_one(
+        self, limit, usable, expected
+    ):
+        from agency.sandbox._chroot_cpu_pinning import pinned_cpu_count
+
+        assert pinned_cpu_count(limit, usable) == expected
+
+    def test_jails_with_the_same_limit_are_spread_over_the_least_claimed_cpus(self):
+        from agency.sandbox._chroot_cpu_pinning import CpuPinPlanner
+
+        planner, usable = CpuPinPlanner(), frozenset(range(6))
+        assert planner.claim("a", 2, usable) == [0, 1]
+        assert planner.claim("b", 2, usable) == [2, 3]
+        assert planner.claim("c", 2, usable) == [4, 5]
+        assert planner.claim("d", 2, usable) == [0, 1]
+
+    def test_a_new_claim_replaces_the_owners_old_one_and_release_frees_it(self):
+        from agency.sandbox._chroot_cpu_pinning import CpuPinPlanner
+
+        planner, usable = CpuPinPlanner(), frozenset(range(4))
+        assert planner.claim("a", 2, usable) == [0, 1]
+        assert planner.claim("a", 2, usable) == [0, 1]
+        assert planner.claim("b", 2, usable) == [2, 3]
+        planner.release("a")
+        assert planner.claim("c", 1, usable) == [0]
+
+    def test_a_limit_that_leaves_every_cpu_holds_no_claim(self):
+        from agency.sandbox._chroot_cpu_pinning import CpuPinPlanner
+
+        planner, usable = CpuPinPlanner(), frozenset(range(4))
+        assert planner.claim("a", 2, usable) == [0, 1]
+        assert planner.claim("a", 4, usable) is None
+        assert planner.claim("b", 2, usable) == [0, 1]
+
+
+class _FakeCgroup:
+    def __init__(self, enforces):
+        self.enforces = frozenset(enforces)
+
+    def for_jail(self, _jail):
+        return self
+
+    def set_limits(self, **_limits):
+        pass
+
+    def set_cpuset(self, *_args):
+        pass
+
+
+@pytest.fixture
+def pinning_jail(monkeypatch):
+    """A jail on an 8-CPU host with no cgroup mechanism, and the CPU sets its sink receives."""
+    from agency.sandbox._chroot_cpu_pinning import CpuPinPlanner
+
+    monkeypatch.setattr(_chroot_mod, "select_cgroup_factory", lambda: None)
+    monkeypatch.setattr(_chroot_mod, "cpu_pin_planner", CpuPinPlanner())
+    monkeypatch.setattr(_chroot_mod.os, "sched_getaffinity", lambda _pid: set(range(8)))
+    sb = _make_backend()
+    sb._agconfig.resources.idle_cpus = 2.0
+    delivered = []
+    sb.set_cpu_pin_sink(delivered.append)
+    return sb, delivered
+
+
+class TestChrootCpuPinning:
+    def test_the_idle_limit_is_delivered_when_the_sink_is_registered(self, pinning_jail):
+        _sb, delivered = pinning_jail
+        assert delivered == [[0, 1]]
+
+    def test_a_changed_cpu_limit_is_delivered_and_an_unchanged_one_is_not(self, pinning_jail):
+        sb, delivered = pinning_jail
+        sb.update_limits(cpus=3)
+        sb.update_limits(cpus=3)
+        sb.update_limits(cpus=2.5)
+        assert [len(cpus) for cpus in delivered] == [2, 3]
+
+    def test_a_limit_covering_every_cpu_lifts_the_cap(self, pinning_jail):
+        sb, delivered = pinning_jail
+        sb.update_limits(cpus=8)
+        assert delivered == [[0, 1], None]
+
+    def test_a_memory_only_update_delivers_nothing(self, pinning_jail):
+        sb, delivered = pinning_jail
+        sb.update_limits(memory="1g")
+        assert delivered == [[0, 1]]
+
+    def test_cpuset_cpus_confines_the_cpus_that_can_be_chosen(self, pinning_jail):
+        sb, delivered = pinning_jail
+        sb._agconfig.sandbox.cpuset_cpus = "5-7"
+        sb.update_limits(cpus=1)
+        assert delivered[-1] == [5]
+
+    def test_a_failed_delivery_is_reported_and_retried_at_the_next_change(
+        self, pinning_jail, capsys
+    ):
+        sb, _delivered = pinning_jail
+        attempts = []
+
+        def failing(cpus):
+            attempts.append(cpus)
+            raise RuntimeError("daemon unreachable")
+
+        sb.set_cpu_pin_sink(failing)
+        sb.update_limits(cpus=2)
+        assert len(attempts) == 2
+        assert "could not pin the CPUs" in capsys.readouterr().out
+
+    def test_stopping_the_jail_stops_deliveries(self, pinning_jail):
+        sb, delivered = pinning_jail
+        sb.stop()
+        sb.update_limits(cpus=4)
+        assert delivered == [[0, 1]]
+
+    def test_the_config_flag_turns_the_fallback_off(self, pinning_jail):
+        sb, delivered = pinning_jail
+        sb._agconfig.sandbox.chroot_pin_cpus_without_cgroup = False
+        assert sb.cpu_pinning_is_fallback() is False
+        sb.update_limits(cpus=3)
+        assert delivered == [[0, 1]]
+
+    def test_a_cgroup_that_enforces_cpu_makes_pinning_unnecessary(self, monkeypatch):
+        monkeypatch.setattr(
+            _chroot_mod, "select_cgroup_factory", lambda: _FakeCgroup({"cpu", "memory"})
+        )
+        sb = _make_backend()
+        delivered = []
+        sb.set_cpu_pin_sink(delivered.append)
+        sb.update_limits(cpus=1)
+        assert sb.cpu_pinning_is_fallback() is False and delivered == []
+
+    def test_a_cgroup_without_a_cpu_controller_still_needs_pinning(self, monkeypatch):
+        monkeypatch.setattr(_chroot_mod, "select_cgroup_factory", lambda: _FakeCgroup({"memory"}))
+        assert _make_backend().cpu_pinning_is_fallback() is True
+
+    def test_a_serialized_copy_does_not_carry_the_sink(self, pinning_jail):
+        sb, _delivered = pinning_jail
+        state = sb.__getstate__()
+        assert state["_cpu_pin_sink"] is None and "_cpu_pin_lock" not in state
+        copy = _ChrootBackend.__new__(_ChrootBackend)
+        copy.__setstate__(state)
+        assert copy._cpu_pin_sink is None
+        copy._cpu_pin_lock.acquire()
+        copy._cpu_pin_lock.release()

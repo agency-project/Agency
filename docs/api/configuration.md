@@ -150,6 +150,8 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 | `gpu_passthrough` | `bool` | `True` |
 | `harness_python_path` | `str &#124; None` | `None` |
 | `backend` | `str` | `'auto'` |
+| `chroot_copy_filesystem_template` | `bool` | `False` |
+| `chroot_pin_cpus_without_cgroup` | `bool` | `True` |
 | `checkpoint_backend` | `str` | `'image_commit'` |
 | `checkpoint_fast_resume` | `bool` | `False` |
 | `checkpoint_zfs_parent` | `str &#124; None` | `None` |
@@ -260,6 +262,7 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 | `disable_harness_native_sandbox` | `bool` | `True` |
 | `time_control` | `bool` | `True` |
 | `time_realtime` | `bool` | `False` |
+| `cpu_pinning` | `bool` | `False` |
 
 ### dataloggerconfig
 

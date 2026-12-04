@@ -1372,3 +1372,63 @@ def test_connection_outcomes_are_recorded_with_the_host_and_never_raise(monkeypa
     host.available = False
     policy.record_connection_outcome(payload)
     assert recorded == [("attempt-token", payload)]
+
+
+# ---------------------------------------------------------------------------
+# The CPU cap the host sends for a sandbox with no cgroup CPU controller.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cpu_cap(monkeypatch):
+    from agency.harness.ptrace.cpu_affinity import CpuAffinityCap
+
+    cap = CpuAffinityCap()
+    monkeypatch.setattr(daemon, "cpu_affinity_cap", cap)
+    return cap
+
+
+def test_the_cpu_affinity_control_sets_and_lifts_the_shared_cap(cpu_cap):
+    manager = HarnessManager.__new__(HarnessManager)
+    assert manager.control("cpu_affinity", cpus=[3, 1]) is None
+    assert cpu_cap.allowed() == frozenset({1, 3})
+    manager.control("cpu_affinity", cpus=None)
+    assert cpu_cap.allowed() is None
+
+
+def test_the_cpu_affinity_route_passes_the_cpus_to_the_control_handler():
+    from fastapi.testclient import TestClient
+    from agency.harness.servers.harness_interaction_server import HarnessInteractionServer
+
+    called = []
+    server = HarnessInteractionServer(
+        "/tmp/unused-cpu-affinity-test.sock",
+        lambda request: None,
+        control_handler=lambda action, **kwargs: called.append((action, kwargs)),
+    )
+    with TestClient(server.build_app()) as client:
+        assert client.post("/control/cpu_affinity", json={"cpus": [0, 2]}).json() == {"ok": True}
+        assert client.post("/control/cpu_affinity", json={"cpus": None}).json() == {"ok": True}
+        assert called == [("cpu_affinity", {"cpus": [0, 2]}), ("cpu_affinity", {"cpus": None})]
+        for bad in ([], [-1], ["0"], [True], "0-3"):
+            assert client.post("/control/cpu_affinity", json={"cpus": bad}).status_code == 400
+        assert len(called) == 2
+
+
+def test_the_client_posts_the_cpus_to_the_cpu_affinity_route():
+    import httpx
+
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    client = HarnessInteractionClient("/unused.sock")
+    client._client = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://x")
+    client.set_cpu_affinity([4, 5])
+    client.set_cpu_affinity(None)
+    assert [(r.url.path, r.content) for r in requests] == [
+        ("/control/cpu_affinity", b'{"cpus":[4,5]}'),
+        ("/control/cpu_affinity", b'{"cpus":null}'),
+    ]

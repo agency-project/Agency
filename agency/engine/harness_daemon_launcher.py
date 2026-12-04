@@ -271,7 +271,22 @@ def _preclaim_host_daemon_log(sandbox: "agSandbox", engine_name: str) -> None:
     path.chmod(0o666)
 
 
+def _register_cpu_pinning(sandbox, handle) -> None:
+    """Send the daemon the CPUs its processes are pinned to, now and after each change of
+    the sandbox's CPU limit, when the backend applies that limit by pinning."""
+    register = getattr(getattr(sandbox, "_backend", None), "set_cpu_pin_sink", None)
+    if register is None or sandbox._backend.cpu_pinning_is_fallback() is not True:
+        return
+
+    def deliver(cpus: "list[int] | None") -> None:
+        with handle.client(timeout_s=10) as client:
+            client.set_cpu_affinity(cpus)
+
+    register(deliver)
+
+
 def _register_daemon(sandbox, handle):
+    _register_cpu_pinning(sandbox, handle)
     # The daemon is infrastructure, not a user background job. Explicitly
     # register its PID so a liveness refresh can still discover user children.
     if not hasattr(sandbox, "_register_harness_pid"):
@@ -340,6 +355,9 @@ def ensure_harness_daemon(
         engine_name=engine_name,
     )
     daemon_config = _daemon_config(config if config.sandbox.checkpoint_fast_resume else agconfig)
+    pins_cpus = getattr(sandbox._backend, "cpu_pinning_is_fallback", None)
+    if pins_cpus is not None and pins_cpus() is True:
+        daemon_config.setdefault("ptrace", {})["cpu_pinning"] = True
     binary_path = resolve_harness_binary(harness, config)
     if binary_path is not None:
         daemon_config.setdefault("harness_adapter", {})["binary_path"] = binary_path

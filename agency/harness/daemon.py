@@ -46,6 +46,7 @@ from .adapters.base import AdapterRuntime, AttemptResult, HarnessAdapter
 from .clients.host_services_client import HostServicesClient
 from .common import extract_bearer_token
 from .control_observation import ControlObservations
+from .ptrace.cpu_affinity import cpu_affinity_cap
 from .executable import prepare_harness_executable_local
 from .protocol import HarnessAttemptRequest, HarnessAttemptResult
 from .servers import HarnessInteractionServer
@@ -827,13 +828,20 @@ class HarnessManager:
         request_id: str | None = None,
         force: bool = True,
         wait_timeout_s: "float | None" = None,
+        cpus: "list[int] | None" = None,
     ) -> "dict | None":
         """Backs HarnessInteractionServer's /control/{action} route.
         No-op (not an error) when nothing is currently registered -- see
         agent.py's cancel()/pause()/resume() for why that's safe.
 
+        ``cpu_affinity`` caps the traced process trees to *cpus* (None lifts the cap);
+        it also applies to trees launched later.
+
         ``pause`` with a ``wait_timeout_s`` is synchronous: it returns only
         once the harness is actually stopped, as ``{"parked": bool}``."""
+        if action == "cpu_affinity":
+            cpu_affinity_cap.set_allowed(cpus)
+            return None
         with self._control_lock:
             if action == "cancel" and (
                 request_id is None or request_id != self._current_request_id

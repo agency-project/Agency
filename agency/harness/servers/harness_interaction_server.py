@@ -97,6 +97,23 @@ class HarnessInteractionServer:
             )
             return JSONResponse({"delivered": delivered})
 
+        @app.post("/control/cpu_affinity")
+        def _cpu_affinity(payload: dict | None = None) -> JSONResponse:
+            if self._control_handler is None:
+                return JSONResponse({"error": "no control handler configured"}, status_code=501)
+            cpus = (payload or {}).get("cpus")
+            if cpus is not None and (
+                not isinstance(cpus, list)
+                or not cpus
+                or any(isinstance(cpu, bool) or not isinstance(cpu, int) or cpu < 0 for cpu in cpus)
+            ):
+                return JSONResponse(
+                    {"error": "cpus must be null or a non-empty list of CPU numbers"},
+                    status_code=400,
+                )
+            self._control_handler("cpu_affinity", cpus=cpus)
+            return JSONResponse({"ok": True})
+
         @app.post("/control/{action}")
         def _control(action: str, payload: dict | None = None) -> JSONResponse:
             # A sync route -- like /harness_attempt above -- runs in

@@ -575,3 +575,94 @@ def test_bootstrap_install_carries_the_pep_668_override_when_the_marker_exists()
     compile(script, "bootstrap", "exec")
     assert "EXTERNALLY-MANAGED" in script and "--break-system-packages" in script
     assert "*flags, *missing" in script
+
+
+class _PinningBackend:
+    IMAGE_KIND = "chroot"
+
+    def __init__(self, fallback) -> None:
+        self._fallback = fallback
+        self.sinks = []
+
+    def cpu_pinning_is_fallback(self):
+        return self._fallback
+
+    def set_cpu_pin_sink(self, sink):
+        self.sinks.append(sink)
+
+
+def _daemon_ptrace_config(sandbox) -> dict:
+    command = sandbox.detached[0][0]
+    config_json = shlex.split(command.split("--config-json ", 1)[1])[0]
+    return json.loads(config_json)["ptrace"]
+
+
+def test_a_daemon_of_a_sandbox_that_pins_cpus_is_told_to_pin(monkeypatch, tmp_path):
+    monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
+    sandbox = _fake_sandbox(tmp_path)
+    sandbox._backend = _PinningBackend(True)
+    launcher.ensure_harness_daemon(
+        sandbox,
+        "/tmp/agency/gw/run/host-agent.sock",
+        "agent-1",
+        "claude_code",
+        agconfig=sandbox.agconfig,
+        timeout_s=1.0,
+    )
+    assert _daemon_ptrace_config(sandbox)["cpu_pinning"] is True
+
+
+@pytest.mark.parametrize("fallback", [False, None, "yes"])
+def test_a_daemon_of_a_sandbox_that_does_not_pin_cpus_is_not_told_to(
+    monkeypatch, tmp_path, fallback
+):
+    monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
+    sandbox = _fake_sandbox(tmp_path)
+    sandbox._backend = _PinningBackend(fallback)
+    launcher.ensure_harness_daemon(
+        sandbox,
+        "/tmp/agency/gw/run/host-agent.sock",
+        "agent-1",
+        "claude_code",
+        agconfig=sandbox.agconfig,
+        timeout_s=1.0,
+    )
+    assert "cpu_pinning" not in _daemon_ptrace_config(sandbox)
+
+
+def test_the_pinned_cpus_are_delivered_to_the_daemon_through_its_client(monkeypatch, tmp_path):
+    delivered = []
+
+    class Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def set_cpu_affinity(self, cpus):
+            delivered.append(cpus)
+
+    handle = SimpleNamespace(client=lambda timeout_s=None: Client())
+    sandbox = _fake_sandbox(tmp_path)
+    sandbox._backend = _PinningBackend(True)
+
+    launcher._register_cpu_pinning(sandbox, handle)
+
+    (sink,) = sandbox._backend.sinks
+    sink([0, 1])
+    sink(None)
+    assert delivered == [[0, 1], None]
+
+
+@pytest.mark.parametrize("fallback", [False, None])
+def test_no_cpu_sink_is_registered_where_the_backend_does_not_pin(tmp_path, fallback):
+    sandbox = _fake_sandbox(tmp_path)
+    sandbox._backend = _PinningBackend(fallback)
+    launcher._register_cpu_pinning(sandbox, SimpleNamespace())
+    assert sandbox._backend.sinks == []
+
+
+def test_a_backend_without_cpu_pinning_is_left_alone(tmp_path):
+    sandbox = _fake_sandbox(tmp_path)
+    launcher._register_cpu_pinning(sandbox, SimpleNamespace())

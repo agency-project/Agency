@@ -143,6 +143,7 @@ SYSCALL_NUMBERS: dict[str, int] = {
     "gettimeofday": 96,
     "time": 201,
     "futex": 202,
+    "sched_setaffinity": 203,
     "restart_syscall": 219,
     "timer_settime": 223,
     "clock_gettime": 228,

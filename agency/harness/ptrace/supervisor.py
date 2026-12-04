@@ -740,6 +740,8 @@ class agProxyPtrace:
             time_control_reporter = getattr(policy, "record_time_control_event", None)
             if time_control_reporter is not None:
                 loop_args["time_control_event_hook"] = time_control_reporter
+        if self._agconfig is not None and self._agconfig.ptrace.cpu_pinning:
+            loop_args["cpu_pinning"] = True
         wait_for_gpus = getattr(policy, "wait_for_gpus", None)
         if wait_for_gpus is not None:
             loop_args["gpu_wait_hook"] = lambda stop: wait_for_gpus(stop.pid)

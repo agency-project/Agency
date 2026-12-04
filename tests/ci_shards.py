@@ -51,6 +51,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
     "sandbox_runtimes": [
         "tests/sandbox/test_chroot_backend.py",
         "tests/sandbox/test_chroot_cgroup.py",
+        "tests/sandbox/test_chroot_mode_matrix.py",
         "tests/sandbox/test_docker_backend.py",
         "tests/sandbox/test_podman_backend.py",
         "tests/sandbox/test_base.py",
@@ -105,6 +106,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_mcp_transport.py",
         "tests/harness/test_agharness.py",
         "tests/harness/test_ptrace_read_edge_linux.py",
+        "tests/harness/test_ptrace_cpu_pinning_linux.py",
         "tests/harness/test_native_env_passthrough.py",
     ],
     "harness_pty_adapters": [

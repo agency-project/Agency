@@ -10,8 +10,9 @@ owns its system directories and can write anywhere inside its jail. The jail's
 own directory holds only what the agent writes outside /workspace (the overlay's
 upper layer); everything it only reads comes from the single shared template, so
 a jail costs no per-file copy. Where an overlay cannot be mounted in an
-unprivileged namespace (probed once, see `_overlay_mount_options()`) the jail
-holds a full copy of the template instead. /workspace is a separate host
+unprivileged namespace (probed once, see `_overlay_mount_options()`), or when
+`sandbox.chroot_copy_filesystem_template` is set, the jail holds a full copy of
+the template instead. /workspace is a separate host
 directory bound onto the jail's /workspace, in both cases. The agent cannot read
 or write anything on the host outside that, apart from the host's /proc, the
 device files and the caller-configured mounts bound in by `_setup_lines()`.
@@ -35,7 +36,9 @@ which means the jailed process can see -- though not touch, since real
 permission checks still key off the unprivileged host uid the mapped
 "root" resolves to -- every host process), CPU/memory limits only
 where a cgroup mechanism is usable (per-jail cgroup v2/systemd/v1, probed once
--- see `_chroot_cgroup.py`; update_limits() is a no-op when none is), and only best-effort GPU device scoping: a
+-- see `_chroot_cgroup.py`; where none can enforce a CPU limit it is applied as a cap
+on the number of CPUs instead, by pinning the harness daemon's traced processes -- see
+`_chroot_cpu_pinning.py`; memory limits are then not enforced), and only best-effort GPU device scoping: a
 leased GPU's CUDA_VISIBLE_DEVICES/HIP_VISIBLE_DEVICES env vars are set
 exactly like the container backend, and `_chroot_gpu_dev_paths(gpu_id)`
 bind-mounts only that GPU's own compute node (plus the shared control
@@ -205,16 +208,21 @@ import tempfile
 import threading
 import uuid as _uuid
 from pathlib import Path
+from typing import Callable
 
 from ..configs.agconfig import agconfig as agconfig_cls
 from ..utils.agutil import agency_run_dir_name, agency_tmp_dir, amd_render_node_paths_by_pci_bus
 from ._chroot_cgroup import CgroupDriver, select_cgroup_factory
+from ._chroot_cpu_pinning import cpu_pin_planner, parse_cpu_list
 from .base import (
     AgSandboxBackendFields,
     agsandbox_backend,
     run_with_unkillable_child_grace,
 )
 from .chroot_template import chroot_template_is_shareable
+
+# Marks "no CPU set delivered yet" apart from a delivered None (no pinning).
+_NOTHING_DELIVERED = object()
 
 _chroot_available_cache: "bool | None" = None
 _chroot_available_lock = threading.Lock()
@@ -572,6 +580,13 @@ class _ChrootBackend(agsandbox_backend):
         # existing cgroup must not reset limits acquire_cpu_mem() raised.
         self._cgroup_limits_applied = False
         self._cgroup_lock = threading.Lock()
+        # Where no cgroup CPU controller exists the CPU limit is applied by pinning; the
+        # sink delivers the pinned CPUs to the jail's daemon (see set_cpu_pin_sink()).
+        self._cpu_limit: "float | None" = None
+        self._cpu_limit_requested = False
+        self._cpu_pin_sink = None
+        self._cpu_pin_delivered: "object" = _NOTHING_DELIVERED
+        self._cpu_pin_lock = threading.Lock()
         self._checkpoint_image: str | None = checkpoint_image
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
         self._validate_config(self._agconfig)
@@ -596,11 +611,15 @@ class _ChrootBackend(agsandbox_backend):
         state = super().__getstate__()
         state["_cgroup"] = None
         state.pop("_cgroup_lock", None)
+        state.pop("_cpu_pin_lock", None)
+        state["_cpu_pin_sink"] = None
+        state["_cpu_pin_delivered"] = _NOTHING_DELIVERED
         return state
 
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
         self._cgroup_lock = threading.Lock()
+        self._cpu_pin_lock = threading.Lock()
 
     def _cgroup_driver(self) -> "CgroupDriver | None":
         """This jail's cgroup, created (with the idle limits the container
@@ -872,6 +891,8 @@ class _ChrootBackend(agsandbox_backend):
     def _overlay_options_for(self, template: Path) -> "str | None":
         """The mount options for a jail overlay over *template*, or None when this
         host or this template cannot be shared and the jail must hold a copy."""
+        if self._agconfig.sandbox.chroot_copy_filesystem_template:
+            return None
         options = _overlay_mount_options()
         if options is None or not chroot_template_is_shareable(template):
             return None
@@ -1253,6 +1274,56 @@ class _ChrootBackend(agsandbox_backend):
         cgroup = self._cgroup_driver()
         if cgroup is not None:
             cgroup.set_limits(cpus=cpus, memory=memory)
+        if cpus is not None:
+            self._cpu_limit, self._cpu_limit_requested = cpus, True
+            self._deliver_cpu_pin()
+
+    def cpu_pinning_is_fallback(self) -> bool:
+        """Whether this jail's CPU limit is applied by pinning because no cgroup CPU
+        controller can enforce it."""
+        if not self._agconfig.sandbox.chroot_pin_cpus_without_cgroup:
+            return False
+        cgroup = self._cgroup_driver()
+        return cgroup is None or "cpu" not in cgroup.enforces
+
+    def set_cpu_pin_sink(self, sink: "Callable[[list[int] | None], None] | None") -> None:
+        """Register where the pinned CPUs are delivered (None to stop), and deliver the
+        current ones. The sink is called again whenever the CPU limit changes them."""
+        with self._cpu_pin_lock:
+            self._cpu_pin_sink = sink
+            self._cpu_pin_delivered = _NOTHING_DELIVERED
+        if sink is None:
+            cpu_pin_planner.release(self._name)
+        else:
+            self._deliver_cpu_pin()
+
+    def _usable_cpus(self) -> "frozenset[int]":
+        usable = frozenset(os.sched_getaffinity(0))
+        cpuset = self._agconfig.sandbox.cpuset_cpus
+        if cpuset:
+            try:
+                usable &= parse_cpu_list(cpuset)
+            except ValueError:
+                print(f"[agsandbox_backend] WARNING: ignoring unparseable cpuset_cpus {cpuset!r}")
+        return usable
+
+    def _deliver_cpu_pin(self) -> None:
+        with self._cpu_pin_lock:
+            sink = self._cpu_pin_sink
+            if sink is None or not self.cpu_pinning_is_fallback():
+                return
+            limit = (
+                self._cpu_limit if self._cpu_limit_requested else self._agconfig.resources.idle_cpus
+            )
+            cpus = cpu_pin_planner.claim(self._name, limit, self._usable_cpus())
+            if cpus == self._cpu_pin_delivered:
+                return
+            try:
+                sink(cpus)
+            except Exception as e:
+                print(f"[agsandbox_backend] WARNING: could not pin the CPUs of {self._name}: {e}")
+                return
+            self._cpu_pin_delivered = cpus
 
     def commit(self, tag: "str | None" = None) -> bool:
         """Snapshot the current workspace to *tag* (default: this jail's own
@@ -1298,6 +1369,7 @@ class _ChrootBackend(agsandbox_backend):
             self._real_gpu_holders.clear()
         self._watched_pids = {}
         self._invocation_pgids = set()
+        self.set_cpu_pin_sink(None)
 
     def rm_container(self) -> None:
         """Discard the jail's current workspace outright -- kill tracked
@@ -1341,6 +1413,7 @@ class _ChrootBackend(agsandbox_backend):
             # below removes anything left over; safe to call unconditionally
             # even though it duplicates that one step.
             self.rm_container()
+            self.set_cpu_pin_sink(None)
             with self._cgroup_lock:
                 self._destroyed = True
                 cgroup, self._cgroup = self._cgroup, None
