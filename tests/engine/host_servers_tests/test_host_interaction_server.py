@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 from agency.agpolicy import agpolicy
 from agency.engine.host_servers.host_interaction_server import HostInteractionServer
 from agency.harness._syscall_event import agsyscallevent
 from agency.orchestrator.agresources import GpuWaitCancelled
+from agency.sandbox import gpu_scope
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +75,28 @@ class _FakeDataLogger:
 
 def _make_skill(policy=None):
     return SimpleNamespace(policy=policy if policy is not None else agpolicy())
+
+
+_FAKE_GPU_COUNT = 4
+
+
+def _fake_gpu_node(gpu_id: int) -> str:
+    return f"/dev/fake_gpu{gpu_id}"
+
+
+@pytest.fixture(autouse=True)
+def _four_fake_gpus(monkeypatch):
+    """Give the host four per-GPU device nodes, so the nodes a lease hides are observable."""
+    monkeypatch.setattr(
+        gpu_scope,
+        "_all_gpu_device_paths",
+        lambda: [_fake_gpu_node(gpu_id) for gpu_id in range(_FAKE_GPU_COUNT)],
+    )
+    monkeypatch.setattr(
+        gpu_scope,
+        "_per_gpu_device_paths",
+        lambda all_paths: sorted(all_paths),
+    )
 
 
 def _make_server(policy=None, data_logger=None, is_cancelled=None, agname="agent-1", sandbox=None):
@@ -214,12 +238,12 @@ def test_check_tool_empty_hooks_dict_falls_back_to_default():
 
 def test_check_syscall_allows_by_default_when_no_hooks_and_not_default_to_deny():
     server = _make_server(policy=agpolicy())
-    assert server.check_syscall(_make_syscall()) == (True, None, None, None)
+    assert server.check_syscall(_make_syscall()) == (True, None, None, None, None)
 
 
 def test_check_syscall_denies_by_default_when_default_to_deny_set():
     server = _make_server(policy=agpolicy(default_to_deny=True))
-    assert server.check_syscall(_make_syscall()) == (False, None, None, None)
+    assert server.check_syscall(_make_syscall()) == (False, None, None, None, None)
 
 
 def test_check_syscall_uses_bool_returning_hook():
@@ -232,9 +256,11 @@ def test_check_syscall_uses_bool_returning_hook():
         None,
         None,
         None,
+        None,
     )
     assert server.check_syscall(_make_syscall(syscall="openat", path="/etc/passwd")) == (
         False,
+        None,
         None,
         None,
         None,
@@ -247,7 +273,7 @@ def test_check_syscall_uses_tuple_returning_hook():
 
     server = _make_server(policy=agpolicy(syscall_hooks={"openat": hook}))
     result = server.check_syscall(_make_syscall(syscall="openat", path="/etc/passwd"))
-    assert result == (False, "sensitive path", None, None)
+    assert result == (False, "sensitive path", None, None, None)
 
 
 def test_check_syscall_denies_with_reason_when_hook_raises():
@@ -278,7 +304,7 @@ def test_check_syscall_falls_back_to_default_for_unregistered_syscall_name():
         return False
 
     server = _make_server(policy=agpolicy(syscall_hooks={"openat": hook}, default_to_deny=False))
-    assert server.check_syscall(_make_syscall(syscall="execve")) == (True, None, None, None)
+    assert server.check_syscall(_make_syscall(syscall="execve")) == (True, None, None, None, None)
 
 
 # ---------------------------------------------------------------------------
@@ -897,11 +923,12 @@ def test_exec_takes_the_lease_for_its_pid_when_a_gpu_is_free():
     server = _make_server(sandbox=sandbox)
     for syscall_name in ("execve", "execveat"):
         sandbox._real_gpu_ids = []
-        allowed, reason, env_overrides, gpu_state = server.check_syscall(
+        allowed, reason, env_overrides, gpu_state, hidden_devices = server.check_syscall(
             _make_syscall(syscall=syscall_name)
         )
         assert (allowed, reason, gpu_state) == (True, None, "granted")
-        assert env_overrides == {"CUDA_VISIBLE_DEVICES": "0", "HIP_VISIBLE_DEVICES": "0"}
+        assert env_overrides is None
+        assert hidden_devices == [_fake_gpu_node(1), _fake_gpu_node(2), _fake_gpu_node(3)]
     assert sandbox.acquire_calls == [("1", False), ("1", False)]
     assert sandbox.holders == {"1"}
 
@@ -910,28 +937,25 @@ def test_exec_reports_pending_instead_of_blocking_when_no_gpu_is_free():
     sandbox = _FakeSandbox(gpu_count_requested=1, gpus_free=False)
     server = _make_server(sandbox=sandbox)
     result = server.check_syscall(_make_syscall(syscall="execve"))
-    assert result == (True, None, None, "pending")
+    assert result == (True, None, None, "pending", None)
     assert sandbox.holders == set()
 
 
 def test_exec_only_gets_the_pending_state_once_a_gpu_is_reserved():
     sandbox = _FakeSandbox(gpu_count_requested=0, gpus_free=False)
     server = _make_server(sandbox=sandbox)
-    _allowed, _reason, env_overrides, gpu_state = server.check_syscall(
+    _allowed, _reason, _env_overrides, gpu_state, hidden_devices = server.check_syscall(
         _make_syscall(syscall="execve")
     )
     assert gpu_state is None
-    assert env_overrides == {
-        "CUDA_VISIBLE_DEVICES": "NoDevFiles",
-        "HIP_VISIBLE_DEVICES": "NoDevFiles",
-    }
+    assert hidden_devices == [_fake_gpu_node(index) for index in range(4)]
     assert sandbox.acquire_calls == []
 
 
-def test_wait_for_gpus_blocks_for_the_lease_and_returns_the_environment():
+def test_wait_for_gpus_blocks_for_the_lease_and_returns_the_nodes_to_hide():
     sandbox = _FakeSandbox(gpu_count_requested=1, gpus_free=False)
     server = _make_server(sandbox=sandbox)
-    assert server.wait_for_gpus(7) == {"CUDA_VISIBLE_DEVICES": "0", "HIP_VISIBLE_DEVICES": "0"}
+    assert server.wait_for_gpus(7) == [_fake_gpu_node(1), _fake_gpu_node(2), _fake_gpu_node(3)]
     assert sandbox.acquire_calls == [("7", True)]
     assert sandbox.holders == {"7"}
 
@@ -962,7 +986,7 @@ def test_build_app_gpu_routes_wait_and_release_by_pid():
     client = TestClient(_make_server(sandbox=sandbox).build_app())
     response = client.post("/gpu_wait", json={"pid": 7})
     assert response.json() == {
-        "env_overrides": {"CUDA_VISIBLE_DEVICES": "0", "HIP_VISIBLE_DEVICES": "0"}
+        "hidden_devices": [_fake_gpu_node(1), _fake_gpu_node(2), _fake_gpu_node(3)]
     }
     assert client.post("/gpu_holder_exit", json={"pid": 7}).json() == {"ok": True}
     assert sandbox._real_gpu_ids == []
@@ -973,58 +997,66 @@ def test_admit_syscall_reports_the_gpu_state():
     assert server.admit_syscall(_make_syscall(syscall="execve"))["gpu_state"] == "pending"
 
 
-def test_admit_syscall_records_env_overrides_in_its_term_message_and_event():
+def test_admit_syscall_reports_the_nodes_to_hide_and_records_them_in_its_event():
     sandbox = _FakeSandbox(gpu_count_requested=1, gpu_ids=[2])
     data_logger = _FakeDataLogger()
     server = _make_server(sandbox=sandbox, data_logger=data_logger)
+    admission = server.admit_syscall(_make_syscall(syscall="execve"))
+    expected = [_fake_gpu_node(0), _fake_gpu_node(1), _fake_gpu_node(3)]
+    assert admission["hidden_devices"] == expected
+    assert admission["env_overrides"] is None
+    call_events = [e for e in data_logger.events if e[0] == "syscall_call"]
+    assert call_events[0][1]["hidden_gpu_devices"] == expected
+
+
+def test_admit_syscall_still_records_generic_env_overrides_in_its_term_message_and_event():
+    data_logger = _FakeDataLogger()
+    server = _make_server(data_logger=data_logger)
+    server.check_syscall = lambda syscall: (True, None, {"SOME_VARIABLE": "1"}, None, None)
     server.admit_syscall(_make_syscall(syscall="execve"))
     call_events = [e for e in data_logger.events if e[0] == "syscall_call"]
-    assert call_events[0][1]["env_overrides"] == {
-        "CUDA_VISIBLE_DEVICES": "2",
-        "HIP_VISIBLE_DEVICES": "2",
-    }
+    assert call_events[0][1]["env_overrides"] == {"SOME_VARIABLE": "1"}
     term_messages = [e[4] for e in data_logger.events if e[4] and "SYSCALL" in e[4]]
-    assert any("env_overrides=" in m and "CUDA_VISIBLE_DEVICES" in m for m in term_messages)
+    assert any("env_overrides=" in m and "SOME_VARIABLE" in m for m in term_messages)
 
 
-def test_check_syscall_reflects_already_acquired_gpu_ids_as_env_overrides():
+def test_check_syscall_hides_the_nodes_of_every_gpu_that_is_not_already_leased():
     sandbox = _FakeSandbox(gpu_count_requested=1, gpu_ids=[2])
     server = _make_server(sandbox=sandbox)
-    allowed, reason, env_overrides, _gpu_state = server.check_syscall(
+    allowed, reason, env_overrides, _gpu_state, hidden_devices = server.check_syscall(
         _make_syscall(syscall="execve")
     )
     assert (allowed, reason) == (True, None)
-    assert env_overrides == {"CUDA_VISIBLE_DEVICES": "2", "HIP_VISIBLE_DEVICES": "2"}
+    assert env_overrides is None
+    assert hidden_devices == [_fake_gpu_node(0), _fake_gpu_node(1), _fake_gpu_node(3)]
 
 
-def test_check_syscall_has_no_env_overrides_for_non_gated_syscalls():
+def test_check_syscall_hides_nothing_for_non_gated_syscalls():
     sandbox = _FakeSandbox(gpu_count_requested=1, gpu_ids=[2])
     server = _make_server(sandbox=sandbox)
-    allowed, reason, env_overrides, _gpu_state = server.check_syscall(
+    allowed, reason, env_overrides, _gpu_state, hidden_devices = server.check_syscall(
         _make_syscall(syscall="openat")
     )
     assert (allowed, reason) == (True, None)
-    assert env_overrides is None
+    assert (env_overrides, hidden_devices) == (None, None)
 
 
-def test_check_syscall_hides_gpus_when_sandbox_never_reserved_a_gpu():
+def test_check_syscall_hides_every_gpu_when_sandbox_never_reserved_a_gpu():
     sandbox = _FakeSandbox(gpu_count_requested=0)
     server = _make_server(sandbox=sandbox)
-    allowed, reason, env_overrides, _gpu_state = server.check_syscall(
-        _make_syscall(syscall="execve")
-    )
-    assert (allowed, reason) == (True, None)
-    assert env_overrides == {
-        "CUDA_VISIBLE_DEVICES": "NoDevFiles",
-        "HIP_VISIBLE_DEVICES": "NoDevFiles",
-    }
-
-
-def test_check_syscall_has_no_env_overrides_when_gpu_passthrough_is_off():
-    sandbox = _FakeSandbox(gpu_count_requested=0, gpu_passthrough=False)
-    server = _make_server(sandbox=sandbox)
-    allowed, reason, env_overrides, _gpu_state = server.check_syscall(
+    allowed, reason, env_overrides, _gpu_state, hidden_devices = server.check_syscall(
         _make_syscall(syscall="execve")
     )
     assert (allowed, reason) == (True, None)
     assert env_overrides is None
+    assert hidden_devices == [_fake_gpu_node(index) for index in range(4)]
+
+
+def test_check_syscall_hides_nothing_when_gpu_passthrough_is_off():
+    sandbox = _FakeSandbox(gpu_count_requested=0, gpu_passthrough=False)
+    server = _make_server(sandbox=sandbox)
+    allowed, reason, env_overrides, _gpu_state, hidden_devices = server.check_syscall(
+        _make_syscall(syscall="execve")
+    )
+    assert (allowed, reason) == (True, None)
+    assert (env_overrides, hidden_devices) == (None, None)

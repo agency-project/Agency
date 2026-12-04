@@ -4104,32 +4104,40 @@ class TestRealGpuPassthrough:
         )
         assert "GPU" in result.stdout
 
-    def test_agent_cannot_hijack_cuda_visible_devices(self, gpu_kind):
-        """An agent's inline ``CUDA_VISIBLE_DEVICES=999 cmd`` prefix must not
-        shadow the harness-leased id (base.py's `readonly` export), else compute
-        lands on a GPU the pool's bookkeeping does not know the sandbox holds.
-        Goes through the real agSandbox/agResourcePool/reserve path."""
+    def test_agent_cannot_reach_an_unleased_gpu_by_setting_cuda_visible_devices(self, gpu_kind):
+        """An agent's inline ``CUDA_VISIBLE_DEVICES=<other id> cmd`` prefix must not make
+        a GPU the sandbox does not hold usable: only the leased GPU's device node is
+        visible to the command, whatever its environment says, else compute lands on a
+        GPU the pool's bookkeeping does not know the sandbox holds. Goes through the real
+        agSandbox/agResourcePool/reserve path."""
         import functools
 
         from agency.orchestrator.agresources import agResourcePool
+        from agency.sandbox import gpu_scope
 
         sb = make_sandbox(gpu_kind, agconfig=_gpu_config())
         pool = agResourcePool(mark_gpus=False)
-        assert pool.gpus, "expected at least one real GPU on this host"
+        nodes = gpu_scope._per_gpu_device_paths(gpu_scope._all_gpu_device_paths())
+        if len(pool.gpus) < 2 or len(nodes) < 2:
+            pytest.skip("needs a host with at least two GPUs")
+        leases = []
+
+        def acquire(count):
+            leases.append(pool.acquire_real_gpus(sb, count))
+            return leases[-1]
+
         try:
             sb._virtual_gpu_count_requested = 1
-            sb._real_gpu_acquire_fn = functools.partial(pool.acquire_real_gpus, sb)
+            sb._real_gpu_acquire_fn = acquire
             sb._real_gpu_release_fn = functools.partial(pool.release_real_gpus, sb)
-            leased_out, rc = sb.exec("echo $CUDA_VISIBLE_DEVICES")
-            assert rc == 0 and leased_out.strip().isdigit(), leased_out
-            leased = leased_out.strip()
-            out, rc = sb.exec(
-                "CUDA_VISIBLE_DEVICES=999 python3 -c "
-                "\"import os; print(os.environ['CUDA_VISIBLE_DEVICES'])\""
+            unleased_probe = "; ".join(
+                f'if [ "$(stat -c %t:%T {node})" != 1:3 ]; then echo {node}; fi' for node in nodes
             )
+            out, rc = sb.exec(f"CUDA_VISIBLE_DEVICES=999 HIP_VISIBLE_DEVICES=999; {unleased_probe}")
             assert rc == 0, out
-            assert out.strip().splitlines()[-1] == leased, (
-                f"inline override took effect: saw {out!r}, harness leased {leased!r}"
+            assert len(leases) == 1 and len(leases[0]) == 1, leases
+            assert out.split() == [nodes[leases[0][0]]], (
+                f"harness leased GPU {leases[0]}, the command could use {out!r}"
             )
         finally:
             sb.destroy()

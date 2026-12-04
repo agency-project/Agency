@@ -719,7 +719,7 @@ def test_syscall_racing_attempt_retirement_preserves_the_tracer(monkeypatch, com
             assert (
                 result is None
                 if completion
-                else result == (False, "inactive harness attempt", None, None, None)
+                else result == (False, "inactive harness attempt", None, None, None, None)
             )
         else:
             with pytest.raises(RuntimeError, match="request failed"):
@@ -796,9 +796,15 @@ def test_host_syscall_policy_denies_one_syscall_when_the_host_stays_unreachable(
 ):
     policy, host, waits, event = _policy_with_scripted_host(monkeypatch, [_connection_reset()] * 4)
 
-    allowed, reason, call_id, env_overrides, gpu_state = policy.check(None, event)
+    allowed, reason, call_id, env_overrides, gpu_state, hidden_devices = policy.check(None, event)
 
-    assert (allowed, call_id, env_overrides, gpu_state) == (False, None, None, None)
+    assert (allowed, call_id, env_overrides, gpu_state, hidden_devices) == (
+        False,
+        None,
+        None,
+        None,
+        None,
+    )
     assert "host unreachable after 4 attempts" in reason and "Connection reset" in reason
     assert len(host.check_keys) == 4
     assert waits == [0.05, 0.2, 0.8]
@@ -964,10 +970,16 @@ def test_host_syscall_policy_short_circuits_unhooked_syscalls_by_default():
     # they'd defeat the point of this short-circuit test.
     event = SimpleNamespace(syscall="open")
 
-    allowed, reason, call_id, env_overrides, gpu_state = policy.check(None, event)
+    allowed, reason, call_id, env_overrides, gpu_state, hidden_devices = policy.check(None, event)
     # check() already returned even though the background RPC is still
     # blocked (or hasn't even started) -- proves it never waited on it.
-    assert (allowed, reason, env_overrides, gpu_state) == (True, None, None, None)
+    assert (allowed, reason, env_overrides, gpu_state, hidden_devices) == (
+        True,
+        None,
+        None,
+        None,
+        None,
+    )
     assert isinstance(call_id, str) and len(call_id) == 32
 
     release_rpc.set()
@@ -1095,7 +1107,7 @@ def test_host_syscall_policy_short_circuits_to_deny_when_default_to_deny_set():
     policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token", default_to_deny=True)
     event = SimpleNamespace(syscall="open")
 
-    assert policy.check(None, event) == (False, None, None, None, None)
+    assert policy.check(None, event) == (False, None, None, None, None, None)
 
 
 def test_host_syscall_policy_logging_failure_never_raises():
@@ -1114,8 +1126,14 @@ def test_host_syscall_policy_logging_failure_never_raises():
     policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
     event = SimpleNamespace(syscall="open")
 
-    allowed, reason, _call_id, env_overrides, gpu_state = policy.check(None, event)
-    assert (allowed, reason, env_overrides, gpu_state) == (True, None, None, None)
+    allowed, reason, _call_id, env_overrides, gpu_state, hidden_devices = policy.check(None, event)
+    assert (allowed, reason, env_overrides, gpu_state, hidden_devices) == (
+        True,
+        None,
+        None,
+        None,
+        None,
+    )
     assert attempted.wait(timeout=5)
 
 
@@ -1432,3 +1450,28 @@ def test_the_client_posts_the_cpus_to_the_cpu_affinity_route():
         ("/control/cpu_affinity", b'{"cpus":[4,5]}'),
         ("/control/cpu_affinity", b'{"cpus":null}'),
     ]
+
+
+def test_host_syscall_policy_passes_the_hidden_device_nodes_through_from_the_host():
+    from types import SimpleNamespace
+
+    from agency.harness.daemon import _HostSyscallPolicy
+
+    class _FakeHostServices:
+        def check_syscall_policy(self, token, syscall, idempotency_key=None):
+            return (True, None, "call-1", None, "granted", ["/dev/nvidia1"])
+
+        def wait_for_gpus(self, token, pid):
+            return ["/dev/nvidia0"]
+
+    policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
+
+    assert policy.check(None, SimpleNamespace(syscall="execve")) == (
+        True,
+        None,
+        "call-1",
+        None,
+        "granted",
+        ["/dev/nvidia1"],
+    )
+    assert policy.wait_for_gpus(5) == ["/dev/nvidia0"]

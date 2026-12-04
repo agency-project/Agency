@@ -286,7 +286,7 @@ class HostServicesClient:
         syscall: "agsyscallevent",
         idempotency_key: "str | None" = None,
         call_id: "str | None" = None,
-    ) -> "tuple[bool, str | None, str | None, dict[str, str] | None, str | None]":
+    ) -> "tuple[bool, str | None, str | None, dict[str, str] | None, str | None, list[str] | None]":
         response = self.client.post(
             "/interaction/check_syscall",
             json={
@@ -305,9 +305,10 @@ class HostServicesClient:
             result.get("call_id"),
             result.get("env_overrides"),
             result.get("gpu_state"),
+            result.get("hidden_devices"),
         )
 
-    def wait_for_gpus(self, token: str, pid: int) -> "dict[str, str] | None":
+    def wait_for_gpus(self, token: str, pid: int) -> "list[str] | None":
         # Blocks for as long as other agents hold every GPU, so no client timeout applies.
         response = self.client.post(
             "/interaction/gpu_wait",
@@ -316,7 +317,7 @@ class HostServicesClient:
             timeout=None,
         )
         response.raise_for_status()
-        return response.json().get("env_overrides")
+        return response.json().get("hidden_devices")
 
     def gpu_holder_exited(self, token: str, pid: int) -> None:
         response = self.client.post(

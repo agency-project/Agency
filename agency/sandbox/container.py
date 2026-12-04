@@ -50,6 +50,7 @@ from ..utils.agutil import (
     detect_gpus,
 )
 from .base import AgSandboxBackendFields, agsandbox_backend, run_with_unkillable_child_grace
+from .gpu_scope import gpu_scoping_applies
 from ._layer_squash import (
     merge_layer_tars,
     overlay_diff_to_tar,
@@ -479,11 +480,35 @@ def _amd_render_node_paths() -> "list[str]":
         return _amd_render_node_paths_cache
 
 
+def _apparmor_is_enabled() -> bool:
+    try:
+        return Path("/sys/module/apparmor/parameters/enabled").read_text().strip() == "Y"
+    except OSError:
+        return False
+
+
+def _gpu_scope_flags(runtime: str) -> list[str]:
+    """Flags that let a command be scoped to its leased GPUs inside the container.
+
+    Scoping hides the unleased GPUs' device nodes in a mount namespace private to the
+    command (see `gpu_scope.py`), which needs CAP_SYS_ADMIN and, where AppArmor confines
+    containers, a profile that permits mounting. The command gives up CAP_SYS_ADMIN
+    before it runs, and so do traced processes of the harness daemon, so only the
+    sandbox's own infrastructure keeps it. Only a host with per-GPU device nodes needs it."""
+    if not gpu_scoping_applies():
+        return []
+    flags = ["--cap-add=SYS_ADMIN"]
+    if runtime == "docker" and _apparmor_is_enabled():
+        flags.append("--security-opt=apparmor=unconfined")
+    return flags
+
+
 def _gpu_flags(runtime: str) -> list[str]:
     """Return GPU passthrough flags for *runtime* ("docker" or "podman").
     Attaches every GPU unconditionally (neither runtime supports attaching
     a device after container creation); access is actually gated later,
-    in-container, via CUDA/HIP_VISIBLE_DEVICES. Podman needs CDI
+    in-container, by hiding the unleased GPUs' device nodes from each
+    command (see `_gpu_scope_flags()`). Podman needs CDI
     (`--device nvidia.com/gpu=all`), not Docker's `--gpus all`."""
     kind = _gpu_kind(runtime)
     if kind == "none":
@@ -1082,7 +1107,11 @@ class _ContainerBackendBase(agsandbox_backend):
             return
         if self._virtual_gpu_count_requested > 0 and not self._agconfig.sandbox.gpu_passthrough:
             raise RuntimeError("GPU reservation is forbidden by this sandbox's CPU-only policy")
-        gpu_flags = _gpu_flags(self._runtime) if self._agconfig.sandbox.gpu_passthrough else []
+        gpu_flags = (
+            [*_gpu_flags(self._runtime), *_gpu_scope_flags(self._runtime)]
+            if self._agconfig.sandbox.gpu_passthrough
+            else []
+        )
         # Native harness supervision must also follow children that change UID
         # (for example apt's _apt download worker). Parent/child ptrace alone
         # does not permit reading their memory after the credential change.
@@ -1957,9 +1986,9 @@ class _ContainerBackendBase(agsandbox_backend):
         ever needing to be recreated (`docker/podman start` can't change a
         container's device attachment; neither runtime supports hot-
         attaching one). The actual restriction to one GPU at a time is
-        therefore purely `CUDA_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES`
-        (base.py's exec()) -- see `_gpu_flags()`'s docstring for the
-        isolation trade-off this accepts.
+        therefore purely which device nodes each command can see
+        (base.py's `_gpu_scoped_script()`) -- see `_gpu_scope_flags()`'s
+        docstring for the isolation trade-off this accepts.
 
         Use rm_container() instead when the container's current state must
         be discarded outright, and commit() to checkpoint the current state

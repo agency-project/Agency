@@ -171,7 +171,14 @@ def test_bridge_uses_stable_host_service_routes_and_request_shapes():
             path="/bin/true",
             timestamp=1.0,
         )
-        assert bridge.check_syscall_policy("token", syscall) == (True, None, None, None, None)
+        assert bridge.check_syscall_policy("token", syscall) == (
+            True,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
         assert bridge.record_profiler_span(
             "token", {"name": "turn0", "span_id": "s1", "attributes": {}}
         ) == {"ok": True}
@@ -817,3 +824,64 @@ def test_a_recorded_event_the_host_refuses_raises_to_the_caller():
             bridge.record_mcp_request("token", {})
     finally:
         bridge.close()
+
+
+def _execve_event():
+    return agsyscallevent(
+        syscall="execve",
+        pid=12,
+        tid=12,
+        argv=["/bin/true"],
+        envp=None,
+        path="/bin/true",
+        timestamp=1.0,
+    )
+
+
+def test_check_syscall_policy_returns_the_device_nodes_the_exec_must_not_see():
+    handler = lambda request: httpx.Response(  # noqa: E731
+        200,
+        json={
+            "allowed": True,
+            "reason": None,
+            "call_id": "call-1",
+            "env_overrides": None,
+            "gpu_state": "granted",
+            "hidden_devices": ["/dev/nvidia0", "/dev/nvidia2"],
+        },
+    )
+    bridge = _bridge(handler)
+    try:
+        assert bridge.check_syscall_policy("token", _execve_event()) == (
+            True,
+            None,
+            "call-1",
+            None,
+            "granted",
+            ["/dev/nvidia0", "/dev/nvidia2"],
+        )
+    finally:
+        bridge.client.close()
+
+
+def test_wait_for_gpus_returns_the_device_nodes_the_exec_must_not_see():
+    requests = []
+
+    def handler(request):
+        requests.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"hidden_devices": ["/dev/nvidia1"]})
+
+    bridge = _bridge(handler)
+    try:
+        assert bridge.wait_for_gpus("token", 77) == ["/dev/nvidia1"]
+        assert requests == [("/interaction/gpu_wait", {"pid": 77})]
+    finally:
+        bridge.client.close()
+
+
+def test_wait_for_gpus_returns_none_when_the_wait_was_cancelled():
+    bridge = _bridge(lambda request: httpx.Response(200, json={"hidden_devices": None}))
+    try:
+        assert bridge.wait_for_gpus("token", 77) is None
+    finally:
+        bridge.client.close()

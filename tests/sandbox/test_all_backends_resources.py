@@ -19,6 +19,8 @@ from tests.sandbox.test_all_backends_common import (  # noqa: F401
     average_cpus_used as average_cpus_used_by,
     box,
     effective_limits,
+    fake_gpu_nodes,
+    gpu_node_views,
     heartbeat_advances,
     ok,
     read_heartbeat,
@@ -189,10 +191,11 @@ class TestResourceLimits:
 
 
 # Starts busy loops for a few seconds and prints the CPU time the container's cgroup used meanwhile.
+@pytest.mark.usefixtures("fake_gpu_nodes")
 class TestGpuLeasing:
     """Physical-GPU leasing through the facade, against a fake pool (no real
-    GPU needed: only the lease bookkeeping and the visible-devices env var are
-    observable)."""
+    GPU needed: only the lease bookkeeping and which device nodes a command
+    can see are observable; see ``fake_gpu_nodes``)."""
 
     @pytest.fixture
     def pool(self):
@@ -204,28 +207,40 @@ class TestGpuLeasing:
         return box.sandbox(agconfig=box.config(gpu=True))
 
     @staticmethod
-    def reserve(sandbox, pool, count: int = 1) -> None:
+    def reserve(sandbox, pool, count: int = 1) -> "list[list[int]]":
         """A virtual-only reservation, no physical GPU claimed yet -- the same
-        thing agskill._reserve_virtual_resource does."""
+        thing agskill._reserve_virtual_resource does. Returns the GPU ids of each
+        lease the sandbox later takes from *pool*, in order."""
+        leases: "list[list[int]]" = []
+
+        def acquire(requested):
+            gpu_ids = pool.acquire_real_gpus(sandbox, requested)
+            leases.append(list(gpu_ids))
+            return gpu_ids
+
         sandbox._virtual_gpu_count_requested = count
-        sandbox._real_gpu_acquire_fn = functools.partial(pool.acquire_real_gpus, sandbox)
+        sandbox._real_gpu_acquire_fn = acquire
         sandbox._real_gpu_release_fn = functools.partial(pool.release_real_gpus, sandbox)
+        return leases
+
+    @staticmethod
+    def views_for(gpu_ids) -> "dict[int, str]":
+        return {gpu_id: "usable" if gpu_id in gpu_ids else "hidden" for gpu_id in (0, 1)}
 
     def test_exec_leases_a_physical_gpu_when_requested(self, gsb, pool):
-        self.reserve(gsb, pool)
+        leases = self.reserve(gsb, pool)
         assert pool._gpus_acquired == 0
-        assert ok(gsb, "echo $CUDA_VISIBLE_DEVICES").isdigit()
+        views = gpu_node_views(gsb)
+        assert len(leases) == 1 and len(leases[0]) == 1
+        assert views == self.views_for(leases[0])
 
-    def test_exec_sets_both_visible_devices_variables(self, gsb, pool):
+    def test_exec_does_not_set_the_visible_devices_variables(self, gsb, pool):
         self.reserve(gsb, pool)
-        out = ok(gsb, "echo $CUDA_VISIBLE_DEVICES-$HIP_VISIBLE_DEVICES")
-        cuda, hip = out.split("-")
-        assert cuda.isdigit() and cuda == hip
+        assert ok(gsb, "echo [$CUDA_VISIBLE_DEVICES][$HIP_VISIBLE_DEVICES]") == "[][]"
 
     def test_exec_lists_every_leased_gpu(self, gsb, pool):
         self.reserve(gsb, pool, count=2)
-        ids = ok(gsb, "echo $CUDA_VISIBLE_DEVICES").split(",")
-        assert sorted(int(i) for i in ids) == [0, 1]
+        assert gpu_node_views(gsb) == self.views_for([0, 1])
 
     def test_foreground_exec_releases_the_physical_gpu_when_it_ends(self, gsb, pool):
         self.reserve(gsb, pool)
@@ -235,18 +250,20 @@ class TestGpuLeasing:
         assert gsb._virtual_gpu_count_requested > 0
 
     def test_consecutive_foreground_execs_each_lease_and_release(self, gsb, pool):
-        self.reserve(gsb, pool)
-        for _ in range(3):
-            assert ok(gsb, "echo $CUDA_VISIBLE_DEVICES").isdigit()
+        leases = self.reserve(gsb, pool)
+        for lease_count in range(1, 4):
+            views = gpu_node_views(gsb)
+            assert len(leases) == lease_count
+            assert views == self.views_for(leases[-1])
             assert gsb._real_gpu_ids == []
             assert pool._gpus_acquired == 0
 
     def test_virtual_reservation_persists_across_execs(self, gsb, pool):
-        self.reserve(gsb, pool)
+        leases = self.reserve(gsb, pool)
         gsb.exec("echo first")
         assert gsb._virtual_gpu_count_requested > 0
         assert gsb._real_gpu_ids == []
-        assert ok(gsb, "echo $CUDA_VISIBLE_DEVICES").isdigit()
+        assert gpu_node_views(gsb) == self.views_for(leases[-1])
 
     def test_physical_gpu_is_held_while_a_background_process_runs(self, gsb, pool):
         self.reserve(gsb, pool)

@@ -38,16 +38,13 @@ permission checks still key off the unprivileged host uid the mapped
 where a cgroup mechanism is usable (per-jail cgroup v2/systemd/v1, probed once
 -- see `_chroot_cgroup.py`; where none can enforce a CPU limit it is applied as a cap
 on the number of CPUs instead, by pinning the harness daemon's traced processes -- see
-`_chroot_cpu_pinning.py`; memory limits are then not enforced), and only best-effort GPU device scoping: a
-leased GPU's CUDA_VISIBLE_DEVICES/HIP_VISIBLE_DEVICES env vars are set
-exactly like the container backend, and `_chroot_gpu_dev_paths(gpu_id)`
-bind-mounts only that GPU's own compute node (plus the shared control
-devices every GPU needs regardless of index) into the jail -- mirroring
-what docker's `--gpus device=N`/podman's CDI actually expose, rather than
-every GPU on the host. There is still no per-GPU cgroup device filter here
-though, so this restricts what the *default* jail setup exposes, not what a
-process inside could reach if it somehow discovered and opened another
-leased jail's device node directly by path.
+`_chroot_cpu_pinning.py`; memory limits are then not enforced), and only GPU device scoping by device-node
+visibility (see `gpu_scope.py`): a jail binds only the per-GPU nodes of the GPUs leased to
+it, plus the shared control devices every GPU needs, so processes inside enumerate exactly
+those GPUs. A long-lived daemon's jail binds every GPU's nodes, since one lease does not
+outlast it, and the harness daemon's tracer hides the unleased nodes per traced exec. There
+is still no per-GPU cgroup device filter, so a process that could reach the host's device
+directory by some other route would not be restricted.
 
 NVIDIA GPUs specifically may not be usable inside the jail AT ALL regardless
 of the above: confirmed empirically (H100, recent driver) that `nvidia-smi`
@@ -199,7 +196,6 @@ whole-filesystem-instance boundary the devtmpfs restriction applies to.
 from __future__ import annotations
 
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -211,7 +207,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..configs.agconfig import agconfig as agconfig_cls
-from ..utils.agutil import agency_run_dir_name, agency_tmp_dir, amd_render_node_paths_by_pci_bus
+from ..utils.agutil import agency_run_dir_name, agency_tmp_dir
 from ._chroot_cgroup import CgroupDriver, select_cgroup_factory
 from ._chroot_cpu_pinning import cpu_pin_planner, parse_cpu_list
 from .base import (
@@ -220,6 +216,7 @@ from .base import (
     run_with_unkillable_child_grace,
 )
 from .chroot_template import chroot_template_is_shareable
+from .gpu_scope import every_gpu_device_path, gpu_device_paths
 
 # Marks "no CPU set delivered yet" apart from a delivered None (no pinning).
 _NOTHING_DELIVERED = object()
@@ -320,82 +317,6 @@ _CHROOT_SNAPSHOTS_DIR = _CHROOT_STATE_ROOT / "snapshots"
 _CHROOT_DEV_FILES = ("null", "zero", "random", "urandom", "tty", "full")
 
 _MAX_JAIL_SYMLINK_HOPS = 40
-
-_gpu_dev_paths_cache: "list[str] | None" = None
-_gpu_dev_paths_lock = threading.Lock()
-
-# Matches only a per-GPU indexed NVIDIA compute node ("nvidia0", "nvidia7"),
-# never a control/shared device -- "nvidiactl", "nvidia-uvm", "nvidia-fs0",
-# "nvidia-nvswitch0" etc. all have non-digit characters right after "nvidia"
-# and so never match. Confirmed against a real 8-GPU host's /dev listing.
-_NVIDIA_INDEXED_DEV_RE = re.compile(r"^nvidia(\d+)$")
-
-
-def _chroot_gpu_dev_paths(gpu_ids: "list[int]") -> "list[str]":
-    """Host device paths to bind-mount into a jail for *gpu_ids* (or [] if
-    none leased): the leased GPU's own compute node plus the shared
-    control devices every GPU needs, mirroring what docker/podman actually
-    attach. No per-GPU cgroup filter, so this only gates the default
-    setup, not a process that opens another leased jail's device node
-    directly."""
-    if not gpu_ids:
-        return []
-    all_paths = _all_chroot_gpu_dev_paths()
-    if not all_paths:
-        return []
-    if shutil.which("nvidia-smi"):
-        control = [p for p in all_paths if not _NVIDIA_INDEXED_DEV_RE.match(os.path.basename(p))]
-        indexed = sorted(
-            (p for p in all_paths if _NVIDIA_INDEXED_DEV_RE.match(os.path.basename(p))),
-            key=lambda p: int(_NVIDIA_INDEXED_DEV_RE.match(os.path.basename(p)).group(1)),
-        )
-        return control + [indexed[g] for g in gpu_ids if g < len(indexed)]
-    # AMD/ROCm: /dev/kfd is the one shared control device; each GPU's own
-    # compute node is /dev/dri/renderD<128+N>, matched to gpu_id by PCI bus
-    # (agresources.amd_render_node_paths_by_pci_bus()) rather than assumed
-    # host enumeration order -- confirmed on real 8x MI350X hardware that
-    # naive sorted order does NOT correspond to GPU index (each GPU exposes
-    # itself plus 7 XCD/compute-partition sibling render nodes), falling
-    # back to naive order only if the PCI-bus mapping can't be built.
-    control = [p for p in all_paths if os.path.basename(p) == "kfd"]
-    naive_render_nodes = sorted(p for p in all_paths if os.path.basename(p).startswith("render"))
-    render_nodes = (
-        amd_render_node_paths_by_pci_bus(naive_render_nodes) if naive_render_nodes else None
-    )
-    if render_nodes is None:
-        render_nodes = naive_render_nodes
-    return control + [render_nodes[g] for g in gpu_ids if g < len(render_nodes)]
-
-
-def _all_chroot_gpu_dev_paths() -> "list[str]":
-    """Return every GPU-related device path present on the host (shared
-    control devices plus every per-GPU compute node), cached for the
-    process lifetime. Not scoped to any one lease -- _chroot_gpu_dev_paths()
-    is what callers should use; this is only the shared detection step it
-    further restricts."""
-    global _gpu_dev_paths_cache
-    if _gpu_dev_paths_cache is not None:
-        return _gpu_dev_paths_cache
-    with _gpu_dev_paths_lock:
-        if _gpu_dev_paths_cache is None:
-            _gpu_dev_paths_cache = _detect_chroot_gpu_dev_paths()
-        return _gpu_dev_paths_cache
-
-
-def _detect_chroot_gpu_dev_paths() -> "list[str]":
-    from ..utils.agutil import detect_gpus
-
-    if not detect_gpus():
-        return []
-    if shutil.which("nvidia-smi"):
-        return sorted(str(p) for p in Path("/dev").glob("nvidia*") if p.is_char_device())
-    paths = []
-    if os.path.exists("/dev/kfd"):
-        paths.append("/dev/kfd")
-    dri = Path("/dev/dri")
-    if dri.is_dir():
-        paths.extend(str(p) for p in sorted(dri.iterdir()) if p.is_char_device())
-    return paths
 
 
 def _layered_symlink_target(layers: "tuple[Path, ...]", relative: "list[str]") -> "str | None":
@@ -971,7 +892,7 @@ class _ChrootBackend(agsandbox_backend):
                     check=True,
                 )
 
-    def _setup_lines(self) -> "list[str]":
+    def _setup_lines(self, *, every_gpu: bool = False) -> "list[str]":
         """Shell lines that bind the outside world into the jail, run
         unprivileged inside the `unshare --user --map-root-user --mount`
         namespace before anything else (chroot, /proc reads) happens.
@@ -982,6 +903,9 @@ class _ChrootBackend(agsandbox_backend):
         copied at start by `_materialize_workspace`), so nothing from the host
         system directories is mounted -- only the workspace, device files, the
         caller-configured mounts, and the fixed directory skeleton below.
+
+        The GPU device nodes are those of the leased GPUs, or every GPU's with
+        *every_gpu*, for a jail whose processes are scoped one by one afterwards.
 
         /proc is the host's, mounted with --rbind: a fresh procfs, or a plain
         --bind of the host's, is refused in a namespace that owns no PID
@@ -1034,9 +958,16 @@ class _ChrootBackend(agsandbox_backend):
             f"mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts {shlex.quote(pts_path)}"
         )
         lines.append(f"ln -sfn pts/ptmx {shlex.quote(dev_jail_path + '/ptmx')}")
-        dev_host_paths = [f"/dev/{name}" for name in _CHROOT_DEV_FILES] + _chroot_gpu_dev_paths(
-            self._real_gpu_ids
-        )
+        gpu_paths = every_gpu_device_path() if every_gpu else gpu_device_paths(self._real_gpu_ids)
+        base_dev_paths = [f"/dev/{name}" for name in _CHROOT_DEV_FILES]
+        dev_host_paths = base_dev_paths + gpu_paths
+        # The placeholder a bind mount of an earlier lease left in the jail's own layer would
+        # otherwise show up as a plain file where this exec has no such device.
+        for unleased in every_gpu_device_path():
+            if unleased not in dev_host_paths and unleased not in base_dev_paths:
+                lines.append(
+                    f"rm -f {shlex.quote(dev_jail_path + '/' + os.path.relpath(unleased, '/dev'))}"
+                )
         for host_dev in dev_host_paths:
             if not os.path.exists(host_dev):
                 continue
@@ -1079,11 +1010,12 @@ class _ChrootBackend(agsandbox_backend):
             f' {shlex.quote(what)} {shlex.quote(target)} "$__mount_err" >&3; exit 97; }}'
         )
 
-    def _setup_script(self) -> str:
+    def _setup_script(self, *, every_gpu: bool = False) -> str:
         """The setup lines as one silenced group. Its output must never reach
         the caller (read_file() parses captured output as raw base64); only a
         fatal configured-mount failure is reported, on the saved stderr (fd 3)."""
-        return "exec 3>&2\n{ " + "; ".join(self._setup_lines()) + "; } >/dev/null 2>&1\nexec 3>&-"
+        lines = self._setup_lines(every_gpu=every_gpu)
+        return "exec 3>&2\n{ " + "; ".join(lines) + "; } >/dev/null 2>&1\nexec 3>&-"
 
     def _build_jail_script(self, sh_cmd: str, *, workdir: str, shell: str) -> str:
         root = str(self._root)
@@ -1203,11 +1135,12 @@ class _ChrootBackend(agsandbox_backend):
         )
         # Config-supplied env vars reach detached commands too, so every
         # process in the jail sees the same fixed values as the exec() path.
-        output, rc = self._exec_with_pid_tracking(
+        output, rc = self._exec_in_jail(
             self._config_env_export(),
             command,
             workdir,
             self._agconfig.sandbox.exec_quick_timeout_s,
+            every_gpu=True,
         )
         if rc != 0:
             raise RuntimeError(f"Could not launch detached chroot command: {output}")
@@ -1243,9 +1176,14 @@ class _ChrootBackend(agsandbox_backend):
         this call returns. Output goes to a temp file, not `$(...)`, since
         a pipe would block until every backgrounded descendant closes its
         write end too."""
+        return self._exec_in_jail(env_export, cmd, workdir, timeout)
+
+    def _exec_in_jail(
+        self, env_export: str, cmd: str, workdir: str, timeout: int, *, every_gpu: bool = False
+    ) -> "tuple[str, int]":
         self._ensure_started()
         root = str(self._root)
-        setup = self._setup_script()
+        setup = self._setup_script(every_gpu=every_gpu)
         inner_cmd = f"cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
         script = (
             f"{setup}\n"
