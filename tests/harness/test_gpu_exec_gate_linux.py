@@ -35,6 +35,8 @@ print(MARKER, *[view(node) for node in nodes])
 libc = ctypes.CDLL(None, use_errno=True)
 unmounted = libc.umount2(nodes[0].encode(), 0)
 print("unmount-errno", ctypes.get_errno() if unmounted else 0)
+print("uid", os.getuid())
+print("effective-capabilities", next(l.split()[1] for l in open("/proc/self/status") if l.startswith("CapEff")))
 if os.environ.get("RUN_GRANDCHILD"):
     grandchild = subprocess.run(
         [sys.executable, "-c", "import os, stat; print('gpu-grandchild', *[('hidden' if stat.S_ISCHR(os.stat(n).st_mode) else 'visible') for n in os.environ['FAKE_GPU_NODES'].split(',')])"],
@@ -203,7 +205,12 @@ def test_a_process_started_by_a_scoped_one_keeps_the_nodes_hidden(fake_gpu_nodes
     assert "gpu-grandchild hidden visible" in stdout
 
 
-def test_an_exec_that_cannot_be_scoped_is_killed_rather_than_run_unscoped(fake_gpu_nodes):
+def test_an_exec_with_no_capabilities_is_scoped_in_a_user_namespace_of_its_own(fake_gpu_nodes):
+    if not _user_namespaces_work():
+        pytest.skip("unprivileged user namespaces are unavailable")
     policy = _GpuPolicy("granted", hidden_devices=[fake_gpu_nodes[0]])
     stdout, _ = _run(policy, in_user_namespace=False)  # no CAP_SYS_ADMIN anywhere
-    assert "child-exit -9" in stdout
+    assert "gpu-child hidden visible" in stdout
+    assert f"unmount-errno {errno.EPERM}" in stdout
+    assert f"uid {os.getuid()}" in stdout
+    assert "effective-capabilities 0000000000000000" in stdout

@@ -103,20 +103,12 @@ def _signature_from_encrypted_content(encrypted_content: "str | None") -> str:
 
 def tool_use_block_to_function_call_item(block: dict) -> dict:
     """A function_call input item: the fields the block slots consume, plus
-    every other field of the block under its own name, except a cache marker:
-    this wire has no slot for one (implicit prefix caching), so it stays
-    recorded in the store."""
+    "status" -- the one other field this item type's real schema documents
+    -- restored under its own name. A cache marker (this wire has no slot
+    for one; implicit prefix caching), a sequence number (a record only) and
+    any field no dialect models stay recorded in the store, never replayed:
+    the real API 400s on an unmodeled field here ("Unknown parameter")."""
     item = {
-        **portable_content.block_remainder(
-            block,
-            "cache_control",
-            "type",
-            "id",
-            "name",
-            "arguments",
-            "responses_item_id",
-            RESPONSES_SEQUENCE_NUMBERS,
-        ),
         "type": "function_call",
         "call_id": block["id"],
         "name": block["name"],
@@ -124,6 +116,8 @@ def tool_use_block_to_function_call_item(block: dict) -> dict:
     }
     if "responses_item_id" in block:
         item["id"] = block["responses_item_id"]
+    if "status" in block:
+        item["status"] = block["status"]
     return item
 
 
@@ -214,19 +208,12 @@ def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
                     item["agency_text"] = result["text"]
             else:
                 item["output"] = result.get("text", "")
-            # Everything else on the result block rides as item fields,
-            # except a cache marker: this wire has no slot (implicit prefix
-            # caching), so it stays recorded in the store.
-            for key, value in result.items():
-                if key not in (
-                    "type",
-                    "index",
-                    "text",
-                    "tool_call_id",
-                    "raw_content",
-                    "cache_control",
-                ):
-                    item[key] = value
+            # function_call_output's real schema is exactly type/call_id/
+            # output (plus agency_text, above): no other field has a slot
+            # here, not even is_error -- the real API 400s on one
+            # ("Unknown parameter"). A cache marker (this wire has no slot;
+            # implicit prefix caching) and anything else on the result block
+            # stay recorded in the store, never replayed.
             items.append(item)
         else:
             # system, developer and user. /v1/responses accepts system and

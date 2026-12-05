@@ -556,20 +556,20 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[object | None, 
                         tool_input = json.loads(b["arguments"] or "{}")
                     except ValueError:
                         tool_input = {}
-                    prefixed_slots = tuple(
-                        f"{_CONVERSE_TYPE_PREFIX}{name}" for name in _TOOL_USE_COLLIDING_SLOTS
-                    )
                     restored = {
                         name: b[f"{_CONVERSE_TYPE_PREFIX}{name}"]
                         for name in _TOOL_USE_COLLIDING_SLOTS
                         if f"{_CONVERSE_TYPE_PREFIX}{name}" in b
                     }
-                    # Every field of the block rides inside the wire toolUse,
-                    # except the cache marker, whose wire form is positional.
+                    # Converse's toolUse is a strongly-typed shape with only
+                    # toolUseId/name/input (the cache marker's wire form is
+                    # the separate, positional cachePoint block below); a
+                    # field the no-drop carry put here from elsewhere stays
+                    # recorded on the block, never sent. ``restored`` still
+                    # rides: a field whose own name collided with one of
+                    # these slots is one of Converse's own, round-tripped
+                    # back to it, not a foreign carry.
                     tool_use = {
-                        **portable_content.block_remainder(
-                            b, "type", "id", "name", "arguments", "cache_control", *prefixed_slots
-                        ),
                         **restored,
                         "toolUseId": b["id"],
                         "name": b["name"],

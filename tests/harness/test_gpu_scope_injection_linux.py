@@ -21,6 +21,8 @@ if platform.machine() in ("x86_64", "AMD64"):
 
 _SCRATCH_ADDRESS = 0x7F0000000000
 _MS_BIND = 0x1000
+_CLONE_NEWNS = 0x20000
+_CLONE_NEWUSER = 0x10000000
 
 
 class _Task:
@@ -30,6 +32,8 @@ class _Task:
         self, results=None, capabilities=(0xFFFFFFFF, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0)
     ):
         self.calls = []
+        self.mapped_pids = []
+        self.unshare_results = []
         self.results = results or {}
         self.memory = bytearray(4096)
         self.capabilities = list(capabilities)
@@ -39,6 +43,8 @@ class _Task:
         self.calls.append((name, arguments))
         if name == "mmap":
             return self.results.get("mmap", _SCRATCH_ADDRESS)
+        if name == "unshare" and self.unshare_results:
+            return self.unshare_results.pop(0)
         if name == "capget":
             _, data = arguments
             self.memory[data - _SCRATCH_ADDRESS : data - _SCRATCH_ADDRESS + 24] = struct.pack(
@@ -79,7 +85,7 @@ def task(monkeypatch):
 
 
 def _hide(task, paths):
-    hide_devices_in_task(1234, paths, task.run_syscall)
+    hide_devices_in_task(1234, paths, task.run_syscall, task.mapped_pids.append)
 
 
 def test_nothing_is_run_when_there_is_nothing_to_hide(task):
@@ -176,3 +182,58 @@ def test_too_many_paths_for_the_scratch_page_are_refused_before_anything_runs(ta
     with pytest.raises(GpuScopeError):
         _hide(task, [f"/dev/nvidia{index}" for index in range(2000)])
     assert task.calls == []
+
+
+def _unshare_flags(task):
+    return [arguments[0] for name, arguments in task.calls if name == "unshare"]
+
+
+def test_a_task_with_its_own_capabilities_never_gets_a_user_namespace(task):
+    _hide(task, ["/dev/nvidia0"])
+    assert _unshare_flags(task) == [_CLONE_NEWNS]
+    assert task.mapped_pids == []
+
+
+def test_a_task_refused_a_mount_namespace_gets_one_inside_a_user_namespace_of_its_own(task):
+    task.unshare_results = [-errno.EPERM, 0]
+    _hide(task, ["/dev/nvidia0"])
+    assert _unshare_flags(task) == [_CLONE_NEWNS, _CLONE_NEWUSER | _CLONE_NEWNS]
+    assert task.mapped_pids == [1234]
+    assert task.names().index("unshare") < task.names().index("prctl")
+
+
+def test_the_ids_are_mapped_before_anything_is_mounted(task):
+    order = []
+    task.unshare_results = [-errno.EPERM, 0]
+    run = task.run_syscall
+
+    def recording(pid, number, arguments):
+        order.append(pt.SYSCALL_NAMES_BY_NUMBER[number])
+        return run(pid, number, arguments)
+
+    hide_devices_in_task(1234, ["/dev/nvidia0"], recording, lambda pid: order.append("map ids"))
+    assert order.index("map ids") == order.index("unshare", order.index("unshare") + 1) + 1
+    assert order.index("map ids") < order.index("mount")
+
+
+def test_a_task_in_its_own_user_namespace_ends_with_no_capabilities_at_all(task):
+    task.unshare_results = [-errno.EPERM, 0]
+    _hide(task, ["/dev/nvidia0"])
+    assert task.capabilities == [0] * 6
+
+
+def test_a_task_refused_both_namespaces_raises_and_is_never_mapped_or_mounted(task):
+    task.unshare_results = [-errno.EPERM, -errno.EPERM]
+    with pytest.raises(GpuScopeError, match="user namespace of its own.*EPERM"):
+        _hide(task, ["/dev/nvidia0"])
+    assert task.mapped_pids == []
+    assert "mount" not in task.names()
+    assert task.calls[-1][0] == "munmap"
+
+
+def test_a_mount_namespace_refused_for_another_reason_does_not_try_a_user_namespace(task):
+    task.unshare_results = [-errno.ENOMEM]
+    with pytest.raises(GpuScopeError, match="ENOMEM"):
+        _hide(task, ["/dev/nvidia0"])
+    assert _unshare_flags(task) == [_CLONE_NEWNS]
+    assert task.mapped_pids == []

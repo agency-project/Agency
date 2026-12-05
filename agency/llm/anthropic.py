@@ -454,19 +454,20 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None,
                         tool_input = json.loads(b["arguments"] or "{}")
                     except ValueError:
                         tool_input = {}
-                    anthropic_blocks.append(
-                        {
-                            **copy.deepcopy(
-                                portable_content.block_remainder(
-                                    b, "type", "id", "name", "arguments"
-                                )
-                            ),
-                            "type": "tool_use",
-                            "id": b["id"],
-                            "name": b["name"],
-                            "input": tool_input,
-                        }
-                    )
+                    tool_use_block = {
+                        "type": "tool_use",
+                        "id": b["id"],
+                        "name": b["name"],
+                        "input": tool_input,
+                    }
+                    # Anthropic's tool_use content block is a closed schema
+                    # (type/id/name/input/cache_control): a field the no-drop
+                    # carry put here from elsewhere is a real 400 ("Extra
+                    # inputs are not permitted"), not a forward-compatible
+                    # extra -- it stays recorded on the block, never sent.
+                    if "cache_control" in b:
+                        tool_use_block["cache_control"] = copy.deepcopy(b["cache_control"])
+                    anthropic_blocks.append(tool_use_block)
                 elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
                     anthropic_blocks.append(_unknown_block_to_anthropic(b))
                 else:

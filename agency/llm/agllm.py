@@ -1,4 +1,6 @@
 from __future__ import annotations
+import base64
+import binascii
 import contextvars
 from contextlib import contextmanager, suppress
 from typing import Generator
@@ -16,6 +18,24 @@ except ImportError:
 # them: both those modules import this one). Used to reverse their
 # unknown-field fallthrough when replaying history in build_kwargs.
 _UNKNOWN_FIELD_PREFIXES = ("openai_chatcompletions_", "anthropic_")
+
+
+def _gemini_wire_signature(signature: str) -> str:
+    """A tool_use block's Gemini signature, in the wire's own base64 form.
+
+    Mirrors gemini_api.py's own _encode_signature (duplicated, not
+    imported: this module cannot import a harness adapter). A real Gemini
+    signature is already wire-form base64 that does not decode as UTF-8
+    text -- gemini_api.py's own ingress keeps it exactly as sent under this
+    same slot, so re-encoding it here would double-encode it, which Google
+    then rejects as corrupted rather than missing. A human-readable one
+    (test fixtures) is not valid base64, so it is encoded fresh."""
+    try:
+        base64.b64decode(signature, validate=True)
+        return signature
+    except binascii.Error:
+        return base64.b64encode(signature.encode("utf-8")).decode("ascii")
+
 
 # The second-system-class-message warning below repeats on every LLM call of a
 # harness that always does this, so it is printed once per process.
@@ -605,20 +625,33 @@ class agllm:
                     # Every other field of the tool_use block rides on the
                     # tool call under its own name (Gemini's thought-
                     # signature carrier extra_content and future fields).
-                    tool_calls.append(
-                        {
-                            **portable_content.block_remainder(
-                                b, "type", "id", "name", "arguments", "function_extra"
-                            ),
-                            "id": b["id"],
-                            "type": "function",
-                            "function": {
-                                "name": b["name"],
-                                "arguments": b["arguments"],
-                                **(b.get("function_extra") or {}),
-                            },
+                    wire_call = {
+                        **portable_content.block_remainder(
+                            b, "type", "id", "name", "arguments", "function_extra", "signature"
+                        ),
+                        "id": b["id"],
+                        "type": "function",
+                        "function": {
+                            "name": b["name"],
+                            "arguments": b["arguments"],
+                            **(b.get("function_extra") or {}),
+                        },
+                    }
+                    if b.get("signature") and "extra_content" not in wire_call:
+                        # Gemini attaches a continuity signature to each
+                        # function call rather than to a thinking block; its
+                        # own dialect (gemini_api.py) stores it under the
+                        # same "signature" slot a thinking block would use.
+                        # Restored here in the shape Gemini's own Chat
+                        # Completions-compatible endpoint reads it in, so a
+                        # call that crossed from that harness dialect still
+                        # carries it when dispatched here; another
+                        # provider's own Chat Completions wire just carries
+                        # an extra field it does not read.
+                        wire_call["extra_content"] = {
+                            "google": {"thought_signature": _gemini_wire_signature(b["signature"])}
                         }
-                    )
+                    tool_calls.append(wire_call)
                 # Chat Completions permits null assistant content only when
                 # the same message carries a tool call. Responses-style
                 # clients can emit metadata-only assistant turns after their

@@ -609,6 +609,36 @@ def test_harness_ingress_keeps_every_field_of_an_echoed_tool_call(
 # ---------------------------------------------------------------------------
 
 
+def _tool_call_backend(backend_name, fields, _cls):
+    if backend_name == "bedrock_converse":
+        # Unrouted by default (gpt-5+ rides the gateway's Responses API, see
+        # bedrock.py's routing predicates): built directly so it still owes
+        # the uniform contract, the same special case test_all_backends_
+        # contract.py's own backend fixture makes.
+        return _cls(agconfig(llmconfig(**fields)))
+    return agllm.for_config(agconfig(llmconfig(**fields)))
+
+
+def _assert_tool_call_tokens_follow_policy(backend, tokens, wire, who):
+    """A field no dialect models is only ever carried onto a tool_use/
+    function_call wire position if that dialect's own policy says so (see
+    "tool call block (field no dialect models)" in preservation_policy.py):
+    Anthropic Messages, OpenAI Responses and Bedrock Converse 400 on one, so
+    it must stay recorded and never sent; Chat Completions and Gemini
+    accept it."""
+    from tests.preservation_policy import DROPPED, dialect_of, policy
+
+    dialect = dialect_of(type(backend))
+    expected = policy("tool call block (field no dialect models)", "egress", dialect)
+    call_tokens = _tool_call_tokens(tokens)
+    if expected == DROPPED:
+        leaked = [token for token in call_tokens if token in _json(wire)]
+        assert not leaked, f"{who}: a field no dialect models leaked onto the wire: {leaked}"
+    else:
+        missing = _carries(wire, call_tokens)
+        assert not missing, f"{who}: the provider request lost {missing}"
+
+
 @pytest.mark.parametrize(
     "backend_name,fields,_cls", BACKEND_CONFIGS, ids=[b[0] for b in BACKEND_CONFIGS]
 )
@@ -631,12 +661,11 @@ def test_provider_egress_keeps_every_field_of_a_tool_call(backend_name, fields, 
             ],
         },
     ]
-    backend = agllm.for_config(agconfig(llmconfig(**fields)))
+    backend = _tool_call_backend(backend_name, fields, _cls)
     wire = backend._format_context_agency_to_backend(
         {"messages": with_tool_schema(messages, None, None)}
     )
-    missing = _carries(wire, _tool_call_tokens(tokens))
-    assert not missing, f"{harness} -> {backend_name}: the provider request lost {missing}"
+    _assert_tool_call_tokens_follow_policy(backend, tokens, wire, f"{harness} -> {backend_name}")
 
 
 @pytest.mark.parametrize(
@@ -655,9 +684,8 @@ def test_provider_egress_keeps_every_field_of_an_agency_tool_call(backend_name, 
             ],
         },
     ]
-    backend = agllm.for_config(agconfig(llmconfig(**fields)))
+    backend = _tool_call_backend(backend_name, fields, _cls)
     wire = backend._format_context_agency_to_backend(
         {"messages": with_tool_schema(messages, None, None)}
     )
-    missing = _carries(wire, _tool_call_tokens(tokens))
-    assert not missing, f"{backend_name}: the provider request lost {missing}"
+    _assert_tool_call_tokens_follow_policy(backend, tokens, wire, backend_name)

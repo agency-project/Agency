@@ -171,6 +171,35 @@ def test_response_maps_blocks_usage_and_signature_round_trip():
     assert block["signature"] == 'openai_chat_tool_extra:{"google": 1}'
 
 
+def test_a_signature_carried_as_extra_content_still_reaches_the_harness():
+    """A tool_use block from a Chat Completions-speaking backend's own
+    ingress (agency/llm/openai.py) names Gemini's continuity marker
+    extra_content, not this dialect's own "signature" slot -- a call that
+    crossed from that harness dialect to a real Gemini model and back
+    through this one must still carry it forward, or the next real
+    dispatch 400s with "missing a thought_signature"."""
+    adapter = _adapter()
+    response = {
+        "message": {
+            "role": "assistant",
+            "blocks": [
+                {
+                    "type": "tool_use",
+                    "id": "call_9",
+                    "name": "write_file",
+                    "arguments": "{}",
+                    "extra_content": {"google": {"thought_signature": "c2lnbmVk"}},
+                },
+            ],
+        },
+        "stop_reason": "tool_use",
+        "usage": {},
+    }
+    out = adapter._format_context_agency_to_harness(response, "m")
+    (call,) = out["candidates"][0]["content"]["parts"]
+    assert call["thoughtSignature"] == "c2lnbmVk"
+
+
 def test_max_tokens_and_stream_frame():
     adapter = _adapter()
     item = {
@@ -184,6 +213,41 @@ def test_max_tokens_and_stream_frame():
     payload = json.loads(frames[0][len("data: ") :])
     assert payload["candidates"][0]["finishReason"] == "MAX_TOKENS"
     assert payload["candidates"][0]["content"]["parts"] == [{"text": "cut"}]
+
+
+def test_a_real_signature_is_not_double_encoded_on_its_own_round_trip():
+    """A real Gemini signature's base64 does not decode as UTF-8 text (unlike
+    the test fixtures elsewhere in this file), so ingress keeps it as sent
+    rather than decoding it -- egress must recognise that and send it back
+    unchanged too, or Google later rejects it as corrupted."""
+    real_signature = "CrYB/wASNP6a"
+    adapter = _adapter()
+    request = {
+        "contents": [
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {"id": "c1", "name": "f", "args": {}},
+                        "thoughtSignature": real_signature,
+                    }
+                ],
+            }
+        ]
+    }
+    messages, *_ = split_tool_schema(adapter._format_context_harness_to_agency(request)["messages"])
+    block = messages[0]["blocks"][0]
+    assert block["signature"] == real_signature
+    out = adapter._format_context_agency_to_harness(
+        {
+            "message": {"role": "assistant", "blocks": [block]},
+            "stop_reason": "tool_use",
+            "usage": {},
+        },
+        "m",
+    )
+    (part,) = out["candidates"][0]["content"]["parts"]
+    assert part["thoughtSignature"] == real_signature
 
 
 def test_placeholder_signature_is_not_forwarded():

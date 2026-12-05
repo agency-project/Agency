@@ -89,7 +89,6 @@ LIVE_LLM_TARGETS = (
         for model in (
             "GLM-5.3",
             "GLM-5.3-Flash",
-            "Qwen3.8-27B",
             "deepseek-v4-pro-0813",
             "claude-haiku-5-5",
             "claude-sonnet-5-5",
