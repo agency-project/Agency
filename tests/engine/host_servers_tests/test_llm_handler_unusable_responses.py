@@ -576,10 +576,10 @@ def test_non_streaming_truncation_escalates_then_flags():
 
 def _chunk(content=None, tool_calls=None, finish_reason=None, usage=None, choices=True):
     delta = SimpleNamespace(content=content, tool_calls=tool_calls, reasoning_content=None)
-    delta.model_dump = lambda: {"content": content}
+    delta.model_dump = lambda **_options: {"content": content}
     choice = SimpleNamespace(delta=delta, finish_reason=finish_reason)
     chunk = SimpleNamespace(choices=[choice] if choices else [], usage=usage)
-    chunk.model_dump = lambda: {"finish_reason": finish_reason}
+    chunk.model_dump = lambda **_options: {"finish_reason": finish_reason}
     return chunk
 
 

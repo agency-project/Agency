@@ -48,15 +48,15 @@ class NativeStream:
         self.owner.__exit__(None, None, None)
 
 
-def native_result(body, events=None):
-    from .openai_responses import _output_items_to_blocks
+def native_result_to_agency(body, events=None):
+    from .openai_responses import _output_items_to_agency_blocks
 
     raw_usage = body.get("usage") or {}
-    usage = {
-        "prompt_tokens": raw_usage.get("input_tokens", 0),
-        "completion_tokens": raw_usage.get("output_tokens", 0),
-        "total_tokens": raw_usage.get("total_tokens", 0),
-    }
+    counted = ("input_tokens", "output_tokens", "total_tokens")
+    usage = {k: v for k, v in raw_usage.items() if k not in counted}
+    usage["prompt_tokens"] = raw_usage.get("input_tokens", 0)
+    usage["completion_tokens"] = raw_usage.get("output_tokens", 0)
+    usage["total_tokens"] = raw_usage.get("total_tokens", 0)
     for field, details, key in (
         ("cached_tokens", "input_tokens_details", "cached_tokens"),
         ("reasoning_tokens", "output_tokens_details", "reasoning_tokens"),
@@ -76,7 +76,7 @@ def native_result(body, events=None):
         )
     elif reason == "incomplete":
         reason = (body.get("incomplete_details") or {}).get("reason", "length")
-    blocks = _output_items_to_blocks(body.get("output"))
+    blocks = _output_items_to_agency_blocks(body.get("output"))
     blocks.append(
         {
             "type": "metadata",
@@ -95,7 +95,7 @@ def native_result(body, events=None):
     }
 
 
-def context_from_request(body, headers=None, query_params=None):
+def request_to_agency(body, headers=None, query_params=None):
     messages = []
     for location in ("instructions", "input"):
         if location not in body:
@@ -181,9 +181,11 @@ def context_from_request(body, headers=None, query_params=None):
 
 
 def request_from_agency(messages, tools, tool_choice, native, config):
+    from .openai_responses import tool_use_block_to_function_call_item
+
     body = copy.deepcopy(native["options"])
     body.setdefault("model", config.model or "")
-    locations = {key: [] for key in native["present"] if key in {"input", "instructions"}}
+    locations = {key: [] for key in ("instructions", "input") if key in native["present"]}
     strings = set(native.get("strings", []))
     for message in messages:
         location = message.get("responses_location", "input")
@@ -193,6 +195,8 @@ def request_from_agency(messages, tools, tool_choice, native, config):
         for block in message.get("blocks", []):
             if block["type"] == "openai_responses_item":
                 values.append(copy.deepcopy(block["data"]))
+            elif block["type"] == "tool_use" and location not in strings:
+                values.append(tool_use_block_to_function_call_item(block))
             elif block["type"] == "text":
                 values.append(
                     block["text"]

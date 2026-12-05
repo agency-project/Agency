@@ -6,6 +6,7 @@ import copy
 import json
 
 from .message_store import with_tool_schema
+from .portable_content import BLOCK_BOOKKEEPING_FIELDS, block_remainder, remainder
 
 
 NATIVE_REQUEST = "anthropic_native_request"
@@ -13,7 +14,37 @@ _MESSAGE = "anthropic_message"
 _FIELDS = "anthropic_fields"
 
 
-def _to_block(native: dict, index: int) -> dict:
+_DIALECT = "anthropic_"
+_TOOL_USE_BLOCK_SLOTS = ("arguments",)
+
+
+def block_fields_from_anthropic_wire(
+    wire_block: dict, block_slots: "tuple[str, ...]", *consumed: str
+) -> dict:
+    """Every field of an Anthropic content block that the translation does not
+    consume, ready to ride on an Agency block under its own name. A wire field
+    named like a slot of the Agency block rides as ``anthropic_<name>``."""
+    extra = copy.deepcopy(remainder(wire_block, *consumed))
+    for slot in ("index", *BLOCK_BOOKKEEPING_FIELDS, *block_slots):
+        if slot in extra:
+            extra[_DIALECT + slot] = extra.pop(slot)
+    return extra
+
+
+def anthropic_wire_fields_from_agency_block(
+    block: dict, block_slots: "tuple[str, ...]", *consumed: str
+) -> dict:
+    """The fields of an Agency block that ride on an Anthropic content block:
+    everything the translation does not consume, a collision-renamed field
+    restored to its wire name."""
+    extra = copy.deepcopy(block_remainder(block, *consumed))
+    for slot in ("index", *BLOCK_BOOKKEEPING_FIELDS, *block_slots):
+        if _DIALECT + slot in extra:
+            extra[slot] = extra.pop(_DIALECT + slot)
+    return extra
+
+
+def _block_to_agency(native: dict, index: int) -> dict:
     fields = copy.deepcopy(native)
     kind = fields.pop("type")
     block = {"type": kind, "index": index}
@@ -23,8 +54,14 @@ def _to_block(native: dict, index: int) -> dict:
         block["text"] = fields.pop("thinking")
         block["signature"] = fields.pop("signature")
     elif kind == "tool_use":
+        block.update(
+            block_fields_from_anthropic_wire(
+                native, _TOOL_USE_BLOCK_SLOTS, "type", "id", "name", "input"
+            )
+        )
         block.update(id=fields.pop("id"), name=fields.pop("name"))
         block["arguments"] = json.dumps(fields.pop("input"))
+        fields = {}
     elif kind == "tool_result":
         block["tool_call_id"] = fields.pop("tool_use_id")
         if "content" in fields:
@@ -44,7 +81,7 @@ def _to_block(native: dict, index: int) -> dict:
     return block
 
 
-def _from_block(block: dict) -> dict:
+def _wire_block_from_agency(block: dict) -> dict:
     kind = block["type"]
     fields = copy.deepcopy(block.get(_FIELDS, {}))
     fields["type"] = kind
@@ -55,6 +92,11 @@ def _from_block(block: dict) -> dict:
     elif kind == "thinking":
         fields.update(thinking=block["text"], signature=block["signature"])
     elif kind == "tool_use":
+        fields.update(
+            anthropic_wire_fields_from_agency_block(
+                block, _TOOL_USE_BLOCK_SLOTS, "type", "id", "name", "arguments", _FIELDS
+            )
+        )
         fields.update(id=block["id"], name=block["name"], input=json.loads(block["arguments"]))
     elif kind == "tool_result":
         fields.update(tool_use_id=block["tool_call_id"])
@@ -78,7 +120,7 @@ def request_to_agency(body: dict, headers=None, query_params=None) -> dict:
         if isinstance(content, str):
             blocks = [{"type": "text", "index": 0, "text": content}]
         else:
-            blocks = [_to_block(b, i) for i, b in enumerate(content)]
+            blocks = [_block_to_agency(b, i) for i, b in enumerate(content)]
         # Keep tool results in the public tool-role representation. The source
         # location joins these pieces back into their original user message.
         pending = []
@@ -98,7 +140,7 @@ def request_to_agency(body: dict, headers=None, query_params=None) -> dict:
     if "system" in body:
         add_message("system", body["system"], "system", {})
     for index, message in enumerate(body.get("messages", [])):
-        fields = {k: copy.deepcopy(v) for k, v in message.items() if k not in {"role", "content"}}
+        fields = copy.deepcopy(remainder(message, "role", "content"))
         add_message(message["role"], message["content"], index, fields)
     tools = None
     if "tools" in body:
@@ -111,17 +153,9 @@ def request_to_agency(body: dict, headers=None, query_params=None) -> dict:
             fn = {"name": tool["name"], "parameters": copy.deepcopy(tool["input_schema"])}
             if "description" in tool:
                 fn["description"] = tool["description"]
-            fields = {
-                k: copy.deepcopy(v)
-                for k, v in tool.items()
-                if k not in {"name", "description", "input_schema"}
-            }
+            fields = copy.deepcopy(remainder(tool, "name", "description", "input_schema"))
             tools.append({"type": "function", "function": fn, _FIELDS: fields})
-    options = {
-        k: copy.deepcopy(v)
-        for k, v in body.items()
-        if k not in {"messages", "system", "tools", "tool_choice", "stream"}
-    }
+    options = copy.deepcopy(remainder(body, "messages", "system", "tools", "tool_choice", "stream"))
     safe_headers = {
         k.lower(): v
         for k, v in (headers or {}).items()
@@ -167,7 +201,7 @@ def request_from_agency(messages, tools, tool_choice, native, config) -> dict:
     previous_location = None
     for message in messages:
         marker = message.get(_MESSAGE, {})
-        content = [_from_block(block) for block in message.get("blocks", [])]
+        content = [_wire_block_from_agency(block) for block in message.get("blocks", [])]
         if marker.get("string") and len(content) == 1 and set(content[0]) == {"type", "text"}:
             content = content[0]["text"]
         location = marker.get("location")
@@ -175,13 +209,21 @@ def request_from_agency(messages, tools, tool_choice, native, config) -> dict:
             body["system"] = content
             previous_location = None
             continue
+        # The harness's own message fields, from the marker this seam wrote,
+        # plus any field another dialect's ingress left on the message: the
+        # provider decides what it accepts, rather than this seam dropping it.
+        fields = {
+            **copy.deepcopy(marker.get("fields", {})),
+            **copy.deepcopy(remainder(message, "role", "blocks", _MESSAGE)),
+        }
         role = "user" if message["role"] == "tool" else message["role"]
         if marker and location == previous_location:
-            body["messages"][-1]["content"].extend(content)
+            joined = body["messages"][-1]
+            joined["content"].extend(content)
+            for name, value in fields.items():
+                joined.setdefault(name, value)
         else:
-            body["messages"].append(
-                {**copy.deepcopy(marker.get("fields", {})), "role": role, "content": content}
-            )
+            body["messages"].append({**fields, "role": role, "content": content})
         previous_location = location if marker else None
     if tools is not None or native.get("tools_present"):
         body["tools"] = []
@@ -213,10 +255,8 @@ def request_from_agency(messages, tools, tool_choice, native, config) -> dict:
     if cap is not None:
         body["max_tokens"] = cap
     body.setdefault("max_tokens", config.default_max_tokens)
-    for field in ("temperature", "top_p", "top_k"):
-        value = getattr(config, field)
-        if value is not None:
-            body[field] = value
+    sampling = {"temperature": config.temperature, "top_p": config.top_p, "top_k": config.top_k}
+    body.update({name: value for name, value in sampling.items() if value is not None})
     if config.stop is not None:
         body["stop_sequences"] = [config.stop] if isinstance(config.stop, str) else config.stop
     if config.reasoning_effort is not None:

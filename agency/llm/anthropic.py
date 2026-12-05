@@ -150,6 +150,19 @@ def _serialize_sdk_object(obj, *, exclude_unset=False):
     return dump() if dump is not None else obj
 
 
+def _sdk_object_fields_to_agency(obj) -> dict:
+    """Every field the provider set on an SDK object -- a content block, a
+    stream event -- as a plain dict. Null values are the SDK's placeholder for
+    an absent field and do not ride."""
+    dumped = _serialize_sdk_object(obj, exclude_unset=True)
+    if not isinstance(dumped, dict):
+        try:
+            dumped = vars(dumped)
+        except TypeError:
+            return {}
+    return {name: value for name, value in dumped.items() if value is not None}
+
+
 _ANTHROPIC_TYPE_PREFIX = "anthropic_"
 _METADATA_BLOCK_INDEX = 2**31 - 1  # reserved index, sorts after any real content-block index
 
@@ -158,11 +171,12 @@ def _anthropic_native_block_type(native_type: str) -> str:
     return f"{_ANTHROPIC_TYPE_PREFIX}{native_type}"
 
 
-def _usage_to_dict(usage) -> dict:
-    """Coerces to a real dict even when _serialize_sdk_object can't."""
-    if usage is None:
+def _sdk_fields_to_dict(obj) -> dict:
+    """Every field of an SDK object as a real dict, even when
+    _serialize_sdk_object can't: reading one by name needs no getattr."""
+    if obj is None:
         return {}
-    dumped = _serialize_sdk_object(usage)
+    dumped = _serialize_sdk_object(obj)
     if isinstance(dumped, dict):
         return dumped
     try:
@@ -180,7 +194,7 @@ def _merge_usage(acc: dict, dump: dict) -> None:
 
 def _serialize_anthropic_usage(usage) -> dict:
     """Full copy of the SDK's usage object, not a hand-picked subset."""
-    dumped = _usage_to_dict(usage)
+    dumped = _sdk_fields_to_dict(usage)
     input_tokens = dumped.get("input_tokens") or 0
     output_tokens = dumped.get("output_tokens") or 0
     dumped["prompt_tokens"] = input_tokens
@@ -189,6 +203,35 @@ def _serialize_anthropic_usage(usage) -> dict:
     dumped["cache_read_tokens"] = dumped.get("cache_read_input_tokens") or 0
     dumped["cache_write_tokens"] = dumped.get("cache_creation_input_tokens") or 0
     return dumped
+
+
+def _response_usage_and_stop_reason(raw_result) -> "tuple[dict, object]":
+    """Agency's usage numbers and the stop reason of a Messages response. Both
+    are consumed fields: the response itself rides whole on its metadata
+    block, which portable_content.provider_envelope reads back."""
+    fields = _sdk_fields_to_dict(raw_result)
+    return _serialize_anthropic_usage(fields.get("usage")), fields.get("stop_reason")
+
+
+def _content_block_delta_record(event) -> dict:
+    return {
+        "event": "content_block_delta",
+        "data": _serialize_sdk_object(event, exclude_unset=True),
+    }
+
+
+def _buffered_unknown_delta(buffered: dict, index: int) -> dict:
+    """The block delta the buffered stream fragments of an unknown native
+    block become. Every field of the buffer rides: the fragments themselves,
+    and whatever the provider set on the events that carried them."""
+    return {
+        **buffered["extra_fields"],
+        **portable_content.remainder(buffered, "native_type", "start", "deltas", "extra_fields"),
+        "type": "block_delta",
+        "index": index,
+        "block_type": _anthropic_native_block_type(buffered["native_type"]),
+        "data": {"start": buffered["start"], "deltas": buffered["deltas"]},
+    }
 
 
 def _flatten_unknown_fragment(fragment) -> dict:
@@ -293,7 +336,7 @@ def _flush_deferred_text(out: list[dict], deferred: "list[str]") -> None:
     deferred.clear()
 
 
-def _anthropic_content_blocks(blocks: "list[dict]") -> "list[dict]":
+def _content_blocks_to_anthropic(blocks: "list[dict]") -> "list[dict]":
     """Anthropic content blocks for a user-role message.
 
     Structural, not a type list: text, thinking, tool_use and portable
@@ -354,7 +397,7 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None,
                 if non_text:
                     # System blocks, not just system text: the whole message
                     # rides; the provider decides what a system block means.
-                    system_parts.append(_anthropic_content_blocks(blocks))
+                    system_parts.append(_content_blocks_to_anthropic(blocks))
                 else:
                     system_parts.append(text)
             else:
@@ -377,7 +420,7 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None,
                 text = portable_content.text_of(blocks)
                 out.append({"role": "user", "content": text})
             else:
-                out.append({"role": "user", "content": _anthropic_content_blocks(blocks)})
+                out.append({"role": "user", "content": _content_blocks_to_anthropic(blocks)})
         elif role == "assistant":
             anthropic_blocks: list[dict] = []
             dropped_thinking = 0
@@ -412,7 +455,17 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None,
                     except ValueError:
                         tool_input = {}
                     anthropic_blocks.append(
-                        {"type": "tool_use", "id": b["id"], "name": b["name"], "input": tool_input}
+                        {
+                            **copy.deepcopy(
+                                portable_content.block_remainder(
+                                    b, "type", "id", "name", "arguments"
+                                )
+                            ),
+                            "type": "tool_use",
+                            "id": b["id"],
+                            "name": b["name"],
+                            "input": tool_input,
+                        }
                     )
                 elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
                     anthropic_blocks.append(_unknown_block_to_anthropic(b))
@@ -511,20 +564,30 @@ def _agency_tools_to_anthropic(tools: "list[dict] | None") -> "list[dict] | None
     return converted
 
 
-def _agency_tool_choice_to_anthropic(tool_choice):
+# Where a harness speaking Anthropic Messages parks the tool_choice fields
+# Agency's neutral form cannot hold, in the request envelope.
+ANTHROPIC_TOOL_CHOICE_FIELDS = "anthropic_tool_choice_fields"
+
+
+def _agency_tool_choice_to_anthropic(tool_choice, native_fields: "dict | None" = None):
     if tool_choice is None:
         return None
+    rendered = None
     if tool_choice == "auto":
-        return {"type": "auto"}
-    if tool_choice == "required":
-        return {"type": "any"}
-    if tool_choice == "none":
-        return {"type": "none"}
-    if isinstance(tool_choice, dict):
+        rendered = {"type": "auto"}
+    elif tool_choice == "required":
+        rendered = {"type": "any"}
+    elif tool_choice == "none":
+        rendered = {"type": "none"}
+    elif isinstance(tool_choice, dict):
         name = tool_choice.get("function", {}).get("name") or tool_choice.get("name")
         if name:
-            return {"type": "tool", "name": name}
-    return None
+            rendered = {"type": "tool", "name": name}
+    if rendered is None:
+        return None
+    # An Anthropic-speaking harness's own fields go back on the wire they came
+    # from; the neutral slots this translation fills always win.
+    return {**copy.deepcopy(native_fields or {}), **rendered}
 
 
 _WARNED_ONCE: "set[tuple]" = set()
@@ -740,7 +803,11 @@ class _AnthropicBackend(agllm):
         if anthropic_tools:
             kwargs["tools"] = anthropic_tools
         anthropic_tool_choice = _tool_choice_for_model(
-            _agency_tool_choice_to_anthropic(tool_choice), model, info
+            _agency_tool_choice_to_anthropic(
+                tool_choice, envelope["tool_choice_fields"].get(ANTHROPIC_TOOL_CHOICE_FIELDS)
+            ),
+            model,
+            info,
         )
         if anthropic_tool_choice is not None:
             kwargs["tool_choice"] = anthropic_tool_choice
@@ -805,18 +872,26 @@ class _AnthropicBackend(agllm):
             self._close(client)
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
+        usage_dict, stop_reason = _response_usage_and_stop_reason(raw_result)
         blocks: "list[dict]" = []
         for i, b in enumerate(raw_result.content):
-            btype = getattr(b, "type", None)
+            fields = _sdk_object_fields_to_agency(b)
+            btype = fields.get("type")
             if btype == "text":
-                block = {"type": "text", "index": i, "text": b.text}
-                citations = getattr(b, "citations", None)
+                block = {
+                    **portable_content.remainder(fields, "type", "text", "citations"),
+                    "type": "text",
+                    "index": i,
+                    "text": b.text,
+                }
+                citations = fields.get("citations")
                 if citations:
                     block["citations"] = [_serialize_sdk_object(c) for c in citations]
                 blocks.append(block)
             elif btype == "tool_use":
                 blocks.append(
                     {
+                        **portable_content.remainder(fields, "type", "id", "name", "input"),
                         "type": "tool_use",
                         "index": i,
                         "id": b.id,
@@ -827,10 +902,11 @@ class _AnthropicBackend(agllm):
             elif btype == "thinking":
                 blocks.append(
                     {
+                        **portable_content.remainder(fields, "type", "thinking", "signature"),
                         "type": "thinking",
                         "index": i,
-                        "text": getattr(b, "thinking", "") or "",
-                        "signature": getattr(b, "signature", "") or "",
+                        "text": fields.get("thinking") or "",
+                        "signature": fields.get("signature") or "",
                     }
                 )
             else:
@@ -841,8 +917,6 @@ class _AnthropicBackend(agllm):
                         "data": _serialize_sdk_object(b),
                     }
                 )
-        usage_dict = _serialize_anthropic_usage(getattr(raw_result, "usage", None))
-        stop_reason = getattr(raw_result, "stop_reason", None)
         blocks.append(
             {
                 "type": "metadata",
@@ -876,12 +950,20 @@ class _AnthropicBackend(agllm):
         individually surviving whatever consumes this generator."""
         usage_acc: "dict" = {}
         stop_reason = None
-        tool_blocks: "dict[int, dict]" = {}  # index -> {"id", "name", "json_parts"}
-        unknown_blocks: "dict[int, dict]" = {}  # index -> {"native_type", "start", "deltas"}
+        # index -> {"id", "name", "json_parts", "extra_fields"}
+        tool_blocks: "dict[int, dict]" = {}
+        # index -> {"native_type", "start", "deltas", "extra_fields"}
+        unknown_blocks: "dict[int, dict]" = {}
         metadata_events: "list[dict]" = []  # raw message_start/message_delta events, for the metadata block
 
         for event in raw_stream:
-            etype = getattr(event, "type", None)
+            event_fields = _sdk_object_fields_to_agency(event)
+            etype = event_fields.get("type")
+            # Whatever the provider set on the event itself beyond the fields
+            # read here rides on the block the event belongs to.
+            event_extra = portable_content.remainder(
+                event_fields, "type", "index", "content_block", "delta", "message", "usage"
+            )
             if etype == "message_start":
                 metadata_events.append(
                     {
@@ -889,9 +971,9 @@ class _AnthropicBackend(agllm):
                         "data": _serialize_sdk_object(event, exclude_unset=True),
                     }
                 )
-                usage = getattr(event.message, "usage", None)
+                usage = _sdk_fields_to_dict(event_fields.get("message")).get("usage")
                 if usage is not None:
-                    usage_dump = _usage_to_dict(usage)
+                    usage_dump = _sdk_fields_to_dict(usage)
                     _merge_usage(usage_acc, usage_dump)
             elif etype == "content_block_start":
                 block = event.content_block
@@ -900,20 +982,62 @@ class _AnthropicBackend(agllm):
                         "id": block.id,
                         "name": block.name,
                         "json_parts": [],
+                        "extra_fields": {
+                            **event_extra,
+                            **portable_content.remainder(
+                                _sdk_object_fields_to_agency(block), "type", "id", "name", "input"
+                            ),
+                        },
                     }
+                elif block.type == "text":
+                    extra_fields = {
+                        **event_extra,
+                        **portable_content.remainder(
+                            _sdk_object_fields_to_agency(block), "type", "text", "citations"
+                        ),
+                    }
+                    if extra_fields:
+                        yield {
+                            **extra_fields,
+                            "type": "block_delta",
+                            "index": event.index,
+                            "block_type": "text",
+                            "text": block.text,
+                        }
+                elif block.type == "thinking":
+                    extra_fields = {
+                        **event_extra,
+                        **portable_content.remainder(
+                            _sdk_object_fields_to_agency(block), "type", "thinking", "signature"
+                        ),
+                    }
+                    if extra_fields:
+                        yield {
+                            **extra_fields,
+                            "type": "block_delta",
+                            "index": event.index,
+                            "block_type": "thinking",
+                            "text": block.thinking,
+                            "signature": block.signature,
+                        }
                 elif block.type not in ("text", "thinking"):
                     unknown_blocks[event.index] = {
                         "native_type": block.type,
                         "start": _serialize_sdk_object(block),
                         "deltas": [],
+                        "extra_fields": dict(event_extra),
                     }
             elif etype == "content_block_delta":
                 delta = event.delta
-                kind = getattr(delta, "type", None)
+                delta_fields = _sdk_object_fields_to_agency(delta)
+                kind = delta_fields.get("type")
                 if event.index in unknown_blocks:
                     unknown_blocks[event.index]["deltas"].append(_serialize_sdk_object(delta))
+                    unknown_blocks[event.index]["extra_fields"].update(event_extra)
                 elif kind == "text_delta":
                     yield {
+                        **event_extra,
+                        **portable_content.remainder(delta_fields, "type", "text"),
                         "type": "block_delta",
                         "index": event.index,
                         "block_type": "text",
@@ -921,6 +1045,8 @@ class _AnthropicBackend(agllm):
                     }
                 elif kind == "thinking_delta":
                     yield {
+                        **event_extra,
+                        **portable_content.remainder(delta_fields, "type", "thinking"),
                         "type": "block_delta",
                         "index": event.index,
                         "block_type": "thinking",
@@ -928,6 +1054,8 @@ class _AnthropicBackend(agllm):
                     }
                 elif kind == "signature_delta":
                     yield {
+                        **event_extra,
+                        **portable_content.remainder(delta_fields, "type", "signature"),
                         "type": "block_delta",
                         "index": event.index,
                         "block_type": "thinking",
@@ -937,17 +1065,31 @@ class _AnthropicBackend(agllm):
                     block = tool_blocks.get(event.index)
                     if block is not None:
                         block["json_parts"].append(delta.partial_json or "")
+                        block["extra_fields"].update(event_extra)
+                        block["extra_fields"].update(
+                            portable_content.remainder(delta_fields, "type", "partial_json")
+                        )
+                    else:
+                        metadata_events.append(_content_block_delta_record(event))
                 elif kind == "citations_delta":
                     yield {
+                        **event_extra,
+                        **portable_content.remainder(delta_fields, "type", "citation"),
                         "type": "block_delta",
                         "index": event.index,
                         "block_type": "text",
-                        "citations": [_serialize_sdk_object(getattr(delta, "citation", None))],
+                        "citations": [_serialize_sdk_object(delta_fields.get("citation"))],
                     }
+                else:
+                    # A delta kind this backend does not read stays on record
+                    # whole, beside the message events.
+                    metadata_events.append(_content_block_delta_record(event))
             elif etype == "content_block_stop":
                 block = tool_blocks.pop(event.index, None)
                 if block is not None:
                     yield {
+                        **block["extra_fields"],
+                        **event_extra,
                         "type": "block_delta",
                         "index": event.index,
                         "block_type": "tool_use",
@@ -957,18 +1099,16 @@ class _AnthropicBackend(agllm):
                     }
                 unknown = unknown_blocks.pop(event.index, None)
                 if unknown is not None:
-                    yield {
-                        "type": "block_delta",
-                        "index": event.index,
-                        "block_type": _anthropic_native_block_type(unknown["native_type"]),
-                        "data": {"start": unknown["start"], "deltas": unknown["deltas"]},
-                    }
+                    unknown["extra_fields"].update(event_extra)
+                    yield _buffered_unknown_delta(unknown, event.index)
             elif etype == "message_delta":
-                usage = getattr(event, "usage", None)
+                usage = event_fields.get("usage")
                 if usage is not None:
-                    usage_dump = _usage_to_dict(usage)
+                    usage_dump = _sdk_fields_to_dict(usage)
                     _merge_usage(usage_acc, usage_dump)
-                delta_stop_reason = getattr(getattr(event, "delta", None), "stop_reason", None)
+                delta_stop_reason = _sdk_fields_to_dict(event_fields.get("delta")).get(
+                    "stop_reason"
+                )
                 if delta_stop_reason is not None:
                     stop_reason = delta_stop_reason
                 metadata_events.append(
@@ -992,6 +1132,7 @@ class _AnthropicBackend(agllm):
                 f"— flushing partial arguments instead of dropping the call"
             )
             yield {
+                **block["extra_fields"],
                 "type": "block_delta",
                 "index": index,
                 "block_type": "tool_use",
@@ -1001,13 +1142,7 @@ class _AnthropicBackend(agllm):
             }
 
         for index in sorted(unknown_blocks):
-            unknown = unknown_blocks[index]
-            yield {
-                "type": "block_delta",
-                "index": index,
-                "block_type": _anthropic_native_block_type(unknown["native_type"]),
-                "data": {"start": unknown["start"], "deltas": unknown["deltas"]},
-            }
+            yield _buffered_unknown_delta(unknown_blocks[index], index)
 
         input_tokens = usage_acc.get("input_tokens") or 0
         output_tokens = usage_acc.get("output_tokens") or 0

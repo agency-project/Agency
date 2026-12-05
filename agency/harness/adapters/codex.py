@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import anyio
+import copy
 import json
 import os
 import subprocess
@@ -14,6 +15,13 @@ from fastapi import Request
 
 from ...llm.response_check import tool_arguments_complete
 from ...llm.message_store import with_tool_schema
+from ...llm.openai_responses import RESPONSES_TOOL_CHOICE_FIELDS
+from ...llm.portable_content import (
+    block_remainder,
+    foreign_block_fields_from_agency,
+    provider_envelope,
+    remainder,
+)
 from ...native_harness.usage import prompt_tokens
 from .. import agharness
 from .base import AdapterRuntime, AttemptResult, HarnessAdapter, fetch_context_limit
@@ -99,7 +107,30 @@ def _responses_native_block_type(native_type: str) -> str:
     return f"{_RESPONSES_TYPE_PREFIX}{native_type}"
 
 
-def _responses_content_to_blocks(content) -> "list[dict]":
+def _item_fields_from_wire(item: dict, *consumed: str) -> dict:
+    """The fields of a Responses item a block does not consume, each under its
+    own name. The item's own `id` is not a block id, so it rides as
+    `responses_item_id`."""
+    fields = remainder(item, "type", "id", *consumed)
+    if "id" in item:
+        fields["responses_item_id"] = item["id"]
+    return fields
+
+
+def _wire_item_fields_from_agency_block(block: dict, *consumed: str) -> dict:
+    """The fields of an Agency block that belong on a Responses item, with the
+    item's own `id` restored."""
+    fields = block_remainder(block, "responses_item_id", *consumed)
+    if "responses_item_id" in block:
+        fields["id"] = block["responses_item_id"]
+    return fields
+
+
+# Responses content parts an Agency text block stands for.
+_TEXT_PART_TYPES = ("input_text", "output_text", "text")
+
+
+def _responses_content_to_agency_blocks(content) -> "list[dict]":
     if isinstance(content, str):
         return [{"type": "text", "index": 0, "text": content}]
     if not isinstance(content, list):
@@ -109,8 +140,12 @@ def _responses_content_to_blocks(content) -> "list[dict]":
         if not isinstance(item, dict):
             continue
         itype = item.get("type")
-        if itype in ("input_text", "output_text", "text"):
-            blocks.append({"type": "text", "index": len(blocks), "text": item.get("text", "")})
+        if itype in _TEXT_PART_TYPES:
+            block = {"type": "text", "index": len(blocks), "text": item.get("text", "")}
+            part_fields = remainder(item, "type", "text")
+            if part_fields:
+                block["responses_part_fields"] = part_fields
+            blocks.append(block)
         else:
             blocks.append(
                 {"type": _responses_native_block_type(itype), "index": len(blocks), "data": item}
@@ -118,7 +153,7 @@ def _responses_content_to_blocks(content) -> "list[dict]":
     return blocks
 
 
-def _tool_result_block(call_id: str, content) -> dict:
+def _tool_result_block_to_agency(call_id: str, content) -> dict:
     """One agency tool_result block from a Responses function_call_output.
 
     Multipart output (image parts and other structured content) is kept as
@@ -131,13 +166,25 @@ def _tool_result_block(call_id: str, content) -> dict:
         "text": _responses_content_to_text(content),
     }
     if isinstance(content, list):
-        has_non_text = any(
-            not (isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text"))
-            for c in content
-        )
-        if has_non_text:
+        # A part the flattened text cannot stand for -- not text, or text with
+        # fields beside it -- keeps the whole list.
+        if any(
+            not isinstance(part, dict)
+            or part.get("type") not in _TEXT_PART_TYPES
+            or remainder(part, "type", "text")
+            for part in content
+        ):
             block["raw_content"] = content
     return block
+
+
+def _summary_part_fields_from_wire(part) -> dict:
+    """What one reasoning summary part says beside the text its Agency thinking
+    block holds. A plain summary_text part says nothing more."""
+    if not isinstance(part, dict):
+        return {"responses_summary_part": part}
+    consumed = ("type", "text") if part.get("type") == "summary_text" else ("text",)
+    return remainder(part, *consumed)
 
 
 def _flatten_unknown_fragment(fragment) -> dict:
@@ -173,7 +220,7 @@ def _unknown_block_to_responses(b: dict) -> dict:
 
 
 def _responses_content_to_text(content) -> str:
-    return "".join(b["text"] for b in _responses_content_to_blocks(content))
+    return "".join(b["text"] for b in _responses_content_to_agency_blocks(content))
 
 
 _TOOL_WIRE_NAME_MAX_LEN = 64  # Chat Completions' tool-name cap; no namespace field.
@@ -194,6 +241,8 @@ def _tool_wire_name(kind: str, name: str, namespace: "str | None" = None) -> str
 
 
 def _responses_tool_routes(request: dict) -> dict:
+    """The wire name of every tool the request declares, to the tool as Codex
+    declared it and the namespace it was declared in."""
     routes = {}
 
     def visit(tools, namespace=None):
@@ -204,7 +253,7 @@ def _responses_tool_routes(request: dict) -> dict:
                 visit(tool.get("tools"), scope)
             elif kind in ("function", "custom"):
                 name = _tool_wire_name(kind, tool["name"], namespace)
-                routes[name] = {"tool": tool, "namespace": namespace}
+                routes[name] = (tool, namespace)
 
     visit(request.get("tools"))
     inputs = request.get("input")
@@ -217,18 +266,17 @@ def _responses_tool_routes(request: dict) -> dict:
 
 def _responses_tools_to_agency(routes) -> "list[dict] | None":
     converted = []
-    for name, route in routes.items():
-        t, namespace = route["tool"], route["namespace"]
-        description = t.get("description", "")
-        parameters = t.get("parameters") or {"type": "object", "properties": {}}
+    for name, (tool, namespace) in routes.items():
+        description = tool.get("description", "")
+        parameters = tool.get("parameters") or {"type": "object", "properties": {}}
         if namespace:
-            description = f"{namespace}.{t['name']}: {description}"
-        if t["type"] == "custom":
+            description = f"{namespace}.{tool['name']}: {description}"
+        if tool["type"] == "custom":
             # JSON-capable providers need an envelope; Codex receives the exact
             # string again, not JSON text masquerading as JavaScript/a patch.
             description += "\nSupply the raw tool input as the input string."
-            if t.get("format"):
-                description += "\nTool input format: " + json.dumps(t["format"])
+            if tool.get("format"):
+                description += "\nTool input format: " + json.dumps(tool["format"])
             parameters = {
                 "type": "object",
                 "properties": {"input": {"type": "string"}},
@@ -237,7 +285,7 @@ def _responses_tools_to_agency(routes) -> "list[dict] | None":
             }
         extra_fields = {
             k: v
-            for k, v in t.items()
+            for k, v in tool.items()
             if k not in ("name", "description", "parameters", "type", "format")
         }
         converted_tool = {
@@ -268,12 +316,19 @@ def _tool_use_to_responses(block: dict, routes: "dict | None") -> dict:
             f"tool call {block.get('id') or '?'} ({block.get('name') or '?'}) has incomplete "
             "arguments and cannot be executed"
         )
-    route = (routes or {}).get(block["name"])
-    name = route["tool"]["name"] if route else block["name"]
-    kind = route["tool"]["type"] if route else "function"
-    item = {"id": f"fc_{uuid.uuid4().hex}", "call_id": block["id"], "name": name}
-    if route and route["namespace"]:
-        item["namespace"] = route["namespace"]
+    routed_tool, namespace = (routes or {}).get(block["name"]) or (None, None)
+    name = routed_tool["name"] if routed_tool else block["name"]
+    kind = routed_tool["type"] if routed_tool else "function"
+    item = {
+        **_wire_item_fields_from_agency_block(
+            block, "type", "id", "name", "arguments", "incomplete"
+        ),
+        "call_id": block["id"],
+        "name": name,
+    }
+    item.setdefault("id", f"fc_{uuid.uuid4().hex}")
+    if namespace:
+        item["namespace"] = namespace
     if kind == "custom":
         payload = json.loads(block.get("arguments") or "{}")
         if not isinstance(payload.get("input"), str):
@@ -282,9 +337,8 @@ def _tool_use_to_responses(block: dict, routes: "dict | None") -> dict:
             )
         item.update(type="custom_tool_call", input=payload["input"])
     else:
-        item.update(
-            type="function_call", arguments=block.get("arguments") or "{}", status="completed"
-        )
+        item.update(type="function_call", arguments=block.get("arguments") or "{}")
+        item.setdefault("status", "completed")
     return item
 
 
@@ -308,14 +362,28 @@ def _reasoning_item(block: dict) -> dict:
     # back verbatim next turn and the Responses backend restores the model's
     # reasoning from it. An empty summary is omitted, not sent as "".
     return {
-        "type": "reasoning",
         "id": f"rs_{uuid.uuid4().hex}",
+        **_wire_item_fields_from_agency_block(
+            block, "type", "text", "signature", "responses_summary_fields"
+        ),
+        "type": "reasoning",
         "summary": [{"type": "summary_text", "text": block["text"]}] if block.get("text") else [],
         "encrypted_content": block.get("signature", ""),
     }
 
 
-def _output_items(message: dict, tool_routes) -> "list[dict]":
+def _provider_envelope(message: dict) -> dict:
+    """The provider's response fields and the blocks no Responses item can
+    stand for, to ride on the response."""
+    return {
+        **provider_envelope(message),
+        **foreign_block_fields_from_agency(
+            message, "text", "thinking", "tool_use", "metadata", own_prefix=_RESPONSES_TYPE_PREFIX
+        ),
+    }
+
+
+def _output_items_from_agency(message: dict, tool_routes) -> "list[dict]":
     """Every Responses output item for one finished assistant message, built
     before anything is sent so a block that cannot be represented fails the
     request instead of severing a stream Codex is already reading.
@@ -328,16 +396,25 @@ def _output_items(message: dict, tool_routes) -> "list[dict]":
         if b["type"] == "text":
             if not b.get("text"):
                 continue
-            item = {
-                "type": "message",
-                "id": f"msg_{uuid.uuid4().hex}",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": b.get("text", ""), "annotations": []}],
-            }
-            if b.get("phase"):
-                item["phase"] = b["phase"]
-            output.append(item)
+            output.append(
+                {
+                    "id": f"msg_{uuid.uuid4().hex}",
+                    "status": "completed",
+                    "role": "assistant",
+                    **_wire_item_fields_from_agency_block(
+                        b, "type", "text", "responses_part_fields"
+                    ),
+                    "type": "message",
+                    "content": [
+                        {
+                            "annotations": [],
+                            **(b.get("responses_part_fields") or {}),
+                            "type": "output_text",
+                            "text": b.get("text", ""),
+                        }
+                    ],
+                }
+            )
         elif b["type"] == "thinking":
             output.append(_reasoning_item(b))
         elif b["type"] == "tool_use":
@@ -494,6 +571,17 @@ def _require_actionable(output: "list[dict]", *, structured_output_complete: boo
 _TRANSLATED_REQUEST_FIELDS = frozenset(
     {"model", "instructions", "input", "tools", "tool_choice", "stream"}
 )
+
+
+def _responses_tool_choice_fields(tool_choice) -> dict:
+    """What Codex's own tool_choice says that Agency's neutral form cannot
+    hold: it rides in the request envelope under this dialect's name, so a
+    Responses backend sends it back and no other backend takes it for its own.
+    A tool_choice kind this seam does not model already rides whole."""
+    if not isinstance(tool_choice, dict) or tool_choice.get("type") not in ("function", "custom"):
+        return {}
+    fields = copy.deepcopy(remainder(tool_choice, "type", "name", "namespace"))
+    return {RESPONSES_TOOL_CHOICE_FIELDS: fields} if fields else {}
 
 
 def _responses_tool_choice_to_agency(tool_choice):
@@ -950,9 +1038,9 @@ class CodexAdapter(HarnessAdapter):
         self, raw_request: dict, headers=None, query_params=None
     ) -> dict:
         if self.agconfig.llm.provider == "openai_responses":
-            from ...llm.responses_native import context_from_request
+            from ...llm.responses_native import request_to_agency
 
-            return context_from_request(raw_request, headers, query_params)
+            return request_to_agency(raw_request, headers, query_params)
         from ...llm.message_store import request_envelope_parts
 
         messages: "list[dict]" = []
@@ -963,6 +1051,7 @@ class CodexAdapter(HarnessAdapter):
                 {"role": "system", "blocks": [{"type": "text", "index": 0, "text": instructions}]}
             )
 
+        consumed_input_items: "list[dict]" = []
         raw_input = raw_request.get("input")
         if isinstance(raw_input, str):
             messages.append(
@@ -974,6 +1063,9 @@ class CodexAdapter(HarnessAdapter):
                     continue
                 itype = item.get("type")
                 if itype == "additional_tools":
+                    # Its tools are consumed into the neutral tool list; the
+                    # item itself is recorded, never replayed as content.
+                    consumed_input_items.append(item)
                     continue
                 if itype in ("function_call", "custom_tool_call"):
                     kind = "custom" if itype == "custom_tool_call" else "function"
@@ -982,11 +1074,16 @@ class CodexAdapter(HarnessAdapter):
                         if kind == "custom"
                         else item.get("arguments", "{}")
                     )
+                    # The namespace is part of the block's name, and the
+                    # custom input part of its arguments.
+                    consumed = ("namespace", "call_id", "name")
+                    consumed += ("input",) if kind == "custom" else ("arguments",)
                     messages.append(
                         {
                             "role": "assistant",
                             "blocks": [
                                 {
+                                    **_item_fields_from_wire(item, *consumed),
                                     "type": "tool_use",
                                     "index": 0,
                                     "id": item.get("call_id", ""),
@@ -1003,37 +1100,39 @@ class CodexAdapter(HarnessAdapter):
                         {
                             "role": "tool",
                             "blocks": [
-                                _tool_result_block(item.get("call_id", ""), item.get("output"))
+                                {
+                                    **_item_fields_from_wire(item, "call_id", "output"),
+                                    **_tool_result_block_to_agency(
+                                        item.get("call_id", ""), item.get("output")
+                                    ),
+                                }
                             ],
                         }
                     )
                 elif itype is None or itype == "message":
                     role = item.get("role", "user")
-                    blocks = _responses_content_to_blocks(item.get("content"))
-                    if role == "assistant" and item.get("phase"):
-                        for block in blocks:
-                            if block["type"] == "text":
-                                block["phase"] = item["phase"]
+                    item_fields = _item_fields_from_wire(item, "role", "content")
+                    blocks = [
+                        {**item_fields, **block}
+                        for block in _responses_content_to_agency_blocks(item.get("content"))
+                    ]
                     messages.append({"role": role, "blocks": blocks})
                 elif itype == "reasoning":
+                    summary = item.get("summary") or []
                     summary_text = "".join(
-                        part.get("text", "")
-                        for part in item.get("summary") or []
-                        if isinstance(part, dict)
+                        part.get("text", "") for part in summary if isinstance(part, dict)
                     )
-                    messages.append(
-                        {
-                            "role": "assistant",
-                            "blocks": [
-                                {
-                                    "type": "thinking",
-                                    "index": 0,
-                                    "text": summary_text,
-                                    "signature": item.get("encrypted_content") or "",
-                                }
-                            ],
-                        }
-                    )
+                    thinking = {
+                        **_item_fields_from_wire(item, "summary", "encrypted_content"),
+                        "type": "thinking",
+                        "index": 0,
+                        "text": summary_text,
+                        "signature": item.get("encrypted_content") or "",
+                    }
+                    part_fields = [_summary_part_fields_from_wire(part) for part in summary]
+                    if any(part_fields):
+                        thinking["responses_summary_fields"] = part_fields
+                    messages.append({"role": "assistant", "blocks": [thinking]})
                 else:
                     messages.append(
                         {
@@ -1071,6 +1170,8 @@ class CodexAdapter(HarnessAdapter):
         extra, consumed, fwd_headers, query = request_envelope_parts(
             body_envelope, headers, query_params
         )
+        if consumed_input_items:
+            consumed["input"] = consumed_input_items
         return {
             "messages": with_tool_schema(
                 grouped,
@@ -1080,6 +1181,7 @@ class CodexAdapter(HarnessAdapter):
                 consumed or None,
                 fwd_headers or None,
                 query or None,
+                _responses_tool_choice_fields(raw_request.get("tool_choice")) or None,
             )
         }
 
@@ -1105,6 +1207,8 @@ class CodexAdapter(HarnessAdapter):
         }
         # Every other field of the agency response rides under its own name.
         response.update(extras)
+        # The provider's envelope fills in what this response does not define.
+        response = {**_provider_envelope(agency_response["message"]), **response}
         reason = _incomplete_reason(agency_response.get("stop_reason"))
         if reason is not None:
             # A cut-off turn carries no output items: whatever was generated
@@ -1115,7 +1219,7 @@ class CodexAdapter(HarnessAdapter):
                 "incomplete_details": {"reason": reason},
                 "output": [],
             }
-        output = _output_items(agency_response["message"], tool_routes)
+        output = _output_items_from_agency(agency_response["message"], tool_routes)
         _require_actionable(
             output,
             structured_output_complete=(
@@ -1147,7 +1251,11 @@ class CodexAdapter(HarnessAdapter):
             reason = _incomplete_reason(item.get("stop_reason"))
             # Built before the first frame: anything that cannot be sent to
             # Codex raises here, where it still becomes an HTTP error.
-            output = [] if reason is not None else _output_items(item["message"], tool_routes)
+            output = (
+                []
+                if reason is not None
+                else _output_items_from_agency(item["message"], tool_routes)
+            )
             if reason is None:
                 _require_actionable(
                     output,
@@ -1156,10 +1264,14 @@ class CodexAdapter(HarnessAdapter):
                         and item.get("stop_reason") == "stop"
                     ),
                 )
+            provider_envelope = _provider_envelope(item["message"])
             envelope = {"id": request_id, "object": "response", "model": model}
             yield _sse(
                 "response.created",
-                {"type": "response.created", "response": {**envelope, "status": "in_progress"}},
+                {
+                    "type": "response.created",
+                    "response": {**provider_envelope, **envelope, "status": "in_progress"},
+                },
             )
             for output_index, output_item in enumerate(output):
                 if output_item["type"] == "message":
@@ -1206,6 +1318,7 @@ class CodexAdapter(HarnessAdapter):
                     {
                         "type": "response.incomplete",
                         "response": {
+                            **provider_envelope,
                             **envelope,
                             "status": "incomplete",
                             "incomplete_details": {"reason": reason},
@@ -1218,7 +1331,12 @@ class CodexAdapter(HarnessAdapter):
                 "response.completed",
                 {
                     "type": "response.completed",
-                    "response": {**envelope, "status": "completed", "usage": usage},
+                    "response": {
+                        **provider_envelope,
+                        **envelope,
+                        "status": "completed",
+                        "usage": usage,
+                    },
                 },
             )
             return

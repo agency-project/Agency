@@ -46,7 +46,7 @@ class _FakeMessage:
         self.content = content
         self.tool_calls = tool_calls
 
-    def model_dump(self):
+    def model_dump(self, **_options):
         return {"content": self.content, "tool_calls": self.tool_calls}
 
 
@@ -56,7 +56,7 @@ class _FakeDelta:
         self.tool_calls = tool_calls
         self._extra = extra
 
-    def model_dump(self):
+    def model_dump(self, **_options):
         return {"content": self.content, "tool_calls": self.tool_calls, **self._extra}
 
 
@@ -66,10 +66,10 @@ class _FakeChoice:
         self.delta = delta
         self.finish_reason = finish_reason
 
-    def model_dump(self):
+    def model_dump(self, **_options):
         return {
-            "message": self.message.model_dump() if self.message is not None else None,
-            "delta": self.delta.model_dump() if self.delta is not None else None,
+            "message": self.message.model_dump(**_options) if self.message is not None else None,
+            "delta": self.delta.model_dump(**_options) if self.delta is not None else None,
             "finish_reason": self.finish_reason,
         }
 
@@ -80,7 +80,7 @@ class _FakeUsage:
         self.completion_tokens = completion_tokens
         self.total_tokens = total_tokens
 
-    def model_dump(self):
+    def model_dump(self, **_options):
         return {
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
@@ -93,10 +93,10 @@ class _FakeResult:
         self.choices = choices
         self.usage = usage
 
-    def model_dump(self):
+    def model_dump(self, **_options):
         return {
-            "choices": [c.model_dump() for c in self.choices],
-            "usage": self.usage.model_dump() if self.usage is not None else None,
+            "choices": [c.model_dump(**_options) for c in self.choices],
+            "usage": self.usage.model_dump(**_options) if self.usage is not None else None,
         }
 
 
@@ -105,10 +105,10 @@ class _FakeChunk:
         self.choices = choices
         self.usage = usage
 
-    def model_dump(self):
+    def model_dump(self, **_options):
         return {
-            "choices": [c.model_dump() for c in self.choices],
-            "usage": self.usage.model_dump() if self.usage is not None else None,
+            "choices": [c.model_dump(**_options) for c in self.choices],
+            "usage": self.usage.model_dump(**_options) if self.usage is not None else None,
         }
 
 

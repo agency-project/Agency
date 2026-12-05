@@ -45,6 +45,46 @@ from .guarded_call import (
 from .profiling import span as profile_span
 
 
+def _remainder(payload: dict, *consumed: str) -> dict:
+    """A copy of *payload* minus the fields this client consumes itself. The
+    native harness runs standalone, so it cannot import Agency's own helper."""
+    rest = dict(payload)
+    for name in consumed:
+        rest.pop(name, None)
+    return rest
+
+
+# Fields of a streamed tool call that arrive whole, never as fragments: a
+# provider may repeat them on every delta.
+_WHOLE_VALUE_FIELDS = ("id", "type")
+
+
+def _fold_delta_field(target: dict, key: str, value) -> None:
+    """Fold one streamed field into the assembled object. String fragments
+    concatenate, lists extend, any other value replaces; null is absent."""
+    if value is None:
+        return
+    existing = target.get(key)
+    if key in _WHOLE_VALUE_FIELDS:
+        if value != "":
+            target[key] = value
+    elif isinstance(value, str) and isinstance(existing, str):
+        target[key] = existing + value
+    elif isinstance(value, list) and isinstance(existing, list):
+        target[key] = existing + value
+    else:
+        target[key] = value
+
+
+def _fold_tool_call_delta(slot: dict, tool_call_delta: dict) -> None:
+    """Fold a streamed tool_call delta into its slot: every field of the delta
+    and of its function object rides, none is picked."""
+    for key, value in _remainder(tool_call_delta, "index", "function").items():
+        _fold_delta_field(slot, key, value)
+    for key, value in (tool_call_delta.get("function") or {}).items():
+        _fold_delta_field(slot["function"], key, value)
+
+
 class LLMClient:
     def __init__(
         self,
@@ -132,6 +172,7 @@ class LLMClient:
         reasoning_parts: "list[str]" = []
         signature_parts: "list[str]" = []
         tool_calls_raw: "dict[int, dict]" = {}
+        message_extra: dict = {}
         usage: "dict | None" = None
         finish_reason = None
         received_chunk = False
@@ -190,13 +231,16 @@ class LLMClient:
                                 "function": {"name": "", "arguments": ""},
                             },
                         )
-                        if tc_delta.get("id"):
-                            slot["id"] = tc_delta["id"]
-                        fn_delta = tc_delta.get("function") or {}
-                        if fn_delta.get("name"):
-                            slot["function"]["name"] += fn_delta["name"]
-                        if fn_delta.get("arguments"):
-                            slot["function"]["arguments"] += fn_delta["arguments"]
+                        _fold_tool_call_delta(slot, tc_delta)
+                    for key, value in _remainder(
+                        delta,
+                        "role",
+                        "content",
+                        "reasoning_content",
+                        "reasoning_signature",
+                        "tool_calls",
+                    ).items():
+                        _fold_delta_field(message_extra, key, value)
         except TRANSIENT_TRANSPORT_ERRORS as exc:
             message = f"llm endpoint unreachable: {exc}"
             if received_chunk:
@@ -205,11 +249,21 @@ class LLMClient:
 
         if stream_error is not None:
             message = f"dispatch failed: {stream_error.get('message', stream_error)}"
-            assembled = content_parts or reasoning_parts or signature_parts or tool_calls_raw
+            assembled = (
+                content_parts
+                or reasoning_parts
+                or signature_parts
+                or tool_calls_raw
+                or message_extra
+            )
             if stream_error.get("transient") and not assembled:
                 raise TransientFailure(message)
             return self._dispatch_error(message, attempts, internal_kind)
-        message = {"role": "assistant", "content": "".join(content_parts) or None}
+        message = {
+            **message_extra,
+            "role": "assistant",
+            "content": "".join(content_parts) or None,
+        }
         if reasoning_parts:
             message["reasoning_content"] = "".join(reasoning_parts)
         if signature_parts:

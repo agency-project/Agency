@@ -21,14 +21,14 @@ import copy
 
 from . import portable_content
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
-from .openai import _OpenAICompatibleBackend, _detail
+from .openai import _OpenAICompatibleBackend, _serialize_sdk_object
 from .responses_native import (
     NATIVE_REQUEST,
     NativeRequest,
     NativeResult,
     NativeStream,
     request_from_agency,
-    native_result,
+    native_result_to_agency,
 )
 
 _RESPONSES_TYPE_PREFIX = "openai_responses_"
@@ -65,23 +65,6 @@ _CHAT_TOOL_CHOICE_STRINGS = ("auto", "required", "none")
 ENCRYPTED_REASONING_TAG = "openai_responses:"
 
 
-def _serialize_sdk_object(obj):
-    dump = getattr(obj, "model_dump", None)
-    if dump is not None:
-        return dump()
-    # Plain objects (test namespaces, older SDK shapes): read by name, with
-    # model_dump's own semantics for pydantic extras (merged, not nested).
-    if hasattr(obj, "__dict__") and not isinstance(obj, dict):
-        fields = {k: v for k, v in vars(obj).items() if not k.startswith("_")}
-        extra = fields.pop("model_extra", None)
-        serialized = {k: _serialize_sdk_object(v) for k, v in fields.items()}
-        if isinstance(extra, dict):
-            for k, v in extra.items():
-                serialized[k] = _serialize_sdk_object(v)
-        return serialized
-    return obj
-
-
 def _responses_native_block_type(native_type: str) -> str:
     # Same prefix harness/adapters/codex.py uses, so an item this backend
     # can't translate still round-trips to a Responses-speaking harness.
@@ -98,21 +81,53 @@ def _text_of(blocks: "list[dict]") -> str:
 
 
 def _thinking_block_to_reasoning_item(block: dict) -> dict:
-    # No "id": with store=False the API checks encrypted_content against the
+    # No "id" (the block's responses_item_id stays unused too): with
+    # store=False the API checks encrypted_content against the
     # id when one is given, and a mismatched one is a 400 ("Encrypted content
     # item_id did not match"). Harness adapters mint their own reasoning ids
     # (codex.py sends Codex "rs_<uuid>"), so the only safe choice is to omit
     # it -- which the API accepts.
     summary = [{"type": "summary_text", "text": block["text"]}] if block.get("text") else []
     encrypted_content = block["signature"][len(ENCRYPTED_REASONING_TAG) :]
-    return {"type": "reasoning", "summary": summary, "encrypted_content": encrypted_content}
+    return {
+        **(block.get("responses_item_fields") or {}),
+        "type": "reasoning",
+        "summary": summary,
+        "encrypted_content": encrypted_content,
+    }
 
 
 def _signature_from_encrypted_content(encrypted_content: "str | None") -> str:
     return f"{ENCRYPTED_REASONING_TAG}{encrypted_content}" if encrypted_content else ""
 
 
-def _assistant_blocks_to_items(blocks: "list[dict]") -> "list[dict]":
+def tool_use_block_to_function_call_item(block: dict) -> dict:
+    """A function_call input item: the fields the block slots consume, plus
+    every other field of the block under its own name, except a cache marker:
+    this wire has no slot for one (implicit prefix caching), so it stays
+    recorded in the store."""
+    item = {
+        **portable_content.block_remainder(
+            block,
+            "cache_control",
+            "type",
+            "id",
+            "name",
+            "arguments",
+            "responses_item_id",
+            RESPONSES_SEQUENCE_NUMBERS,
+        ),
+        "type": "function_call",
+        "call_id": block["id"],
+        "name": block["name"],
+        "arguments": block["arguments"] or "{}",
+    }
+    if "responses_item_id" in block:
+        item["id"] = block["responses_item_id"]
+    return item
+
+
+def _assistant_blocks_to_responses_items(blocks: "list[dict]") -> "list[dict]":
     items = []
     for block in blocks:
         if block["type"] == "metadata":
@@ -120,16 +135,23 @@ def _assistant_blocks_to_items(blocks: "list[dict]") -> "list[dict]":
             # model-visible content: never replayed into the request.
             continue
         if block["type"] == "text" and block["text"]:
-            if block.get("phase"):
+            item_fields = block.get("responses_item_fields")
+            part_fields = block.get("responses_part_fields")
+            if block.get("phase") or item_fields or part_fields:
                 # The model labels its own messages ("commentary" before a
                 # tool call, "final_answer" at the end) and reads the label
-                # back to tell them apart; it only fits the item form.
+                # back to tell them apart; it only fits the item form, which
+                # also restores every other field of the message item.
+                item = {"role": "assistant", **(item_fields or {})}
+                if block.get("phase"):
+                    item["phase"] = block["phase"]
                 items.append(
                     {
+                        **item,
                         "type": "message",
-                        "role": "assistant",
-                        "phase": block["phase"],
-                        "content": [{"type": "output_text", "text": block["text"]}],
+                        "content": [
+                            {**(part_fields or {}), "type": "output_text", "text": block["text"]}
+                        ],
                     }
                 )
             else:
@@ -149,14 +171,7 @@ def _assistant_blocks_to_items(blocks: "list[dict]") -> "list[dict]":
                     "see that turn's reasoning.",
                 )
         elif block["type"] == "tool_use":
-            items.append(
-                {
-                    "type": "function_call",
-                    "call_id": block["id"],
-                    "name": block["name"],
-                    "arguments": block["arguments"] or "{}",
-                }
-            )
+            items.append(tool_use_block_to_function_call_item(block))
         elif block["type"].startswith(_RESPONSES_TYPE_PREFIX):
             # This backend's own native item, round-tripped verbatim.
             items.append(copy.deepcopy(block["data"]))
@@ -175,7 +190,7 @@ def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
         role = message["role"]
         blocks = message.get("blocks") or []
         if role == "assistant":
-            items.extend(_assistant_blocks_to_items(blocks))
+            items.extend(_assistant_blocks_to_responses_items(blocks))
         elif role == "tool":
             result = next((b for b in blocks if b["type"] == "tool_result"), None)
             if result is None:
@@ -298,7 +313,12 @@ def _agency_tools_to_responses(tools: "list[dict] | None") -> "list[dict] | None
     return converted
 
 
-def _agency_tool_choice_to_responses(tool_choice):
+# Where a harness speaking the Responses API parks the tool_choice fields
+# Agency's neutral form cannot hold, in the request envelope.
+RESPONSES_TOOL_CHOICE_FIELDS = "responses_tool_choice_fields"
+
+
+def _agency_tool_choice_to_responses(tool_choice, native_fields: "dict | None" = None):
     """Agency's tool_choice is Chat Completions-shaped; Responses flattens the
     named-function form. Anything else (e.g. a Codex hosted-tool choice,
     carried as an openai_responses_* native block) is dropped, as the Chat
@@ -310,7 +330,9 @@ def _agency_tool_choice_to_responses(tool_choice):
     name = (tool_choice.get("function") or {}).get("name") or tool_choice.get("name")
     if not name:
         return None
-    return {"type": "function", "name": name}
+    # A Responses-speaking harness's own fields go back on the wire they came
+    # from; the slots this translation fills always win.
+    return {**copy.deepcopy(native_fields or {}), "type": "function", "name": name}
 
 
 # ---------------------------------------------------------------------------
@@ -318,24 +340,71 @@ def _agency_tool_choice_to_responses(tool_choice):
 # ---------------------------------------------------------------------------
 
 
-def _reasoning_item_to_thinking_block(item: dict, index: int) -> dict:
-    summary_texts = [part.get("text", "") for part in item.get("summary") or []]
-    return {
+def _tool_call_fields(item: dict) -> dict:
+    """The fields of a function_call item a tool_use block does not consume,
+    each under its own name; the item's own `id` is not the call id, so it
+    rides as `responses_item_id`."""
+    fields = portable_content.remainder(item, "type", "id", "call_id", "name", "arguments")
+    if "id" in item:
+        fields["responses_item_id"] = item["id"]
+    return fields
+
+
+def _item_fields_from_agency_block(item: dict, *consumed: str) -> dict:
+    """The fields of a message or reasoning item its Agency block does not
+    consume. The item's own `id` rides as `responses_item_id`; the rest ride
+    in one field of their own, since a block's other fields belong to other
+    dialects' wires, which must not receive these."""
+    fields = portable_content.remainder(item, "type", "id", *consumed)
+    carried = {"responses_item_fields": fields} if fields else {}
+    if "id" in item:
+        carried["responses_item_id"] = item["id"]
+    return carried
+
+
+def _reasoning_item_to_agency_thinking_block(item: dict, index: int) -> dict:
+    summary = item.get("summary") or []
+    # The summary parts join into the block's one text, so what each part
+    # carries beyond that text rides in the parts' own slot, part by part.
+    part_fields = [portable_content.remainder(part, "type", "text") for part in summary]
+    block = {
+        **_item_fields_from_agency_block(item, "summary", "encrypted_content"),
         "type": "thinking",
         "index": index,
-        "text": "\n\n".join(summary_texts),
+        "text": "\n\n".join(part.get("text", "") for part in summary),
         "signature": _signature_from_encrypted_content(item.get("encrypted_content")),
     }
+    if any(part_fields):
+        block["responses_part_fields"] = part_fields
+    return block
 
 
-def _message_item_to_blocks(item: dict, first_index: int) -> "list[dict]":
+def _message_item_to_agency_blocks(item: dict, first_index: int) -> "list[dict]":
+    if not item.get("content"):
+        # No part to carry the item's own fields: the item rides whole, and
+        # goes back out verbatim.
+        return [
+            {
+                "type": _responses_native_block_type("message"),
+                "index": first_index,
+                "data": item,
+            }
+        ]
     blocks = []
     for part in item.get("content") or []:
         index = first_index + len(blocks)
         if part.get("type") == "output_text":
-            block = {"type": "text", "index": index, "text": part.get("text", "")}
+            block = {
+                **_item_fields_from_agency_block(item, "content", "phase"),
+                "type": "text",
+                "index": index,
+                "text": part.get("text", ""),
+            }
             if item.get("phase"):
                 block["phase"] = item["phase"]
+            part_fields = portable_content.remainder(part, "type", "text")
+            if part_fields:
+                block["responses_part_fields"] = part_fields
             blocks.append(block)
         else:
             # e.g. a "refusal" part -- kept, like the Chat Completions
@@ -350,18 +419,19 @@ def _message_item_to_blocks(item: dict, first_index: int) -> "list[dict]":
     return blocks
 
 
-def _output_items_to_blocks(output) -> "list[dict]":
+def _output_items_to_agency_blocks(output) -> "list[dict]":
     blocks: "list[dict]" = []
     for raw_item in output or []:
-        item = _serialize_sdk_object(raw_item)
+        item = _serialize_sdk_object(raw_item, exclude_none=True)
         item_type = item.get("type")
         if item_type == "message":
-            blocks.extend(_message_item_to_blocks(item, len(blocks)))
+            blocks.extend(_message_item_to_agency_blocks(item, len(blocks)))
         elif item_type == "reasoning":
-            blocks.append(_reasoning_item_to_thinking_block(item, len(blocks)))
+            blocks.append(_reasoning_item_to_agency_thinking_block(item, len(blocks)))
         elif item_type == "function_call":
             blocks.append(
                 {
+                    **_tool_call_fields(item),
                     "type": "tool_use",
                     "index": len(blocks),
                     "id": item.get("call_id", ""),
@@ -380,20 +450,20 @@ def _output_items_to_blocks(output) -> "list[dict]":
     return blocks
 
 
-def _stop_reason(response) -> "str | None":
+def _stop_reason(response: dict) -> "str | None":
     """Chat Completions finish_reason vocabulary ("stop", "tool_calls",
     "length", "content_filter"): every harness adapter already translates
     from it (claude_code._STOP_REASON_TO_ANTHROPIC, native, codex)."""
-    status = getattr(response, "status", None)
+    status = response.get("status")
     if status == "incomplete":
-        reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+        reason = (response.get("incomplete_details") or {}).get("reason")
         if reason == "max_output_tokens":
             return "length"
         return reason or "length"
     if status != "completed":
         return status
-    for raw_item in getattr(response, "output", None) or []:
-        if getattr(raw_item, "type", None) == "function_call":
+    for item in response.get("output") or []:
+        if item.get("type") == "function_call":
             return "tool_calls"
     return "stop"
 
@@ -438,18 +508,18 @@ def _serialize_responses_usage(usage) -> "dict | None":
     return serialized
 
 
-def _response_failure(response) -> ProviderResponseError:
+def _response_failure(response: dict) -> ProviderResponseError:
     """A response the provider itself marked failed (status "failed", or an
-    "error" stream event). The code and message are the provider's own."""
-    error = getattr(response, "error", None)
-    code = _detail(error, "code") if error is not None else None
-    message = (_detail(error, "message") if error is not None else None) or str(
-        error if error is not None else "no error detail"
-    )
+    "error" stream event). The code and message are the provider's own; the
+    response and its error ride whole in the details, since a failed turn
+    becomes no message and is on record nowhere else."""
+    error = response.get("error")
+    detail = dict(error) if isinstance(error, dict) else {}
+    message = detail.get("message") or str(error if error is not None else "no error detail")
     return ProviderResponseError(
         f"provider reported a failed response: {message}",
-        code=code,
-        details={"response_id": getattr(response, "id", None)},
+        code=detail.get("code"),
+        details={"response_id": response.get("id"), "error": detail, "response": response},
     )
 
 
@@ -473,16 +543,46 @@ class _StreamBlockIndexes:
         return self._indexes.setdefault(key, len(self._indexes))
 
 
-def _finished_item_deltas(item, output_index: int, indexes: _StreamBlockIndexes):
+# What a stream event spends on addressing the block its delta belongs to:
+# which item, which part of it, and where in the stream it arrived.
+_ADDRESSING_STREAM_EVENT_FIELDS = (
+    "type",
+    "output_index",
+    "content_index",
+    "summary_index",
+)
+
+# Where each stream event's own position in the stream rides, one entry per
+# event; a record only, never replayed onto a request.
+RESPONSES_SEQUENCE_NUMBERS = "responses_sequence_numbers"
+
+
+def _stream_event_fields_to_agency(event: dict, *consumed: str) -> dict:
+    """What a stream event carries beyond the delta it becomes: the id of the
+    item it belongs to in the block's own slot, every other field with that
+    item's fields, where the item's own done event later supersedes them."""
+    fields = portable_content.remainder(event, *_ADDRESSING_STREAM_EVENT_FIELDS, *consumed)
+    carried = {}
+    if "item_id" in fields:
+        carried["responses_item_id"] = fields.pop("item_id")
+    if "sequence_number" in fields:
+        carried[RESPONSES_SEQUENCE_NUMBERS] = [fields.pop("sequence_number")]
+    if fields:
+        carried["responses_item_fields"] = fields
+    return carried
+
+
+def _finished_item_deltas_to_agency(item, output_index: int, indexes: _StreamBlockIndexes):
     """Deltas for the parts of an output item that only arrive complete, on
     response.output_item.done: the reasoning signature, a whole tool call
     (emitted once, like the Anthropic backend, instead of argument
     fragments), and any item or content part with no Agency equivalent."""
-    data = _serialize_sdk_object(item)
+    data = _serialize_sdk_object(item, exclude_none=True)
     item_type = data.get("type")
     if item_type == "reasoning":
         if data.get("encrypted_content"):
             yield {
+                **_item_fields_from_agency_block(data, "summary", "encrypted_content"),
                 "type": "block_delta",
                 "index": indexes.of(output_index, "thinking"),
                 "block_type": "thinking",
@@ -491,6 +591,7 @@ def _finished_item_deltas(item, output_index: int, indexes: _StreamBlockIndexes)
         return
     if item_type == "function_call":
         yield {
+            **_tool_call_fields(data),
             "type": "block_delta",
             "index": indexes.of(output_index, "tool_use"),
             "block_type": "tool_use",
@@ -500,16 +601,37 @@ def _finished_item_deltas(item, output_index: int, indexes: _StreamBlockIndexes)
         }
         return
     if item_type == "message":
+        if not data.get("content"):
+            yield {
+                "type": "block_delta",
+                "index": indexes.of(output_index, "item"),
+                "block_type": _responses_native_block_type("message"),
+                "data": data,
+            }
+            return
+        item_fields_sent = False
         for content_index, part in enumerate(data.get("content") or []):
             if part.get("type") == "output_text":
                 # The text already streamed through response.output_text.delta;
-                # only the item knows its phase.
-                if data.get("phase"):
+                # only the item knows its own fields (phase included), which
+                # ride once however many text parts it holds.
+                fields = (
+                    {}
+                    if item_fields_sent
+                    else _item_fields_from_agency_block(data, "content", "phase")
+                )
+                if data.get("phase") and not item_fields_sent:
+                    fields["phase"] = data["phase"]
+                item_fields_sent = True
+                part_fields = portable_content.remainder(part, "type", "text")
+                if part_fields:
+                    fields["responses_part_fields"] = part_fields
+                if fields:
                     yield {
+                        **fields,
                         "type": "block_delta",
                         "index": indexes.of(output_index, "text"),
                         "block_type": "text",
-                        "phase": data["phase"],
                     }
                 continue
             yield {
@@ -590,7 +712,9 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
             kwargs["tools"] = responses_tools
             # OpenAI rejects tool_choice when no tools are present, so it's
             # only ever sent alongside them.
-            tool_choice = _agency_tool_choice_to_responses(tool_choice)
+            tool_choice = _agency_tool_choice_to_responses(
+                tool_choice, envelope["tool_choice_fields"].get(RESPONSES_TOOL_CHOICE_FIELDS)
+            )
             if tool_choice is not None:
                 kwargs["tool_choice"] = tool_choice
         # The riding envelope: every harness request field Agency did not
@@ -626,19 +750,20 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
         if isinstance(raw_result, NativeResult):
-            return native_result(raw_result.value)
-        if getattr(raw_result, "status", None) == "failed":
-            raise _response_failure(raw_result)
-        blocks = _output_items_to_blocks(getattr(raw_result, "output", None))
-        usage = _serialize_responses_usage(getattr(raw_result, "usage", None))
-        stop_reason = _stop_reason(raw_result)
+            return native_result_to_agency(raw_result.value)
+        result = _serialize_sdk_object(raw_result, exclude_none=True)
+        if result.get("status") == "failed":
+            raise _response_failure(result)
+        blocks = _output_items_to_agency_blocks(result.get("output"))
+        usage = _serialize_responses_usage(result.get("usage"))
+        stop_reason = _stop_reason(result)
         blocks.append(
             {
                 "type": "metadata",
                 "index": len(blocks),
                 "usage": usage,
                 "stop_reason": stop_reason,
-                "data": _serialize_sdk_object(raw_result),
+                "data": result,
             }
         )
         return {
@@ -672,44 +797,56 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         indexes = _StreamBlockIndexes()
         events = 0
         terminated = False
-        for event in raw_stream:
+        for raw_event in raw_stream:
             events += 1
-            event_type = getattr(event, "type", None)
+            event = _serialize_sdk_object(raw_event, exclude_none=True)
+            event_type = event.get("type")
             if event_type == "response.output_text.delta":
                 yield {
+                    **_stream_event_fields_to_agency(event, "delta"),
                     "type": "block_delta",
-                    "index": indexes.of(event.output_index, "text"),
+                    "index": indexes.of(event.get("output_index"), "text"),
                     "block_type": "text",
-                    "text": event.delta,
+                    "text": event.get("delta"),
                 }
             elif event_type == "response.reasoning_summary_part.added":
-                if event.summary_index > 0:
+                if event.get("summary_index"):
                     # Separates summary parts the same way the non-streaming
                     # path joins them.
                     yield {
+                        **_stream_event_fields_to_agency(event, "part"),
                         "type": "block_delta",
-                        "index": indexes.of(event.output_index, "thinking"),
+                        "index": indexes.of(event.get("output_index"), "thinking"),
                         "block_type": "thinking",
                         "text": "\n\n",
                     }
             elif event_type == "response.reasoning_summary_text.delta":
                 yield {
+                    **_stream_event_fields_to_agency(event, "delta"),
                     "type": "block_delta",
-                    "index": indexes.of(event.output_index, "thinking"),
+                    "index": indexes.of(event.get("output_index"), "thinking"),
                     "block_type": "thinking",
-                    "text": event.delta,
+                    "text": event.get("delta"),
                 }
             elif event_type == "response.output_item.done":
-                yield from _finished_item_deltas(event.item, event.output_index, indexes)
+                event_fields = _stream_event_fields_to_agency(event, "item")
+                for delta in _finished_item_deltas_to_agency(
+                    event.get("item"), event.get("output_index"), indexes
+                ):
+                    # The item's own fields win: the event's say no more than
+                    # which item the delta belongs to.
+                    yield {**event_fields, **delta}
             elif event_type in ("response.completed", "response.incomplete"):
                 terminated = True
-                yield from self._final_deltas(event.response)
+                yield from self._final_deltas(
+                    event.get("response") or {}, portable_content.remainder(event, "response")
+                )
             elif event_type == "response.failed":
-                raise _response_failure(event.response)
+                raise _response_failure(event.get("response") or {})
             elif event_type == "error":
                 raise ProviderResponseError(
-                    f"provider stream error: {getattr(event, 'message', None) or event}",
-                    code=getattr(event, "code", None),
+                    f"provider stream error: {event.get('message') or event}",
+                    code=event.get("code"),
                 )
         if not terminated and self.agconfig.llm.strict_stream_termination:
             # No response.completed / response.incomplete: the stream was cut.
@@ -736,18 +873,20 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         # stream with an untyped error object and no completion event. Replay
         # those events unchanged and let the CLI apply its stream retry policy;
         # converting EOF to an HTTP error selects a different retry path.
-        result = native_result(body, events)
+        result = native_result_to_agency(body, events)
         for block in result["message"]["blocks"]:
             yield {
                 "type": "block_delta",
                 "block_type": block["type"],
                 **{k: v for k, v in block.items() if k != "type"},
             }
-        yield {"type": "usage", "usage": result["usage"], "stop_reason": result["stop_reason"]}
+        # Everything the result holds beyond its blocks rides on the usage
+        # item, whatever the native translation puts there.
+        yield {"type": "usage", **portable_content.remainder(result, "message")}
 
     @staticmethod
-    def _final_deltas(response):
-        usage = _serialize_responses_usage(getattr(response, "usage", None))
+    def _final_deltas(response: dict, terminal_event_fields: dict):
+        usage = _serialize_responses_usage(response.get("usage"))
         stop_reason = _stop_reason(response)
         # A plain block_delta, like every other backend's metadata block: it
         # flows through the host server's generic accumulator unchanged.
@@ -758,7 +897,8 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
             "data": {
                 "usage": usage,
                 "stop_reason": stop_reason,
-                "raw_response": _serialize_sdk_object(response),
+                "raw_response": response,
+                "terminal_event_fields": terminal_event_fields,
             },
         }
         yield {"type": "usage", "usage": usage, "stop_reason": stop_reason}

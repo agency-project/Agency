@@ -16,8 +16,17 @@ import uuid
 from fastapi import Request
 
 from .base import AdapterRuntime, AttemptResult, HarnessAdapter
-from .openai_chat_completions import CHAT_KEEPALIVE_FRAME, chat_error_frame
+from .openai_chat_completions import (
+    CHAT_KEEPALIVE_FRAME,
+    carry_envelope,
+    chat_error_frame,
+    chat_message_blocks_to_agency,
+    chat_tool_call_of,
+    content_block_message_fields,
+    merge_missing,
+)
 from ...llm.message_store import with_tool_schema
+from ...llm.portable_content import remainder
 from ...native_harness.guarded_call import may_be_repeated
 from ..common import extract_bearer_token
 from ..executable import HARNESS_PATH
@@ -51,10 +60,6 @@ def _stop_reason_to_openai(stop_reason: "str | None") -> "str | None":
 
 
 _CHATCOMPLETIONS_TYPE_PREFIX = "openai_chatcompletions_"
-
-
-def _chatcompletions_native_block_type(native_type: str) -> str:
-    return f"{_CHATCOMPLETIONS_TYPE_PREFIX}{native_type}"
 
 
 def _flatten_unknown_data(data):
@@ -372,79 +377,11 @@ class NativeAdapter(HarnessAdapter):
                 # flattened or corrupted.
                 from .openai_chat_completions import ChatCompletionsProtocol
 
-                tool_result_block = ChatCompletionsProtocol._tool_result_block_of(m)
+                tool_result_block = ChatCompletionsProtocol._tool_result_block_to_agency(m)
                 messages.append({"role": "tool", "blocks": [tool_result_block]})
                 continue
 
-            blocks: "list[dict]" = []
-            reasoning = m.get("reasoning_content")
-            signature = m.get("reasoning_signature")
-            # Unsigned reasoning stays in history; llm/anthropic.py drops it for Claude.
-            if reasoning or signature:
-                thinking = {"type": "thinking", "index": 0, "text": reasoning or ""}
-                if signature:
-                    thinking["signature"] = signature
-                blocks.append(thinking)
-            content = m.get("content")
-            if isinstance(content, str):
-                if content:
-                    blocks.append({"type": "text", "index": len(blocks), "text": content})
-            elif isinstance(content, list):
-                for part in content:
-                    if not isinstance(part, dict):
-                        continue
-                    ptype = part.get("type")
-                    if ptype == "text":
-                        text_block = {
-                            "type": "text",
-                            "index": len(blocks),
-                            "text": part.get("text", ""),
-                        }
-                        # Every other field of the part rides on the block
-                        # (cache_control and future fields alike).
-                        for key, value in part.items():
-                            if key not in ("type", "text"):
-                                text_block[key] = value
-                        blocks.append(text_block)
-                    else:
-                        blocks.append(
-                            {
-                                "type": _chatcompletions_native_block_type(ptype),
-                                "index": len(blocks),
-                                "data": part,
-                            }
-                        )
-            for tc in m.get("tool_calls") or []:
-                fn = tc.get("function") or {}
-                blocks.append(
-                    {
-                        "type": "tool_use",
-                        "index": len(blocks),
-                        "id": tc.get("id", ""),
-                        "name": fn.get("name", ""),
-                        "arguments": fn.get("arguments", "{}"),
-                    }
-                )
-            function_call = m.get("function_call")
-            if function_call:
-                blocks.append(
-                    {
-                        "type": "tool_use",
-                        "index": len(blocks),
-                        "id": "",
-                        "name": function_call.get("name", ""),
-                        "arguments": function_call.get("arguments", "{}"),
-                    }
-                )
-            refusal = m.get("refusal")
-            if refusal:
-                blocks.append(
-                    {
-                        "type": _chatcompletions_native_block_type("refusal"),
-                        "index": len(blocks),
-                        "data": refusal,
-                    }
-                )
+            blocks = chat_message_blocks_to_agency(m)
             messages.append({"role": role, "blocks": blocks})
 
         # agency_internal_kind rides in the consumed slot (it is in
@@ -483,13 +420,7 @@ class NativeAdapter(HarnessAdapter):
                 reasoning_parts.append(b.get("text", ""))
                 signature_parts.append(b.get("signature") or "")
             elif b["type"] == "tool_use":
-                tool_calls.append(
-                    {
-                        "id": b["id"],
-                        "type": "function",
-                        "function": {"name": b["name"], "arguments": b["arguments"]},
-                    }
-                )
+                tool_calls.append(chat_tool_call_of(b))
 
         response_message = {"role": "assistant", "content": "".join(text_parts) or None}
         if tool_calls:
@@ -498,6 +429,9 @@ class NativeAdapter(HarnessAdapter):
             response_message["reasoning_content"] = "".join(reasoning_parts)
         if "".join(signature_parts):
             response_message["reasoning_signature"] = "".join(signature_parts)
+        for b in message.get("blocks", []):
+            if b["type"] in ("text", "thinking"):
+                merge_missing(response_message, content_block_message_fields(b))
         for b in message.get("blocks", []):
             if b["type"].startswith(_CHATCOMPLETIONS_TYPE_PREFIX):
                 field = b["type"][len(_CHATCOMPLETIONS_TYPE_PREFIX) :]
@@ -518,32 +452,28 @@ class NativeAdapter(HarnessAdapter):
         }
         # The provider's own response envelope rides whole: every field of
         # the raw result that this translation does not itself replace.
-        envelope = {}
-        for b in message.get("blocks", []):
-            if b["type"] == "metadata":
-                data = b.get("data")
-                for fragment in data if isinstance(data, list) else [data]:
-                    if isinstance(fragment, dict):
-                        envelope.update(fragment)
-        for key, value in envelope.items():
-            if key not in response:
-                response[key] = value
+        carry_envelope(response, message)
         # Every other field of the agency response rides under its own name.
-        for key, value in agency_response.items():
-            if key not in ("message", "usage", "stop_reason"):
-                response[key] = value
+        response.update(remainder(agency_response, "message", "usage", "stop_reason"))
         return response
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str):
         chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
 
-        def _chunk(delta: dict, finish_reason: "str | None" = None) -> str:
+        def _chunk(
+            delta: dict, finish_reason: "str | None" = None, final_item: "dict | None" = None
+        ) -> str:
             payload = {
                 "id": chunk_id,
                 "object": "chat.completion.chunk",
                 "model": model,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
             }
+            if final_item is not None:
+                carry_envelope(payload, final_item["message"])
+                merge_missing(
+                    payload, remainder(final_item, "type", "message", "usage", "stop_reason")
+                )
             return f"data: {json.dumps(payload)}\n\n"
 
         for item in agency_stream:
@@ -554,34 +484,28 @@ class NativeAdapter(HarnessAdapter):
             tool_call_index = 0
             for b in item["message"].get("blocks", []):
                 if b["type"] == "text":
-                    yield _chunk({"content": b.get("text", "")})
+                    yield _chunk({**content_block_message_fields(b), "content": b.get("text", "")})
                 elif b["type"] == "tool_use":
                     yield _chunk(
-                        {
-                            "tool_calls": [
-                                {
-                                    "index": tool_call_index,
-                                    "id": b["id"],
-                                    "type": "function",
-                                    "function": {
-                                        "name": b["name"],
-                                        "arguments": b.get("arguments", "{}"),
-                                    },
-                                }
-                            ]
-                        }
+                        {"tool_calls": [{**chat_tool_call_of(b), "index": tool_call_index}]}
                     )
                     tool_call_index += 1
                 elif b["type"] == "thinking":
                     # .get: a signature-only thinking block has no text key.
-                    yield _chunk({"reasoning_content": b.get("text", "")})
+                    yield _chunk(
+                        {**content_block_message_fields(b), "reasoning_content": b.get("text", "")}
+                    )
                     if b.get("signature"):
                         yield _chunk({"reasoning_signature": b["signature"]})
                 elif b["type"].startswith(_CHATCOMPLETIONS_TYPE_PREFIX):
                     field = b["type"][len(_CHATCOMPLETIONS_TYPE_PREFIX) :]
                     yield _chunk({field: _flatten_unknown_data(b.get("data"))})
 
-            yield _chunk({}, finish_reason=_stop_reason_to_openai(item.get("stop_reason")))
+            yield _chunk(
+                {},
+                finish_reason=_stop_reason_to_openai(item.get("stop_reason")),
+                final_item=item,
+            )
 
             usage_payload = {
                 "id": chunk_id,

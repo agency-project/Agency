@@ -60,7 +60,44 @@ def _annotate(span, **metadata) -> None:
         annotate(**metadata)
 
 
-def _blocks_to_message(blocks: "dict[int, dict]") -> dict:
+def accumulate_stream_item_to_agency(
+    stream_item: dict, blocks: "dict[int, dict]", now: float
+) -> None:
+    """Fold one stream delta into the block it belongs to, by its index.
+
+    Every field the delta carries rides onto the block: a backend that adds a
+    field keeps it, with no list here to rot. String fragments concatenate;
+    lists extend; every other whole value replaces, except ``data``, the
+    stream protocol's fragment slot, which accumulates as a fragment list so
+    later fragments never clobber earlier ones."""
+    index = stream_item["index"]
+    accumulated = blocks.get(index)
+    block = (
+        dict(accumulated)
+        if accumulated is not None
+        else {"type": stream_item["block_type"], "ts_start": now}
+    )
+    for key, value in stream_item.items():
+        if key in ("type", "index", "block_type"):
+            continue
+        existing = block.get(key)
+        if isinstance(value, str) and isinstance(existing, str):
+            block[key] = existing + value
+        elif isinstance(value, list) and isinstance(existing, list):
+            block[key] = existing + value
+        elif key == "data":
+            fragments = existing
+            if not isinstance(fragments, list):
+                fragments = [] if fragments is None else [fragments]
+            fragments.append(value)
+            block[key] = fragments
+        else:
+            block[key] = value
+    block["ts_end"] = now
+    blocks[index] = block
+
+
+def _blocks_to_agency_message(blocks: "dict[int, dict]") -> dict:
     return {
         "role": "assistant",
         "blocks": [{**blocks[i], "index": i} for i in sorted(blocks)],
@@ -1527,48 +1564,11 @@ class LlmHandlerServer:
                                 if stream_item.get("stop_reason") is not None:
                                     stop_reason = stream_item["stop_reason"]
                                 continue
-                            idx = stream_item["index"]
-                            now = time.time()
-                            block = blocks.setdefault(
-                                idx,
-                                {
-                                    "type": stream_item["block_type"],
-                                    "ts_start": now,
-                                },
-                            )
-                            # Every field the stream item carries rides onto
-                            # the block: a backend that adds a field keeps it,
-                            # with no list here to rot. String fragments
-                            # concatenate; lists extend; every other whole
-                            # value (a metadata dict, a tool id) accumulates
-                            # as a fragment list so later fragments never
-                            # clobber earlier ones.
-                            for key, value in stream_item.items():
-                                if key in ("type", "index", "block_type"):
-                                    continue
-                                existing = block.get(key)
-                                if isinstance(value, str) and isinstance(existing, str):
-                                    block[key] = existing + value
-                                elif isinstance(value, list) and isinstance(existing, list):
-                                    block[key] = existing + value
-                                else:
-                                    # `data` is the stream protocol's fragment
-                                    # slot (backends emit whole dicts/strings
-                                    # per delta); every other whole value
-                                    # replaces, as the backends define.
-                                    if key == "data":
-                                        fragments = existing
-                                        if not isinstance(fragments, list):
-                                            fragments = [] if fragments is None else [fragments]
-                                        fragments.append(value)
-                                        block[key] = fragments
-                                    else:
-                                        block[key] = value
-                            block["ts_end"] = now
-                            message = _blocks_to_message(blocks)
+                            accumulate_stream_item_to_agency(stream_item, blocks, time.time())
+                            message = _blocks_to_agency_message(blocks)
                             handle.register_stream_exchange(response=message)
                     except BaseException as e:
-                        partial = _blocks_to_message(blocks)
+                        partial = _blocks_to_agency_message(blocks)
                         _annotate(
                             attempt_span,
                             outcome="failure",
@@ -1607,7 +1607,7 @@ class LlmHandlerServer:
                             finalize_cancelled()
                             output = ("stop",)
                         else:
-                            message = _blocks_to_message(blocks)
+                            message = _blocks_to_agency_message(blocks)
                             verdict = policy.inspect(
                                 message,
                                 stop_reason,

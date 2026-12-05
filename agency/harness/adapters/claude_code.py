@@ -24,7 +24,13 @@ from .. import agharness
 from ..pins import managed_binary
 from .pty.driver import PtyDriver, run_pty_attempt
 from .streaming import start_streaming_response, stream_response, upstream_error
+from ...llm.anthropic_native import (
+    anthropic_wire_fields_from_agency_block,
+    block_fields_from_anthropic_wire,
+)
+from ...llm.anthropic import ANTHROPIC_TOOL_CHOICE_FIELDS
 from ...llm.message_store import with_tool_schema
+from ...llm.portable_content import block_remainder, remainder
 from ...native_harness.usage import prompt_tokens
 from ..common import extract_bearer_token
 from ..executable import HARNESS_PATH
@@ -154,22 +160,66 @@ def _stringify_anthropic_content(content) -> str:
     return "" if content is None else str(content)
 
 
+def _claude_code_wire_fields_from_agency_block(
+    block: dict, block_slots: "tuple[str, ...]", *consumed: str
+) -> dict:
+    """The fields of an Agency block for a Claude Code content block; the CLI
+    is a strict client, so a null value stays off its wire."""
+    fields = anthropic_wire_fields_from_agency_block(block, block_slots, *consumed)
+    return {name: value for name, value in fields.items() if value is not None}
+
+
 def _text_block_from_anthropic(block: dict, index: int) -> dict:
-    agency_block = {"type": "text", "index": index, "text": block.get("text", "")}
-    if block.get("citations"):
-        agency_block["citations"] = block["citations"]
-    if block.get("cache_control") is not None:
-        # A harness-placed cache marker rides the agency block; each
-        # backend lowers it to its own wire's marker form.
-        agency_block["cache_control"] = block["cache_control"]
-    return agency_block
+    # Citations and a harness-placed cache marker ride the agency block under
+    # their own names, as does every other field; each backend lowers them.
+    return {
+        **block_fields_from_anthropic_wire(block, (), "type", "text"),
+        "type": "text",
+        "index": index,
+        "text": block.get("text", ""),
+    }
 
 
 def _text_block_to_anthropic(b: dict) -> dict:
-    block = {"type": "text", "text": b["text"]}
-    if b.get("citations"):
-        block["citations"] = b["citations"]
-    return block
+    return {
+        **_claude_code_wire_fields_from_agency_block(b, (), "type", "text"),
+        "type": "text",
+        "text": b["text"],
+    }
+
+
+def _thinking_block_from_anthropic(block: dict, index: int) -> dict:
+    return {
+        **block_fields_from_anthropic_wire(block, (), "type", "thinking", "signature"),
+        "type": "thinking",
+        "index": index,
+        "text": block.get("thinking", ""),
+        "signature": block.get("signature", ""),
+    }
+
+
+_TOOL_USE_BLOCK_SLOTS = ("arguments",)
+
+
+def _tool_use_block_from_anthropic(block: dict, index: int) -> dict:
+    return {
+        **block_fields_from_anthropic_wire(
+            block, _TOOL_USE_BLOCK_SLOTS, "type", "id", "name", "input"
+        ),
+        "type": "tool_use",
+        "index": index,
+        "id": block.get("id", ""),
+        "name": block.get("name", ""),
+        "arguments": json.dumps(block.get("input", {})),
+    }
+
+
+def _tool_use_wire_fields_from_agency_block(block: dict) -> dict:
+    """The fields of an Agency tool_use block that ride on its Anthropic
+    content block, beside the ones the translation sets itself."""
+    return _claude_code_wire_fields_from_agency_block(
+        block, _TOOL_USE_BLOCK_SLOTS, "type", "id", "name", "arguments"
+    )
 
 
 def _anthropic_system_to_text(system) -> "str | None":
@@ -183,6 +233,39 @@ def _anthropic_system_to_text(system) -> "str | None":
         )
         return joined or None
     return None
+
+
+def _system_blocks_to_agency(system) -> "list[dict]":
+    """One Agency block per part of Claude Code's system prompt. Joining the
+    parts into one text block would lose a part's cache marker, and any part
+    kind that is not text along with it."""
+    if system is None:
+        return []
+    if isinstance(system, str):
+        return [{"type": "text", "index": 0, "text": system}] if system else []
+    if not isinstance(system, list):
+        return [{"type": _anthropic_native_block_type("system"), "index": 0, "data": system}]
+    blocks: "list[dict]" = []
+    for part in system:
+        if not isinstance(part, dict):
+            blocks.append(
+                {
+                    "type": _anthropic_native_block_type("system"),
+                    "index": len(blocks),
+                    "data": part,
+                }
+            )
+        elif part.get("type") == "text":
+            blocks.append(_text_block_from_anthropic(part, len(blocks)))
+        else:
+            blocks.append(
+                {
+                    "type": _anthropic_native_block_type(part.get("type")),
+                    "index": len(blocks),
+                    "data": part,
+                }
+            )
+    return blocks
 
 
 _SESSION_TITLE_PROMPT_MARKER = "Generate a concise, sentence-case title (3-7 words)"
@@ -255,9 +338,7 @@ def _anthropic_tools_to_agency(tools) -> "list[dict] | None":
         }
         # Every other field of the tool rides in a side dict when non-empty,
         # merged back on egress: a future Anthropic tool field survives.
-        extra = {
-            k: v for k, v in t.items() if k not in ("name", "description", "input_schema", "type")
-        }
+        extra = remainder(t, "name", "description", "input_schema", "type")
         converted_tool = {"type": "function", "function": fn}
         if extra:
             converted_tool["anthropic_tool_fields"] = extra
@@ -265,19 +346,24 @@ def _anthropic_tools_to_agency(tools) -> "list[dict] | None":
     return converted
 
 
-def _anthropic_tool_choice_to_agency(tool_choice):
+_ANTHROPIC_TOOL_CHOICE_MODES = {"auto": "auto", "any": "required", "none": "none"}
+
+
+def _anthropic_tool_choice_to_agency(tool_choice) -> "tuple[object, dict]":
+    """Agency's neutral tool_choice for Claude Code's own, and what the neutral
+    form cannot hold (disable_parallel_tool_use and anything added later): the
+    rest rides in the request envelope under this dialect's name, so an
+    Anthropic backend sends it back and no other backend takes it for its own."""
     if not tool_choice:
-        return None
+        return None, {}
     kind = tool_choice.get("type")
-    if kind == "auto":
-        return "auto"
-    if kind == "any":
-        return "required"
-    if kind == "none":
-        return "none"
+    consumed = ("type", "name") if kind == "tool" else ("type",)
+    rest = copy.deepcopy(remainder(tool_choice, *consumed))
+    envelope_fields = {ANTHROPIC_TOOL_CHOICE_FIELDS: rest} if rest else {}
     if kind == "tool":
-        return {"type": "function", "function": {"name": tool_choice.get("name", "")}}
-    return None
+        named = {"type": "function", "function": {"name": tool_choice.get("name", "")}}
+        return named, envelope_fields
+    return _ANTHROPIC_TOOL_CHOICE_MODES.get(kind), envelope_fields
 
 
 _ANTHROPIC_TYPE_PREFIX = "anthropic_"
@@ -307,7 +393,7 @@ def _flatten_unknown_fragment(fragment) -> dict:
 def _unknown_block_to_anthropic(b: dict) -> dict:
     data = b.get("data")
     fragments = data if isinstance(data, list) else [data]
-    merged: dict = {}
+    merged: dict = copy.deepcopy(block_remainder(b, "type", "data"))
     for fragment in fragments:
         flat = _flatten_unknown_fragment(fragment)
         for k, v in flat.items():
@@ -356,6 +442,77 @@ def _native_response_fields(message: dict) -> tuple[dict, dict, dict]:
                 elif event.get("event") == "message_delta":
                     delta.update(copy.deepcopy(raw))
     return full, start, delta
+
+
+_UNFOLDED_ANTHROPIC_EVENTS = ("message_start", "message_delta")
+
+
+def _envelope_fragments(message: dict) -> "list[dict]":
+    """The metadata fragments of a message, less the raw Anthropic events that
+    `_native_response_fields` unfolds into message_start and message_delta."""
+    fragments: "list[dict]" = []
+    for block in message.get("blocks", []):
+        if block.get("type") != "metadata":
+            continue
+        data = block.get("data")
+        for fragment in data if isinstance(data, list) else [data]:
+            if not isinstance(fragment, dict):
+                continue
+            carried = copy.deepcopy(fragment)
+            if "raw_events" in carried:
+                events = [
+                    event
+                    for event in carried["raw_events"]
+                    if not (
+                        isinstance(event, dict) and event.get("event") in _UNFOLDED_ANTHROPIC_EVENTS
+                    )
+                ]
+                if events:
+                    carried["raw_events"] = events
+                else:
+                    del carried["raw_events"]
+            if carried:
+                fragments.append(carried)
+    return fragments
+
+
+def _provider_envelope(message: dict) -> dict:
+    """Every field of the provider's raw response that is not a message block.
+    One fragment merges flat; the fragments of a streamed response can repeat
+    a field, so they ride whole as a list."""
+    fragments = _envelope_fragments(message)
+    if len(fragments) == 1:
+        return fragments[0]
+    return {"provider_response_fragments": fragments} if fragments else {}
+
+
+_ANTHROPIC_CONTENT_BLOCK_TYPES = ("text", "thinking", "tool_use", "metadata")
+
+
+def _foreign_block_fields_from_agency(message: dict) -> dict:
+    """Blocks no Anthropic content block can stand for, such as another
+    dialect's native block, ride as message-level fields: every block of a
+    type, whole, in a list under that type's name."""
+    fields: "dict[str, list[dict]]" = {}
+    for b in message.get("blocks", []):
+        if b["type"] in _ANTHROPIC_CONTENT_BLOCK_TYPES or b["type"].startswith(
+            _ANTHROPIC_TYPE_PREFIX
+        ):
+            continue
+        fields.setdefault(b["type"], []).append(copy.deepcopy(block_remainder(b)))
+    return fields
+
+
+def _whole_response_envelope(message: dict) -> dict:
+    """`_provider_envelope` plus the fields a streamed Anthropic response set
+    through its message_start and message_delta events."""
+    envelope = {**_provider_envelope(message), **_foreign_block_fields_from_agency(message)}
+    _, start, delta = _native_response_fields(message)
+    envelope.update(remainder(start, "type", "message"))
+    envelope.update(start.get("message", {}))
+    envelope.update(remainder(delta, "type", "delta", "usage"))
+    envelope.update(delta.get("delta", {}))
+    return envelope
 
 
 def _sse(event_type: str, data: dict) -> str:
@@ -999,28 +1156,25 @@ class ClaudeCodeAdapter(HarnessAdapter):
 
             return request_to_agency(raw_request, headers, query_params)
         messages: "list[dict]" = []
-        system_text = _anthropic_system_to_text(raw_request.get("system"))
+        system_blocks = _system_blocks_to_agency(raw_request.get("system"))
+
+        def emit(message: dict) -> None:
+            # Message-level fields the translation does not read ride along.
+            messages.append({**remainder(m, "role", "content"), **message})
 
         for m in raw_request.get("messages", []):
             role = m.get("role")
             content = m.get("content")
             if role == "system":
-                extra_text = _anthropic_system_to_text(content)
-                if extra_text:
-                    messages.append(
-                        {
-                            "role": "system",
-                            "blocks": [{"type": "text", "index": 0, "text": extra_text}],
-                        }
-                    )
+                extra_blocks = _system_blocks_to_agency(content)
+                if extra_blocks:
+                    emit({"role": "system", "blocks": extra_blocks})
                 continue
             if isinstance(content, str):
-                messages.append(
-                    {"role": role, "blocks": [{"type": "text", "index": 0, "text": content}]}
-                )
+                emit({"role": role, "blocks": [{"type": "text", "index": 0, "text": content}]})
                 continue
             if not isinstance(content, list):
-                messages.append({"role": role, "blocks": []})
+                emit({"role": role, "blocks": []})
                 continue
 
             if role == "user":
@@ -1031,7 +1185,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                         blocks.append(_text_block_from_anthropic(block, len(blocks)))
                     elif btype == "tool_result":
                         if blocks:
-                            messages.append({"role": "user", "blocks": blocks})
+                            emit({"role": "user", "blocks": blocks})
                             blocks = []
                         result_content = block.get("content")
                         tool_result_block = {
@@ -1040,9 +1194,13 @@ class ClaudeCodeAdapter(HarnessAdapter):
                             "tool_call_id": block.get("tool_use_id", ""),
                             "text": _stringify_anthropic_content(result_content),
                         }
+                        # A part the flattened text cannot stand for -- not
+                        # text, or text with fields beside it -- rides whole.
                         if isinstance(result_content, list) and any(
-                            not (isinstance(c, dict) and c.get("type") == "text")
-                            for c in result_content
+                            not isinstance(result_part, dict)
+                            or result_part.get("type") != "text"
+                            or remainder(result_part, "type", "text")
+                            for result_part in result_content
                         ):
                             tool_result_block["raw_content"] = result_content
                         # Every other field of the native block rides on the
@@ -1050,7 +1208,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                         for key, value in block.items():
                             if key not in ("type", "content", "tool_use_id"):
                                 tool_result_block[key] = value
-                        messages.append({"role": "tool", "blocks": [tool_result_block]})
+                        emit({"role": "tool", "blocks": [tool_result_block]})
                     else:
                         blocks.append(
                             {
@@ -1060,7 +1218,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                             }
                         )
                 if blocks:
-                    messages.append({"role": "user", "blocks": blocks})
+                    emit({"role": "user", "blocks": blocks})
             elif role == "assistant":
                 blocks = []
                 for block in content:
@@ -1068,24 +1226,9 @@ class ClaudeCodeAdapter(HarnessAdapter):
                     if btype == "text":
                         blocks.append(_text_block_from_anthropic(block, len(blocks)))
                     elif btype == "thinking":
-                        blocks.append(
-                            {
-                                "type": "thinking",
-                                "index": len(blocks),
-                                "text": block.get("thinking", ""),
-                                "signature": block.get("signature", ""),
-                            }
-                        )
+                        blocks.append(_thinking_block_from_anthropic(block, len(blocks)))
                     elif btype == "tool_use":
-                        blocks.append(
-                            {
-                                "type": "tool_use",
-                                "index": len(blocks),
-                                "id": block.get("id", ""),
-                                "name": block.get("name", ""),
-                                "arguments": json.dumps(block.get("input", {})),
-                            }
-                        )
+                        blocks.append(_tool_use_block_from_anthropic(block, len(blocks)))
                     else:
                         blocks.append(
                             {
@@ -1094,16 +1237,10 @@ class ClaudeCodeAdapter(HarnessAdapter):
                                 "data": block,
                             }
                         )
-                messages.append({"role": "assistant", "blocks": blocks})
+                emit({"role": "assistant", "blocks": blocks})
 
-        if system_text:
-            messages.insert(
-                0,
-                {
-                    "role": "system",
-                    "blocks": [{"type": "text", "index": 0, "text": system_text}],
-                },
-            )
+        if system_blocks:
+            messages.insert(0, {"role": "system", "blocks": system_blocks})
 
         # Whole-envelope carry: every body field the translation does not read
         # rides as request_extra; consumed originals ride as request_consumed.
@@ -1115,15 +1252,19 @@ class ClaudeCodeAdapter(HarnessAdapter):
         extra, consumed, fwd_headers, query = request_envelope_parts(
             body_envelope, headers, query_params
         )
+        tool_choice, tool_choice_fields = _anthropic_tool_choice_to_agency(
+            raw_request.get("tool_choice")
+        )
         return {
             "messages": with_tool_schema(
                 messages,
                 _anthropic_tools_to_agency(raw_request.get("tools")),
-                _anthropic_tool_choice_to_agency(raw_request.get("tool_choice")),
+                tool_choice,
                 extra or None,
                 consumed or None,
                 fwd_headers or None,
                 query or None,
+                tool_choice_fields or None,
             )
         }
 
@@ -1136,7 +1277,13 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 content_blocks.append(_text_block_to_anthropic(b))
             elif b["type"] == "thinking":
                 # .get: a signature-only thinking block has no text key.
-                block = {"type": "thinking", "thinking": b.get("text", "")}
+                block = {
+                    **_claude_code_wire_fields_from_agency_block(
+                        b, (), "type", "text", "signature"
+                    ),
+                    "type": "thinking",
+                    "thinking": b.get("text", ""),
+                }
                 if b.get("signature"):
                     block["signature"] = b["signature"]
                 content_blocks.append(block)
@@ -1146,7 +1293,13 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 except ValueError:
                     tool_input = {}
                 content_blocks.append(
-                    {"type": "tool_use", "id": b["id"], "name": b["name"], "input": tool_input}
+                    {
+                        **_tool_use_wire_fields_from_agency_block(b),
+                        "type": "tool_use",
+                        "id": b["id"],
+                        "name": b["name"],
+                        "input": tool_input,
+                    }
                 )
             elif b["type"].startswith(_ANTHROPIC_TYPE_PREFIX):
                 content_blocks.append(_unknown_block_to_anthropic(b))
@@ -1161,10 +1314,11 @@ class ClaudeCodeAdapter(HarnessAdapter):
             "stop_reason": _stop_reason_to_anthropic(agency_response.get("stop_reason")),
             "usage": native.get("usage", _forward_usage_to_anthropic(agency_response.get("usage"))),
         }
+        # The provider's response envelope rides under its own names, never
+        # replacing a field the wire itself defines.
+        response = {**_whole_response_envelope(message), **response}
         # Every other field of the agency response rides under its own name.
-        for key, value in agency_response.items():
-            if key not in ("message", "usage", "stop_reason"):
-                response[key] = value
+        response.update(remainder(agency_response, "message", "usage", "stop_reason"))
         return response
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str):
@@ -1183,15 +1337,22 @@ class ClaudeCodeAdapter(HarnessAdapter):
         items = [item for item in agency_stream if item["type"] != "delta"]
         final_usage = {}
         native_start, native_delta = {}, {}
+        envelope: dict = {}
         for item in items:
             final_usage = item.get("usage") or {}
             _, native_start, native_delta = _native_response_fields(item.get("message") or {})
+            envelope = {
+                **_provider_envelope(item.get("message") or {}),
+                **_foreign_block_fields_from_agency(item.get("message") or {}),
+                **remainder(item, "type", "message", "usage", "stop_reason"),
+            }
         yield _sse(
             "message_start",
             {
                 **native_start,
                 "type": "message_start",
                 "message": {
+                    **envelope,
                     "id": request_id,
                     "type": "message",
                     "role": "assistant",
@@ -1217,7 +1378,13 @@ class ClaudeCodeAdapter(HarnessAdapter):
                         {
                             "type": "content_block_start",
                             "index": idx,
-                            "content_block": {"type": "text", "text": ""},
+                            "content_block": {
+                                **_claude_code_wire_fields_from_agency_block(
+                                    b, (), "type", "text", "citations"
+                                ),
+                                "type": "text",
+                                "text": "",
+                            },
                         },
                     )
                     yield _sse(
@@ -1245,7 +1412,13 @@ class ClaudeCodeAdapter(HarnessAdapter):
                         {
                             "type": "content_block_start",
                             "index": idx,
-                            "content_block": {"type": "thinking", "thinking": ""},
+                            "content_block": {
+                                **_claude_code_wire_fields_from_agency_block(
+                                    b, (), "type", "text", "signature"
+                                ),
+                                "type": "thinking",
+                                "thinking": "",
+                            },
                         },
                     )
                     if b.get("text"):
@@ -1276,6 +1449,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                             "type": "content_block_start",
                             "index": idx,
                             "content_block": {
+                                **_tool_use_wire_fields_from_agency_block(b),
                                 "type": "tool_use",
                                 "id": b["id"],
                                 "name": b["name"],
