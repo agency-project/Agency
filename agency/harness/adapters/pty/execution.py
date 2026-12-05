@@ -370,28 +370,10 @@ class PtyExecution:
                         callback()
                     cleanup_config_home(self.driver.root)
 
-    def prepare_fast_checkpoint(self):
-        with self._lock:
-            if self._active:
-                raise RuntimeError("cannot checkpoint an active PTY attempt")
-            if self.handle is not None:
-                self.handle.checkpoint_detach()
-
-    def seize_fast_restore(self):
-        with self._lock:
-            if self.handle is not None:
-                self.handle.checkpoint_seize_frozen()
-
-    def complete_fast_restore(self):
-        with self._lock:
-            if self.handle is not None:
-                self.handle.checkpoint_reattach()
-
-    def run(self, prompt, *, keep_alive=False):
+    def run(self, prompt):
         from ...ptrace.supervisor import agProxyPtrace
 
         phase = getattr(self.driver, "profile_span", lambda name: nullcontext())
-        completed = False
         try:
             self.validate_prompt(prompt)
             if not self._launched:
@@ -444,7 +426,6 @@ class PtyExecution:
                             self._active = False
                             with phase("harness:snapshot"):
                                 blob = self.driver.snapshot()
-                            completed = True
                             return AttemptResult(
                                 ok=True,
                                 final_text=self._stop["text"],
@@ -477,7 +458,6 @@ class PtyExecution:
                             self._active = False
                             with phase("harness:snapshot"):
                                 blob = self.driver.snapshot()
-                            completed = True
                             stop = self._stop or {}
                             return AttemptResult(
                                 ok=True,
@@ -492,6 +472,5 @@ class PtyExecution:
             with self._lock:
                 self._active = False
             self._record_cli_log()
-            if not (keep_alive and completed):
-                with phase("harness:retire"):
-                    self.close()
+            with phase("harness:retire"):
+                self.close()

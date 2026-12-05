@@ -12,6 +12,6 @@ The namespace boundary is useful when composing agents: changing a model endpoin
 
 Agents and several runtime components clone the supplied configuration so later changes to the caller's object do not silently mutate their state. Their `change_config()` methods provide an explicit update path. `update()` merges named fields and rejects unknown names; it does not perform complete semantic validation of every value. Provider and runtime code apply their own checks.
 
-`safe_snapshot()` produces JSON-safe namespace values and omits declared secrets and non-serializable objects. Logging and saved agent metadata can therefore describe configuration without copying the whole live credential-bearing object. The [host profile loader](host.md) applies selected sandbox defaults during configuration construction, before explicitly supplied namespaces replace them.
+`safe_snapshot()` produces JSON-safe namespace values and omits declared secrets and non-serializable objects. Logging and saved agent metadata can therefore describe configuration without copying the whole live credential-bearing object.
 
 This package defines configuration data. Runtime allocation belongs to [orchestrator](orchestrator.md), provider behavior to [llm](llm.md), and container creation to [sandbox](sandbox.md). Full field definitions are in the [configuration reference](../api/configuration.md).

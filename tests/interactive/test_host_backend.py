@@ -100,14 +100,6 @@ def test_a_detached_child_that_exits_reports_its_status(backend, tmp_path):
     assert backend.detached_exit_code() == 5
 
 
-def test_zfs_checkpoints_are_refused():
-    config = agconfig(sandboxconfig(backend="host", checkpoint_backend="cow_zfs"))
-    with pytest.raises(ValueError, match="ZFS"):
-        agsandbox_backend.for_config(
-            config, agname="a", name="n", checkpoint_image=None, base_image="x", mounts={}
-        )
-
-
 def test_no_gpu_environment_is_imposed_on_the_callers_processes():
     """Scoping would rewrite the environment of every process the CLI starts,
     and hide the caller's GPUs from the caller's own tools."""

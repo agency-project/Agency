@@ -43,15 +43,15 @@ finally:
 
 | API | Contract |
 | --- | --- |
-| `commit(tag=None)` | Blocks, returns bool success. Named image tag is supported with image_commit; don't pass tags to cow_zfs. Captures sandbox filesystem, not external mounted host data. |
+| `commit(tag=None)` | Blocks, returns bool success. Named image tag is supported. Captures sandbox filesystem, not external mounted host data. |
 | `checkpoint()` | Blocks, returns `CheckpointHandle` or `None` if unavailable/failed. Facade accepts **no tag argument**. This handle API is implemented by container backends; chroot does not implement it. |
-| `restore(tag_or_handle)` | Blocks and discards current working state in favor of checkpoint state; returns `None`. Image backend accepts image tag or handle. cow_zfs requires its handle and matching sandbox identity. |
+| `restore(tag_or_handle)` | Blocks and discards current working state in favor of checkpoint state; returns `None`. Accepts an image tag or handle. |
 | `delete_checkpoint(handle)` | Returns `None`; removes backend checkpoint resources. Container handle API; preserve a handle as long as you need to restore it. |
-| `fork(new_name, agconfig=None)` | Returns another sandbox starting from the last checkpoint, not an automatic snapshot of current uncommitted writes. Clones supplied/current config. cow_zfs raises `ValueError`: same-sandbox rollback only. Caller destroys fork. |
+| `fork(new_name, agconfig=None)` | Returns another sandbox starting from the last checkpoint, not an automatic snapshot of current uncommitted writes. Clones supplied/current config. Caller destroys fork. |
 
 `CheckpointHandle` is a frozen descriptor with required backend/runtime/container/reference strings and a fresh stats dict (stats excluded from equality). Keep it with its owning sandbox/backend. `CheckpointCapabilityError` signals a backend capability limitation, not ordinary execution cancellation.
 
-Default `image_commit` uses runtime images. `cow_zfs` requires a local Linux rootful Docker/Podman host, accessible ZFS parent dataset and the documented host setup. Handles support same-sandbox filesystem rollback; export as image, portable Agent.save and fork are unsupported. Optional `checkpoint_fast_resume` adds best-effort CRIU acceleration; durable ZFS state remains authoritative and failed acceleration falls back to a fresh process tree. Chroot has its separate image commit/restore path, not the container checkpoint-handle protocol. [Checkpoint setup](../guides/checkpoints.md) explains capability provisioning.
+The `image_commit` backend materializes an OCI image through the runtime. Chroot has its separate image commit/restore path, not the container checkpoint-handle protocol. [Checkpoint setup](../guides/checkpoints.md) explains configuration.
 
 ## Advanced helpers
 

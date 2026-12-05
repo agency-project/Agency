@@ -12,8 +12,8 @@ Agency runs, controls, and inspects coding agents from Python.
 | Understand the design and source packages | [Architecture](architecture/index.md) |
 
 [Examples](../examples/README.md) cover common workflows.
-Optional [host setup](guides/host-setup.md) and [checkpoints](guides/checkpoints.md)
-have separate guides; the first run needs neither specialized setup.
+[Checkpoints](guides/checkpoints.md) have a separate guide; the first run
+needs no specialized setup.
 
 To contribute, read [Contributing](../CONTRIBUTING.md) and the
 [development guide](guides/development.md). Current limitations are recorded in

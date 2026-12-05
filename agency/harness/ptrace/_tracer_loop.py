@@ -253,7 +253,6 @@ class TracerLoop:
         poll_interval_s: float = 0.002,
         syscall_exit_hook: "Callable[[SeccompStop, str | None, int | None], None] | None" = None,
         file_access: bool = False,
-        checkpointable: bool = False,
         time_control: bool = False,
         time_realtime: bool = False,
         gpu_wait_hook: "Callable[[SeccompStop], list[str] | None] | None" = None,
@@ -296,14 +295,9 @@ class TracerLoop:
         self._paused_by_gpu_wait = False
         # vfork child -> parent: the parent sleeps in the kernel until the child execs or exits.
         self._vfork_blocked_parents: "dict[int, int]" = {}
-        self._seize_mode = checkpointable
-        self._checkpoint_detached = False
-        self._checkpoint_seized = False
-        self._checkpoint_group_stopped = False
-        self._checkpoint_request = None
-        self._checkpoint_request_lock = threading.Lock()
-        self._checkpoint_done = threading.Event()
-        self._checkpoint_error = None
+        # True for inherited-terminal launches: PTRACE_SEIZE attach instead of
+        # TRACEME, so group stops stay distinguishable (see start()).
+        self._seize_mode = False
 
         self.root_pid: "int | None" = None
         self.stdout_r: "int | None" = None
@@ -992,21 +986,6 @@ class TracerLoop:
     def _run_loop_body(self) -> None:
         """One turn of the trace loop's wait/dispatch cycle. Runs on the
         dedicated tracer thread; returns to _run() between iterations."""
-        if self._checkpoint_request is not None:
-            from . import _checkpoint_handoff
-
-            operation, timeout = self._checkpoint_request
-            try:
-                getattr(_checkpoint_handoff, operation)(self, timeout)
-            except BaseException as exc:
-                self._checkpoint_error = exc
-            finally:
-                self._checkpoint_request = None
-                self._checkpoint_done.set()
-            return
-        if self._checkpoint_detached:
-            time.sleep(self._poll_interval_s)
-            return
         with self._lock:
             pending = list(self._known_pids)
             to_resume = list(self._resume_requests)
@@ -1054,10 +1033,6 @@ class TracerLoop:
         # call from resume()'s own (arbitrary) caller thread would fail.
         # resume() only queues the pids here; this loop is what actually
         # restarts them, on its very next iteration.
-        if to_resume and self._checkpoint_group_stopped:
-            from ._checkpoint_handoff import resume_groups
-
-            resume_groups(self)
         for pid, request, data in to_resume:
             restarted = self._restart(pid, request, data)
             with self._lock:
@@ -1262,7 +1237,7 @@ class TracerLoop:
         with self._lock:
             known = set(self._known_pids)
             parked = known & self._parked_pids
-            if self._checkpoint_detached or self._exit_observation_lost:
+            if self._exit_observation_lost:
                 local = "unknown"
             elif self._finished.is_set() and not known:
                 local = "exited"
@@ -1307,22 +1282,6 @@ class TracerLoop:
         if not os.WIFSTOPPED(status):
             raise RuntimeError("Initial SEIZE attachment did not stop the child")
         os.kill(pid, signal.SIGCONT)
-
-    def checkpoint_handoff(self, operation, timeout=20):
-        if operation not in {"detach", "reattach", "seize_frozen"}:
-            raise ValueError("Unknown checkpoint handoff")
-        with self._checkpoint_request_lock:
-            if self._finished.is_set():
-                raise RuntimeError("CLI process tree has exited")
-            self._checkpoint_error = None
-            self._checkpoint_done.clear()
-            self._checkpoint_request = (operation, timeout)
-            if not self._checkpoint_done.wait(timeout + 2):
-                raise TimeoutError(
-                    "Tracer did not finish checkpoint handoff; tree must remain stopped"
-                )
-            if self._checkpoint_error is not None:
-                raise self._checkpoint_error
 
     def resume(self) -> None:
         """Queue the deferred PTRACE_CONT for every pid pause() withheld --
@@ -1720,8 +1679,6 @@ class TracerLoop:
 
     def terminate(self) -> None:
         """Deliver SIGTERM and release paused tasks so their handlers can run."""
-        if self._checkpoint_detached:
-            self.checkpoint_handoff("reattach")
         with self._lock:
             pids = list(self._known_pids)
             for pid in pids:
@@ -1732,8 +1689,6 @@ class TracerLoop:
         self.resume()
 
     def kill(self) -> None:
-        if self._checkpoint_detached:
-            self.checkpoint_handoff("reattach")
         with self._lock:
             pids = list(self._known_pids)
         for pid in pids:

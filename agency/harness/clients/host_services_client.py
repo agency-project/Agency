@@ -69,12 +69,7 @@ class HostServicesClient:
         self._upstream_attempt_token: "str | None" = None
 
     def register_attempt_token(self, token: str, *, local_token: "str | None" = None) -> None:
-        """Map one process-local credential to the current host attempt.
-
-        A CRIU-restored CLI cannot change its environment, so it keeps the
-        credential created with the process.  The host credential remains
-        attempt scoped and is replaced on every dispatch.
-        """
+        """Map one process-local credential to the current host attempt."""
         if not isinstance(token, str) or not token:
             raise ValueError("attempt token must be a non-empty string")
         accepted = local_token if local_token is not None else token
@@ -123,11 +118,6 @@ class HostServicesClient:
 
     def _dispatch_headers(self, token: str) -> dict[str, str]:
         return self._attempt_headers(token)
-
-    def quiesce_connections(self) -> None:
-        """Remove host-external sockets before a container-level CRIU dump."""
-        self.client.close()
-        self.client = _host_http_client(self._uds_path, self._timeout_s)
 
     def _get_repeatable(self, token: str, path: str) -> httpx.Response:
         """A read-only host call, sent again after a dropped connection, timeout or 5xx answer."""

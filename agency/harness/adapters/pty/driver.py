@@ -36,14 +36,6 @@ def run_pty_attempt(adapter, runtime, *, prompt, resume_session_id, prior_sessio
     from ....native_harness.bridge_client import BridgeClient
     from ....native_harness.profiling import NativeProfiler
 
-    key = (
-        "pty",
-        adapter._DEFAULT_BINARY,
-        runtime.model,
-        max_steps,
-        runtime.has_sandbox_mcp_tools,
-    )
-
     def factory():
         home_options = {}
         if getattr(adapter, "_CONFIG_HOME_IN_USER_DATA", False):
@@ -72,7 +64,7 @@ def run_pty_attempt(adapter, runtime, *, prompt, resume_session_id, prior_sessio
             cleanup_config_home(root)
             raise
 
-    return runtime.run_pty_execution(key, factory, prompt)
+    return factory().run(prompt)
 
 
 class PtyDriver:

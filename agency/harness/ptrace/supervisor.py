@@ -575,15 +575,6 @@ class agProxyPtraceHandle:
         """Main-thread shell job control for an inherited terminal launch."""
         self._loop.suspend_terminal()
 
-    def checkpoint_detach(self) -> None:
-        self._loop.checkpoint_handoff("detach")
-
-    def checkpoint_seize_frozen(self) -> None:
-        self._loop.checkpoint_handoff("seize_frozen")
-
-    def checkpoint_reattach(self) -> None:
-        self._loop.checkpoint_handoff("reattach")
-
 
 class agProxyPtrace:
     """Entry point for launching a process under syscall-level supervision.
@@ -766,8 +757,6 @@ class agProxyPtrace:
             loop_args["gpu_wait_hook"] = lambda stop: wait_for_gpus(stop.pid)
         if hasattr(policy, "gpu_holder_exited"):
             loop_args["gpu_exit_hook"] = policy.gpu_holder_exited
-        if self._agconfig is not None and self._agconfig.sandbox.checkpoint_fast_resume:
-            loop_args["checkpointable"] = True
         if track_access:
             loop_args["file_access"] = True
         loop = TracerLoop(**loop_args)

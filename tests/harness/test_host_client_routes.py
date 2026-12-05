@@ -50,11 +50,13 @@ def test_pooled_host_connections_expire_before_the_servers_keep_alive(monkeypatc
         httpx, "HTTPTransport", lambda **kwargs: created.append(kwargs) or real_transport(**kwargs)
     )
 
-    bridge = HostServicesClient("/unused/host.sock")
+    first = HostServicesClient("/unused/host.sock")
+    second = HostServicesClient("/unused/host.sock")
     try:
-        bridge.quiesce_connections()
+        first.close()
+        second.close()
     finally:
-        bridge.close()
+        pass
 
     assert len(created) == 2
     assert [kwargs["limits"].keepalive_expiry for kwargs in created] == [0.5, 0.5]

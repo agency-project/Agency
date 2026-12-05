@@ -924,33 +924,15 @@ class _ContainerBackendBase(agsandbox_backend):
         self._name = name
         self._base_image = base_image
         self._checkpoint_mounts = tuple(mounts.values())
-        from .checkpoint import checkpoint_backend, ZfsRuntimeStorage, CheckpointCapabilityError
+        from .checkpoint import ImageCommitCheckpoint
 
-        self._checkpointer = checkpoint_backend(self._agconfig.sandbox.checkpoint_backend)
-        self._checkpoint_storage = None
-        if self._agconfig.sandbox.checkpoint_zfs_parent:
-            if {"_agharness_llm_gateway", "_agency_logs"} & self._agconfig.sandbox.mounts.keys():
-                raise CheckpointCapabilityError(
-                    "Private ZFS storage cannot override Agency's control/log mounts"
-                )
-            if checkpoint_image is not None:
-                raise CheckpointCapabilityError(
-                    "Private ZFS storage cannot import lifecycle image tags"
-                )
-            self._checkpoint_storage = ZfsRuntimeStorage(self)
+        self._checkpointer = ImageCommitCheckpoint()
         self._vol_flags: list[str] = []
         for _mount_name, (host, container, mode) in mounts.items():
             self._vol_flags += ["-v", f"{host}:{container}:{mode}"]
 
     def change_config(self, agconfig: "agconfig_cls | None") -> None:
         updated = agconfig if agconfig is not None else agconfig_cls()
-        if (
-            updated.sandbox.checkpoint_backend != self._agconfig.sandbox.checkpoint_backend
-            or updated.sandbox.checkpoint_zfs_parent != self._agconfig.sandbox.checkpoint_zfs_parent
-            or updated.sandbox.checkpoint_fast_resume
-            != self._agconfig.sandbox.checkpoint_fast_resume
-        ):
-            raise ValueError("Checkpoint backend/storage is fixed at sandbox construction")
         self._validate_config(updated)
         self._agconfig = updated
 
@@ -1057,25 +1039,13 @@ class _ContainerBackendBase(agsandbox_backend):
         )
 
     def _ensure_started(self) -> None:
-        storage = getattr(self, "_checkpoint_storage", None)
-        if storage is not None:
-            storage.prepare(self)
-        from .checkpoint import CowZfsCheckpoint
-
-        checkpointer = getattr(self, "_checkpointer", None)
-        restoring = isinstance(checkpointer, CowZfsCheckpoint) and checkpointer.hibernated
-        if isinstance(checkpointer, CowZfsCheckpoint):
-            if checkpointer.hibernated:
-                checkpointer.restore(self, checkpointer.latest)
-        phase = "runtime.container_start" if restoring else "runtime.container_create"
-        with agprof.span("sandbox:start"), agprof.span(phase):
+        with agprof.span("sandbox:start"), agprof.span("runtime.container_create"):
             self._ensure_started_profiled()
         self._register_prof_container()
 
     def _ensure_started_profiled(self) -> None:
         """Start the Docker/Podman container on first use."""
         name = self._name
-        storage = getattr(self, "_checkpoint_storage", None)
         running, status = self._inspect_container_state()
         if running is None:
             raise RuntimeError(
@@ -1099,8 +1069,6 @@ class _ContainerBackendBase(agsandbox_backend):
             except Exception:
                 self._release_runtime_slot()
                 raise
-            if storage is not None:
-                storage.restore_runtime_files_after_start()
             self._ensure_workspace_dir()
             if self._baseline_pids is None:
                 self._baseline_pids = self._snapshot_pids_started()
@@ -1116,14 +1084,6 @@ class _ContainerBackendBase(agsandbox_backend):
         # (for example apt's _apt download worker). Parent/child ptrace alone
         # does not permit reading their memory after the credential change.
         gpu_flags += ["--cap-add=SYS_PTRACE"]
-        if (
-            storage is not None
-            and self._agconfig.sandbox.checkpoint_fast_resume
-            and storage.criu_ready
-        ):
-            if self._runtime == "podman":
-                gpu_flags += [f"--init-path={storage.init_path}"]
-            gpu_flags += ["--annotation", f"org.criu.config={storage.criu_config}"]
         cgroup_flags = []
         cgroup_parent = agprof.container_cgroup_parent()
         if cgroup_parent is not None and self._runtime == "docker":
@@ -1477,13 +1437,6 @@ class _ContainerBackendBase(agsandbox_backend):
         from being queried again.
         """
         operation = args[1] if len(args) > 1 else "unknown"
-        storage = getattr(self, "_checkpoint_storage", None)
-        if storage is not None and args[0] == self._runtime:
-            if not storage.prepared:
-                # Never let cleanup or a pre-start inspect contact the shared
-                # Podman store under a private sandbox identity.
-                return subprocess.CompletedProcess(args, 1, b"", b"Private storage not provisioned")
-            args = storage.prefix + args[1:]
         sem = _get_docker_semaphore()
         held_slots = 1
 
@@ -1626,21 +1579,6 @@ class _ContainerBackendBase(agsandbox_backend):
         offers no such feedback once the process is handed off.
         """
         self._ensure_started()
-        if self._agconfig.sandbox.checkpoint_fast_resume:
-            # The short exec parent exits and container init adopts the
-            # daemon. CRIU then sees no live runtime exec session or host pipe.
-            args = [
-                self._runtime,
-                "exec",
-                "-w",
-                workdir,
-                self._container_name(),
-                shell,
-                "-c",
-                f"nohup {shell} -c {shlex.quote(sh_cmd)} </dev/null >/dev/null 2>&1 &",
-            ]
-            self._run(args, check=True, timeout=self._agconfig.sandbox.exec_quick_timeout_s)
-            return
         args = [
             self._runtime,
             "exec",
@@ -1962,13 +1900,7 @@ class _ContainerBackendBase(agsandbox_backend):
         self._reset_accumulator()
 
     def stop(self) -> None:
-        from .checkpoint import CowZfsCheckpoint
-
-        checkpointer = getattr(self, "_checkpointer", None)
-        if isinstance(checkpointer, CowZfsCheckpoint):
-            checkpointer.checkpoint(self)
-        else:
-            self._stop_image()
+        self._stop_image()
 
     def _stop_image(self) -> None:
         """Hibernate the container: `docker/podman stop` it WITHOUT removing
@@ -2034,27 +1966,6 @@ class _ContainerBackendBase(agsandbox_backend):
         if stop_exc is not None:
             raise stop_exc
 
-    def _mark_runtime_checkpoint_stopped(self) -> None:
-        """Release host bookkeeping after CRIU stopped the container."""
-        from .checkpoint import CheckpointCapabilityError
-
-        if self._container_running():
-            raise CheckpointCapabilityError("CRIU checkpoint left the container running")
-        gpu_ids_to_release = (
-            list(self._real_gpu_ids) if self._virtual_gpu_count_requested > 0 else []
-        )
-        self._watched_pids = {}
-        self._baseline_pids = None
-        self._ptrace_managed_pids = set()
-        self._daemon_pids = set()
-        self._infrastructure_pids = {}
-        agprof.container_stopped(self._prof_container_label())
-        self._release_runtime_slot()
-        if gpu_ids_to_release and self._real_gpu_release_fn is not None:
-            self._real_gpu_release_fn(gpu_ids_to_release)
-            self._real_gpu_ids = []
-            self._real_gpu_holders.clear()
-
     def _provably_no_container(self) -> bool:
         """True only when the daemon definitively reports this container is
         gone. An unknown state (a failed read) is False: teardown must not
@@ -2081,24 +1992,10 @@ class _ContainerBackendBase(agsandbox_backend):
         already removed) -- a no-op in that case, aside from a GPU release
         if one was still held.
         """
-        from .checkpoint import CowZfsCheckpoint
-
-        checkpointer = getattr(self, "_checkpointer", None)
         gpu_ids_to_release = (
             list(self._real_gpu_ids) if self._virtual_gpu_count_requested > 0 else []
         )
-        if (
-            isinstance(checkpointer, CowZfsCheckpoint)
-            and checkpointer.latest is not None
-            and not getattr(self, "_checkpoint_destroying", False)
-        ):
-            # For local COW storage, discard means roll back on next use.
-            # Keep the runtime object because its metadata is part of the
-            # same private dataset as the writable filesystem and CRIU cache.
-            if self._container_running():
-                self._stop_image()
-            checkpointer.hibernated = True
-        elif self._provably_no_container():
+        if self._provably_no_container():
             agprof.container_stopped(self._prof_container_label())
             if gpu_ids_to_release and self._real_gpu_release_fn is not None:
                 self._real_gpu_release_fn(gpu_ids_to_release)
@@ -2466,12 +2363,10 @@ class _ContainerBackendBase(agsandbox_backend):
 
         checkpointer = getattr(self, "_checkpointer", None) or ImageCommitCheckpoint()
         if isinstance(tag, CheckpointHandle):
-            if tag.backend != self._agconfig.sandbox.checkpoint_backend:
+            if tag.backend != "image_commit":
                 raise ValueError("Checkpoint backend mismatch")
             checkpointer.restore(self, tag)
         else:
-            if self._agconfig.sandbox.checkpoint_backend != "image_commit":
-                raise ValueError("cow_zfs restore requires a CheckpointHandle")
             checkpointer.restore(
                 self, CheckpointHandle("image_commit", self._runtime, self._name, tag)
             )
@@ -2503,85 +2398,68 @@ class _ContainerBackendBase(agsandbox_backend):
 
     def destroy(self) -> None:
         if not self._destroyed:
-            if getattr(self, "_checkpoint_storage", None) is not None:
-                self._checkpoint_destroying = True
-                try:
-                    if self._runtime == "docker":
-                        with agprof.span("checkpoint.cleanup"):
-                            self._checkpoint_storage.destroy()
-                        self.rm_container()
-                        self._checkpoint_storage.prepared = False
-                        self._checkpoint_storage.dataset = None
-                    else:
-                        self.rm_container()
-                        with agprof.span("checkpoint.cleanup"):
-                            self._checkpoint_storage.destroy()
-                    self._destroyed = True
-                finally:
-                    self._checkpoint_destroying = False
-            else:
-                container_name = self._container_name()
+            container_name = self._container_name()
 
-                # Best-effort courtesy signal before rm_container() forces the issue
-                # -- rm -f kills everything inside the container regardless of
-                # whether this succeeds, so a failure here doesn't change what
-                # actually happens, only whether tracked processes got a chance to
-                # react first. Warn, don't raise: nothing depends on this
-                # succeeding. Kept as destroy()'s own step (not something
-                # rm_container() does) since destroy() is called from
-                # atexit/__del__ on sandboxes that may never have gone through a
-                # normal stop() first -- rm_container() alone can't assume anything
-                # already gave tracked processes this courtesy.
-                if self._watched_pids:
-                    pids = " ".join(str(p) for p in self._watched_pids)
-                    try:
-                        self._container_exec(
-                            f"kill {pids} 2>/dev/null; true",
-                            timeout=self._agconfig.sandbox.exec_quick_timeout_s,
-                            shell="sh",
-                        )
-                    except Exception as _e:
-                        # DATACOLLECTOR: append, agname via container_name -- best-effort courtesy signal, low priority.
-                        print(
-                            f"[agsandbox_backend] WARNING: failed to kill PIDs {pids} in {container_name}: {_e}"
-                        )
-
-                # rm_container() already retries and only releases the runtime
-                # slot/GPU once actually confirmed gone (see its docstring) --
-                # destroy() reuses that logic rather than keeping its own copy,
-                # since two copies of this logic risk drifting out of sync when
-                # only one gets a fix.
-                # rm_exc is raised at the end, after the image/accumulator cleanup
-                # below has still been attempted -- an unconfirmed removal must
-                # reach the caller, but shouldn't cut short cleanup that doesn't
-                # depend on it.
-                rm_exc: Exception | None = None
+            # Best-effort courtesy signal before rm_container() forces the issue
+            # -- rm -f kills everything inside the container regardless of
+            # whether this succeeds, so a failure here doesn't change what
+            # actually happens, only whether tracked processes got a chance to
+            # react first. Warn, don't raise: nothing depends on this
+            # succeeding. Kept as destroy()'s own step (not something
+            # rm_container() does) since destroy() is called from
+            # atexit/__del__ on sandboxes that may never have gone through a
+            # normal stop() first -- rm_container() alone can't assume anything
+            # already gave tracked processes this courtesy.
+            if self._watched_pids:
+                pids = " ".join(str(p) for p in self._watched_pids)
                 try:
-                    self.rm_container()
+                    self._container_exec(
+                        f"kill {pids} 2>/dev/null; true",
+                        timeout=self._agconfig.sandbox.exec_quick_timeout_s,
+                        shell="sh",
+                    )
                 except Exception as _e:
-                    rm_exc = _e
+                    # DATACOLLECTOR: append, agname via container_name -- best-effort courtesy signal, low priority.
+                    print(
+                        f"[agsandbox_backend] WARNING: failed to kill PIDs {pids} in {container_name}: {_e}"
+                    )
 
-                # Remove the checkpoint image created during this sandbox's
-                # lifetime. Best-effort: a stray dangling image costs disk space,
-                # not correctness, so this warns rather than raising.
-                if self._checkpoint_image:
-                    try:
-                        self._rmi(self._checkpoint_image, force=True)
-                    except Exception as _e:
-                        # DATACOLLECTOR: append, agname via container_name -- best-effort cleanup failure, low priority.
-                        print(
-                            f"[agsandbox_backend] WARNING: checkpoint image cleanup failed for {container_name}: {_e}"
-                        )
-                    self._checkpoint_image = None
+            # rm_container() already retries and only releases the runtime
+            # slot/GPU once actually confirmed gone (see its docstring) --
+            # destroy() reuses that logic rather than keeping its own copy,
+            # since two copies of this logic risk drifting out of sync when
+            # only one gets a fix.
+            # rm_exc is raised at the end, after the image/accumulator cleanup
+            # below has still been attempted -- an unconfirmed removal must
+            # reach the caller, but shouldn't cut short cleanup that doesn't
+            # depend on it.
+            rm_exc: Exception | None = None
+            try:
+                self.rm_container()
+            except Exception as _e:
+                rm_exc = _e
 
-                if self._accumulator_dir is not None:
-                    shutil.rmtree(self._accumulator_dir, ignore_errors=True)
-                    self._accumulator_dir = None
-                    self._accumulated_diff_path = None
+            # Remove the checkpoint image created during this sandbox's
+            # lifetime. Best-effort: a stray dangling image costs disk space,
+            # not correctness, so this warns rather than raising.
+            if self._checkpoint_image:
+                try:
+                    self._rmi(self._checkpoint_image, force=True)
+                except Exception as _e:
+                    # DATACOLLECTOR: append, agname via container_name -- best-effort cleanup failure, low priority.
+                    print(
+                        f"[agsandbox_backend] WARNING: checkpoint image cleanup failed for {container_name}: {_e}"
+                    )
+                self._checkpoint_image = None
 
-                if rm_exc is not None:
-                    raise rm_exc
-                self._destroyed = True
+            if self._accumulator_dir is not None:
+                shutil.rmtree(self._accumulator_dir, ignore_errors=True)
+                self._accumulator_dir = None
+                self._accumulated_diff_path = None
+
+            if rm_exc is not None:
+                raise rm_exc
+            self._destroyed = True
 
     def _lifecycle_tag(self) -> str:
         return f"agency/lifecycle-{self._name}".lower()

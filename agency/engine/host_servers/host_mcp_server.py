@@ -84,10 +84,8 @@ class HostMcpServer:
         data_logger: "agDataLogger",
         *,
         is_cancelled: "Callable[[], bool] | None" = None,
-        live_session: bool = False,
         context_view: "ContextView | None" = None,
     ) -> None:
-        self._live_session = live_session
         # The skill run's own LLM context, for tools that ask for it
         # (agency/tools/context_tools.py).
         self._context_view = context_view
@@ -159,7 +157,7 @@ class HostMcpServer:
             self._register_tool(server, tool)
 
         self._mcp_server = server
-        return build_http_app(server, live_session=self._live_session)
+        return build_http_app(server)
 
     def lifespan_context(self, app: "Starlette") -> "AbstractAsyncContextManager[None] | None":
         return app.router.lifespan_context(app)

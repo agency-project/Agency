@@ -36,8 +36,7 @@ uv run pre-commit run --all-files
 Pre-commit can modify files; review the resulting diff. Some tests require
 Linux, container images, or installed harness binaries. Live tests have
 explicit environment opt-ins in their test files; report skips and setup
-limitations. Model smoke tests make paid API calls. Optional checkpoint host
-provisioning is unnecessary for unit tests or the native quickstart.
+limitations. Model smoke tests make paid API calls.
 
 ## Submit a contribution
 

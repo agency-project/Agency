@@ -27,8 +27,6 @@ same test for a second backend, move it up a tier and parametrize it instead.
 | `test_base_gpu_lease.py` | Real-GPU lease bookkeeping every backend inherits from `agsandbox_backend`; each test runs for chroot, docker and podman (mocks only). |
 | `test_hibernation_liveness.py` | Background-process liveness logic in the base class. |
 | `test_pid_diagnostics.py`, `test_layer_squash.py` | Pure helper modules (`pid_diagnostics`, `_layer_squash`); no backend involved. |
-| `test_cow_zfs.py`, `test_cow_zfs_fast_resume.py` | `cow_zfs` checkpoint units: the runtime-independent parts, parametrized over docker/podman. The per-runtime halves are in the backend files. |
-| `test_cow_zfs_linux.py`, `test_cow_zfs_criu_linux.py`, `test_harness_checkpoint_matrix_linux.py` | Opt-in tests against real ZFS/CRIU; the runtime comes from `AGENCY_TEST_RUNTIME`. Gated by their own environment variables. |
 
 Outside this directory: `tests/test_agsandbox.py` (facade tests over a mock
 backend, plus GPU/CPU/memory detection and the resource pool),

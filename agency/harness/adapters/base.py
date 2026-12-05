@@ -35,10 +35,6 @@ def _discard_cli_log(_payload: dict) -> None:
     return
 
 
-def _run_one_pty_execution(_key: object, factory: Callable[[], object], prompt: str):
-    return factory().run(prompt)
-
-
 def fetch_context_limit(
     harness_base_url: str, token: str, *, timeout_s: float = 10.0
 ) -> "int | None":
@@ -111,11 +107,6 @@ class AdapterRuntime:
     # Register an attempt-local delivery function. False means the caller must
     # queue the message; True requires native prompt acceptance, not a buffer write.
     register_redirect: "Callable[[Callable[[str], bool]], None]" = _discard_control_handle
-    # The daemon supplies a retaining runner only for optional CRIU fast
-    # resume.  Direct callers and the default lifecycle stay invocation scoped.
-    run_pty_execution: "Callable[[object, Callable[[], object], str], AttemptResult]" = (
-        _run_one_pty_execution
-    )
     # Records a part of the log the harness CLI wrote itself in the per-agent data log.
     record_cli_log: "Callable[[dict], None]" = _discard_cli_log
     # In CLI mode the CLI owns the caller's terminal and the attempt ends when

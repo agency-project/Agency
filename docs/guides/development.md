@@ -29,8 +29,8 @@ For example import and documentation coverage:
 uv run pytest tests/test_examples.py
 ```
 
-Operational references remain at [host setup](host-setup.md),
-[checkpoint configuration](checkpoints.md), and
+Operational references remain at
+[checkpoint configuration](checkpoints.md) and
 [profiling and trace artifacts](profiling.md#raw-trace-artifacts). Benchmark instructions stay in
 their external directories. `scripts/agency-bench` uses `~/Documents/benchmarks/`
 by default; set `AGENCY_BENCHMARKS_DIR` to use a different location.

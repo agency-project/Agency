@@ -58,7 +58,7 @@ print(payload["summary"])
 | `Agent.save_all(directory=None)` | Saves live agents sequentially; returns paths. Default `agency_runs/saves`. |
 | `Agent.load_all(directory=None, agconfig=None)` | Loads sorted `*.ckpt`; returns agents. Reuses already-live agents of the saved name instead of replacing them. Supplied config is used for newly loaded agents. |
 
-Saved LLM metadata omits API keys and AWS credentials; the whole configuration is not saved. Transcripts, session blobs and filesystem contents can still contain application data. Host mounts are external to the checkpoint. Image-based Docker/Podman saves require a compatible target runtime/image; chroot saves restore with chroot. No universal cross-host portability guarantee. `cow_zfs` does not support portable agent save/export/fork; see [checkpoint restrictions](sandboxes.md#checkpoint-backends).
+Saved LLM metadata omits API keys and AWS credentials; the whole configuration is not saved. Transcripts, session blobs and filesystem contents can still contain application data. Host mounts are external to the checkpoint. Image-based Docker/Podman saves require a compatible target runtime/image; chroot saves restore with chroot. No universal cross-host portability guarantee.
 
 ## Source reference
 
