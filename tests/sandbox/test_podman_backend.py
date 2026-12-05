@@ -143,7 +143,7 @@ class TestLocateLayerDiffDir:
             diff_dir = sb._locate_layer_diff_dir(layers[-1])
             assert diff_dir is not None, f"failed to locate diff dir for {layers[-1]}"
             assert (diff_dir / "tmp" / "locate.txt").is_file()
-            assert (diff_dir / "tmp" / "locate.txt").read_text() == "locate-marker"
+            assert (diff_dir / "tmp" / "locate.txt").read_text() == "locate-marker\n"
         finally:
             subprocess.run(["podman", "rm", "-f", name], capture_output=True)
             subprocess.run(["podman", "rmi", "-f", tag], capture_output=True)

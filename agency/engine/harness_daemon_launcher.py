@@ -440,7 +440,7 @@ def ensure_harness_daemon(
     log_path = _daemon_log_path(engine_name)
     if on_host:
         log_path = str(_host_daemon_log_path(sandbox, engine_name))
-        _preclaim_host_daemon_log(sandbox, engine_name)
+    _preclaim_host_daemon_log(sandbox, engine_name)
 
     if on_host:
         return _launch_host_daemon(
