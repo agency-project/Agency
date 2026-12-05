@@ -172,8 +172,9 @@ jobs:
   # boot a sandbox per harness and backend, take as long as all the rest together, so
   # they have a runner of their own. test_golden_execution drives a real sandbox per
   # harness-backend cell and needs the installed harness CLIs and the chroot template,
-  # so it is a runner of its own too; the remaining general tests are pure units over
-  # mocks and need none of that setup. The interactive tests run in the job after this.
+  # so it is a runner of its own too; the remaining general tests are units over mocks
+  # (plus the provenance test, which needs the codex CLI) and need no chroot setup.
+  # The interactive tests run in the job after this.
   general:
     # Shown as "integration", "general_golden" and "general_fast", one check per shard.
     name: ${{ matrix.shard }}
@@ -182,19 +183,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
+           # The recorded-replay integration tests boot a real sandbox per
+           # harness and backend (chroot included), so they need the harness
+           # CLIs and the chroot backend prerequisites.
           - shard: integration
             paths: tests/integration
-           # test_golden_execution needs the harness CLIs (its cells fail rather
-           # than skip under CI) and runs chroot cells, so it keeps the heavy setup.
+            needs_harnesses: "true"
+            needs_chroot: "true"
+           # test_golden_execution drives a real sandbox per harness-backend
+           # cell and needs the installed harness CLIs and the chroot template.
           - shard: general_golden
             paths: tests/test_golden_execution.py
             needs_harnesses: "true"
             needs_chroot: "true"
-           # The rest of the general tests are units over mocks: no harness CLIs,
-           # no chroot template.
+           # The remaining general tests are units over mocks, except the
+           # provenance test, which fails (never skips) without the codex CLI
+           # installed -- so harnesses yes, but no chroot steps.
           - shard: general_fast
             paths: tests --ignore=tests/sandbox --ignore=tests/harness --ignore=tests/integration --ignore=tests/interactive --ignore=tests/test_golden_execution.py
-            needs_harnesses: "false"
+            needs_harnesses: "true"
             needs_chroot: "false"
     steps:
       - uses: actions/checkout@v4

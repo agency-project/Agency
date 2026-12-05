@@ -16,9 +16,10 @@ fakes and adapters.
 
 Everything outside tests/sandbox and tests/harness runs with pytest-xdist in
 three separate checks named by directory or file in the workflow, so it needs
-no shard list: "integration" (tests/integration), "general_golden"
-(tests/test_golden_execution.py, which drives real sandboxes and needs the
-installed harness CLIs) and "general_fast" (the remaining unit tests).
+no shard list: "integration" (tests/integration) and "general_golden"
+(tests/test_golden_execution.py), which both drive real sandboxes and need
+the installed harness CLIs, and "general_fast" (the remaining unit tests,
+which need no chroot backend setup).
 """
 
 from __future__ import annotations
