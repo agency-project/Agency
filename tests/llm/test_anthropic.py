@@ -1239,6 +1239,28 @@ class TestFormatStreamToAgency:
         assert citation_items[0]["block_type"] == "text"
         assert citation_items[0]["citations"] == [{"url": "http://x"}]
 
+    def test_a_delta_kind_the_backend_does_not_read_stays_on_the_metadata_block(self):
+        unread = _SdkObj(type="future_delta", payload="UNREAD_TOKEN")
+        stream = [
+            _ev(type="message_start", message=_ev(usage=_ev(input_tokens=1))),
+            _ev(type="content_block_start", index=0, content_block=_ev(type="text", text="")),
+            _ev(type="content_block_delta", index=0, delta=unread),
+            _ev(type="content_block_stop", index=0),
+        ]
+        items = list(_AnthropicBackend(_cfg())._format_stream_to_agency(iter(stream)))
+        metadata = [i for i in items if i.get("block_type") == "metadata"]
+        assert "UNREAD_TOKEN" in str(metadata[0]["data"]["raw_events"])
+
+    def test_a_tool_input_delta_with_no_open_tool_call_stays_on_the_metadata_block(self):
+        stray = _SdkObj(type="input_json_delta", partial_json="STRAY_TOKEN")
+        stream = [
+            _ev(type="message_start", message=_ev(usage=_ev(input_tokens=1))),
+            _ev(type="content_block_delta", index=3, delta=stray),
+        ]
+        items = list(_AnthropicBackend(_cfg())._format_stream_to_agency(iter(stream)))
+        metadata = [i for i in items if i.get("block_type") == "metadata"]
+        assert "STRAY_TOKEN" in str(metadata[0]["data"]["raw_events"])
+
     def test_thinking_delta_emits_reasoning_item(self):
         stream = [
             _ev(type="message_start", message=_ev(usage=None)),

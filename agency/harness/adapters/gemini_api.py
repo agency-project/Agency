@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import anyio
 import base64
+import copy
 import binascii
 import json
 import uuid
@@ -29,6 +30,13 @@ from functools import partial
 from fastapi import Request
 
 from ...llm.message_store import request_envelope_parts, with_tool_schema
+from ...llm.portable_content import (
+    BLOCK_BOOKKEEPING_FIELDS,
+    block_remainder,
+    foreign_block_fields_from_agency,
+    provider_envelope,
+    remainder,
+)
 from ..common import extract_bearer_token
 from ...native_harness.usage import prompt_tokens
 from .streaming import start_streaming_response, stream_response, upstream_error
@@ -38,6 +46,43 @@ from .streaming import start_streaming_response, stream_response, upstream_error
 GEMINI_KEEPALIVE_FRAME = 'data: {"candidates": []}\r\n\r\n'
 _NATIVE_PREFIX = "gemini_"
 _KNOWN_PART_KEYS = {"text", "thought", "thoughtSignature", "functionCall", "functionResponse"}
+
+# Slots of the Agency blocks this seam builds. A part field named like one of
+# them rides under the dialect's prefix and is restored on the way back.
+_BLOCK_SLOTS = ("type", "index", "signature", "function_extra", *BLOCK_BOOKKEEPING_FIELDS)
+_TEXT_BLOCK_SLOTS = (*_BLOCK_SLOTS, "text")
+_TOOL_USE_BLOCK_SLOTS = (*_BLOCK_SLOTS, "id", "name", "arguments")
+_TOOL_RESULT_BLOCK_SLOTS = (*_BLOCK_SLOTS, "tool_call_id", "text", "raw_content")
+# Agency block types a Gemini part can stand for; any other block rides as a
+# response field instead of being dropped.
+_PART_BLOCK_TYPES = ("text", "thinking", "tool_use", "metadata")
+
+
+def _block_fields_from_part(part: dict, slots, *consumed: str) -> dict:
+    """Every field of a Gemini part the translation does not consume, ready to
+    ride on an Agency block under its own name."""
+    fields = {}
+    for name, value in remainder(part, *consumed).items():
+        fields[_NATIVE_PREFIX + name if name in slots else name] = value
+    return copy.deepcopy(fields)
+
+
+def _part_fields_from_agency_block(block: dict, slots, *consumed: str) -> dict:
+    """The reverse: the fields of an Agency block that ride on a Gemini part,
+    a collision-renamed field restored to its wire name."""
+    fields = {}
+    for name, value in block_remainder(block, *consumed).items():
+        bare = name[len(_NATIVE_PREFIX) :]
+        fields[bare if name.startswith(_NATIVE_PREFIX) and bare in slots else name] = value
+    return copy.deepcopy(fields)
+
+
+def _function_object_extra(function: dict, *consumed: str) -> dict:
+    """The fields of a part's functionCall or functionResponse beyond the ones
+    the Agency block holds, in the slot every dialect carries them in."""
+    extra = copy.deepcopy(remainder(function, *consumed))
+    return {"function_extra": extra} if extra else {}
+
 
 _FINISH_REASON = {"max_tokens": "MAX_TOKENS", "refusal": "SAFETY"}
 
@@ -108,12 +153,22 @@ def _lower_schema_types(schema):
     return schema
 
 
-def _gemini_tools_to_agency(tools) -> "list[dict] | None":
+def _gemini_tools_to_agency(tools) -> "tuple[list[dict] | None, dict]":
+    """Agency's neutral tool list for the harness's tools, and the consumed
+    originals: an entry with no function declarations (a built-in such as
+    googleSearch) has no neutral form at all, so the original list stays on
+    record rather than being dropped."""
     converted = []
+    every_entry_translated = True
     for tool in tools or []:
-        if not isinstance(tool, dict):
+        declarations = tool.get("functionDeclarations") if isinstance(tool, dict) else None
+        if not declarations:
+            every_entry_translated = False
             continue
-        for decl in tool.get("functionDeclarations") or []:
+        # What a tools entry says beside its declarations (a built-in tool such
+        # as googleSearch, and anything added later) rides on its functions.
+        entry_fields = remainder(tool, "functionDeclarations")
+        for decl in declarations:
             if "parametersJsonSchema" in decl:
                 parameters = decl["parametersJsonSchema"]
             else:
@@ -127,17 +182,33 @@ def _gemini_tools_to_agency(tools) -> "list[dict] | None":
             function["name"] = decl.get("name", "")
             function["description"] = decl.get("description", "")
             function["parameters"] = parameters or {"type": "object", "properties": {}}
-            converted.append({"type": "function", "function": function})
-    return converted or None
+            converted_tool = {"type": "function", "function": function}
+            if entry_fields:
+                converted_tool["gemini_tool_fields"] = copy.deepcopy(entry_fields)
+            converted.append(converted_tool)
+    consumed_originals = {} if every_entry_translated else {"tools": copy.deepcopy(tools)}
+    return converted or None, consumed_originals
 
 
-def _gemini_tool_choice_to_agency(tool_config):
+def _gemini_tool_choice_to_agency(tool_config) -> "tuple[object, dict]":
+    """Agency's neutral tool_choice for the harness's toolConfig, and what the
+    neutral form cannot hold: the rest rides in the request envelope under this
+    dialect's own name, so a backend speaking the dialect sends it back and
+    nothing is lost."""
     config = (tool_config or {}).get("functionCallingConfig") or {}
+    fields = {
+        **copy.deepcopy(remainder(tool_config or {}, "functionCallingConfig")),
+        **copy.deepcopy(remainder(config, "mode")),
+    }
     mode = _FUNCTION_CALLING_MODE.get(str(config.get("mode", "")).upper())
     names = config.get("allowedFunctionNames") or []
+    choice = mode
     if mode == "required" and len(names) == 1:
-        return {"type": "function", "function": {"name": names[0]}}
-    return mode
+        # The one-name form is exactly Agency's named-function tool_choice.
+        fields.pop("allowedFunctionNames", None)
+        choice = {"type": "function", "function": {"name": names[0]}}
+    envelope_fields = {f"{_NATIVE_PREFIX}tool_choice_fields": fields} if fields else {}
+    return choice, envelope_fields
 
 
 def _response_text(response) -> str:
@@ -171,6 +242,15 @@ def _usage_to_gemini(usage: "dict | None", scale: float = 1.0) -> dict:
     if prompt.cache_read:
         meta["cachedContentTokenCount"] = round(prompt.cache_read * scale)
     return meta
+
+
+def _response_envelope(message: dict) -> dict:
+    """The provider's response fields and the blocks no Gemini part can stand
+    for, to ride on the response."""
+    return {
+        **provider_envelope(message),
+        **foreign_block_fields_from_agency(message, *_PART_BLOCK_TYPES, own_prefix=_NATIVE_PREFIX),
+    }
 
 
 class GeminiApiProtocol:
@@ -257,14 +337,20 @@ class GeminiApiProtocol:
         self, raw_request: dict, headers=None, query_params=None
     ) -> dict:
         messages: "list[dict]" = []
-        system = raw_request.get("systemInstruction") or raw_request.get("system_instruction")
+        system_key = next(
+            (key for key in ("systemInstruction", "system_instruction") if key in raw_request), None
+        )
+        system = raw_request.get(system_key) if system_key else None
         if isinstance(system, dict):
-            texts = [p.get("text", "") for p in system.get("parts") or [] if "text" in p]
-            if texts:
+            blocks: "list[dict]" = []
+            for part in system.get("parts") or []:
+                blocks.append(self._part_block_to_agency(part, len(blocks)))
+            if blocks:
                 messages.append(
                     {
+                        **copy.deepcopy(remainder(system, "parts", "role")),
                         "role": "system",
-                        "blocks": [{"type": "text", "index": 0, "text": "\n".join(texts)}],
+                        "blocks": blocks,
                     }
                 )
 
@@ -272,16 +358,20 @@ class GeminiApiProtocol:
         unanswered: "dict[str, list[str]]" = {}
         for turn, content in enumerate(raw_request.get("contents") or []):
             role = "assistant" if content.get("role") == "model" else "user"
+            message_fields = copy.deepcopy(remainder(content, "role", "parts"))
             blocks: "list[dict]" = []
             for position, part in enumerate(content.get("parts") or []):
                 if not isinstance(part, dict):
                     continue
-                signature = _decode_signature(part.get("thoughtSignature"))
                 if "functionCall" in part:
                     call = part["functionCall"] or {}
                     call_id = call.get("id") or f"call_{turn}_{position}"
                     unanswered.setdefault(call.get("name", ""), []).append(call_id)
                     block = {
+                        **_block_fields_from_part(
+                            part, _TOOL_USE_BLOCK_SLOTS, "functionCall", "thoughtSignature"
+                        ),
+                        **_function_object_extra(call, "id", "name", "args"),
                         "type": "tool_use",
                         "index": len(blocks),
                         "id": call_id,
@@ -299,9 +389,17 @@ class GeminiApiProtocol:
                         call_id = pending.pop(0) if pending else f"call_{turn}_{position}"
                     messages.append(
                         {
+                            **message_fields,
                             "role": "tool",
                             "blocks": [
                                 {
+                                    **_block_fields_from_part(
+                                        part,
+                                        _TOOL_RESULT_BLOCK_SLOTS,
+                                        "functionResponse",
+                                        "thoughtSignature",
+                                    ),
+                                    **_function_object_extra(response, "id", "name", "response"),
                                     "type": "tool_result",
                                     "index": 0,
                                     "tool_call_id": call_id,
@@ -311,55 +409,80 @@ class GeminiApiProtocol:
                         }
                     )
                     continue
-                elif "text" in part:
-                    block = {
-                        "type": "thinking" if part.get("thought") else "text",
-                        "index": len(blocks),
-                        "text": part.get("text") or "",
-                    }
                 else:
-                    kind = next((k for k in part if k not in _KNOWN_PART_KEYS), "part")
-                    block = {
-                        "type": f"{_NATIVE_PREFIX}{kind}",
-                        "index": len(blocks),
-                        "data": part,
-                    }
-                    signature = None
-                if signature:
+                    block = self._part_block_to_agency(part, len(blocks))
+                signature = _decode_signature(part.get("thoughtSignature"))
+                # A part this seam does not model rides whole, signature and
+                # all, so it needs no slot of its own.
+                if signature and not block["type"].startswith(_NATIVE_PREFIX):
                     block["signature"] = signature
                 blocks.append(block)
             if blocks:
-                messages.append({"role": role, "blocks": blocks})
+                messages.append({**message_fields, "role": role, "blocks": blocks})
 
+        translated = {"contents", "tools", "toolConfig", "tool_config"} | (
+            {system_key} if system_key else set()
+        )
         extra, consumed, fwd_headers, query = request_envelope_parts(
-            {k: v for k, v in raw_request.items() if k not in _TRANSLATED_REQUEST_FIELDS},
+            remainder(raw_request, *translated),
             headers,
-            {k: v for k, v in (query_params or {}).items() if k not in _ROUTE_QUERY_PARAMS},
+            remainder(dict(query_params or {}), *_ROUTE_QUERY_PARAMS),
         )
         for key in _GEMINI_ONLY_REQUEST_FIELDS & extra.keys():
             consumed[key] = extra.pop(key)
+        tool_config = raw_request.get("toolConfig") or raw_request.get("tool_config")
+        tool_choice, tool_choice_fields = _gemini_tool_choice_to_agency(tool_config)
+        tools, consumed_tools = _gemini_tools_to_agency(raw_request.get("tools"))
+        consumed.update(consumed_tools)
         return {
             "messages": with_tool_schema(
                 messages,
-                _gemini_tools_to_agency(raw_request.get("tools")),
-                _gemini_tool_choice_to_agency(
-                    raw_request.get("toolConfig") or raw_request.get("tool_config")
-                ),
+                tools,
+                tool_choice,
                 extra or None,
                 consumed or None,
                 fwd_headers or None,
                 query or None,
+                tool_choice_fields or None,
             )
+        }
+
+    @staticmethod
+    def _part_block_to_agency(part: dict, index: int) -> dict:
+        """One Agency block for a Gemini part that is not a function call or
+        response: text, the model's own thinking, or a part kind this seam does
+        not model, which rides whole."""
+        if not isinstance(part, dict):
+            return {"type": f"{_NATIVE_PREFIX}part", "index": index, "data": part}
+        if "text" in part:
+            thought = part.get("thought")
+            consumed = ("text", "thoughtSignature") + (("thought",) if thought else ())
+            return {
+                **_block_fields_from_part(part, _TEXT_BLOCK_SLOTS, *consumed),
+                "type": "thinking" if thought else "text",
+                "index": index,
+                "text": part.get("text") or "",
+            }
+        kind = next((k for k in part if k not in _KNOWN_PART_KEYS), "part")
+        return {
+            "type": f"{_NATIVE_PREFIX}{kind}",
+            "index": index,
+            "data": copy.deepcopy(part),
         }
 
     def _parts_from_agency(self, message: dict) -> "list[dict]":
         parts = []
         for b in message.get("blocks", []):
             kind = b.get("type")
-            if kind == "text":
-                part = {"text": b.get("text", "")}
-            elif kind == "thinking":
-                part = {"text": b.get("text", ""), "thought": True}
+            if kind in ("text", "thinking"):
+                part = {
+                    **_part_fields_from_agency_block(
+                        b, _TEXT_BLOCK_SLOTS, "type", "text", "signature"
+                    ),
+                    "text": b.get("text", ""),
+                }
+                if kind == "thinking":
+                    part["thought"] = True
             elif kind == "tool_use":
                 try:
                     args = json.loads(b.get("arguments") or "{}")
@@ -368,14 +491,31 @@ class GeminiApiProtocol:
                 if not isinstance(args, dict):
                     args = {"value": args}
                 part = {
-                    "functionCall": {"id": b.get("id", ""), "name": b.get("name", ""), "args": args}
+                    **_part_fields_from_agency_block(
+                        b,
+                        _TOOL_USE_BLOCK_SLOTS,
+                        "type",
+                        "id",
+                        "name",
+                        "arguments",
+                        "signature",
+                        "function_extra",
+                    ),
+                    "functionCall": {
+                        **copy.deepcopy(b.get("function_extra") or {}),
+                        "id": b.get("id", ""),
+                        "name": b.get("name", ""),
+                        "args": args,
+                    },
                 }
             elif isinstance(kind, str) and kind.startswith(_NATIVE_PREFIX):
                 data = b.get("data")
                 if isinstance(data, dict):
-                    parts.append(data)
+                    parts.append(copy.deepcopy(data))
                 continue
             else:
+                # No Gemini part stands for this block; it rides as a response
+                # field instead (see _response_envelope).
                 continue
             signature = _encode_signature(b.get("signature"))
             if signature:
@@ -399,19 +539,12 @@ class GeminiApiProtocol:
             "modelVersion": model,
             "responseId": uuid.uuid4().hex,
         }
-        # The provider's own response envelope rides whole: every field of the
-        # raw result this translation does not itself replace.
-        for block in message.get("blocks", []):
-            if block.get("type") != "metadata":
-                continue
-            data = block.get("data")
-            for fragment in data if isinstance(data, list) else [data]:
-                if isinstance(fragment, dict):
-                    for key, value in fragment.items():
-                        response.setdefault(key, value)
-        for key, value in agency_response.items():
-            if key not in ("message", "usage", "stop_reason"):
-                response[key] = value
+        # The provider's own response fields, and the blocks no part stands
+        # for, fill in what this response does not define.
+        for key, value in _response_envelope(message).items():
+            response.setdefault(key, value)
+        for key, value in remainder(agency_response, "message", "usage", "stop_reason").items():
+            response[key] = value
         return response
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str, usage_scale: float = 1.0):

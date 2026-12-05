@@ -602,18 +602,23 @@ class agllm:
                 for b in blocks:
                     if b["type"] != "tool_use":
                         continue
-                    tool_call = {
-                        "id": b["id"],
-                        "type": "function",
-                        "function": {"name": b["name"], "arguments": b["arguments"]},
-                    }
                     # Every other field of the tool_use block rides on the
                     # tool call under its own name (Gemini's thought-
                     # signature carrier extra_content and future fields).
-                    for key, value in b.items():
-                        if key not in ("type", "index", "id", "name", "arguments"):
-                            tool_call[key] = value
-                    tool_calls.append(tool_call)
+                    tool_calls.append(
+                        {
+                            **portable_content.block_remainder(
+                                b, "type", "id", "name", "arguments", "function_extra"
+                            ),
+                            "id": b["id"],
+                            "type": "function",
+                            "function": {
+                                "name": b["name"],
+                                "arguments": b["arguments"],
+                                **(b.get("function_extra") or {}),
+                            },
+                        }
+                    )
                 # Chat Completions permits null assistant content only when
                 # the same message carries a tool call. Responses-style
                 # clients can emit metadata-only assistant turns after their

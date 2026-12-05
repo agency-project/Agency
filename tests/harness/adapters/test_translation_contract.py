@@ -269,13 +269,28 @@ def test_agency_to_harness_preserves_the_response(harness):
     assert "suggest_outfit" in rendered and "call2" in rendered
 
 
+def _wire_content(harness: str, out: dict):
+    """The model-visible content of a harness's wire response: the place a
+    block becomes something the CLI renders as part of the turn."""
+    dialect = HARNESS_DIALECT[harness]
+    if dialect == "C":
+        return [choice.get("message") for choice in out.get("choices") or []]
+    if dialect == "A":
+        return out.get("content")
+    if dialect == "R":
+        return out.get("output")
+    return [(c.get("content") or {}).get("parts") for c in out.get("candidates") or []]
+
+
 @pytest.mark.parametrize("harness", HARNESSES)
-def test_agency_to_harness_drops_foreign_dialect_blocks(harness):
-    """A block prefixed for another dialect never reaches a harness's wire."""
+def test_agency_to_harness_keeps_a_foreign_dialect_block_out_of_the_content(harness):
+    """A block prefixed for another dialect is never rendered as a harness's
+    own content -- and is never dropped either: it rides as a response field,
+    so the next request can carry it back."""
     from tests.llm.corpus import chatcompletions_refusal
 
     # The Chat Completions refusal block is foreign to every harness dialect
-    # except opencode's own (C), where it is native and must survive.
+    # except opencode's own (C), where it is native content.
     response = dict(_agency_assistant_response())
     response["message"] = {
         "role": "assistant",
@@ -285,12 +300,13 @@ def test_agency_to_harness_drops_foreign_dialect_blocks(harness):
         ],
     }
     out = _adapter(harness)._format_context_agency_to_harness(response, "m")
-    rendered = json.dumps(out, default=str)
+    content = json.dumps(_wire_content(harness, out), default=str)
     if HARNESS_DIALECT[harness] == "C":
-        assert "cannot help with that" in rendered
+        assert "cannot help with that" in content
     else:
-        assert "cannot help with that" not in rendered
-    assert "usable text" in rendered
+        assert "cannot help with that" not in content
+    assert "cannot help with that" in json.dumps(out, default=str)
+    assert "usable text" in content
 
 
 @pytest.mark.parametrize("harness", HARNESSES)

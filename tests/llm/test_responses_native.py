@@ -7,7 +7,7 @@ import openai
 import pytest
 from agency.configs.agconfig import agconfig, llmconfig
 from agency.llm.agllm import agllm
-from agency.llm.responses_native import context_from_request
+from agency.llm.responses_native import request_to_agency
 from agency.harness.adapters.codex import CodexAdapter
 
 
@@ -154,7 +154,7 @@ def test_native_sdk_no_hidden_retries(monkeypatch, stream, status):
 
     backend, _ = setup_backend(monkeypatch, handler)
     kwargs = backend._format_context_agency_to_backend(
-        context_from_request({"model": "gpt-6.1-sol", "input": "hi"})
+        request_to_agency({"model": "gpt-6.1-sol", "input": "hi"})
     )
     with pytest.raises(openai.APIStatusError) as error:
         (backend._call_backend_stream if stream else backend._call_backend)(kwargs)
@@ -227,7 +227,7 @@ def test_native_all_stream_events_exact(monkeypatch, terminal):
 
     backend, adapter = setup_backend(monkeypatch, handler)
     kwargs = backend._format_context_agency_to_backend(
-        context_from_request({"model": "gpt-6.1-sol", "input": "hi"})
+        request_to_agency({"model": "gpt-6.1-sol", "input": "hi"})
     )
     stream, client = backend._call_backend_stream(kwargs)
     try:
@@ -272,7 +272,7 @@ def test_native_nonterminal_stream_is_replayed_without_host_error_or_retry(monke
 
     backend, adapter = setup_backend(monkeypatch, handler)
     kwargs = backend._format_context_agency_to_backend(
-        context_from_request({"model": "gpt-6.1-sol", "input": "hi"})
+        request_to_agency({"model": "gpt-6.1-sol", "input": "hi"})
     )
     stream, client = backend._call_backend_stream(kwargs)
     try:

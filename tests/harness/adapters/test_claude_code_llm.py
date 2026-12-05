@@ -59,13 +59,43 @@ def test_harness_to_agency_text_citations_preserved():
 
 
 def test_harness_to_agency_system_as_block_list():
+    """One block per part: joining them would lose what a part says besides
+    its text, and the backends concatenate the text again on their own wire."""
     body = {
         "model": "m",
-        "system": [{"type": "text", "text": "part one"}, {"type": "text", "text": " part two"}],
+        "system": [
+            {"type": "text", "text": "part one", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": " part two"},
+        ],
         "messages": [{"role": "user", "content": "hi"}],
     }
     agency = _backend()._format_context_harness_to_agency(body)
-    assert _chat_of(agency)[0] == {"role": "system", "blocks": [_text_block("part one part two")]}
+    assert _chat_of(agency)[0] == {
+        "role": "system",
+        "blocks": [
+            {
+                "type": "text",
+                "index": 0,
+                "text": "part one",
+                "cache_control": {"type": "ephemeral"},
+            },
+            {"type": "text", "index": 1, "text": " part two"},
+        ],
+    }
+
+
+def test_harness_to_agency_system_keeps_a_part_kind_it_does_not_model():
+    body = {
+        "model": "m",
+        "system": [{"type": "text", "text": "hi"}, {"type": "holobeam", "payload": "keep me"}],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    agency = _backend()._format_context_harness_to_agency(body)
+    assert _chat_of(agency)[0]["blocks"][1] == {
+        "type": "anthropic_holobeam",
+        "index": 1,
+        "data": {"type": "holobeam", "payload": "keep me"},
+    }
 
 
 def test_harness_to_agency_assistant_tool_use():

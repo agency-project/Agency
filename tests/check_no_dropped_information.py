@@ -33,6 +33,7 @@ Allowed shapes (the structural alternative):
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from pathlib import Path
 
@@ -58,6 +59,10 @@ MESSAGE_FILES = (
     "agency/harness/adapters/opencode.py",
     "agency/harness/adapters/openai_chat_completions.py",
     "agency/harness/adapters/streaming.py",
+    "agency/harness/adapters/antigravity.py",
+    "agency/llm/gemini.py",
+    "agency/llm/zai.py",
+    "agency/native_harness/llm_client.py",
 )
 
 # Prefixes that exist so unknown blocks can ride; membership tests against
@@ -75,24 +80,123 @@ TOTAL_CARRY_CALLS = {
     "split_tool_schema",  # reads back tools/tool_choice/extra
 }
 
-# Function names on both sides of a translation seam. A named-key read on the
-# whole-payload parameter inside one of these requires a total carry.
-TRANSLATION_FUNCTIONS = {
-    "_format_context_harness_to_agency",
-    "_format_context_agency_to_backend",
-    "_format_context_backend_to_agency",
-    "_format_context_agency_to_harness",
-    "request_to_agency",
-    "request_from_agency",
-    "context_from_request",
-    "native_result",
+# Every wire dialect Agency translates to and from, plus the two ends of the
+# pipeline. Agency's own format is always the other side of a seam.
+_WIRES = "anthropic|chatcompletions|responses|converse|gemini|harness|backend|wire|prefixed"
+
+# A translation seam declares its direction in its name, because the direction
+# decides the rule:
+#
+#   <what>_to_agency, <what>_from_<wire>   the target is Agency's own format.
+#       Nothing may be left behind: a field this seam does not carry is gone
+#       from the record, and no later seam can put it back.
+#   <what>_from_agency, <what>_to_<wire>   the target is a wire outside Agency.
+#       A field the wire has no slot for may be left off it; the original
+#       stays recorded (see tests/preservation_policy.py).
+#
+# Only the first kind is checked here.
+TO_AGENCY = re.compile(rf"to_agency|_from_(?:{_WIRES})(?:_|$)")
+FROM_AGENCY = re.compile(rf"from_agency|_to_(?:{_WIRES})(?:_|$)")
+
+# Functions whose name cannot carry a wire's name because no single wire is
+# their source: the host's own assembly of a provider stream.
+TO_AGENCY_BY_NAME = {"accumulate_stream_item_to_agency"}
+
+# Helpers that build one of Agency's own blocks from values already taken out
+# of a payload, so there is no payload of their own to carry.
+BLOCK_CONSTRUCTORS = {"_image_block", "_document_block", "_tag_metadata_block", "add_block"}
+
+# What makes a function a translation seam at all. One that matches must say
+# which way it runs; check_direction_is_declared enforces that.
+TRANSLATION_FUNCTION_PATTERN = re.compile(
+    r"^_?format_|_to_agency|from_agency|_to_blocks?$|_block$|_blocks$|_block_of$"
+    r"|_block_fields$|_items$|_item_deltas$"
+    rf"|_(?:to|from)_(?:{_WIRES})(?:_|$)"
+)
+
+
+def is_translation_function(name: str) -> bool:
+    return name in TO_AGENCY_BY_NAME or bool(TRANSLATION_FUNCTION_PATTERN.search(name))
+
+
+def translates_to_agency(name: str) -> bool:
+    if name in TO_AGENCY_BY_NAME:
+        return True
+    return bool(TO_AGENCY.search(name)) and not FROM_AGENCY.search(name)
+
+
+def translates_from_agency(name: str) -> bool:
+    if name in TO_AGENCY_BY_NAME:
+        return False
+    return bool(FROM_AGENCY.search(name)) and not TO_AGENCY.search(name)
+
+
+# Serialization of a foreign object into a plain dict is the one place a
+# payload is read field by field, because it has to be whole to be carried.
+SERIALIZATION_FUNCTIONS = {"_serialize_sdk_object", "_bytes_to_jsonable"}
+
+# Containers that record a payload for the data logger. Using the payload in
+# one of them is not carrying it onward.
+RECORD_BLOCK_TYPES = {"metadata"}
+
+_NOT_A_SEAM = SERIALIZATION_FUNCTIONS | BLOCK_CONSTRUCTORS
+
+# Named reads kept on purpose, each with the reason the value is not lost.
+# The check warns instead of failing, so the site stays visible and has to be
+# justified again whenever the code around it moves. Prefer carrying the
+# payload: an entry here is a promise that something else carries it.
+ALLOWED_NAMED_READS: "dict[tuple[str, str], str]" = {
+    (
+        "agency/llm/anthropic.py",
+        "_response_usage_and_stop_reason",
+    ): "usage and stop_reason are consumed into Agency's own fields; the response itself rides whole on the metadata block",
+    (
+        "agency/llm/bedrock.py",
+        "_converse_usage_and_stop_reason",
+    ): "usage and stopReason are consumed into Agency's own fields; the response itself rides whole on the metadata block",
+    (
+        "agency/llm/bedrock.py",
+        "_record_converse_unknown_fragment",
+    ): "the buffer is Agency's own, and _buffered_converse_unknown_delta consumes every key of it",
+    (
+        "agency/harness/adapters/claude_code.py",
+        "_stringify_anthropic_content",
+    ): "the text of a tool result, whose whole content rides beside it as raw_content",
+    (
+        "agency/harness/adapters/codex.py",
+        "_responses_content_to_text",
+    ): "the text of a tool result, built from blocks that already carry every field of the content",
+    (
+        "agency/harness/adapters/codex.py",
+        "_responses_tool_routes",
+    ): "each route holds the tool whole, and an additional_tools item rides in the request envelope's consumed slot",
+    (
+        "agency/llm/openai.py",
+        "_thinking_blocks_signature",
+    ): "the signature is consumed into the thinking block's own signature slot; the thinking_blocks list rides whole as its own block beside it",
+    (
+        "agency/llm/openai_responses.py",
+        "_stop_reason",
+    ): "status, incomplete_details and the output item types are consumed into Agency's stop_reason; the response rides whole on the metadata block and its output items become blocks",
+    (
+        "agency/llm/responses_native.py",
+        "native_result_to_agency",
+    ): "usage, status and incomplete_details are consumed into Agency's usage and stop_reason, output becomes the blocks, and the whole body rides as native_responses",
 }
 
 VIOLATIONS: list[str] = []
+WARNINGS: list[str] = []
+ITERATION_VIOLATIONS: list[str] = []
 
 
-def fail(path: Path, node: ast.AST, pattern: str) -> None:
+def fail(path: Path, node: ast.AST, pattern: str, *, function: "str | None" = None) -> None:
     line = getattr(node, "lineno", "?")
+    root = Path(__file__).resolve().parent.parent
+    relative = str(path.resolve()).replace(f"{root}/", "")
+    reason = ALLOWED_NAMED_READS.get((relative, function or ""))
+    if reason is not None:
+        WARNINGS.append(f"{path}:{line}: {pattern}\n    kept on purpose: {reason}")
+        return
     VIOLATIONS.append(f"{path}:{line}: {pattern}")
 
 
@@ -224,103 +328,301 @@ def _called_name(call: ast.Call) -> "str | None":
     return None
 
 
-def check_translation_seam_totality(tree: ast.Module, path: Path) -> None:
-    """The total rule for translation seams: a function that translates a
-    whole payload (harness body, provider result) may read named keys off it
-    only for fields it consumes, and the unconsumed remainder must be carried
-    by a total mechanism in the same function. A named-key read with no
-    carry is subset field selection -- the exact pattern that silently drops
-    future fields."""
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if node.name not in TRANSLATION_FUNCTIONS:
-            continue
-        # The payload parameter: the first non-self argument.
-        params = [a for a in node.args.args if a.arg != "self"]
-        if not params:
-            continue
-        payload = params[0].arg
-        body = node.body
-        module = ast.Module(body=body, type_ignores=[])
+_NON_CARRYING_CALLS = {
+    "getattr",
+    "hasattr",
+    "isinstance",
+    "len",
+    "bool",
+    "type",
+    "id",
+    "repr",
+    "str",
+}
 
-        # Total-carry evidence: a call to a carry helper, or the payload
-        # used whole anywhere -- as a call argument, inside a dict/list
-        # literal that is stored or yielded, or iterated.
-        whole_uses = []
-        for sub in ast.walk(module):
-            if isinstance(sub, ast.Name) and sub.id == payload:
-                whole_uses.append(sub)
-            elif (
-                isinstance(sub, ast.Call)
-                and isinstance(sub.func, ast.Attribute)
-                and sub.func.attr in ("get", "getlist", "items", "keys", "values", "pop")
-                and isinstance(sub.func.value, ast.Name)
-                and sub.func.value.id == payload
-            ):
-                # .items()/.keys()/.values() iterate the whole payload.
-                if sub.func.attr in ("items", "keys", "values"):
-                    whole_uses.append(sub)
-        # A subscript read body["x"] / body.get("x") consumes the payload
-        # object itself; those Name uses are not whole carries.
-        consumed_receiver_uses = set()
-        for sub in ast.walk(module):
-            if (
-                isinstance(sub, ast.Subscript)
-                and isinstance(sub.value, ast.Name)
-                and sub.value.id == payload
-            ):
-                consumed_receiver_uses.add(id(sub.value))
-            if (
-                isinstance(sub, ast.Call)
-                and isinstance(sub.func, ast.Attribute)
-                and isinstance(sub.func.value, ast.Name)
-                and sub.func.value.id == payload
-            ):
-                consumed_receiver_uses.add(id(sub.func.value))
-        has_carry_call = any(
-            isinstance(sub, ast.Call)
-            and (name := _called_name(sub)) is not None
-            and (name in TOTAL_CARRY_CALLS or name.split(".")[-1] in TOTAL_CARRY_CALLS)
-            for sub in ast.walk(module)
-        )
-        has_whole_use = any(id(use) not in consumed_receiver_uses for use in whole_uses) and bool(
-            whole_uses
-        )
-        if has_carry_call or has_whole_use:
+
+def _contains_name(node: ast.AST, names: "set[str]") -> bool:
+    return any(isinstance(sub, ast.Name) and sub.id in names for sub in ast.walk(node))
+
+
+def _target_names(target: ast.AST) -> "set[str]":
+    return {sub.id for sub in ast.walk(target) if isinstance(sub, ast.Name)}
+
+
+def _payload_derived_names(function: ast.AST, payload: str) -> "set[str]":
+    """The names bound, anywhere in the function, from the payload or from a
+    name already derived from it: assignment targets, loop targets, comprehension
+    targets and walrus targets."""
+    tainted = {payload}
+    for _ in range(4):
+        before = len(tainted)
+        for node in ast.walk(function):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                value = node.value
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if value is not None and _contains_name(value, tainted):
+                    for target in targets:
+                        tainted |= _target_names(target)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                if _contains_name(node.iter, tainted):
+                    tainted |= _target_names(node.target)
+            elif isinstance(node, ast.comprehension):
+                if _contains_name(node.iter, tainted):
+                    tainted |= _target_names(node.target)
+            elif isinstance(node, ast.NamedExpr):
+                if _contains_name(node.value, tainted):
+                    tainted |= _target_names(node.target)
+        if len(tainted) == before:
+            break
+    return tainted
+
+
+def _recorded_name_nodes(function: ast.AST) -> "set[int]":
+    """Name nodes inside a dict literal that records the payload for the data
+    logger (a block of a record type)."""
+    recorded: "set[int]" = set()
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Dict):
             continue
-        # No total carry: flag every named-key read on the payload.
-        for sub in ast.walk(module):
-            key = None
-            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
-                if (
-                    sub.func.attr == "get"
-                    and isinstance(sub.func.value, ast.Name)
-                    and sub.func.value.id == payload
-                ):
-                    if (
-                        sub.args
-                        and isinstance(sub.args[0], ast.Constant)
-                        and isinstance(sub.args[0].value, str)
-                    ):
-                        key = sub.args[0].value
-            elif (
-                isinstance(sub, ast.Subscript)
-                and isinstance(sub.value, ast.Name)
-                and sub.value.id == payload
+        marks_record = any(
+            isinstance(key, ast.Constant)
+            and key.value in ("type", "block_type")
+            and isinstance(value, ast.Constant)
+            and value.value in RECORD_BLOCK_TYPES
+            for key, value in zip(node.keys, node.values)
+        )
+        if marks_record:
+            recorded |= {id(sub) for sub in ast.walk(node) if isinstance(sub, ast.Name)}
+    return recorded
+
+
+def _named_reads(function: ast.AST, variable: str) -> "list[tuple[ast.AST, str]]":
+    """Reads of one named field off *variable*: ``v["k"]``, ``v.get("k")``,
+    ``getattr(v, "k")`` and ``v.k``."""
+    reads = []
+    called_attributes = {id(node.func) for node in ast.walk(function) if isinstance(node, ast.Call)}
+    for node in ast.walk(function):
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == variable
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+        ):
+            reads.append((node, node.slice.value))
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "get"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == variable
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
             ):
-                if isinstance(sub.slice, ast.Constant) and isinstance(sub.slice.value, str):
-                    key = sub.slice.value
-            if key is not None:
+                reads.append((node, node.args[0].value))
+            elif (
+                isinstance(func, ast.Name)
+                and func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == variable
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                reads.append((node, node.args[1].value))
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.ctx, ast.Load)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == variable
+            and id(node) not in called_attributes
+        ):
+            reads.append((node, node.attr))
+    return reads
+
+
+def _carried_whole(function: ast.AST, variable: str, recorded: "set[int]") -> bool:
+    """Whether *variable* itself, not one of its fields, flows onward: spread
+    into a dict, passed to a call, stored in a literal, assigned, returned or
+    yielded. A comparison, a truth test, a field read or a use inside a record
+    for the data logger does not carry it."""
+    parents: "dict[int, ast.AST]" = {}
+    for node in ast.walk(function):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+    for node in ast.walk(function):
+        if not (isinstance(node, ast.Name) and node.id == variable):
+            continue
+        if id(node) in recorded or not isinstance(node.ctx, ast.Load):
+            continue
+        parent = parents.get(id(node))
+        if isinstance(parent, ast.Attribute) and parent.value is node:
+            # Walking the payload's own fields carries every one of them.
+            if parent.attr in ("items", "keys", "values"):
+                return True
+            continue
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            continue
+        if isinstance(parent, (ast.Compare, ast.UnaryOp, ast.BoolOp, ast.If, ast.IfExp)):
+            continue
+        if isinstance(parent, ast.Call):
+            callee = parent.func
+            if isinstance(callee, ast.Name) and callee.id in _NON_CARRYING_CALLS:
+                continue
+            if isinstance(callee, ast.Attribute) and callee.value is node:
+                if callee.attr not in ("items", "values", "keys"):
+                    continue
+        if isinstance(parent, (ast.For, ast.AsyncFor, ast.comprehension)) and parent.iter is node:
+            continue
+        return True
+    return False
+
+
+def check_translation_seam_totality(tree: ast.Module, path: Path) -> None:
+    """The total rule for translation seams, at every stage of the pipeline.
+
+    A translation function may read named fields only for what it consumes, and
+    everything else must be carried: every payload-derived variable (the
+    payload, each element of it, each field of it) that has a field read off it
+    must itself flow onward whole somewhere in the function. Records for the
+    data logger do not count as carrying. ``getattr`` is a field read by name
+    and is not allowed at all: an SDK object is serialized whole first."""
+    for node in _checked_functions(tree).values():
+        for sub in ast.walk(node):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id == "getattr"
+            ):
                 fail(
                     path,
                     sub,
-                    f"translation function {node.name!r} reads field {key!r} off the "
-                    f"whole payload {payload!r} with no total carry: named-key reads "
-                    "are subset selection unless the remainder rides (call "
-                    "request_envelope_parts / forwardable_headers, or pass the "
-                    "payload whole)",
+                    f"translation function {node.name!r} calls getattr: a named read "
+                    "of a payload field; serialize the object whole and carry the "
+                    "remainder instead",
+                    function=node.name,
                 )
+        payloads = [a.arg for a in node.args.args if a.arg != "self"]
+        if not payloads:
+            continue
+        recorded = _recorded_name_nodes(node)
+        has_carry_call = any(
+            isinstance(sub, ast.Call)
+            and (name := _called_name(sub)) is not None
+            and name.split(".")[-1] in TOTAL_CARRY_CALLS
+            for sub in ast.walk(node)
+        )
+        derived = set()
+        for payload in payloads:
+            derived |= _payload_derived_names(node, payload)
+        for variable in sorted(derived):
+            reads = [r for r in _named_reads(node, variable) if r[1] != "get"]
+            if not reads:
+                continue
+            if variable in payloads and has_carry_call:
+                continue
+            if _carried_whole(node, variable, recorded):
+                continue
+            for read, key in reads:
+                if isinstance(read, ast.Call) and isinstance(read.func, ast.Name):
+                    continue  # getattr is reported above
+                fail(
+                    path,
+                    read,
+                    f"translation function {node.name!r} reads field {key!r} off "
+                    f"{variable!r}, which never flows onward whole: the rest of "
+                    "its fields are dropped (carry it with portable_content."
+                    "remainder, or pass it whole)",
+                    function=node.name,
+                )
+
+
+def _checked_functions(tree: ast.Module) -> "dict[str, ast.AST]":
+    """The to-agency seams of a module and every local helper they reach.
+
+    A read moved into a helper is still the same read: without this, any
+    finding could be closed by renaming the function that holds it."""
+    defined = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    reached = {
+        name: node
+        for name, node in defined.items()
+        if translates_to_agency(name) and name not in _NOT_A_SEAM
+    }
+    frontier = list(reached)
+    while frontier:
+        node = defined[frontier.pop()]
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Call) or not sub.args:
+                continue
+            called = _called_name(sub)
+            called = called.split(".")[-1] if called else None
+            if called is None or called in reached or called not in defined:
+                continue
+            # A helper the author declared outbound keeps its own rule.
+            if translates_from_agency(called) or called in _NOT_A_SEAM:
+                continue
+            reached[called] = defined[called]
+            frontier.append(called)
+    return reached
+
+
+def check_direction_is_declared(tree: ast.Module, path: Path) -> None:
+    """A translation seam whose name says neither which way it runs is checked
+    by neither rule, so it is the one place information can go missing unseen."""
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not is_translation_function(node.name) or node.name in _NOT_A_SEAM:
+            continue
+        if translates_to_agency(node.name) == translates_from_agency(node.name):
+            fail(
+                path,
+                node,
+                f"translation function {node.name!r} does not say which way it "
+                "translates: name it <what>_to_agency / <what>_from_<wire> when "
+                "the target is Agency's format, and <what>_from_agency / "
+                "<what>_to_<wire> when the target is a wire",
+            )
+
+
+def check_payload_iteration(tree: ast.Module, path: Path) -> None:
+    """Report, without failing, every place a translation function walks the
+    keys or items of a payload-derived mapping, or filters a payload-derived
+    collection with a condition: each one chooses which fields or elements go
+    on, where the rule is to carry the whole object and only add to it. Shown
+    with --iteration."""
+    for node in _checked_functions(tree).values():
+        tainted = set()
+        for parameter in node.args.args:
+            if parameter.arg != "self":
+                tainted |= _payload_derived_names(node, parameter.arg)
+        for sub in ast.walk(node):
+            iterables = []
+            if isinstance(sub, (ast.For, ast.AsyncFor)):
+                iterables.append((sub.iter, False))
+            elif isinstance(sub, ast.comprehension):
+                iterables.append((sub.iter, bool(sub.ifs)))
+            for iterable, filtered in iterables:
+                over_mapping = (
+                    isinstance(iterable, ast.Call)
+                    and isinstance(iterable.func, ast.Attribute)
+                    and iterable.func.attr in ("items", "keys", "values")
+                    and _contains_name(iterable.func.value, tainted)
+                )
+                if over_mapping:
+                    ITERATION_VIOLATIONS.append(
+                        f"{path}:{iterable.lineno}: {node.name!r} walks the fields of a payload-derived mapping"
+                    )
+                elif filtered and _contains_name(iterable, tainted):
+                    ITERATION_VIOLATIONS.append(
+                        f"{path}:{iterable.lineno}: {node.name!r} filters a payload-derived collection with a condition"
+                    )
 
 
 def main() -> int:
@@ -336,7 +638,16 @@ def main() -> int:
         check_membership_keep_lists(tree, path)
         check_falsy_skips(tree, path)
         check_key_subscripts(tree, path)
+        check_direction_is_declared(tree, path)
         check_translation_seam_totality(tree, path)
+        check_payload_iteration(tree, path)
+    if "--iteration" in sys.argv:
+        for violation in ITERATION_VIOLATIONS:
+            print(violation)
+        print(f"\n{len(ITERATION_VIOLATIONS)} payload iteration site(s)", file=sys.stderr)
+        return 0
+    for warning in WARNINGS:
+        print(f"warning: {warning}")
     for violation in VIOLATIONS:
         print(violation)
     if VIOLATIONS or missing:
@@ -345,7 +656,8 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    print("no-drop check: no information-dropping patterns found")
+    kept = f", {len(WARNINGS)} kept on purpose" if WARNINGS else ""
+    print(f"no-drop check: no information-dropping patterns found{kept}")
     return 0
 
 

@@ -18,7 +18,7 @@ import uuid
 import pytest
 
 from agency.configs.agconfig import agconfig, llmconfig
-from agency.engine.host_servers.llm_handler_server import _blocks_to_message
+from agency.engine.host_servers.llm_handler_server import _blocks_to_agency_message
 from agency.harness.adapters.base import HarnessAdapter
 from agency.llm.agllm import agllm
 from agency.llm.anthropic import _AnthropicBackend
@@ -228,7 +228,7 @@ def _stream_accumulator_round_trip(stream_items: "list[dict]") -> dict:
                 block[key] = existing + value
             else:
                 block[key] = value
-    return _blocks_to_message(blocks)
+    return _blocks_to_agency_message(blocks)
 
 
 def test_random_blocks_survive_the_message_store_verbatim():
@@ -327,6 +327,9 @@ def test_random_blocks_reach_every_backend_wire(name, fields, _cls):
             return False
 
         for block in blocks:
+            extension = block.get("extension_field")
+            if block.get("type") == "tool_use" and extension not in ("", None, {}, []):
+                assert contains(wire, extension), f"{name} egress lost a tool_use field"
             payload = block.get("data", block.get("text"))
             if payload in ("", None, {}, []):
                 continue

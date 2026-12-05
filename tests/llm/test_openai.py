@@ -235,6 +235,96 @@ class TestFormatStreamToAgency:
         assert unknown_items[0]["index"] == unknown_items[1]["index"]
 
 
+def _tool_call_chunk(
+    *, index, id, name="write_file", arguments="{}", finish_reason=None, **extra_fields
+):
+    function = _ev(name=name, arguments=arguments)
+    tool_call = _ev(index=index, id=id, function=function, **extra_fields)
+    delta = _SdkObj(content=None, tool_calls=[tool_call])
+    return _ev(usage=None, choices=[_ev(delta=delta, finish_reason=finish_reason)])
+
+
+class TestStreamedToolCallsWithoutAnIndex:
+    @staticmethod
+    def _tool_items(chunks):
+        items = list(_OpenAICompatibleBackend(_cfg())._format_stream_to_agency(iter(chunks)))
+        return [i for i in items if i.get("block_type") == "tool_use"]
+
+    def test_a_call_with_no_index_gets_an_integer_index(self):
+        items = self._tool_items([_tool_call_chunk(index=None, id="call_a", finish_reason="stop")])
+        assert [i["index"] for i in items] == [0]
+
+    def test_whole_calls_each_with_an_id_and_no_index_get_separate_blocks(self):
+        items = self._tool_items(
+            [
+                _tool_call_chunk(index=None, id="call_a"),
+                _tool_call_chunk(index=None, id="call_b", finish_reason="stop"),
+            ]
+        )
+        assert [i["id"] for i in items] == ["call_a", "call_b"]
+        assert [i["index"] for i in items] == [0, 1]
+
+    def test_a_fragment_with_no_id_and_no_index_continues_the_previous_call(self):
+        items = self._tool_items(
+            [
+                _tool_call_chunk(index=None, id="call_a", arguments='{"path"'),
+                _tool_call_chunk(
+                    index=None, id=None, name=None, arguments=': "/a"}', finish_reason="stop"
+                ),
+            ]
+        )
+        assert items[0]["index"] == items[1]["index"]
+
+    def test_a_call_with_an_index_keeps_it(self):
+        items = self._tool_items([_tool_call_chunk(index=3, id="call_a", finish_reason="stop")])
+        assert [i["index"] for i in items] == [3]
+
+
+_SIGNATURE_FIELDS = {"google": {"thought_signature": "c2lnbmVk"}}
+
+
+class TestToolCallFieldsBeyondTheBlockSlotsAreKept:
+    """A provider may attach state to a tool call that must come back with it
+    (Gemini's thought signature): every tool call field rides on the block."""
+
+    def test_a_streamed_tool_call_keeps_its_extra_fields(self):
+        chunk = _tool_call_chunk(
+            index=0, id="call_a", finish_reason="stop", extra_content=_SIGNATURE_FIELDS
+        )
+        items = list(_OpenAICompatibleBackend(_cfg())._format_stream_to_agency(iter([chunk])))
+        (item,) = [i for i in items if i.get("block_type") == "tool_use"]
+        assert item["extra_content"] == _SIGNATURE_FIELDS
+
+    def test_a_null_tool_call_field_is_not_carried(self):
+        chunk = _tool_call_chunk(index=0, id="call_a", finish_reason="stop", extra_content=None)
+        items = list(_OpenAICompatibleBackend(_cfg())._format_stream_to_agency(iter([chunk])))
+        (item,) = [i for i in items if i.get("block_type") == "tool_use"]
+        assert "extra_content" not in item
+
+    def test_a_whole_response_tool_call_keeps_its_extra_fields(self):
+        function = _ev(name="write_file", arguments="{}")
+        tool_call = _ev(id="call_a", function=function, extra_content=_SIGNATURE_FIELDS)
+        message = _SdkObj(content=None, tool_calls=[tool_call])
+        raw = _ev(usage=None, choices=[_ev(message=message, finish_reason="tool_calls")])
+        result = _OpenAICompatibleBackend(_cfg())._format_context_backend_to_agency(raw)
+        (block,) = [b for b in result["message"]["blocks"] if b["type"] == "tool_use"]
+        assert block["extra_content"] == _SIGNATURE_FIELDS
+
+    def test_the_extra_fields_are_sent_back_on_the_tool_call(self):
+        backend = _OpenAICompatibleBackend(_cfg())
+        tool_use = {
+            "type": "tool_use",
+            "index": 0,
+            "id": "call_a",
+            "name": "write_file",
+            "arguments": "{}",
+            "extra_content": _SIGNATURE_FIELDS,
+        }
+        kwargs = backend.build_kwargs([{"role": "assistant", "blocks": [tool_use]}])
+        (sent,) = kwargs["messages"][0]["tool_calls"]
+        assert sent["extra_content"] == _SIGNATURE_FIELDS
+
+
 class TestSignedThinking:
     def test_message_thinking_blocks_signature_lands_on_thinking_block(self):
         message = _SdkObj(

@@ -89,6 +89,7 @@ def with_tool_schema(
     consumed: "dict | None" = None,
     headers: "dict | None" = None,
     query: "dict | None" = None,
+    tool_choice_fields: "dict | None" = None,
 ) -> "list[dict]":
     """*messages* with the ``request_envelope`` message in front: the harness's
     *tools*, its *tool_choice* and the whole request envelope. Nothing to
@@ -111,7 +112,11 @@ def with_tool_schema(
       original value>}}`` -- Agency replaces these (model, stream, ...); the
       original is kept for the record and never replayed;
     * ``{"type": "request_headers", "value": {<non-credential headers>}}``;
-    * ``{"type": "request_query", "value": {<query parameters>}}``."""
+    * ``{"type": "request_query", "value": {<query parameters>}}``;
+    * ``{"type": "tool_choice_fields", "value": {<dialect key>: {<fields>}}}`` --
+      what a harness's own tool_choice says that Agency's neutral form cannot
+      hold, keyed by the dialect that wrote it, so a backend speaking that
+      dialect sends it back and no other backend mistakes it for its own."""
     blocks: "list[dict]" = [{"type": "tool_definition", "tool": tool} for tool in tools or ()]
     if tool_choice is not None:
         blocks.append({"type": "tool_choice", "value": tool_choice})
@@ -123,6 +128,8 @@ def with_tool_schema(
         blocks.append({"type": "request_headers", "value": dict(headers)})
     if query:
         blocks.append({"type": "request_query", "value": dict(query)})
+    if tool_choice_fields:
+        blocks.append({"type": "tool_choice_fields", "value": dict(tool_choice_fields)})
     if not blocks:
         return list(messages)
     return [{"role": REQUEST_ENVELOPE_ROLE, "blocks": blocks}, *messages]
@@ -152,13 +159,15 @@ def split_tool_schema(messages: "list[dict]") -> "tuple[list[dict], list | None,
 
 def split_request_envelope(messages: "list[dict]") -> "tuple[list[dict], dict]":
     """``(chat messages, envelope)`` where *envelope* holds every block of the
-    ``request_envelope`` message: ``tools``, ``tool_choice``, ``extra`` (rides the
-    wire), ``consumed`` (replaced by Agency, kept for the record), ``headers``
-    and ``query``. The chat messages are returned unchanged."""
+    ``request_envelope`` message: ``tools``, ``tool_choice``,
+    ``tool_choice_fields`` (what the harness's own tool_choice said that the
+    neutral form cannot hold), ``extra`` (rides the wire), ``consumed``
+    (replaced by Agency, kept for the record), ``headers`` and ``query``. The chat messages are returned unchanged."""
     chat: "list[dict]" = []
     envelope: dict = {
         "tools": None,
         "tool_choice": None,
+        "tool_choice_fields": {},
         "extra": {},
         "consumed": {},
         "headers": {},
@@ -176,6 +185,8 @@ def split_request_envelope(messages: "list[dict]") -> "tuple[list[dict], dict]":
                 envelope["tools"].append(block["tool"])
             elif kind == "tool_choice":
                 envelope["tool_choice"] = block["value"]
+            elif kind == "tool_choice_fields":
+                envelope["tool_choice_fields"].update(block["value"])
             elif kind == "request_extra":
                 envelope["extra"].update(block["value"])
             elif kind == "request_consumed":

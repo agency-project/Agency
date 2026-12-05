@@ -262,6 +262,79 @@ def _jsonable_to_bytes(value):
     return value
 
 
+# Block slots a Converse field name can collide with; a colliding field rides
+# as "<dialect prefix><name>" and is restored under its own name on egress.
+_COLLIDING_BLOCK_SLOTS = ("type", "index", "block_type", "data", "ts_start", "ts_end")
+_TOOL_USE_COLLIDING_SLOTS = (*_COLLIDING_BLOCK_SLOTS, "id", "arguments")
+_TEXT_COLLIDING_SLOTS = (*_COLLIDING_BLOCK_SLOTS, "text")
+_THINKING_COLLIDING_SLOTS = (*_COLLIDING_BLOCK_SLOTS, "text", "signature")
+# Slots of Agency's own message, for a field of the Converse message itself.
+_MESSAGE_COLLIDING_SLOTS = ("role", "blocks")
+
+
+def _riding_fields(payload: dict, *consumed: str, slots: "tuple[str, ...]") -> dict:
+    """The fields of a Converse object that a translation does not consume,
+    ready to ride on an Agency block under their own names. A field named like
+    one of the block's own *slots* rides under the dialect prefix instead."""
+    rest = portable_content.remainder(payload, *consumed)
+    renamed = {f"{_CONVERSE_TYPE_PREFIX}{name}": rest.pop(name) for name in slots if name in rest}
+    return _bytes_to_jsonable({**rest, **renamed})
+
+
+def _converse_usage_and_stop_reason(raw_result: dict) -> "tuple[dict, object]":
+    """Agency's usage numbers and the stop reason of a Converse response. Both
+    are consumed fields: the response itself rides whole on its metadata
+    block, which portable_content.provider_envelope reads back."""
+    usage = raw_result.get("usage") or {}
+    input_tokens = usage.get("inputTokens", 0) or 0
+    output_tokens = usage.get("outputTokens", 0) or 0
+    # Full copy of Bedrock's usage dict, not a hand-picked subset.
+    usage_dict = dict(usage)
+    usage_dict["prompt_tokens"] = input_tokens
+    usage_dict["completion_tokens"] = output_tokens
+    usage_dict["total_tokens"] = usage.get("totalTokens") or (input_tokens + output_tokens)
+    usage_dict["cache_read_tokens"] = usage.get("cacheReadInputTokens", 0) or 0
+    usage_dict["cache_write_tokens"] = usage.get("cacheWriteInputTokens", 0) or 0
+    return usage_dict, raw_result.get("stopReason")
+
+
+def _record_converse_unknown_fragment(buffered: dict, fragment, riding: dict) -> None:
+    """Buffer one stream fragment of an unknown native block, beside the
+    fields its own event carried."""
+    buffered["deltas"].append(fragment)
+    buffered["fields"].update(riding)
+
+
+def _buffered_converse_tool_use_delta(buffered: dict, index: int) -> dict:
+    """The block delta a buffered Converse toolUse becomes. Every field of the
+    buffer rides: the call itself, and whatever the provider set on the events
+    that carried it."""
+    return {
+        **buffered["fields"],
+        **portable_content.remainder(buffered, "id", "name", "json_parts", "fields"),
+        "type": "block_delta",
+        "index": index,
+        "block_type": "tool_use",
+        "id": buffered["id"],
+        "name": buffered["name"],
+        "arguments": "".join(buffered["json_parts"]),
+    }
+
+
+def _buffered_converse_unknown_delta(buffered: dict, index: int) -> dict:
+    """The block delta the buffered stream fragments of an unknown native
+    block become. Every field of the buffer rides: the fragments themselves,
+    and whatever the provider set on the events that carried them."""
+    return {
+        **buffered["fields"],
+        **portable_content.remainder(buffered, "native_type", "start", "deltas", "fields"),
+        "type": "block_delta",
+        "index": index,
+        "block_type": _converse_native_block_type(buffered["native_type"]),
+        "data": _bytes_to_jsonable({"start": buffered["start"], "deltas": buffered["deltas"]}),
+    }
+
+
 def _flatten_unknown_converse_fragment(fragment) -> dict:
     """Undo the streaming path's {"start": ..., "deltas": [...]} accumulation
     wrapper (see _format_stream_to_agency) so a round-tripped unknown block
@@ -313,7 +386,7 @@ def _flush_deferred_converse_text(out: list[dict], deferred: "list[str]") -> Non
     deferred.clear()
 
 
-def _converse_content_blocks(blocks: "list[dict]") -> "list[dict]":
+def _content_blocks_to_converse(blocks: "list[dict]") -> "list[dict]":
     """Converse content blocks for a user-role message.
 
     Structural, not a type list: text and portable content get their wire
@@ -419,7 +492,7 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[object | None, 
                 continue
             if not conversation_started:
                 if non_text:
-                    system_parts.append(_converse_content_blocks(blocks))
+                    system_parts.append(_content_blocks_to_converse(blocks))
                 else:
                     system_parts.append(text)
                 if marker is not None:
@@ -437,7 +510,7 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[object | None, 
                 else:
                     out.append({"role": "user", "content": [{"text": text}]})
         elif role == "user":
-            content = _converse_blocks_with_cache_points(_converse_content_blocks(blocks))
+            content = _converse_blocks_with_cache_points(_content_blocks_to_converse(blocks))
             out.append({"role": "user", "content": content or [{"text": ""}]})
         elif role == "assistant":
             content = []
@@ -483,11 +556,31 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[object | None, 
                         tool_input = json.loads(b["arguments"] or "{}")
                     except ValueError:
                         tool_input = {}
-                    content.append(
-                        {"toolUse": {"toolUseId": b["id"], "name": b["name"], "input": tool_input}}
+                    prefixed_slots = tuple(
+                        f"{_CONVERSE_TYPE_PREFIX}{name}" for name in _TOOL_USE_COLLIDING_SLOTS
                     )
+                    restored = {
+                        name: b[f"{_CONVERSE_TYPE_PREFIX}{name}"]
+                        for name in _TOOL_USE_COLLIDING_SLOTS
+                        if f"{_CONVERSE_TYPE_PREFIX}{name}" in b
+                    }
+                    # Every field of the block rides inside the wire toolUse,
+                    # except the cache marker, whose wire form is positional.
+                    tool_use = {
+                        **portable_content.block_remainder(
+                            b, "type", "id", "name", "arguments", "cache_control", *prefixed_slots
+                        ),
+                        **restored,
+                        "toolUseId": b["id"],
+                        "name": b["name"],
+                        "input": tool_input,
+                    }
+                    content.append({"toolUse": tool_use})
+                    tool_cache_point = prompt_cache.converse_cache_point(b)
+                    if tool_cache_point is not None:
+                        content.append(tool_cache_point)
                 else:
-                    content.extend(_converse_content_blocks([b]))
+                    content.extend(_content_blocks_to_converse([b]))
             # A turn can end with genuinely no text/tool_use/thinking (e.g.
             # gpt-5.6-terra ending a tool-loop with a bare stop, nothing else
             # in the message) -- Converse rejects an empty content array on
@@ -740,15 +833,27 @@ class _BedrockConverseBackend(agllm):
         return client.converse(**backend_request)
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
+        usage_dict, stop_reason = _converse_usage_and_stop_reason(raw_result)
         message = raw_result.get("output", {}).get("message", {})
         blocks: "list[dict]" = []
         for content_block in message.get("content", []):
             if "text" in content_block:
-                blocks.append({"type": "text", "index": len(blocks), "text": content_block["text"]})
+                blocks.append(
+                    {
+                        **_riding_fields(content_block, "text", slots=_TEXT_COLLIDING_SLOTS),
+                        "type": "text",
+                        "index": len(blocks),
+                        "text": content_block["text"],
+                    }
+                )
             elif "toolUse" in content_block:
                 tu = content_block["toolUse"]
                 blocks.append(
                     {
+                        **_riding_fields(content_block, "toolUse", slots=_TOOL_USE_COLLIDING_SLOTS),
+                        **_riding_fields(
+                            tu, "toolUseId", "name", "input", slots=_TOOL_USE_COLLIDING_SLOTS
+                        ),
                         "type": "tool_use",
                         "index": len(blocks),
                         "id": tu.get("toolUseId", ""),
@@ -769,35 +874,37 @@ class _BedrockConverseBackend(agllm):
                 # reconstruct an empty reasoningText on replay -- confirmed
                 # directly against Bedrock to 400 ("This model doesn't support
                 # the reasoningContent.reasoningText.text field").
-                reasoning_text = content_block["reasoningContent"]["reasoningText"]
+                reasoning_content = content_block["reasoningContent"]
+                reasoning_text = reasoning_content["reasoningText"]
                 blocks.append(
                     {
+                        **_riding_fields(
+                            content_block, "reasoningContent", slots=_THINKING_COLLIDING_SLOTS
+                        ),
+                        **_riding_fields(
+                            reasoning_content, "reasoningText", slots=_THINKING_COLLIDING_SLOTS
+                        ),
+                        **_riding_fields(
+                            reasoning_text, "text", "signature", slots=_THINKING_COLLIDING_SLOTS
+                        ),
                         "type": "thinking",
                         "index": len(blocks),
                         "text": reasoning_text.get("text", ""),
                         "signature": reasoning_text.get("signature", ""),
                     }
                 )
-            else:
-                ((key, value),) = content_block.items()
+            elif content_block:
+                # The first key names the block's native type; any further
+                # keys ride on the block beside it.
+                native_type = next(iter(content_block))
                 blocks.append(
                     {
-                        "type": _converse_native_block_type(key),
+                        **_riding_fields(content_block, native_type, slots=_COLLIDING_BLOCK_SLOTS),
+                        "type": _converse_native_block_type(native_type),
                         "index": len(blocks),
-                        "data": _bytes_to_jsonable(value),
+                        "data": _bytes_to_jsonable(content_block[native_type]),
                     }
                 )
-        usage = raw_result.get("usage") or {}
-        input_tokens = usage.get("inputTokens", 0) or 0
-        output_tokens = usage.get("outputTokens", 0) or 0
-        # Full copy of Bedrock's usage dict, not a hand-picked subset.
-        usage_dict = dict(usage)
-        usage_dict["prompt_tokens"] = input_tokens
-        usage_dict["completion_tokens"] = output_tokens
-        usage_dict["total_tokens"] = usage.get("totalTokens") or (input_tokens + output_tokens)
-        usage_dict["cache_read_tokens"] = usage.get("cacheReadInputTokens", 0) or 0
-        usage_dict["cache_write_tokens"] = usage.get("cacheWriteInputTokens", 0) or 0
-        stop_reason = raw_result.get("stopReason")
         blocks.append(
             {
                 "type": "metadata",
@@ -810,7 +917,13 @@ class _BedrockConverseBackend(agllm):
             }
         )
         return {
-            "message": {"role": "assistant", "blocks": blocks},
+            "message": {
+                # Every field of the Converse message that is not its content
+                # rides on Agency's own message.
+                **_riding_fields(message, "content", "role", slots=_MESSAGE_COLLIDING_SLOTS),
+                "role": "assistant",
+                "blocks": blocks,
+            },
             "usage": usage_dict,
             "stop_reason": stop_reason,
         }
@@ -825,8 +938,8 @@ class _BedrockConverseBackend(agllm):
     def _format_stream_to_agency(self, raw_stream):
         usage_acc: "dict" = {}
         stop_reason = None
-        tool_blocks: "dict[int, dict]" = {}  # index -> {"id", "name", "json_parts"}
-        unknown_blocks: "dict[int, dict]" = {}  # index -> {"native_type", "start", "deltas"}
+        tool_blocks: "dict[int, dict]" = {}  # index -> {"id", "name", "json_parts", "fields"}
+        unknown_blocks: "dict[int, dict]" = {}  # index -> {"native_type", "start", "deltas", "fields"}
         raw_events: "list[dict]" = []
 
         for event in raw_stream:
@@ -835,22 +948,53 @@ class _BedrockConverseBackend(agllm):
                 start_event = event["contentBlockStart"]
                 idx = start_event.get("contentBlockIndex", 0)
                 block_start = start_event.get("start") or {}
+                start_event_fields = _riding_fields(
+                    start_event, "contentBlockIndex", "start", slots=_TOOL_USE_COLLIDING_SLOTS
+                )
                 if "toolUse" in block_start:
                     tu = block_start["toolUse"]
                     tool_blocks[idx] = {
                         "id": tu.get("toolUseId", ""),
                         "name": tu.get("name", ""),
                         "json_parts": [],
+                        "fields": {
+                            **start_event_fields,
+                            **_riding_fields(
+                                block_start, "toolUse", slots=_TOOL_USE_COLLIDING_SLOTS
+                            ),
+                            **_riding_fields(
+                                tu, "toolUseId", "name", slots=_TOOL_USE_COLLIDING_SLOTS
+                            ),
+                        },
                     }
                 elif block_start:
-                    ((native_type, value),) = block_start.items()
-                    unknown_blocks[idx] = {"native_type": native_type, "start": value, "deltas": []}
+                    # The first key names the block's native type; any further
+                    # keys ride on the block beside it.
+                    native_type = next(iter(block_start))
+                    unknown_blocks[idx] = {
+                        "native_type": native_type,
+                        "start": block_start[native_type],
+                        "deltas": [],
+                        "fields": {
+                            **start_event_fields,
+                            **_riding_fields(
+                                block_start, native_type, slots=_COLLIDING_BLOCK_SLOTS
+                            ),
+                        },
+                    }
             elif "contentBlockDelta" in event:
                 delta_event = event["contentBlockDelta"]
                 idx = delta_event.get("contentBlockIndex", 0)
                 delta = delta_event.get("delta") or {}
                 if "text" in delta:
                     yield {
+                        **_riding_fields(
+                            delta_event,
+                            "contentBlockIndex",
+                            "delta",
+                            slots=_TEXT_COLLIDING_SLOTS,
+                        ),
+                        **_riding_fields(delta, "text", slots=_TEXT_COLLIDING_SLOTS),
                         "type": "block_delta",
                         "index": idx,
                         "block_type": "text",
@@ -860,21 +1004,42 @@ class _BedrockConverseBackend(agllm):
                     block = tool_blocks.get(idx)
                     if block is not None:
                         block["json_parts"].append(delta["toolUse"].get("input", "") or "")
+                        block["fields"].update(
+                            _riding_fields(
+                                delta_event,
+                                "contentBlockIndex",
+                                "delta",
+                                slots=_TOOL_USE_COLLIDING_SLOTS,
+                            )
+                        )
+                        block["fields"].update(
+                            _riding_fields(delta, "toolUse", slots=_TOOL_USE_COLLIDING_SLOTS)
+                        )
+                        block["fields"].update(
+                            _riding_fields(
+                                delta["toolUse"], "input", slots=_TOOL_USE_COLLIDING_SLOTS
+                            )
+                        )
                 elif "reasoningContent" in delta:
                     rc = delta["reasoningContent"]
-                    if "text" in rc:
+                    if "text" in rc or "signature" in rc:
                         yield {
+                            **_riding_fields(
+                                delta_event,
+                                "contentBlockIndex",
+                                "delta",
+                                slots=_THINKING_COLLIDING_SLOTS,
+                            ),
+                            **_riding_fields(
+                                delta, "reasoningContent", slots=_THINKING_COLLIDING_SLOTS
+                            ),
+                            **_riding_fields(
+                                rc, "text", "signature", slots=_THINKING_COLLIDING_SLOTS
+                            ),
                             "type": "block_delta",
                             "index": idx,
                             "block_type": "thinking",
-                            "text": rc["text"],
-                        }
-                    elif "signature" in rc:
-                        yield {
-                            "type": "block_delta",
-                            "index": idx,
-                            "block_type": "thinking",
-                            "signature": rc["signature"],
+                            **{name: rc[name] for name in ("text", "signature") if name in rc},
                         }
                     else:
                         # Opaque encrypted reasoning (e.g. openai.gpt-5.x's
@@ -889,33 +1054,59 @@ class _BedrockConverseBackend(agllm):
                         # 400 "This model doesn't support the
                         # reasoningContent.reasoningText.text field").
                         entry = unknown_blocks.setdefault(
-                            idx, {"native_type": "reasoningContent", "start": None, "deltas": []}
+                            idx,
+                            {
+                                "native_type": "reasoningContent",
+                                "start": None,
+                                "deltas": [],
+                                "fields": {},
+                            },
                         )
-                        entry["deltas"].append(rc)
+                        _record_converse_unknown_fragment(
+                            entry,
+                            rc,
+                            {
+                                **_riding_fields(
+                                    delta_event,
+                                    "contentBlockIndex",
+                                    "delta",
+                                    slots=_COLLIDING_BLOCK_SLOTS,
+                                ),
+                                **_riding_fields(
+                                    delta, "reasoningContent", slots=_COLLIDING_BLOCK_SLOTS
+                                ),
+                            },
+                        )
                 elif idx in unknown_blocks:
-                    unknown_blocks[idx]["deltas"].append(delta)
+                    _record_converse_unknown_fragment(
+                        unknown_blocks[idx],
+                        delta,
+                        _riding_fields(
+                            delta_event,
+                            "contentBlockIndex",
+                            "delta",
+                            slots=_COLLIDING_BLOCK_SLOTS,
+                        ),
+                    )
             elif "contentBlockStop" in event:
-                idx = event["contentBlockStop"].get("contentBlockIndex", 0)
+                stop_event = event["contentBlockStop"]
+                idx = stop_event.get("contentBlockIndex", 0)
                 block = tool_blocks.pop(idx, None)
                 if block is not None:
-                    yield {
-                        "type": "block_delta",
-                        "index": idx,
-                        "block_type": "tool_use",
-                        "id": block["id"],
-                        "name": block["name"],
-                        "arguments": "".join(block["json_parts"]),
-                    }
+                    block["fields"].update(
+                        _riding_fields(
+                            stop_event, "contentBlockIndex", slots=_TOOL_USE_COLLIDING_SLOTS
+                        )
+                    )
+                    yield _buffered_converse_tool_use_delta(block, idx)
                 unknown = unknown_blocks.pop(idx, None)
                 if unknown is not None:
-                    yield {
-                        "type": "block_delta",
-                        "index": idx,
-                        "block_type": _converse_native_block_type(unknown["native_type"]),
-                        "data": _bytes_to_jsonable(
-                            {"start": unknown["start"], "deltas": unknown["deltas"]}
-                        ),
-                    }
+                    unknown["fields"].update(
+                        _riding_fields(
+                            stop_event, "contentBlockIndex", slots=_COLLIDING_BLOCK_SLOTS
+                        )
+                    )
+                    yield _buffered_converse_unknown_delta(unknown, idx)
             elif "messageStop" in event:
                 stop_reason = event["messageStop"].get("stopReason")
             elif "metadata" in event:
@@ -936,24 +1127,9 @@ class _BedrockConverseBackend(agllm):
                 f"truncated mid-stream (likely hit max_tokens) -- flushing partial "
                 f"arguments instead of dropping the call"
             )
-            yield {
-                "type": "block_delta",
-                "index": idx,
-                "block_type": "tool_use",
-                "id": block["id"],
-                "name": block["name"],
-                "arguments": "".join(block["json_parts"]),
-            }
+            yield _buffered_converse_tool_use_delta(block, idx)
         for idx in sorted(unknown_blocks):
-            unknown = unknown_blocks[idx]
-            yield {
-                "type": "block_delta",
-                "index": idx,
-                "block_type": _converse_native_block_type(unknown["native_type"]),
-                "data": _bytes_to_jsonable(
-                    {"start": unknown["start"], "deltas": unknown["deltas"]}
-                ),
-            }
+            yield _buffered_converse_unknown_delta(unknown_blocks[idx], idx)
 
         input_tokens = usage_acc.get("inputTokens") or 0
         output_tokens = usage_acc.get("outputTokens") or 0

@@ -11,10 +11,28 @@ Two mechanisms keep agency-format messages lossless:
 
 Both directions are structural: a block type unknown today rides the
 catch-all without any list in this module needing an entry.
+
+A portable block is agency's own format, so a dialect's image or document
+part has to arrive whole. Its payload fills the portable slots (``media_type``,
+``data`` or ``url``, ``title``) and every field the translation does not
+consume -- of the part and of its nested ``source``/``image_url``/``file``/
+``image``/``document`` object alike -- rides in two slots beside them:
+
+* ``native_dialect`` -- the dialect the native part came from;
+* ``native_fields`` -- what the portable slots do not hold, nested exactly as
+  the wire nested it, so a native name that collides with a portable slot
+  stays distinguishable and the whole native part stays restorable.
+
+Egress to that same dialect merges the carry back into the wire shape, so a
+part round-trips; every other dialect's wire has no slot for those fields and
+never sees them. A legacy prefixed block's own agency-level fields ride at the
+top level of the portable block it becomes, and one whose name a portable slot
+already holds rides in ``shadowed_block_fields``.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 
 _CHATCOMPLETIONS_PREFIX = "openai_chatcompletions_"
@@ -28,6 +46,59 @@ DIALECT_PREFIXES = (
     _ANTHROPIC_PREFIX,
     _CONVERSE_PREFIX,
 )
+
+
+# Fields the host adds to a block while assembling a response; they describe
+# the assembly, not the content, so a wire never carries them.
+BLOCK_BOOKKEEPING_FIELDS = ("ts_start", "ts_end")
+
+
+def remainder(payload: dict, *consumed: str) -> dict:
+    """A copy of *payload* with only the fields a translation consumes taken
+    out, so that every other field, known today or added later, rides along."""
+    rest = dict(payload)
+    for name in consumed:
+        rest.pop(name, None)
+    return rest
+
+
+def block_remainder(block: dict, *consumed: str) -> dict:
+    """The fields of an Agency block that belong on a wire: *remainder* of the
+    block, its index and the host's bookkeeping."""
+    return remainder(block, "index", *BLOCK_BOOKKEEPING_FIELDS, *consumed)
+
+
+def provider_envelope(message: dict) -> dict:
+    """Every field of the provider's raw response that is not a message block,
+    from the message's metadata blocks. One fragment merges flat; the fragments
+    of a streamed response can repeat a field, so they ride whole as a list."""
+    fragments: "list[dict]" = []
+    for block in message.get("blocks", []):
+        if block.get("type") != "metadata":
+            continue
+        data = block.get("data")
+        fragments.extend(
+            copy.deepcopy(fragment)
+            for fragment in (data if isinstance(data, list) else [data])
+            if isinstance(fragment, dict)
+        )
+    if len(fragments) == 1:
+        return fragments[0]
+    return {"provider_response_fragments": fragments} if fragments else {}
+
+
+def foreign_block_fields_from_agency(message: dict, *own_types: str, own_prefix: str = "") -> dict:
+    """The blocks of a message that no object of a wire can stand for (another
+    dialect's native blocks), as message-level fields: every block of a type,
+    whole, in a list under that type's name. *own_types* and blocks of the
+    wire's own dialect (*own_prefix*) are the wire's to place."""
+    fields: "dict[str, list[dict]]" = {}
+    for block in message.get("blocks", []):
+        kind = block["type"]
+        if kind in own_types or (own_prefix and kind.startswith(own_prefix)):
+            continue
+        fields.setdefault(kind, []).append(copy.deepcopy(block_remainder(block)))
+    return fields
 
 
 def text_of(blocks: "list[dict]") -> str:
@@ -88,11 +159,84 @@ def native_field_value(block: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# The carry that makes a portable block lossless: the native part's own
+# fields, named by the dialect they came from.
+# ---------------------------------------------------------------------------
+
+_ANTHROPIC_DIALECT = _ANTHROPIC_PREFIX.removesuffix("_")
+_CHATCOMPLETIONS_DIALECT = _CHATCOMPLETIONS_PREFIX.removesuffix("_")
+_RESPONSES_DIALECT = _RESPONSES_PREFIX.removesuffix("_")
+_CONVERSE_DIALECT = _CONVERSE_PREFIX.removesuffix("_")
+
+
+def _native_carry(dialect: str, fields: dict) -> dict:
+    """The slots a portable block carries its native part's unconsumed fields
+    in. Named with the dialect, because only that wire has a shape for them."""
+    if not fields:
+        return {}
+    return {"native_dialect": dialect, "native_fields": fields}
+
+
+def _nested_remainder(rest: dict, key: str, sub_remainder: dict) -> dict:
+    """*rest* with the unconsumed fields of a nested wire object back under the
+    key that object sat at, so the carry keeps the wire's own nesting."""
+    if sub_remainder:
+        rest[key] = sub_remainder
+    return rest
+
+
+def _carried_native_fields(block: dict, dialect: str) -> dict:
+    """The native fields a portable block carries, for the wire they came from.
+    A block from another dialect carries nothing this wire has a slot for."""
+    fields = block.get("native_fields")
+    if block.get("native_dialect") != dialect or not isinstance(fields, dict):
+        return {}
+    return copy.deepcopy(fields)
+
+
+def _carried_sub_fields(carried: dict, key: str) -> dict:
+    """The carried fields of one nested wire object, taken out of the level
+    above so each level rebuilds its own shape."""
+    sub = carried.pop(key, None)
+    return dict(sub) if isinstance(sub, dict) else {}
+
+
+# The names a portable block gives its own meaning to. A field of another
+# origin that uses one of them rides where it cannot be mistaken for the slot.
+_PORTABLE_SLOTS = (
+    "type",
+    "media_type",
+    "data",
+    "url",
+    "title",
+    "native_dialect",
+    "native_fields",
+    "shadowed_block_fields",
+)
+
+
+def _with_prefixed_block_remainder(portable: "dict | None", fields: dict) -> "dict | None":
+    """A portable block carrying the other fields of the legacy prefixed block
+    it came from: those are agency's own, so they ride at the top level; one
+    named like a portable slot rides where it stays distinguishable."""
+    if portable is None:
+        return None
+    shadowed = {name: value for name, value in fields.items() if name in _PORTABLE_SLOTS}
+    carried = {name: value for name, value in fields.items() if name not in _PORTABLE_SLOTS}
+    carried.update(portable)
+    if shadowed:
+        carried["shadowed_block_fields"] = shadowed
+    return carried
+
+
+# ---------------------------------------------------------------------------
 # Portable image blocks: {"type": "image", "media_type", "data" | "url"}
 # ---------------------------------------------------------------------------
 
 
-def _image_block(media_type: "str | None", data: "str | None", url: "str | None") -> dict:
+def _image_block(
+    media_type: "str | None", data: "str | None", url: "str | None", carry: "dict | None" = None
+) -> dict:
     block = {"type": "image"}
     if media_type:
         block["media_type"] = media_type
@@ -100,26 +244,43 @@ def _image_block(media_type: "str | None", data: "str | None", url: "str | None"
         block["data"] = data
     if url:
         block["url"] = url
+    if carry:
+        block.update(carry)
     return block
 
 
 def image_from_anthropic(native: dict) -> "dict | None":
     source = native.get("source") or {}
+    rest = remainder(native, "type", "source")
     if source.get("type") == "base64":
-        return _image_block(source.get("media_type"), source.get("data"), None)
+        carry = _native_carry(
+            _ANTHROPIC_DIALECT,
+            _nested_remainder(rest, "source", remainder(source, "type", "media_type", "data")),
+        )
+        return _image_block(source.get("media_type"), source.get("data"), None, carry)
     if source.get("type") == "url":
-        return _image_block(None, None, source.get("url"))
+        carry = _native_carry(
+            _ANTHROPIC_DIALECT,
+            _nested_remainder(rest, "source", remainder(source, "type", "url")),
+        )
+        return _image_block(None, None, source.get("url"), carry)
     return None
 
 
 def image_to_anthropic(block: dict) -> dict:
+    carried = _carried_native_fields(block, _ANTHROPIC_DIALECT)
+    source = _carried_sub_fields(carried, "source")
     if block.get("url"):
-        return {"type": "image", "source": {"type": "url", "url": block["url"]}}
-    media_type = block.get("media_type") or "image/png"
-    return {
-        "type": "image",
-        "source": {"type": "base64", "media_type": media_type, "data": block.get("data", "")},
-    }
+        source.update({"type": "url", "url": block["url"]})
+    else:
+        source.update(
+            {
+                "type": "base64",
+                "media_type": block.get("media_type") or "image/png",
+                "data": block.get("data", ""),
+            }
+        )
+    return {"type": "image", **carried, "source": source}
 
 
 def _data_url(block: dict) -> str:
@@ -130,55 +291,77 @@ def _data_url(block: dict) -> str:
 
 
 def image_from_chatcompletions(part: dict) -> "dict | None":
-    url = part.get("image_url")
-    if isinstance(url, dict):
-        url = url.get("url")
+    image_url = part.get("image_url")
+    url = image_url.get("url") if isinstance(image_url, dict) else image_url
     if not isinstance(url, str) or not url:
         return None
+    rest = remainder(part, "type", "image_url")
+    if isinstance(image_url, dict):
+        _nested_remainder(rest, "image_url", remainder(image_url, "url"))
+    carry = _native_carry(_CHATCOMPLETIONS_DIALECT, rest)
     if url.startswith("data:"):
         media_type, _, data = url.removeprefix("data:").partition(";base64,")
-        return _image_block(media_type, data, None)
-    return _image_block(None, None, url)
+        return _image_block(media_type, data, None, carry)
+    return _image_block(None, None, url, carry)
 
 
 def image_to_chatcompletions(block: dict) -> dict:
-    return {"type": "image_url", "image_url": {"url": _data_url(block)}}
+    carried = _carried_native_fields(block, _CHATCOMPLETIONS_DIALECT)
+    image_url = _carried_sub_fields(carried, "image_url")
+    image_url["url"] = _data_url(block)
+    return {"type": "image_url", **carried, "image_url": image_url}
 
 
 def image_from_responses(part: dict) -> "dict | None":
     url = part.get("image_url")
     if not isinstance(url, str) or not url:
         return None
+    carry = _native_carry(_RESPONSES_DIALECT, remainder(part, "type", "image_url"))
     if url.startswith("data:"):
         media_type, _, data = url.removeprefix("data:").partition(";base64,")
-        return _image_block(media_type, data, None)
-    return _image_block(None, None, url)
+        return _image_block(media_type, data, None, carry)
+    return _image_block(None, None, url, carry)
 
 
 def image_to_responses(block: dict) -> dict:
-    return {"type": "input_image", "image_url": _data_url(block)}
+    carried = _carried_native_fields(block, _RESPONSES_DIALECT)
+    return {"type": "input_image", **carried, "image_url": _data_url(block)}
 
 
 def image_from_converse(content_block: dict) -> "dict | None":
     image = content_block.get("image") or {}
     source = image.get("source") or {}
+    rest = remainder(content_block, "image")
     if source.get("type") == "bytes":
-        return _image_block(f"image/{image.get('format', 'png')}", source.get("bytes"), None)
+        image_rest = _nested_remainder(
+            remainder(image, "format", "source"),
+            "source",
+            remainder(source, "type", "bytes"),
+        )
+        carry = _native_carry(_CONVERSE_DIALECT, _nested_remainder(rest, "image", image_rest))
+        return _image_block(f"image/{image.get('format', 'png')}", source.get("bytes"), None, carry)
     if source.get("type") == "url":
-        return _image_block(None, None, source.get("url"))
+        # The url carrier has no media type, so the format is unconsumed and
+        # rides the carry.
+        image_rest = _nested_remainder(
+            remainder(image, "source"), "source", remainder(source, "type", "url")
+        )
+        carry = _native_carry(_CONVERSE_DIALECT, _nested_remainder(rest, "image", image_rest))
+        return _image_block(None, None, source.get("url"), carry)
     return None
 
 
 def image_to_converse(block: dict) -> dict:
+    carried = _carried_native_fields(block, _CONVERSE_DIALECT)
+    image = _carried_sub_fields(carried, "image")
+    source = _carried_sub_fields(image, "source")
     if block.get("url"):
-        return {"image": {"source": {"type": "url", "url": block["url"]}}}
-    media_type = (block.get("media_type") or "image/png").removeprefix("image/")
-    return {
-        "image": {
-            "format": media_type,
-            "source": {"type": "bytes", "bytes": block.get("data", "")},
-        }
-    }
+        source.update({"type": "url", "url": block["url"]})
+    else:
+        source.update({"type": "bytes", "bytes": block.get("data", "")})
+        image["format"] = (block.get("media_type") or "image/png").removeprefix("image/")
+    image["source"] = source
+    return {**carried, "image": image}
 
 
 # A prefixed image block from any dialect's older histories, as a first-class
@@ -195,12 +378,10 @@ _IMAGE_INGRESS_BY_PREFIX_TYPE = {
 def image_from_prefixed(block: dict) -> "dict | None":
     """A first-class image block from a legacy prefixed one, or None."""
     convert = _IMAGE_INGRESS_BY_PREFIX_TYPE.get(block.get("type"))
-    if convert is None:
-        return None
     data = block.get("data")
-    if not isinstance(data, dict):
+    if convert is None or not isinstance(data, dict):
         return None
-    return convert(data)
+    return _with_prefixed_block_remainder(convert(data), block_remainder(block, "type", "data"))
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +389,7 @@ def image_from_prefixed(block: dict) -> "dict | None":
 # ---------------------------------------------------------------------------
 
 
-def _document_block(media_type, data, url, title) -> dict:
+def _document_block(media_type, data, url, title, carry: "dict | None" = None) -> dict:
     block = {"type": "document"}
     if media_type:
         block["media_type"] = media_type
@@ -218,31 +399,45 @@ def _document_block(media_type, data, url, title) -> dict:
         block["url"] = url
     if title:
         block["title"] = title
+    if carry:
+        block.update(carry)
     return block
 
 
 def document_from_anthropic(native: dict) -> "dict | None":
     source = native.get("source") or {}
+    rest = remainder(native, "type", "source", "title")
     if source.get("type") == "base64":
+        carry = _native_carry(
+            _ANTHROPIC_DIALECT,
+            _nested_remainder(rest, "source", remainder(source, "type", "media_type", "data")),
+        )
         return _document_block(
-            source.get("media_type"), source.get("data"), None, native.get("title")
+            source.get("media_type"), source.get("data"), None, native.get("title"), carry
         )
     if source.get("type") == "url":
-        return _document_block(None, None, source.get("url"), native.get("title"))
+        carry = _native_carry(
+            _ANTHROPIC_DIALECT,
+            _nested_remainder(rest, "source", remainder(source, "type", "url")),
+        )
+        return _document_block(None, None, source.get("url"), native.get("title"), carry)
     return None
 
 
 def document_to_anthropic(block: dict) -> dict:
-    source = (
-        {"type": "url", "url": block["url"]}
-        if block.get("url")
-        else {
-            "type": "base64",
-            "media_type": block.get("media_type") or "application/pdf",
-            "data": block.get("data", ""),
-        }
-    )
-    document = {"type": "document", "source": source}
+    carried = _carried_native_fields(block, _ANTHROPIC_DIALECT)
+    source = _carried_sub_fields(carried, "source")
+    if block.get("url"):
+        source.update({"type": "url", "url": block["url"]})
+    else:
+        source.update(
+            {
+                "type": "base64",
+                "media_type": block.get("media_type") or "application/pdf",
+                "data": block.get("data", ""),
+            }
+        )
+    document = {"type": "document", **carried, "source": source}
     if block.get("title"):
         document["title"] = block["title"]
     return document
@@ -259,33 +454,45 @@ def document_from_chatcompletions(part: dict) -> "dict | None":
     file_field = part.get("file")
     if isinstance(file_field, dict):
         file_data = file_field.get("file_data")
+        carry = _native_carry(
+            _CHATCOMPLETIONS_DIALECT,
+            _nested_remainder(
+                remainder(part, "type", "file"),
+                "file",
+                remainder(file_field, "file_data", "filename"),
+            ),
+        )
         if isinstance(file_data, str) and file_data.startswith("data:"):
             media_type, _, data = file_data.removeprefix("data:").partition(";base64,")
-            return _document_block(media_type, data, None, file_field.get("filename"))
+            return _document_block(media_type, data, None, file_field.get("filename"), carry)
         if isinstance(file_data, str) and file_data:
-            return _document_block(None, None, file_data, file_field.get("filename"))
+            return _document_block(None, None, file_data, file_field.get("filename"), carry)
     return None
 
 
 def document_to_chatcompletions(block: dict) -> dict:
-    file = {"file_data": _file_data_url(block)}
+    carried = _carried_native_fields(block, _CHATCOMPLETIONS_DIALECT)
+    file = _carried_sub_fields(carried, "file")
+    file["file_data"] = _file_data_url(block)
     if block.get("title"):
         file["filename"] = block["title"]
-    return {"type": "file", "file": file}
+    return {"type": "file", **carried, "file": file}
 
 
 def document_from_responses(part: dict) -> "dict | None":
     file_data = part.get("file_data")
+    carry = _native_carry(_RESPONSES_DIALECT, remainder(part, "type", "file_data", "filename"))
     if isinstance(file_data, str) and file_data.startswith("data:"):
         media_type, _, data = file_data.removeprefix("data:").partition(";base64,")
-        return _document_block(media_type, data, None, part.get("filename"))
+        return _document_block(media_type, data, None, part.get("filename"), carry)
     if isinstance(file_data, str) and file_data:
-        return _document_block(None, None, file_data, part.get("filename"))
+        return _document_block(None, None, file_data, part.get("filename"), carry)
     return None
 
 
 def document_to_responses(block: dict) -> dict:
-    part = {"type": "input_file", "file_data": _file_data_url(block)}
+    carried = _carried_native_fields(block, _RESPONSES_DIALECT)
+    part = {"type": "input_file", **carried, "file_data": _file_data_url(block)}
     if block.get("title"):
         part["filename"] = block["title"]
     return part
@@ -294,26 +501,43 @@ def document_to_responses(block: dict) -> dict:
 def document_from_converse(content_block: dict) -> "dict | None":
     document = content_block.get("document") or {}
     source = document.get("source") or {}
+    rest = remainder(content_block, "document")
     if source.get("type") == "bytes":
+        document_rest = _nested_remainder(
+            remainder(document, "format", "source", "name"),
+            "source",
+            remainder(source, "type", "bytes"),
+        )
+        carry = _native_carry(_CONVERSE_DIALECT, _nested_remainder(rest, "document", document_rest))
         return _document_block(
-            document.get("format"), source.get("bytes"), None, document.get("name")
+            document.get("format"), source.get("bytes"), None, document.get("name"), carry
         )
     if source.get("type") == "url":
-        return _document_block(None, None, source.get("url"), document.get("name"))
+        # The url carrier has no media type, so the format is unconsumed and
+        # rides the carry.
+        document_rest = _nested_remainder(
+            remainder(document, "source", "name"), "source", remainder(source, "type", "url")
+        )
+        carry = _native_carry(_CONVERSE_DIALECT, _nested_remainder(rest, "document", document_rest))
+        return _document_block(None, None, source.get("url"), document.get("name"), carry)
     return None
 
 
 def document_to_converse(block: dict) -> dict:
-    media_type = block.get("media_type") or "pdf"
-    source = (
-        {"type": "url", "url": block["url"]}
-        if block.get("url")
-        else {"type": "bytes", "bytes": block.get("data", "")}
-    )
-    document = {"format": media_type.removeprefix("application/"), "source": source}
+    carried = _carried_native_fields(block, _CONVERSE_DIALECT)
+    document = _carried_sub_fields(carried, "document")
+    source = _carried_sub_fields(document, "source")
+    if block.get("url"):
+        source.update({"type": "url", "url": block["url"]})
+    else:
+        source.update({"type": "bytes", "bytes": block.get("data", "")})
+    # A format carried from Converse is the document's own; the portable
+    # media type stands in only where there is none.
+    document.setdefault("format", (block.get("media_type") or "pdf").removeprefix("application/"))
+    document["source"] = source
     if block.get("title"):
         document["name"] = block["title"]
-    return {"document": document}
+    return {**carried, "document": document}
 
 
 _DOCUMENT_INGRESS_BY_PREFIX_TYPE = {
@@ -327,12 +551,10 @@ _DOCUMENT_INGRESS_BY_PREFIX_TYPE = {
 def document_from_prefixed(block: dict) -> "dict | None":
     """A first-class document block from a legacy prefixed one, or None."""
     convert = _DOCUMENT_INGRESS_BY_PREFIX_TYPE.get(block.get("type"))
-    if convert is None:
-        return None
     data = block.get("data")
-    if not isinstance(data, dict):
+    if convert is None or not isinstance(data, dict):
         return None
-    return convert(data)
+    return _with_prefixed_block_remainder(convert(data), block_remainder(block, "type", "data"))
 
 
 def portable_from_prefixed(block: dict) -> "dict | None":

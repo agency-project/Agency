@@ -330,8 +330,15 @@ def test_response_output_items_become_agency_blocks():
             "index": 0,
             "text": "step one\n\nstep two",
             "signature": _tagged("enc-1"),
+            "responses_item_id": "rs_real",
         },
-        {"type": "text", "index": 1, "text": "hello"},
+        {
+            "type": "text",
+            "index": 1,
+            "text": "hello",
+            "responses_item_fields": {"role": "assistant"},
+            "responses_part_fields": {"annotations": []},
+        },
         {
             "type": "openai_responses_refusal",
             "index": 2,
@@ -343,6 +350,7 @@ def test_response_output_items_become_agency_blocks():
             "id": "call_1",
             "name": "get_secret_word",
             "arguments": '{"q": 1}',
+            "responses_item_id": "fc_1",
         },
         {
             "type": "openai_responses_web_search_call",
@@ -353,6 +361,78 @@ def test_response_output_items_become_agency_blocks():
     assert blocks[5]["type"] == "metadata"
     assert result["stop_reason"] == "tool_calls"
     assert result["usage"] == {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+
+def test_a_message_item_with_no_content_rides_whole_and_replays_verbatim():
+    empty = _SdkObj(type="message", id="msg_1", role="assistant", status="completed", content=[])
+    result = _backend()._format_context_backend_to_agency(_response([empty]))
+    block = result["message"]["blocks"][0]
+    assert block == {
+        "type": "openai_responses_message",
+        "index": 0,
+        "data": {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [],
+        },
+    }
+    items = _backend()._format_context_agency_to_backend(
+        {"messages": [{"role": "assistant", "blocks": [block]}]}
+    )["input"]
+    assert items == [block["data"]]
+
+
+def test_a_streamed_message_item_with_no_content_rides_whole():
+    empty = _SdkObj(type="message", id="msg_1", role="assistant", status="completed", content=[])
+    events = [
+        _ev("response.output_item.done", output_index=0, item=empty),
+        _ev("response.completed", response=_response([empty])),
+    ]
+    deltas = list(_backend()._format_stream_to_agency(iter(events)))
+    carried = [d for d in deltas if d.get("block_type") == "openai_responses_message"]
+    assert [d["data"]["id"] for d in carried] == ["msg_1"]
+
+
+def test_every_streamed_events_sequence_number_rides_on_the_block_it_addressed():
+    events = [
+        _ev(
+            "response.output_text.delta",
+            output_index=0,
+            content_index=0,
+            delta="a",
+            sequence_number=4,
+        ),
+        _ev(
+            "response.output_text.delta",
+            output_index=0,
+            content_index=0,
+            delta="b",
+            sequence_number=5,
+        ),
+        _ev("response.completed", response=_response([]), sequence_number=9),
+    ]
+    deltas = list(_backend()._format_stream_to_agency(iter(events)))
+    text = [d for d in deltas if d.get("block_type") == "text"]
+    assert [d["responses_sequence_numbers"] for d in text] == [[4], [5]]
+    metadata = [d for d in deltas if d.get("block_type") == "metadata"]
+    assert metadata[0]["data"]["terminal_event_fields"]["sequence_number"] == 9
+
+
+def test_a_sequence_number_is_a_record_and_never_replayed_onto_a_request():
+    block = {
+        "type": "tool_use",
+        "index": 0,
+        "id": "c1",
+        "name": "f",
+        "arguments": "{}",
+        "responses_sequence_numbers": [3],
+    }
+    items = _backend()._format_context_agency_to_backend(
+        {"messages": [{"role": "assistant", "blocks": [block]}]}
+    )["input"]
+    assert "responses_sequence_numbers" not in items[0]
 
 
 @pytest.mark.parametrize(
@@ -424,6 +504,7 @@ def test_stream_emits_thinking_signature_and_one_complete_tool_call():
             "index": 0,
             "block_type": "thinking",
             "signature": _tagged("enc-1"),
+            "responses_item_id": "rs_real",
         },
         {
             "type": "block_delta",
@@ -432,6 +513,7 @@ def test_stream_emits_thinking_signature_and_one_complete_tool_call():
             "id": "call_1",
             "name": "get_secret_word",
             "arguments": '{"city": "Paris"}',
+            "responses_item_id": "fc_1",
         },
     ]
     assert deltas[-1] == {
@@ -452,6 +534,7 @@ def test_stream_text_and_refusal_parts_get_separate_ordered_indexes():
     deltas = list(_backend()._format_stream_to_agency(iter(events)))
     content = [d for d in deltas if d["type"] == "block_delta" and d["block_type"] != "metadata"]
     assert [(d["index"], d["block_type"]) for d in content] == [
+        (0, "text"),
         (0, "text"),
         (0, "text"),
         (1, "openai_responses_refusal"),
@@ -547,6 +630,7 @@ def test_streamed_turn_accumulates_on_host_and_replays_as_next_request():
             "call_id": "call_1",
             "name": "get_secret_word",
             "arguments": '{"city": "Paris"}',
+            "id": "fc_1",
         },
         {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"},
     ]
@@ -753,7 +837,14 @@ def test_message_phase_survives_response_and_replay():
     message = _message_item(_output_text("Checking."))
     message.phase = "commentary"
     blocks = _backend()._format_context_backend_to_agency(_response([message]))["message"]["blocks"]
-    assert blocks[0] == {"type": "text", "index": 0, "text": "Checking.", "phase": "commentary"}
+    assert blocks[0] == {
+        "type": "text",
+        "index": 0,
+        "text": "Checking.",
+        "phase": "commentary",
+        "responses_item_fields": {"role": "assistant"},
+        "responses_part_fields": {"annotations": []},
+    }
 
     events = [
         _ev("response.output_text.delta", output_index=0, content_index=0, delta="Checking."),
@@ -766,6 +857,8 @@ def test_message_phase_survives_response_and_replay():
         "index": 0,
         "block_type": "text",
         "phase": "commentary",
+        "responses_item_fields": {"role": "assistant"},
+        "responses_part_fields": {"annotations": []},
     } in deltas
 
     request = _backend()._format_context_agency_to_backend(
@@ -776,7 +869,7 @@ def test_message_phase_survives_response_and_replay():
             "type": "message",
             "role": "assistant",
             "phase": "commentary",
-            "content": [{"type": "output_text", "text": "Checking."}],
+            "content": [{"type": "output_text", "text": "Checking.", "annotations": []}],
         }
     ]
 
