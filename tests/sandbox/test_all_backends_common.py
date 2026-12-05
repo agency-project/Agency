@@ -35,8 +35,12 @@ from tests.sandbox.conftest import (
 # ---------------------------------------------------------------------------
 
 # A busy loop that stamps the time into a file: lets a test observe, from
-# inside the sandbox only, whether a background process is still running.
-_HEARTBEAT_LOOP = "while true; do date +%s%N > /workspace/{name}; sleep 0.2; done"
+# inside the sandbox only, whether a background process is still running. Each
+# stamp is renamed into place, so a kill mid-write never leaves the file empty.
+_HEARTBEAT_LOOP = (
+    "while true; do date +%s%N > /workspace/{name}.writing"
+    " && mv /workspace/{name}.writing /workspace/{name}; sleep 0.2; done"
+)
 
 
 class _Box:
@@ -104,6 +108,47 @@ def box(sandbox_kind):
 def sb(box):
     """A default sandbox on the backend under test (CPU-only, no mounts)."""
     return box.sandbox()
+
+
+@pytest.fixture
+def fake_gpu_nodes(monkeypatch):
+    """Make /dev/zero GPU 0's per-GPU device node and /dev/full GPU 1's, on any host.
+
+    Both exist in every sandbox, so hiding one is observable without a real GPU:
+    a container overmounts it with /dev/null, a chroot jail never binds it. The
+    chroot's always-bound device files are cut down so these two are bound by
+    lease only. Returns the node paths in GPU id order."""
+    from agency.sandbox import chroot, gpu_scope
+
+    nodes = ["/dev/zero", "/dev/full"]
+    monkeypatch.setattr(gpu_scope, "_all_gpu_device_paths", lambda: list(nodes))
+    monkeypatch.setattr(gpu_scope, "_per_gpu_device_paths", lambda all_paths: list(nodes))
+    monkeypatch.setattr(chroot, "_CHROOT_DEV_FILES", ("null", "random", "urandom", "tty"))
+    return nodes
+
+
+_NULL_DEVICE_NUMBERS = "1:3"
+_NODE_VIEW_COMMAND = (
+    "for node in zero full; do if [ -e /dev/$node ]; then"
+    ' echo "$node $(stat -c %t:%T /dev/$node)"; else echo "$node absent"; fi; done'
+)
+
+
+def parse_gpu_node_views(output: str) -> "dict[int, str]":
+    """The ``fake_gpu_nodes`` views in the output of ``_NODE_VIEW_COMMAND``, by GPU id."""
+    views = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] in ("zero", "full"):
+            hidden = fields[1] in ("absent", _NULL_DEVICE_NUMBERS)
+            views[("zero", "full").index(fields[0])] = "hidden" if hidden else "usable"
+    return views
+
+
+def gpu_node_views(sandbox) -> "dict[int, str]":
+    """What a command in *sandbox* sees of the two ``fake_gpu_nodes``, by GPU id: "usable",
+    or "hidden" for a node that is absent or has been replaced by /dev/null."""
+    return parse_gpu_node_views(ok(sandbox, _NODE_VIEW_COMMAND))
 
 
 def ok(sandbox, cmd: str, **kwargs) -> str:

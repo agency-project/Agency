@@ -20,24 +20,45 @@ from __future__ import annotations
 
 import httpx
 
+from .guarded_call import TRANSIENT_STATUS_CODES, guarded_call, may_be_repeated, request_never_sent
+
 
 class BridgeClient:
     def __init__(self, base_url: str, token: str, timeout_s: float = 300) -> None:
         self.token = token
         self._client = httpx.Client(base_url=base_url, timeout=timeout_s)
 
+    def _send(
+        self, method: str, path: str, *, repeatable: bool = False, **kwargs
+    ) -> httpx.Response:
+        """Every bridge call goes through here.
+
+        A call that is not *repeatable* (it records or admits something) is sent again only
+        after a failure to connect. A repeatable one is also sent again after a dropped
+        connection, a timeout or a 5xx answer, the last of which is raised."""
+
+        def attempt(_number: int) -> httpx.Response:
+            response = self._client.request(
+                method, path, headers={"Authorization": f"Bearer {self.token}"}, **kwargs
+            )
+            if repeatable and response.status_code in TRANSIENT_STATUS_CODES:
+                response.raise_for_status()
+            return response
+
+        return guarded_call(attempt, retry_if=may_be_repeated if repeatable else request_never_sent)
+
     def check_tool_policy(
         self, tool_name: str, tool_input: dict, *, annotation: dict | None = None
     ) -> dict:
         try:
-            resp = self._client.post(
+            resp = self._send(
+                "POST",
                 "/agpolicy/check_tool",
                 json={
                     "tool_name": tool_name,
                     "tool_input": tool_input,
                     **({"annotation": annotation} if annotation is not None else {}),
                 },
-                headers={"Authorization": f"Bearer {self.token}"},
             )
             if resp.status_code != 200:
                 return {"decision": "deny", "reason": f"policy bridge returned {resp.status_code}"}
@@ -63,7 +84,8 @@ class BridgeClient:
         if not call_id:
             return
         try:
-            response = self._client.post(
+            response = self._send(
+                "POST",
                 "/agpolicy/complete_tool",
                 json={
                     "call_id": call_id,
@@ -72,7 +94,6 @@ class BridgeClient:
                     **({"duration_ns": duration_ns} if duration_ns is not None else {}),
                     **({"started_wall_ns": started_wall_ns} if started_wall_ns is not None else {}),
                 },
-                headers={"Authorization": f"Bearer {self.token}"},
             )
             response.raise_for_status()
         except Exception as exc:
@@ -83,7 +104,9 @@ class BridgeClient:
 
     def context_limit(self) -> "int | None":
         try:
-            resp = self._client.post("/internal/context_limit", json={"token": self.token})
+            resp = self._send(
+                "POST", "/internal/context_limit", json={"token": self.token}, repeatable=True
+            )
             if resp.status_code != 200:
                 return None
             return resp.json().get("context_limit")
@@ -91,23 +114,17 @@ class BridgeClient:
             return None
 
     def profiler_settings(self) -> dict:
-        resp = self._client.get("/agprof/status", headers={"Authorization": f"Bearer {self.token}"})
+        resp = self._send("GET", "/agprof/status", repeatable=True)
         resp.raise_for_status()
         return resp.json()
 
     def record_profiler_span(self, payload: dict) -> dict:
-        resp = self._client.post(
-            "/agprof/span", json=payload, headers={"Authorization": f"Bearer {self.token}"}
-        )
+        resp = self._send("POST", "/agprof/span", json=payload)
         resp.raise_for_status()
         return resp.json()
 
     def record_profiler_samples(self, samples: list) -> dict:
-        resp = self._client.post(
-            "/agprof/samples",
-            json={"samples": samples},
-            headers={"Authorization": f"Bearer {self.token}"},
-        )
+        resp = self._send("POST", "/agprof/samples", json={"samples": samples})
         resp.raise_for_status()
         return resp.json()
 

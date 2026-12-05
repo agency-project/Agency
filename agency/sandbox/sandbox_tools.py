@@ -9,6 +9,7 @@ ahead of time, so the daemon also works when the sandbox has no network).
 
 from __future__ import annotations
 
+import os
 import tomllib
 from pathlib import Path
 
@@ -75,12 +76,27 @@ def _locked_runtime_requirements(lock: dict) -> "tuple[str, ...]":
     return tuple(requirements)
 
 
-# Python packages baked into every sandbox: everything Agency itself needs at
-# runtime, at the exact versions in uv.lock, so the daemon runs what the host
-# is developed and tested with. Entries are pip requirement strings, not bare
-# names, and must be shell-quoted when placed on a command line.
-SANDBOX_PYTHON_PACKAGES = _locked_runtime_requirements(
-    tomllib.loads(_agency_file("_uv.lock", "uv.lock").read_text())
-)
+SANDBOX_PYTHON_PACKAGES_ENV_VAR = "AGENCY_SANDBOX_PYTHON_PACKAGES"
 
-__all__ = ["SANDBOX_SYSTEM_PACKAGES", "SANDBOX_PYTHON_PACKAGES"]
+
+def _sandbox_python_packages(environ) -> "tuple[str, ...]":
+    """The Python packages to bake into every sandbox.
+
+    *environ*'s ``AGENCY_SANDBOX_PYTHON_PACKAGES``, when set and not blank, replaces the
+    whole list: whitespace-separated pip requirement strings, so a requirement with an
+    environment marker is written without spaces. Otherwise the list is everything Agency
+    itself needs at runtime, at the exact versions in uv.lock."""
+    override = environ.get(SANDBOX_PYTHON_PACKAGES_ENV_VAR, "").split()
+    if override:
+        return tuple(override)
+    return _locked_runtime_requirements(
+        tomllib.loads(_agency_file("_uv.lock", "uv.lock").read_text())
+    )
+
+
+# Python packages baked into every sandbox (see _sandbox_python_packages()), read
+# once per process. Entries are pip requirement strings, not bare names, and must be
+# shell-quoted when placed on a command line.
+SANDBOX_PYTHON_PACKAGES = _sandbox_python_packages(os.environ)
+
+__all__ = ["SANDBOX_SYSTEM_PACKAGES", "SANDBOX_PYTHON_PACKAGES", "SANDBOX_PYTHON_PACKAGES_ENV_VAR"]

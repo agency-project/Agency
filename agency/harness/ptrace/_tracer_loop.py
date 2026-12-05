@@ -43,6 +43,8 @@ from ...observability.profiler import agprof
 from . import _ctypes_defs as pt
 from . import _seccomp_filter
 from ._exec_environment import apply_environment_overrides
+from ._gpu_scope import hide_devices_in_task
+from .cpu_affinity import cpu_affinity_cap
 from .time_ctrl import ScratchMappingError, TimeController
 
 
@@ -79,6 +81,9 @@ class StopDecision:
     call_id: "str | None" = None
     # "granted": the exec holds a GPU lease; "pending": it must wait for one (see TracerLoop).
     gpu_state: "str | None" = None
+    # Device nodes the exec's new image must not see. Hidden when the kernel reports the exec,
+    # in the new image's own mount namespace (see _gpu_scope.py).
+    hidden_devices: "list[str] | None" = None
 
 
 _EPERM = 1
@@ -250,9 +255,10 @@ class TracerLoop:
         checkpointable: bool = False,
         time_control: bool = False,
         time_realtime: bool = False,
-        gpu_wait_hook: "Callable[[SeccompStop], dict[str, str] | None] | None" = None,
+        gpu_wait_hook: "Callable[[SeccompStop], list[str] | None] | None" = None,
         gpu_exit_hook: "Callable[[int], None] | None" = None,
         time_control_event_hook: "Callable[[dict], None] | None" = None,
+        cpu_pinning: bool = False,
     ) -> None:
         self._syscalls = tuple(syscalls)
         self._syscall_hook = syscall_hook
@@ -270,11 +276,21 @@ class TracerLoop:
             if time_control
             else None
         )
+        # Tasks are kept on the CPUs the shared cap allows (cpu_affinity.py).
+        self._cpu_pinning = cpu_pinning
+        self._cpu_cap = cpu_affinity_cap
+        self._unrestricted_cpus = frozenset(os.sched_getaffinity(0)) if cpu_pinning else frozenset()
+        self._cpu_pin_ever_applied = False
+        self._cpu_pin_failure_logged = False
+        if cpu_pinning:
+            self._cpu_cap.register(self)
         # An exec that needs GPUs waits parked while a worker thread asks the host, with the tree frozen.
         self._gpu_wait_hook = gpu_wait_hook
         self._gpu_exit_hook = gpu_exit_hook
         self._gpu_waiting: "dict[int, tuple[SeccompStop, pt.UserRegsStruct, StopDecision]]" = {}
-        self._gpu_grants: "list[tuple[int, dict[str, str] | None]]" = []
+        self._gpu_grants: "list[tuple[int, list[str] | None]]" = []
+        # Device nodes hidden from each task's mount namespace (inherited by what it spawns).
+        self._hidden_devices_of_task: "dict[int, frozenset[str]]" = {}
         self._gpu_holders: "set[int]" = set()
         self._paused_by_gpu_wait = False
         # vfork child -> parent: the parent sleeps in the kernel until the child execs or exits.
@@ -318,6 +334,7 @@ class TracerLoop:
         self._pending_exec_paths: "dict[int, str | None]" = {}
         # pid -> variables to set in the image its pending exec creates.
         self._pending_exec_environment: "dict[int, dict[str, str]]" = {}
+        self._pending_hidden_devices: "dict[int, list[str]]" = {}
         # pid -> (SeccompStop, call_id) for an admitted syscall resumed with
         # PTRACE_SYSCALL instead of PTRACE_CONT, awaiting its matching
         # syscall-exit-stop. Only populated when _syscall_exit_hook is set.
@@ -375,6 +392,62 @@ class TracerLoop:
             self._time_control_event_hook(event)
         except Exception:
             logging.getLogger(__name__).exception("recording a time-control event failed")
+
+    def _cpus_for_tasks(self) -> "frozenset[int] | None":
+        """The CPUs tasks must be on now, or None when nothing was ever capped."""
+        allowed = self._cpu_cap.allowed()
+        if allowed is None:
+            return self._unrestricted_cpus if self._cpu_pin_ever_applied else None
+        # A cap naming no CPU this daemon may use would fail every call; leave tasks as they are.
+        return (allowed & self._unrestricted_cpus) or None
+
+    def _pin_task(self, pid: int) -> None:
+        """Move one task onto the allowed CPUs; a task that is gone or refuses is left alone."""
+        if not self._cpu_pinning:
+            return
+        cpus = self._cpus_for_tasks()
+        if cpus is None:
+            return
+        try:
+            os.sched_setaffinity(pid, cpus)
+            self._cpu_pin_ever_applied = True
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            if not self._cpu_pin_failure_logged:
+                self._cpu_pin_failure_logged = True
+                logging.getLogger(__name__).warning(
+                    "could not pin pid %d to CPUs %s: %r", pid, sorted(cpus), exc
+                )
+
+    def apply_cpu_affinity(self) -> None:
+        """Apply the shared cap's current value to every task in the tree."""
+        with self._lock:
+            pids = list(self._known_pids)
+        for pid in pids:
+            self._pin_task(pid)
+
+    def _keep_affinity_request_inside_cap(self, pid: int, regs: "pt.UserRegsStruct") -> None:
+        """Rewrite a task's own sched_setaffinity mask, in its memory, to the allowed CPUs.
+
+        A request naming none of them gets the allowed set itself; requests for tasks
+        outside this tree are left alone."""
+        allowed = self._cpu_cap.allowed()
+        target, length, mask_address = ctypes.c_int(regs.rdi).value, regs.rsi, regs.rdx
+        with self._lock:
+            ours = target == 0 or target in self._known_pids
+        if allowed is None or not ours or mask_address == 0 or not 0 < length <= 1024:
+            return
+        try:
+            requested = int.from_bytes(pt.read_bytes(pid, mask_address, length), "little")
+            wanted = {cpu for cpu in range(length * 8) if requested >> cpu & 1}
+            kept = (wanted & allowed) or set(allowed)
+            if kept == wanted:
+                return
+            clamped = sum(1 << cpu for cpu in kept if cpu < length * 8)
+            pt.write_bytes(pid, mask_address, clamped.to_bytes(length, "little"))
+        except OSError:
+            pass  # a bad user pointer: the kernel will fail the call itself
 
     def _kill_task_without_scratch_mapping(self, pid: int, error: ScratchMappingError) -> None:
         """Kill a task whose image would run with timers that are not virtualized."""
@@ -789,6 +862,7 @@ class TracerLoop:
             self._syscalls,
             self._time is not None,
             self._time is not None and self._time.virtualize_realtime,
+            self._cpu_pinning,
         )
         try:
             os.execve(argv[0], argv, dict(envp))
@@ -900,17 +974,20 @@ class TracerLoop:
                 self._time.thaw()
             elif everything_parked and not self._time.frozen:
                 self._time.freeze(injectable_pids)
-        for pid, env_overrides in gpu_grants:
+        for pid, hidden_devices in gpu_grants:
             if pid not in self._gpu_waiting:
                 continue  # the task died while it waited
             with self._lock:
                 stop, regs, decision = self._gpu_waiting.pop(pid)
                 self._parked_pids.discard(pid)
-            if env_overrides is None:
+            if hidden_devices is None:
                 decision = StopDecision(kind="deny")
             else:
                 decision = StopDecision(
-                    "rewrite", env_overrides=dict(env_overrides), call_id=decision.call_id
+                    "rewrite" if decision.env_overrides else "allow",
+                    env_overrides=decision.env_overrides,
+                    call_id=decision.call_id,
+                    hidden_devices=list(hidden_devices),
                 )
                 self._gpu_holders.add(pid)
             self._finish_seccomp_stop(pid, stop, regs, decision)
@@ -1004,6 +1081,10 @@ class TracerLoop:
                         if new_pid is not None:
                             if pid in self._gpu_holders:
                                 self._gpu_holders.add(new_pid)
+                            if pid in self._hidden_devices_of_task:
+                                self._hidden_devices_of_task[new_pid] = (
+                                    self._hidden_devices_of_task[pid]
+                                )
                             if event == pt.PTRACE_EVENT_VFORK:
                                 self._vfork_blocked_parents[new_pid] = pid
                             if self._time is not None:
@@ -1016,7 +1097,11 @@ class TracerLoop:
                     elif sig == signal.SIGTRAP and event == pt.PTRACE_EVENT_EXEC:
                         self._commit_exec(pid)
                         self._vfork_blocked_parents.pop(pid, None)
-                        if self._apply_exec_environment(pid) and self._time is not None:
+                        if (
+                            self._apply_exec_environment(pid)
+                            and self._apply_gpu_scope(pid)
+                            and self._time is not None
+                        ):
                             try:
                                 self._time.on_exec(pid)
                             except ScratchMappingError as error:
@@ -1189,6 +1274,10 @@ class TracerLoop:
                 raise
             return  # the task died; waitpid reports its exit
         nr = regs.orig_rax
+        if self._cpu_pinning and nr == pt.SYSCALL_NUMBERS["sched_setaffinity"]:
+            self._keep_affinity_request_inside_cap(pid, regs)
+            self._restart(pid)
+            return
         if self._time is not None and nr in _TIME_TRAP_SYSCALLS:
             try:
                 self._time.on_trap(pid, regs)
@@ -1245,11 +1334,11 @@ class TracerLoop:
 
             def wait_for_gpus() -> None:
                 try:
-                    env_overrides = self._gpu_wait_hook(stop)
+                    hidden_devices = self._gpu_wait_hook(stop)
                 except Exception:  # noqa: BLE001 - a failed wait denies this exec, not the tracer
-                    env_overrides = None
+                    hidden_devices = None
                 with self._lock:
-                    self._gpu_grants.append((pid, env_overrides))
+                    self._gpu_grants.append((pid, hidden_devices))
 
             agprof.spawn_traced(wait_for_gpus).start()
             return
@@ -1284,6 +1373,10 @@ class TracerLoop:
                     self._pending_exec_environment[pid] = dict(decision.env_overrides)
                 else:
                     self._pending_exec_environment.pop(pid, None)
+                if decision.kind != "deny" and decision.hidden_devices:
+                    self._pending_hidden_devices[pid] = list(decision.hidden_devices)
+                else:
+                    self._pending_hidden_devices.pop(pid, None)
         if decision.kind != "deny" and self._syscall_exit_hook is not None:
             # Request the matching syscall-exit-stop instead of resuming
             # freely, so the return value and duration can be reported. A
@@ -1331,12 +1424,53 @@ class TracerLoop:
             return False
         return True
 
+    def _apply_gpu_scope(self, pid: int) -> bool:
+        """Hide the device nodes staged for *pid*'s exec from its new image; False if it was killed.
+
+        A task already scoped to hide these nodes (it, or an ancestor, was scoped by an
+        earlier exec) is left as it is: it has given up the privilege scoping needs, and
+        its mount namespace already hides them. The image has not run yet, so a failed
+        scope is fatal for it rather than letting it start able to see them."""
+        with self._lock:
+            hidden = self._pending_hidden_devices.pop(pid, None)
+            others_staged = bool(self._pending_hidden_devices)
+        if hidden is None and others_staged:
+            # A non-leader thread that execs takes over the leader's pid at this stop.
+            try:
+                former_pid = pt.get_eventmsg(pid)
+            except pt.PtraceError:
+                former_pid = None
+            if former_pid not in (None, pid):
+                with self._lock:
+                    hidden = self._pending_hidden_devices.pop(former_pid, None)
+        if not hidden:
+            return True
+        already_hidden = self._hidden_devices_of_task.get(pid, frozenset())
+        if already_hidden >= frozenset(hidden):
+            return True
+        try:
+            hide_devices_in_task(pid, hidden)
+        except (OSError, pt.PtraceError, struct.error) as exc:
+            if getattr(exc, "errno", None) == errno.ESRCH:
+                return False  # the task is already gone
+            logging.getLogger(__name__).warning(
+                "killing pid %d: could not hide GPU device nodes from its new image: %r", pid, exc
+            )
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            return False
+        self._hidden_devices_of_task[pid] = already_hidden | frozenset(hidden)
+        return True
+
     def _handle_syscall_exit_stop(self, pid: int, pending: tuple) -> None:
         stop, call_id = pending
         if stop.syscall_nr in (pt.SYSCALL_NUMBERS["execve"], pt.SYSCALL_NUMBERS["execveat"]):
             # Only a failed exec reaches this exit stop; its staged variables are void.
             with self._lock:
                 self._pending_exec_environment.pop(pid, None)
+                self._pending_hidden_devices.pop(pid, None)
         try:
             regs = pt.get_regs(pid)
             return_value = ctypes.c_longlong(regs.rax).value
@@ -1381,6 +1515,7 @@ class TracerLoop:
                 self._process_pids.add(pid)
                 self._spawn_log.append(pid)
             callbacks = list(self._spawn_callbacks) if is_process else []
+        self._pin_task(pid)
         for cb in callbacks:
             cb(pid)
 
@@ -1444,6 +1579,8 @@ class TracerLoop:
             self._pending_clone_pids.discard(pid)
             self._pending_exec_paths.pop(pid, None)
             self._pending_exec_environment.pop(pid, None)
+            self._pending_hidden_devices.pop(pid, None)
+            self._hidden_devices_of_task.pop(pid, None)
             unreported_syscall = self._pending_syscall_exit.pop(pid, None)
             self._gpu_waiting.pop(pid, None)
             self._vfork_blocked_parents.pop(pid, None)

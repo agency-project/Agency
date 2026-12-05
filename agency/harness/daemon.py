@@ -46,6 +46,7 @@ from .adapters.base import AdapterRuntime, AttemptResult, HarnessAdapter
 from .clients.host_services_client import HostServicesClient
 from .common import extract_bearer_token
 from .control_observation import ControlObservations
+from .ptrace.cpu_affinity import cpu_affinity_cap
 from .executable import prepare_harness_executable_local
 from .protocol import HarnessAttemptRequest, HarnessAttemptResult
 from .servers import HarnessInteractionServer
@@ -116,8 +117,8 @@ class _HostSyscallPolicy:
     ``execve``/``execveat`` are always forced onto the real synchronous
     path regardless of ``hooked_syscalls`` -- the host uses exactly this
     admission to lease GPUs to the exec (or report it must wait, see
-    ``wait_for_gpus``) and to scope CUDA_VISIBLE_DEVICES/HIP_VISIBLE_DEVICES
-    onto the process about to run, neither of which the short-circuit's
+    ``wait_for_gpus``) and to name the GPU device nodes the process about to
+    run must not see, neither of which the short-circuit's
     "decision known before launch" premise holds for.
     """
 
@@ -183,7 +184,7 @@ class _HostSyscallPolicy:
                         # completed attempt is revoked. Deny it without killing
                         # the tracer that must still quiesce the tree for
                         # checkpointing.
-                        return False, "inactive harness attempt", None, None, None
+                        return False, "inactive harness attempt", None, None, None, None
                     if not isinstance(exc, httpx.TransportError):
                         raise
                     transport_error = exc
@@ -199,19 +200,19 @@ class _HostSyscallPolicy:
                 f"[harness_daemon] WARNING: denying {syscall.syscall} (pid {syscall.pid}): {reason}",
                 file=sys.stderr,
             )
-            return False, reason, None, None, None
+            return False, reason, None, None, None, None
         if self._default_to_deny:
             # A denied syscall never runs, so there is no result to wait for.
             _SYSCALL_LOG_POOL.submit(self._log_denied_admission_best_effort, syscall)
-            return (False, None, None, None, None)
+            return (False, None, None, None, None, None)
         # The tracer reports the syscall's real result under this id when it returns.
         call_id = uuid.uuid4().hex
         admission = _SYSCALL_LOG_POOL.submit(self._log_admission_best_effort, syscall, call_id)
         with self._background_admissions_lock:
             self._background_admissions[call_id] = admission
-        return (True, None, call_id, None, None)
+        return (True, None, call_id, None, None, None)
 
-    def wait_for_gpus(self, pid: int) -> "dict[str, str] | None":
+    def wait_for_gpus(self, pid: int) -> "list[str] | None":
         return self._host_services.wait_for_gpus(self._attempt_token, pid)
 
     def gpu_holder_exited(self, pid: int) -> None:
@@ -827,13 +828,20 @@ class HarnessManager:
         request_id: str | None = None,
         force: bool = True,
         wait_timeout_s: "float | None" = None,
+        cpus: "list[int] | None" = None,
     ) -> "dict | None":
         """Backs HarnessInteractionServer's /control/{action} route.
         No-op (not an error) when nothing is currently registered -- see
         agent.py's cancel()/pause()/resume() for why that's safe.
 
+        ``cpu_affinity`` caps the traced process trees to *cpus* (None lifts the cap);
+        it also applies to trees launched later.
+
         ``pause`` with a ``wait_timeout_s`` is synchronous: it returns only
         once the harness is actually stopped, as ``{"parked": bool}``."""
+        if action == "cpu_affinity":
+            cpu_affinity_cap.set_allowed(cpus)
+            return None
         with self._control_lock:
             if action == "cancel" and (
                 request_id is None or request_id != self._current_request_id

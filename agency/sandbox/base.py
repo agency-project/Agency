@@ -31,9 +31,11 @@ import time
 import uuid
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as _FutureTimeoutError
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable, ClassVar
 
-from . import pid_diagnostics
+from . import _gpu_scope_exec, pid_diagnostics
+from .gpu_scope import hidden_gpu_device_paths
 
 from ..configs.agconfig import agconfig as agconfig_cls
 
@@ -358,7 +360,7 @@ class agsandbox_backend(AgSandboxBackendFields):
             f"__AGENCY_BEFORE=$(for __d in /proc/[0-9]*; do"
             f" [ -f \"$__d/status\" ] && echo \"${{__d##*/}}\"; done | tr '\\n' ' ')\n"
             f"__AGENCY_SHELL=$$\n"
-            f"{env_export}{cmd}\n"
+            f"{self._gpu_scoped_script(env_export + cmd)}\n"
             f"__AGENCY_RC=$?\n"
             # Diff /proc after the command: any PID not in the before-snapshot
             # and not the shell itself was spawned by the command.
@@ -462,31 +464,32 @@ class agsandbox_backend(AgSandboxBackendFields):
             for key, value in self._agconfig.sandbox.env_vars.items()
         )
 
+    def _hidden_gpu_device_paths(self) -> "list[str]":
+        """The per-GPU device nodes a command run now must not see: those of every GPU not leased."""
+        if not self._agconfig.sandbox.gpu_passthrough:
+            return []
+        return hidden_gpu_device_paths(self._real_gpu_ids)
+
+    def _gpu_scoped_script(self, script: str) -> str:
+        """*script* as a command that runs it with the unleased GPUs' device nodes hidden.
+
+        Unchanged when nothing is to be hidden. Chroot jails never have the unleased nodes
+        (see `_ChrootBackend._setup_lines`), so they do not use this."""
+        hidden = self._hidden_gpu_device_paths()
+        if not hidden:
+            return script
+        source = Path(_gpu_scope_exec.__file__).read_text()
+        return (
+            f"python3 -c {shlex.quote(source)} {' '.join(shlex.quote(p) for p in hidden)}"
+            f" -- bash -c {shlex.quote(script)}"
+        )
+
     def _exec_with_real_gpus(self, cmd: str, workdir: str, timeout: int) -> tuple[str, int]:
-        # Restrict GPU access to the acquired GPU ID(s). Set both CUDA_VISIBLE_DEVICES
-        # (NVIDIA/CUDA) and HIP_VISIBLE_DEVICES (AMD/ROCm) so only the leased
-        # device(s) are accessible regardless of which runtime is present.
-        # "NoDevFiles" hides all GPUs when none have been acquired.
-        # An empty string would leave CUDA_VISIBLE_DEVICES unset, making all GPUs visible.
         import os
 
-        gpu_id = (
-            ",".join(str(g) for g in self._real_gpu_ids) if self._real_gpu_ids else "NoDevFiles"
-        )
         hf_token = os.environ.get("HF_TOKEN", "")
         hf_export = f"export HF_TOKEN={hf_token}\n" if hf_token else ""
-        # readonly (not just export) so a command that itself starts with
-        # "CUDA_VISIBLE_DEVICES=<n> ..." cannot hijack the leased GPU. Bash rejects that inline reassignment ("readonly
-        # variable", visible on stderr) and still runs the command with the
-        # correct exported value, rather than quietly routing it onto whatever
-        # GPU the command hardcoded.
-        env_export = (
-            f"export CUDA_VISIBLE_DEVICES={gpu_id}\n"
-            f"export HIP_VISIBLE_DEVICES={gpu_id}\n"
-            f"readonly CUDA_VISIBLE_DEVICES HIP_VISIBLE_DEVICES\n"
-            f"{hf_export}"
-            f"{self._config_env_export()}"
-        )
+        env_export = f"{hf_export}{self._config_env_export()}"
 
         output, rc = self._exec_with_pid_tracking(env_export, cmd, workdir, timeout)
         identities = {}

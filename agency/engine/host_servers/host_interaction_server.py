@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from ...harness._syscall_event import agsyscallevent
 from ...observability.profiler import agprof
 from ...orchestrator.agresources import GpuWaitCancelled
+from ...sandbox.gpu_scope import hidden_gpu_device_paths
 
 # Slack absorbed by translating a reporter's wall-clock timestamp into this
 # host's own perf_counter_ns domain (see _wall_clock_to_perf_ns) -- generous
@@ -47,12 +48,6 @@ class _SyscallAdmission:
     def __init__(self) -> None:
         self.done = threading.Event()
         self.result: "dict | None" = None
-
-
-def _gpu_environment(gpu_ids: "list[int]") -> "dict[str, str]":
-    """Environment that scopes a process to *gpu_ids* (none visible when empty)."""
-    visible_devices = ",".join(str(gpu_id) for gpu_id in gpu_ids) if gpu_ids else "NoDevFiles"
-    return {"CUDA_VISIBLE_DEVICES": visible_devices, "HIP_VISIBLE_DEVICES": visible_devices}
 
 
 class HostInteractionServer:
@@ -118,10 +113,14 @@ class HostInteractionServer:
 
     def check_syscall(
         self, syscall: "agsyscallevent"
-    ) -> "tuple[bool, str | None, dict[str, str] | None, str | None]":
-        """Returns (allowed, reason, env_overrides, gpu_state); gpu_state is "granted" or "pending"."""
+    ) -> "tuple[bool, str | None, dict[str, str] | None, str | None, list[str] | None]":
+        """Returns (allowed, reason, env_overrides, gpu_state, hidden_devices).
+
+        *gpu_state* is "granted" or "pending". *hidden_devices* lists the GPU device nodes
+        the exec must not see (the nodes of every GPU not leased to it); None when the exec
+        is not GPU-scoped."""
         if self._is_cancelled():
-            return False, "agent invocation stopped", None
+            return False, "agent invocation stopped", None, None, None
         hook = (self._policy.syscall_hooks or {}).get(syscall.syscall)
         if hook is None:
             allowed, reason = not self._policy.default_to_deny, None
@@ -133,6 +132,7 @@ class HostInteractionServer:
             allowed, reason = result if isinstance(result, tuple) else (result, None)
         env_overrides = None
         gpu_state = None
+        hidden_devices = None
         sandbox = self._sandbox
         if allowed and syscall.syscall in _GPU_GATED_SYSCALLS and sandbox is not None:
             reserved = sandbox._virtual_gpu_count_requested > 0
@@ -145,18 +145,19 @@ class HostInteractionServer:
                 gpu_state = "pending"
             elif gpu_ids is not None:
                 gpu_state = "granted" if reserved else None
-                env_overrides = _gpu_environment(gpu_ids)
-        return allowed, reason, env_overrides, gpu_state
+                hidden_devices = hidden_gpu_device_paths(gpu_ids)
+        return allowed, reason, env_overrides, gpu_state, hidden_devices
 
-    def wait_for_gpus(self, pid: int) -> "dict[str, str] | None":
-        """Block until the sandbox holds a GPU lease for *pid*; None if the agent was cancelled."""
+    def wait_for_gpus(self, pid: int) -> "list[str] | None":
+        """Block until the sandbox holds a GPU lease for *pid*, then return the device nodes
+        the exec must not see; None if the agent was cancelled."""
         try:
             gpu_ids = self._sandbox.acquire_real_gpus_for(
                 str(pid), block=True, is_cancelled=self._is_cancelled
             )
         except GpuWaitCancelled:
             return None
-        return _gpu_environment(gpu_ids)
+        return hidden_gpu_device_paths(gpu_ids)
 
     def gpu_holder_exit(self, pid: int) -> None:
         if self._sandbox is not None:
@@ -502,7 +503,7 @@ class HostInteractionServer:
         return dict(admission.result)
 
     def _admit_syscall(self, syscall: "agsyscallevent", call_id: "str | None" = None) -> dict:
-        allowed, reason, env_overrides, gpu_state = self.check_syscall(syscall)
+        allowed, reason, env_overrides, gpu_state, hidden_devices = self.check_syscall(syscall)
         call_id = self._record_admission(
             "syscall",
             syscall.syscall,
@@ -515,6 +516,7 @@ class HostInteractionServer:
                 "address": syscall.address,
                 "port": syscall.port,
                 "env_overrides": env_overrides,
+                "hidden_gpu_devices": hidden_devices,
             },
             allowed,
             reason,
@@ -526,6 +528,7 @@ class HostInteractionServer:
             "call_id": call_id,
             "env_overrides": env_overrides,
             "gpu_state": gpu_state,
+            "hidden_devices": hidden_devices,
         }
 
     def complete_syscall(
@@ -671,8 +674,8 @@ class HostInteractionServer:
 
         @app.post("/gpu_wait")
         def _gpu_wait(request: dict, http_request: Request) -> JSONResponse:
-            env_overrides = http_request.app.state.interaction_server.wait_for_gpus(request["pid"])
-            return JSONResponse({"env_overrides": env_overrides})
+            hidden_devices = http_request.app.state.interaction_server.wait_for_gpus(request["pid"])
+            return JSONResponse({"hidden_devices": hidden_devices})
 
         @app.post("/gpu_holder_exit")
         def _gpu_holder_exit(request: dict, http_request: Request) -> JSONResponse:

@@ -33,7 +33,6 @@ import agency.sandbox.chroot as _chroot_mod
 from agency.sandbox.chroot import (
     _CHROOT_SNAPSHOTS_DIR,
     _ChrootBackend,
-    _chroot_gpu_dev_paths,
     _sanitize_tag,
 )
 from tests.sandbox.conftest import make_backend
@@ -65,7 +64,7 @@ class TestDetachedExecution:
     # backend by test_all_backends.py::TestExec.
     def test_launch_failure_is_reported(self, monkeypatch):
         sb = _make_backend()
-        monkeypatch.setattr(sb, "_exec_with_pid_tracking", lambda *args: ("unshare failed", 1))
+        monkeypatch.setattr(sb, "_exec_in_jail", lambda *args, **kwargs: ("unshare failed", 1))
         with pytest.raises(RuntimeError, match="unshare failed"):
             sb.exec_detached("sleep 20")
 
@@ -268,7 +267,8 @@ class TestChrootDestroyRetry:
         backend._watched_pids = {}
         backend._checkpoint_image = None
         backend._accumulator_dir = None
-        backend._root = tmp_path / "sandbox"
+        backend._jail_dir = tmp_path / "sandbox"
+        (backend._jail_dir / "root").mkdir(parents=True)
         backend.rm_container.side_effect = [RuntimeError("removal failed"), None]
         with pytest.raises(RuntimeError, match="removal failed"):
             _ChrootBackend.destroy(backend)
@@ -277,6 +277,7 @@ class TestChrootDestroyRetry:
         _ChrootBackend.destroy(backend)
         assert backend._destroyed
         assert backend.rm_container.call_count == 2
+        assert not backend._jail_dir.exists()
 
 
 class TestChrootStopAndRemove:
@@ -693,124 +694,15 @@ class TestChrootDelayedChildSafety:
             sb.destroy()
 
 
-# ---------------------------------------------------------------------------
-# _chroot_gpu_dev_paths(gpu_id) -- scopes the jail's GPU device bind-mounts to
-# the single leased gpu_id (mirrors container.py's _gpu_flags(runtime,
-# gpu_id) after this session's fix there) so a sandboxed process cannot open
-# another leased jail's GPU device node directly by guessing its path. No
-# real chroot/GPU required -- _all_chroot_gpu_dev_paths() (the raw host
-# detection step) is mocked, isolating the scoping logic tested here from
-# nvidia-smi/rocm-smi/real /dev contents.
-# ---------------------------------------------------------------------------
-
-
-class TestChrootGpuDevPaths:
-    def test_gpu_ids_empty_returns_empty_even_with_gpus_on_host(self):
-        with patch.object(
-            _chroot_mod,
-            "_all_chroot_gpu_dev_paths",
-            return_value=["/dev/nvidiactl", "/dev/nvidia0"],
-        ):
-            assert _chroot_gpu_dev_paths([]) == []
-
-    def test_no_gpu_devices_on_host_returns_empty(self):
-        with patch.object(_chroot_mod, "_all_chroot_gpu_dev_paths", return_value=[]):
-            assert _chroot_gpu_dev_paths([0]) == []
-
-    def test_nvidia_control_devices_plus_single_indexed_device(self):
-        all_paths = [
-            "/dev/nvidiactl",
-            "/dev/nvidia-uvm",
-            "/dev/nvidia-uvm-tools",
-            "/dev/nvidia0",
-            "/dev/nvidia1",
-            "/dev/nvidia2",
-        ]
-        with patch.object(_chroot_mod, "_all_chroot_gpu_dev_paths", return_value=all_paths):
-            with patch.object(_chroot_mod.shutil, "which", return_value="/usr/bin/nvidia-smi"):
-                paths = _chroot_gpu_dev_paths([1])
-        assert "/dev/nvidia1" in paths
-        assert "/dev/nvidia0" not in paths
-        assert "/dev/nvidia2" not in paths
-        for control in ("/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools"):
-            assert control in paths
-
-    def test_nvidia_multiple_indexed_devices(self):
-        all_paths = ["/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia1", "/dev/nvidia2"]
-        with patch.object(_chroot_mod, "_all_chroot_gpu_dev_paths", return_value=all_paths):
-            with patch.object(_chroot_mod.shutil, "which", return_value="/usr/bin/nvidia-smi"):
-                paths = _chroot_gpu_dev_paths([0, 2])
-        assert paths == ["/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia2"]
-
-    def test_nvidia_gpu_id_out_of_range_returns_only_control_devices(self):
-        all_paths = ["/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia0"]
-        with patch.object(_chroot_mod, "_all_chroot_gpu_dev_paths", return_value=all_paths):
-            with patch.object(_chroot_mod.shutil, "which", return_value="/usr/bin/nvidia-smi"):
-                paths = _chroot_gpu_dev_paths([5])
-        assert paths == ["/dev/nvidiactl", "/dev/nvidia-uvm"]
-
-    def test_amd_control_device_plus_single_render_node(self):
-        """amd_render_node_paths_by_pci_bus() is explicitly forced to None
-        here (no rocm-smi/real sysfs in this test), which exercises the
-        naive-sorted-order FALLBACK path specifically -- see
-        test_amd_uses_pci_bus_ordering_when_available below for the mapping
-        actually being applied, and TestChrootAmdRenderNodeLiveHardware for
-        the real-hardware check that found sorted order alone is wrong on a
-        multi-GPU AMD host."""
-        all_paths = ["/dev/kfd", "/dev/dri/card0", "/dev/dri/renderD128", "/dev/dri/renderD129"]
-        with patch.object(_chroot_mod, "_all_chroot_gpu_dev_paths", return_value=all_paths):
-            with patch.object(_chroot_mod.shutil, "which", return_value=None):
-                with patch.object(
-                    _chroot_mod, "amd_render_node_paths_by_pci_bus", return_value=None
-                ):
-                    paths = _chroot_gpu_dev_paths([1])
-        assert paths == ["/dev/kfd", "/dev/dri/renderD129"]
-
-    def test_amd_gpu_id_out_of_range_returns_only_control_device(self):
-        all_paths = ["/dev/kfd", "/dev/dri/renderD128"]
-        with patch.object(_chroot_mod, "_all_chroot_gpu_dev_paths", return_value=all_paths):
-            with patch.object(_chroot_mod.shutil, "which", return_value=None):
-                with patch.object(
-                    _chroot_mod, "amd_render_node_paths_by_pci_bus", return_value=None
-                ):
-                    paths = _chroot_gpu_dev_paths([5])
-        assert paths == ["/dev/kfd"]
-
-    def test_amd_uses_pci_bus_ordering_when_available(self):
-        """When amd_render_node_paths_by_pci_bus() successfully builds a
-        mapping, _chroot_gpu_dev_paths() must use ITS ordering, not naive
-        sorted /dev/dri order -- this is the actual fix: on real 8x MI350X
-        hardware the two disagree for every GPU (see agresources.py's
-        amd_render_node_paths_by_pci_bus docstring)."""
-        all_paths = ["/dev/kfd", "/dev/dri/renderD128", "/dev/dri/renderD129"]
-        pci_ordered = ["/dev/dri/renderD129", "/dev/dri/renderD128"]  # reversed
-        with patch.object(_chroot_mod, "_all_chroot_gpu_dev_paths", return_value=all_paths):
-            with patch.object(_chroot_mod.shutil, "which", return_value=None):
-                with patch.object(
-                    _chroot_mod, "amd_render_node_paths_by_pci_bus", return_value=pci_ordered
-                ):
-                    paths_0 = _chroot_gpu_dev_paths([0])
-                    paths_1 = _chroot_gpu_dev_paths([1])
-        assert paths_0 == ["/dev/kfd", "/dev/dri/renderD129"]
-        assert paths_1 == ["/dev/kfd", "/dev/dri/renderD128"]
-
-    def test_amd_multiple_render_nodes_via_pci_bus_ordering(self):
-        all_paths = ["/dev/kfd", "/dev/dri/renderD128", "/dev/dri/renderD129"]
-        pci_ordered = ["/dev/dri/renderD129", "/dev/dri/renderD128"]  # reversed
-        with patch.object(_chroot_mod, "_all_chroot_gpu_dev_paths", return_value=all_paths):
-            with patch.object(_chroot_mod.shutil, "which", return_value=None):
-                with patch.object(
-                    _chroot_mod, "amd_render_node_paths_by_pci_bus", return_value=pci_ordered
-                ):
-                    paths = _chroot_gpu_dev_paths([0, 1])
-        assert paths == ["/dev/kfd", "/dev/dri/renderD129", "/dev/dri/renderD128"]
-
-
 class TestChrootSetupLinesGpuScoping:
     """Integration check that _setup_lines() actually wires
-    _chroot_gpu_dev_paths(self._real_gpu_ids) into the jail's /dev bind mounts,
+    gpu_device_paths(self._real_gpu_ids) into the jail's /dev bind mounts,
     rather than every host GPU device -- no real chroot required, this only
     inspects the generated shell lines."""
+
+    @pytest.fixture(autouse=True)
+    def _host_without_gpus(self, monkeypatch):
+        monkeypatch.setattr(_chroot_mod, "every_gpu_device_path", lambda: [])
 
     def test_only_the_scoped_gpu_device_is_bind_mounted(self, tmp_path, monkeypatch):
         scoped_dev = tmp_path / "nvidia1"
@@ -819,7 +711,7 @@ class TestChrootSetupLinesGpuScoping:
         sb._real_gpu_ids = [1]
         monkeypatch.setattr(
             _chroot_mod,
-            "_chroot_gpu_dev_paths",
+            "gpu_device_paths",
             lambda gpu_ids: [str(scoped_dev)] if gpu_ids == [1] else [],
         )
         joined = "\n".join(sb._setup_lines())
@@ -835,7 +727,7 @@ class TestChrootSetupLinesGpuScoping:
         sb._real_gpu_ids = [1, 3]
         monkeypatch.setattr(
             _chroot_mod,
-            "_chroot_gpu_dev_paths",
+            "gpu_device_paths",
             lambda gpu_ids: [str(dev1), str(dev3)] if gpu_ids == [1, 3] else [],
         )
         joined = "\n".join(sb._setup_lines())
@@ -845,91 +737,11 @@ class TestChrootSetupLinesGpuScoping:
     def test_no_gpu_leased_bind_mounts_no_gpu_devices(self, monkeypatch):
         sb = _make_backend()
         sb._real_gpu_ids = []
-        monkeypatch.setattr(_chroot_mod, "_chroot_gpu_dev_paths", lambda gpu_ids: [])
+        monkeypatch.setattr(_chroot_mod, "gpu_device_paths", lambda gpu_ids: [])
         joined = "\n".join(sb._setup_lines())
         assert "nvidia" not in joined
         assert "renderD" not in joined
         assert "kfd" not in joined
-
-
-def _host_rocm_available() -> bool:
-    try:
-        return (
-            subprocess.run(["rocm-smi", "--showid"], capture_output=True, timeout=10).returncode
-            == 0
-        )
-    except Exception:
-        return False
-
-
-rocm_hardware = pytest.mark.skipif(
-    not _host_rocm_available(), reason="No real ROCm/AMD GPU hardware available"
-)
-
-
-class TestChrootAmdRenderNodeLiveHardware:
-    """Runs the real (unmocked) AMD GPU-to-render-node scoping against
-    actual ROCm hardware -- no mocks anywhere. Skipped automatically without
-    a real rocm-smi + AMD GPU(s). Mirrors
-    test_container_backends.py's TestAmdRenderNodeLiveHardware.
-
-    This is the check that actually caught the bug being regression-tested
-    here: on an 8x MI350X host, naive sorted /dev/dri/renderD* order did
-    NOT correspond to rocm-smi's GPU index for ANY of the 8 GPUs (each GPU
-    there exposes itself plus 7 XCD/compute-partition sibling render nodes
-    -- 64 nodes total -- and even the primary node's number doesn't sort in
-    GPU-index order). This test independently recomputes the "ground truth"
-    GPU-to-render-node mapping from rocm-smi --showbus and
-    /sys/class/drm/*/device -- without going through
-    amd_render_node_paths_by_pci_bus itself -- and asserts the real
-    _chroot_gpu_dev_paths() output agrees with it for every real GPU on
-    this host.
-    """
-
-    _PCI_BUS_RE = re.compile(r"([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f])$")
-
-    def _ground_truth_bus_by_gpu_id(self) -> "dict[int, str]":
-        result = subprocess.run(
-            ["rocm-smi", "--showbus", "--csv"], capture_output=True, text=True, timeout=10
-        )
-        assert result.returncode == 0, f"rocm-smi --showbus failed: {result.stderr!r}"
-        mapping = {}
-        for line in result.stdout.splitlines():
-            line = line.strip()
-            if not line or line.lower().startswith("device"):
-                continue
-            card, bus = (c.strip() for c in line.split(",")[:2])
-            mapping[int(card[4:])] = bus.lower()
-        return mapping
-
-    def _real_render_node_bus(self, path: str) -> "str | None":
-        name = os.path.basename(path)
-        target = os.path.realpath(f"/sys/class/drm/{name}/device")
-        match = self._PCI_BUS_RE.search(target)
-        return match.group(1) if match else None
-
-    @rocm_hardware
-    def test_chroot_gpu_dev_paths_match_gpu_pci_bus_on_real_hardware(self):
-        _chroot_mod._gpu_dev_paths_cache = None
-        bus_by_gpu_id = self._ground_truth_bus_by_gpu_id()
-        assert bus_by_gpu_id, "expected at least one real AMD GPU"
-
-        seen_devices = set()
-        for gpu_id, expected_bus in bus_by_gpu_id.items():
-            paths = _chroot_gpu_dev_paths(gpu_id)
-            assert paths and os.path.basename(paths[0]) == "kfd"
-            assert len(paths) == 2, f"expected a scoped render node for gpu_id={gpu_id}: {paths}"
-            render_path = paths[1]
-            actual_bus = self._real_render_node_bus(render_path)
-            assert actual_bus == expected_bus, (
-                f"gpu_id={gpu_id}: _chroot_gpu_dev_paths() picked {render_path} "
-                f"(bus={actual_bus}), but rocm-smi says GPU {gpu_id} is actually "
-                f"on bus {expected_bus}"
-            )
-            assert render_path not in seen_devices, (
-                f"gpu_id={gpu_id} was scoped to {render_path}, already used by another gpu_id"
-            )
-            seen_devices.add(render_path)
 
 
 # ---------------------------------------------------------------------------
@@ -1296,6 +1108,10 @@ class TestConfiguredMountFailureIsFatal:
     """A configured mount (for example the harness gateway) that fails to
     mount must stop the jail command loudly, not run on without it."""
 
+    _FAIL_ONLY_THE_GATEWAY_MOUNT = (
+        'case "$*" in *host_gateway*) echo "mount: permission denied" >&2; exit 32;; esac'
+    )
+
     @staticmethod
     def _run_setup(tmp_path, mount_stub_body):
         bin_dir = tmp_path / "bin"
@@ -1315,7 +1131,7 @@ class TestConfiguredMountFailureIsFatal:
         )
 
     def test_a_failed_configured_mount_stops_the_script_and_reports_why(self, tmp_path):
-        result = self._run_setup(tmp_path, "echo 'mount: permission denied' >&2; exit 32")
+        result = self._run_setup(tmp_path, self._FAIL_ONLY_THE_GATEWAY_MOUNT)
         assert result.returncode == 97
         assert "command-ran" not in result.stdout
         assert "agency jail setup: mount" in result.stderr
@@ -1326,6 +1142,13 @@ class TestConfiguredMountFailureIsFatal:
         assert result.returncode == 0
         assert result.stdout == "command-ran\n"
         assert result.stderr == ""
+
+    def test_a_failed_workspace_mount_stops_the_script_and_reports_why(self, tmp_path):
+        stub_body = 'case "$*" in *workspace*) echo "mount: busy" >&2; exit 32;; esac'
+        result = self._run_setup(tmp_path, stub_body)
+        assert result.returncode == 97
+        assert "command-ran" not in result.stdout
+        assert "/jail/workspace failed: mount: busy" in result.stderr
 
     def test_a_failing_dev_bind_alone_does_not_stop_the_script(self, tmp_path):
         stub_body = 'case "$*" in *--rbind*) exit 0;; *) echo noise >&2; exit 1;; esac'
@@ -1363,7 +1186,7 @@ class TestBuildJailScript:
             "mount -t nosuchfs none /nowhere",
             "false",
         ]
-        monkeypatch.setattr(sb, "_setup_lines", lambda: broken + real())
+        monkeypatch.setattr(sb, "_setup_lines", lambda **kwargs: broken + real(**kwargs))
         try:
             output, rc = sb.exec("echo still-works")
             assert (rc, output.strip()) == (0, "still-works")
@@ -1373,28 +1196,32 @@ class TestBuildJailScript:
 
 @chroot
 class TestJailFilesystem:
-    """What the setup script produces, observed from inside a real jail."""
+    """What the setup script produces, observed from inside a real jail, for a jail whose
+    root is an overlay over the template and for one that holds a copy of it."""
 
-    @pytest.fixture
-    def sb(self):
+    @pytest.fixture(params=["overlay", "copy"])
+    def sb(self, request):
+        if request.param == "overlay" and _chroot_mod._overlay_mount_options() is None:
+            pytest.skip("overlay mounts are not usable in an unprivileged user namespace here")
         sb = _make_backend()
+        sb._agconfig.sandbox.chroot_copy_filesystem_template = request.param == "copy"
         yield sb
         sb.destroy()
 
-    def test_system_directories_are_writable_own_copies_not_host_mounts(self, sb):
-        """The jail owns its filesystem (a template copy), so every top-level
-        directory the template provides accepts writes and stays isolated
-        from the host and from the shared template: a file created inside
-        the jail must not appear in either."""
+    def test_system_directories_are_writable_and_isolated_from_the_template_and_host(self, sb):
+        """The jail owns its filesystem (an overlay over the shared template, or
+        a copy), so every top-level directory the template provides accepts
+        writes and stays isolated from the host and from the shared template:
+        a file created inside the jail must not appear in either."""
         from agency.sandbox.chroot_template import chroot_template_dir
 
         sb._ensure_started()
         template = chroot_template_dir()
         # Directories the jail setup mounts or creates itself, so their
-        # contents are not the template copy's own.
+        # contents are not the template's own.
         setup_managed = {"dev", "proc", "workspace"}
         top_level_names = sorted(
-            entry.name for entry in sb._root.iterdir() if entry.name not in setup_managed
+            entry.name for entry in template.iterdir() if entry.name not in setup_managed
         )
         probed: "list[str]" = []
         failures: "list[str]" = []
@@ -1494,20 +1321,6 @@ class TestChrootHasNoProcessCheckpointApi:
 
     def test_update_limits_is_a_noop(self):
         assert _make_backend().update_limits(cpus=1.0, memory="1g") is None
-
-
-class TestChrootGpuDeviceDetection:
-    def test_detection_is_cached_for_the_process_lifetime(self, monkeypatch):
-        monkeypatch.setattr(_chroot_mod, "_gpu_dev_paths_cache", None)
-        detect = MagicMock(return_value=["/dev/nvidiactl"])
-        monkeypatch.setattr(_chroot_mod, "_detect_chroot_gpu_dev_paths", detect)
-        assert _chroot_mod._all_chroot_gpu_dev_paths() == ["/dev/nvidiactl"]
-        assert _chroot_mod._all_chroot_gpu_dev_paths() == ["/dev/nvidiactl"]
-        detect.assert_called_once()
-
-    def test_no_detected_gpus_means_no_device_paths(self, monkeypatch):
-        monkeypatch.setattr("agency.utils.agutil.detect_gpus", lambda: [])
-        assert _chroot_mod._detect_chroot_gpu_dev_paths() == []
 
 
 class TestPublishTemplate:
@@ -1619,3 +1432,539 @@ class TestTemplatePythonPin:
         before = chroot_template._template_marker_name()
         monkeypatch.setattr(chroot_template, pin, other_value)
         assert chroot_template._template_marker_name() != before
+
+
+# ---------------------------------------------------------------------------
+# The jail root as an overlay over the shared template: only what the agent
+# writes outside /workspace is stored per jail.
+# ---------------------------------------------------------------------------
+
+
+def _small_template(path: Path) -> Path:
+    (path / "usr" / "bin").mkdir(parents=True)
+    (path / "usr" / "bin" / "tool").write_text("tool")
+    (path / "bin").symlink_to("usr/bin")
+    return path
+
+
+@pytest.fixture
+def overlay_jail(monkeypatch, tmp_path):
+    """A backend that materializes against a tiny template with overlay mounts on."""
+    template = _small_template(tmp_path / "template")
+    monkeypatch.setattr("agency.sandbox.chroot_template.chroot_template_dir", lambda: template)
+    monkeypatch.setattr(_chroot_mod, "chroot_template_is_shareable", lambda _template: True)
+    monkeypatch.setattr(_chroot_mod, "_overlay_mount_options", lambda: "userxattr,index=off")
+    sb = _make_backend()
+    yield sb, template
+    shutil.rmtree(sb._jail_dir, ignore_errors=True)
+
+
+class TestOverlayJailMaterialization:
+    def test_the_jail_holds_empty_overlay_layers_and_no_copy_of_the_template(self, overlay_jail):
+        sb, template = overlay_jail
+        sb._materialize_workspace(None)
+        assert list(sb._root.iterdir()) == []
+        assert list(sb._overlay_upper.iterdir()) == []
+        assert sb._overlay_work.is_dir() and sb._workspace.is_dir()
+        options = sb._overlay_options_file.read_text().strip()
+        assert options == (
+            f"lowerdir={template},upperdir={sb._overlay_upper},"
+            f"workdir={sb._overlay_work},userxattr,index=off"
+        )
+
+    def test_a_host_that_cannot_mount_an_overlay_gets_a_full_copy(self, overlay_jail, monkeypatch):
+        sb, _template = overlay_jail
+        monkeypatch.setattr(_chroot_mod, "_overlay_mount_options", lambda: None)
+        sb._materialize_workspace(None)
+        assert (sb._root / "usr" / "bin" / "tool").read_text() == "tool"
+        assert not sb._overlay_options_file.exists() and not sb._overlay_upper.exists()
+
+    def test_the_config_flag_makes_a_jail_copy_the_template_where_an_overlay_would_work(
+        self, overlay_jail
+    ):
+        sb, _template = overlay_jail
+        assert sb._agconfig.sandbox.chroot_copy_filesystem_template is False
+        sb._agconfig.sandbox.chroot_copy_filesystem_template = True
+        sb._materialize_workspace(None)
+        assert (sb._root / "usr" / "bin" / "tool").read_text() == "tool"
+        assert not sb._overlay_options_file.exists() and not sb._overlay_upper.exists()
+
+    def test_a_template_that_is_not_shareable_is_copied(self, overlay_jail, monkeypatch):
+        sb, _template = overlay_jail
+        monkeypatch.setattr(_chroot_mod, "chroot_template_is_shareable", lambda _template: False)
+        sb._materialize_workspace(None)
+        assert (sb._root / "usr" / "bin" / "tool").is_file()
+        assert not sb._overlay_options_file.exists()
+
+    def test_a_template_path_the_mount_options_cannot_hold_is_copied(self, monkeypatch, tmp_path):
+        template = _small_template(tmp_path / "with,comma")
+        monkeypatch.setattr("agency.sandbox.chroot_template.chroot_template_dir", lambda: template)
+        monkeypatch.setattr(_chroot_mod, "chroot_template_is_shareable", lambda _template: True)
+        monkeypatch.setattr(_chroot_mod, "_overlay_mount_options", lambda: "index=off")
+        sb = _make_backend()
+        try:
+            sb._materialize_workspace(None)
+            assert (sb._root / "usr" / "bin" / "tool").is_file()
+        finally:
+            shutil.rmtree(sb._jail_dir, ignore_errors=True)
+
+    def test_materializing_again_discards_the_previous_upper_layer(self, overlay_jail):
+        sb, _template = overlay_jail
+        sb._materialize_workspace(None)
+        (sb._overlay_upper / "etc").mkdir()
+        (sb._workspace / "kept.txt").write_text("old")
+        sb._materialize_workspace(None)
+        assert list(sb._overlay_upper.iterdir()) == []
+        assert list(sb._workspace.iterdir()) == []
+
+    def test_the_snapshot_goes_into_the_workspace_not_the_root(self, overlay_jail):
+        sb, _template = overlay_jail
+        snapshot = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag("agency/overlay-snapshot")
+        (snapshot / "sub").mkdir(parents=True)
+        (snapshot / "sub" / "f.txt").write_text("snap")
+        try:
+            sb._materialize_workspace("agency/overlay-snapshot")
+        finally:
+            shutil.rmtree(snapshot, ignore_errors=True)
+        assert (sb._workspace / "sub" / "f.txt").read_text() == "snap"
+        assert list(sb._root.iterdir()) == []
+
+    def test_destroy_removes_an_overlay_work_directory_that_cannot_be_listed(self, overlay_jail):
+        sb, _template = overlay_jail
+        sb._materialize_workspace(None)
+        inner = sb._overlay_work / "work"
+        inner.mkdir()
+        inner.chmod(0)
+        sb.destroy()
+        assert not sb._jail_dir.exists()
+
+
+class TestOverlayJailSetupLines:
+    def test_the_overlay_is_mounted_first_and_the_workspace_before_any_configured_mount(
+        self, overlay_jail, tmp_path
+    ):
+        sb, template = overlay_jail
+        sb._mounts = {"data": (str(tmp_path / "data"), "/workspace/data", "rw")}
+        sb._materialize_workspace(None)
+        lines = sb._setup_lines()
+        options = sb._overlay_options_file.read_text().strip()
+        assert lines[0].startswith(f"__mount_err=$(mount -t overlay overlay -o {options} ")
+        assert f" {sb._root} 2>&1) || " in lines[0]
+        i_workspace = _index_of_mount(lines, f"{sb._workspace} {sb._root}/workspace")
+        i_data = _index_of_mount(lines, f"{tmp_path / 'data'} {sb._root}/workspace/data")
+        assert 0 < i_workspace < i_data
+
+    def test_a_copy_jail_has_no_overlay_mount(self):
+        sb, lines = _lines()
+        assert not any("-t overlay" in line for line in lines)
+
+    def test_a_mount_point_behind_a_template_symlink_is_resolved_through_the_layers(
+        self, overlay_jail, tmp_path
+    ):
+        sb, template = overlay_jail
+        (template / "usr" / "run").mkdir()
+        (template / "var").mkdir()
+        (template / "var" / "run").symlink_to("/usr/run")
+        sb._mounts = {"gateway": ("/host/gw", "/var/run/gw", "rw")}
+        sb._materialize_workspace(None)
+        lines = sb._setup_lines()
+        assert f"mkdir -p {sb._root}/usr/run/gw" in lines
+
+    def test_the_upper_layer_takes_precedence_when_resolving_a_mount_point(
+        self, overlay_jail, tmp_path
+    ):
+        sb, template = overlay_jail
+        (template / "var").mkdir()
+        (template / "var" / "run").symlink_to("/usr/run")
+        sb._mounts = {"gateway": ("/host/gw", "/var/run/gw", "rw")}
+        sb._materialize_workspace(None)
+        (sb._overlay_upper / "var" / "run").mkdir(parents=True)
+        lines = sb._setup_lines()
+        assert f"mkdir -p {sb._root}/var/run/gw" in lines
+
+
+class TestLayeredJailHostPath:
+    def test_a_symlink_in_a_lower_layer_is_followed(self, tmp_path):
+        upper, lower = tmp_path / "upper", tmp_path / "lower"
+        upper.mkdir()
+        (lower / "var").mkdir(parents=True)
+        (lower / "var" / "run").symlink_to("/run")
+        resolved = _chroot_mod._jail_host_path(tmp_path / "root", "/var/run/gw", (upper, lower))
+        assert resolved == str(tmp_path / "root" / "run" / "gw")
+
+    def test_an_entry_in_the_upper_layer_hides_the_lower_symlink(self, tmp_path):
+        upper, lower = tmp_path / "upper", tmp_path / "lower"
+        (upper / "var" / "run").mkdir(parents=True)
+        (lower / "var").mkdir(parents=True)
+        (lower / "var" / "run").symlink_to("/run")
+        resolved = _chroot_mod._jail_host_path(tmp_path / "root", "/var/run/gw", (upper, lower))
+        assert resolved == str(tmp_path / "root" / "var" / "run" / "gw")
+
+
+class TestOverlayMountOptionsProbe:
+    @staticmethod
+    def _probe_with(monkeypatch, outcomes):
+        """Run the probe with *outcomes* as the exit codes of its mount attempts."""
+        monkeypatch.setattr(_chroot_mod, "chroot_available", lambda: True)
+        attempts = []
+
+        def run(args, **_kwargs):
+            attempts.append(args[-1])
+            return subprocess.CompletedProcess(args, outcomes[len(attempts) - 1])
+
+        monkeypatch.setattr(_chroot_mod.subprocess, "run", run)
+        return _chroot_mod._probe_overlay_mount_options(), attempts
+
+    def test_the_first_options_that_mount_are_used(self, monkeypatch):
+        options, attempts = self._probe_with(monkeypatch, [0])
+        assert options == "userxattr,index=off" and len(attempts) == 1
+        assert "userxattr,index=off" in attempts[0]
+
+    def test_options_without_userxattr_are_tried_when_the_first_fail(self, monkeypatch):
+        options, attempts = self._probe_with(monkeypatch, [1, 0])
+        assert options == "index=off" and len(attempts) == 2
+
+    def test_no_options_when_every_attempt_fails(self, monkeypatch):
+        options, _attempts = self._probe_with(monkeypatch, [1, 1])
+        assert options is None
+
+    def test_no_probe_where_unprivileged_namespaces_are_unavailable(self, monkeypatch):
+        monkeypatch.setattr(_chroot_mod, "chroot_available", lambda: False)
+        assert _chroot_mod._probe_overlay_mount_options() is None
+
+    def test_the_probe_leaves_nothing_behind(self, monkeypatch):
+        before = set(_chroot_mod._CHROOT_STATE_ROOT.glob("overlay_probe-*"))
+        self._probe_with(monkeypatch, [1, 1])
+        assert set(_chroot_mod._CHROOT_STATE_ROOT.glob("overlay_probe-*")) == before
+
+    def test_the_answer_is_probed_once_per_process(self, monkeypatch):
+        monkeypatch.setattr(_chroot_mod, "_overlay_options_cache", None)
+        calls = []
+        monkeypatch.setattr(
+            _chroot_mod, "_probe_overlay_mount_options", lambda: calls.append(1) or None
+        )
+        assert _chroot_mod._overlay_mount_options() is None
+        assert _chroot_mod._overlay_mount_options() is None
+        assert calls == [1]
+
+
+def _overlay_unavailable() -> bool:
+    return not _chroot_mod.chroot_available() or _chroot_mod._overlay_mount_options() is None
+
+
+@chroot
+@pytest.mark.skipif(_overlay_unavailable(), reason="overlay mounts unusable in a user namespace")
+class TestOverlayJailInsideARealJail:
+    @pytest.fixture
+    def sb(self):
+        sb = _make_backend()
+        yield sb
+        sb.destroy()
+
+    def test_the_jail_root_is_an_overlay_that_stores_almost_nothing(self, sb):
+        sb._ensure_started()
+        assert sb._overlay_options_file.is_file() and list(sb._root.iterdir()) == []
+        stored = sum(f.stat().st_size for f in sb._jail_dir.rglob("*") if f.is_file())
+        assert stored < 1024 * 1024
+        output, rc = sb.exec("python3 -c 'print(6 * 7)'")
+        assert (rc, output.strip()) == (0, "42")
+
+    def test_a_write_outside_the_workspace_persists_across_execs_and_stays_in_the_upper_layer(
+        self, sb
+    ):
+        output, rc = sb.exec("echo kept > /etc/agency-overlay-probe && mkdir -p /opt/agency/x")
+        assert rc == 0, output
+        output, rc = sb.exec("cat /etc/agency-overlay-probe; test -d /opt/agency/x && echo dir")
+        assert (rc, output.split()) == (0, ["kept", "dir"])
+        assert (sb._overlay_upper / "etc" / "agency-overlay-probe").read_text() == "kept\n"
+
+    def test_a_file_removed_in_the_jail_stays_in_the_template(self, sb):
+        from agency.sandbox.chroot_template import chroot_template_dir
+
+        output, rc = sb.exec("rm /etc/hostname && test ! -e /etc/hostname && echo gone")
+        assert (rc, output.strip()) == (0, "gone"), output
+        output, rc = sb.exec("test ! -e /etc/hostname && echo still-gone")
+        assert (rc, output.strip()) == (0, "still-gone")
+        assert (chroot_template_dir() / "etc" / "hostname").exists()
+
+    def test_an_edit_of_a_template_file_does_not_change_the_template(self, sb):
+        from agency.sandbox.chroot_template import chroot_template_dir
+
+        template_passwd = (chroot_template_dir() / "etc" / "passwd").read_text()
+        output, rc = sb.exec("echo 'extra:x:1:1::/:/bin/sh' >> /etc/passwd && tail -n1 /etc/passwd")
+        assert (rc, output.strip()) == (0, "extra:x:1:1::/:/bin/sh")
+        assert (chroot_template_dir() / "etc" / "passwd").read_text() == template_passwd
+
+    def test_two_jails_share_the_template_without_seeing_each_others_writes(self, sb):
+        other = _make_backend()
+        try:
+            sb.exec("echo mine > /etc/agency-private")
+            output, rc = other.exec("test ! -e /etc/agency-private && echo isolated")
+            assert (rc, output.strip()) == (0, "isolated")
+        finally:
+            other.destroy()
+
+    def test_an_exec_runs_while_a_long_lived_process_holds_its_own_overlay_mount(self, sb):
+        sb.exec_detached("sleep 30")
+        output, rc = sb.exec("echo during > /etc/agency-concurrent && cat /etc/agency-concurrent")
+        assert (rc, output.strip()) == (0, "during"), output
+        sb.stop()
+
+    def test_workspace_files_are_seen_by_the_host_and_by_every_exec(self, sb):
+        sb.exec("echo from-jail > /workspace/shared.txt")
+        assert (sb._workspace / "shared.txt").read_text() == "from-jail\n"
+        (sb._workspace / "from_host.txt").write_text("from-host\n")
+        output, rc = sb.exec("cat /workspace/from_host.txt")
+        assert (rc, output.strip()) == (0, "from-host")
+
+    def test_restore_returns_the_workspace_to_the_snapshot_and_drops_upper_layer_writes(self, sb):
+        sb.exec("echo one > /workspace/f.txt && echo sys > /etc/agency-restore-probe")
+        assert sb.commit("agency/overlay-restore") is True
+        try:
+            sb.exec("echo two > /workspace/f.txt")
+            sb.restore("agency/overlay-restore")
+            output, rc = sb.exec(
+                "cat /workspace/f.txt; test ! -e /etc/agency-restore-probe && echo clean"
+            )
+            assert (rc, output.split()) == (0, ["one", "clean"])
+        finally:
+            _ChrootBackend.delete_image("agency/overlay-restore", force=True)
+
+    def test_a_jail_falls_back_to_a_copy_where_overlay_mounts_are_unusable(self, monkeypatch):
+        monkeypatch.setattr(_chroot_mod, "_overlay_mount_options", lambda: None)
+        copy_jail = _make_backend()
+        try:
+            output, rc = copy_jail.exec("echo copy > /etc/agency-copy && cat /etc/agency-copy")
+            assert (rc, output.strip()) == (0, "copy")
+            assert (copy_jail._root / "usr").is_dir() and not copy_jail._overlay_upper.exists()
+        finally:
+            copy_jail.destroy()
+
+
+class TestTemplateOwnership:
+    @pytest.fixture
+    def template_module(self, monkeypatch, tmp_path):
+        from agency.sandbox import chroot_template
+
+        monkeypatch.setattr(chroot_template, "_templates_dir", lambda: tmp_path)
+        monkeypatch.setattr(chroot_template, "_template_marker_name", lambda: ".ready-uid1-abc")
+        monkeypatch.setattr(chroot_template, "_MARKER_PREFIX", ".ready-")
+        return chroot_template
+
+    def test_a_template_becomes_shareable_once_its_files_have_one_owner(
+        self, template_module, tmp_path
+    ):
+        template = _small_template(tmp_path / "t")
+        assert not template_module.chroot_template_is_shareable(template)
+        template_module._make_template_shareable(template)
+        assert template_module.chroot_template_is_shareable(template)
+
+    def test_ownership_is_set_once_per_template(self, template_module, tmp_path, monkeypatch):
+        template = _small_template(tmp_path / "t")
+        template_module._make_template_shareable(template)
+        monkeypatch.setattr(
+            template_module.subprocess, "run", lambda *a, **k: pytest.fail("ran chown again")
+        )
+        template_module._make_template_shareable(template)
+
+    def test_a_failed_ownership_change_leaves_the_template_unshareable(
+        self, template_module, tmp_path, monkeypatch, capsys
+    ):
+        template = _small_template(tmp_path / "t")
+        monkeypatch.setattr(
+            template_module.subprocess,
+            "run",
+            lambda args, **k: subprocess.CompletedProcess(args, 1, stderr=b"not permitted"),
+        )
+        template_module._make_template_shareable(template)
+        assert not template_module.chroot_template_is_shareable(template)
+        assert "jails will copy it" in capsys.readouterr().err
+
+    def test_a_template_in_the_old_location_is_adopted_not_rebuilt(self, template_module, tmp_path):
+        legacy = _small_template(tmp_path / "root")
+        (legacy / ".ready-uid1-abc").write_text("ready\n")
+        adopted = template_module._existing_template_dir()
+        assert adopted == tmp_path / "root-uid1-abc"
+        assert (adopted / "usr" / "bin" / "tool").is_file() and not legacy.exists()
+
+    def test_each_template_build_has_its_own_directory(self, template_module, tmp_path):
+        assert template_module._template_directory_name(".ready-uid1-abc") == "root-uid1-abc"
+        assert template_module._existing_template_dir() is None
+
+
+# ---------------------------------------------------------------------------
+# CPU limits by pinning, where no cgroup CPU controller can enforce them.
+# ---------------------------------------------------------------------------
+
+
+class TestCpuPinPlanner:
+    def test_cpuset_syntax_is_parsed(self):
+        from agency.sandbox._chroot_cpu_pinning import parse_cpu_list
+
+        assert parse_cpu_list("0-3,8") == {0, 1, 2, 3, 8}
+        assert parse_cpu_list(" 5 , 7-7 ") == {5, 7}
+        assert parse_cpu_list("") == set()
+
+    @pytest.mark.parametrize("bad", ["3-1", "a", "1-", "-2"])
+    def test_a_malformed_cpu_list_is_refused(self, bad):
+        from agency.sandbox._chroot_cpu_pinning import parse_cpu_list
+
+        with pytest.raises(ValueError):
+            parse_cpu_list(bad)
+
+    @pytest.mark.parametrize(
+        "limit,usable,expected",
+        [
+            (None, 8, None),
+            (0.5, 8, 1),
+            (0, 8, 1),
+            (1, 8, 1),
+            (1.2, 8, 2),
+            (7.0, 8, 7),
+            (8.0, 8, None),
+            (64.0, 8, None),
+        ],
+    )
+    def test_a_cpu_limit_becomes_a_whole_number_of_cpus_never_below_one(
+        self, limit, usable, expected
+    ):
+        from agency.sandbox._chroot_cpu_pinning import pinned_cpu_count
+
+        assert pinned_cpu_count(limit, usable) == expected
+
+    def test_jails_with_the_same_limit_are_spread_over_the_least_claimed_cpus(self):
+        from agency.sandbox._chroot_cpu_pinning import CpuPinPlanner
+
+        planner, usable = CpuPinPlanner(), frozenset(range(6))
+        assert planner.claim("a", 2, usable) == [0, 1]
+        assert planner.claim("b", 2, usable) == [2, 3]
+        assert planner.claim("c", 2, usable) == [4, 5]
+        assert planner.claim("d", 2, usable) == [0, 1]
+
+    def test_a_new_claim_replaces_the_owners_old_one_and_release_frees_it(self):
+        from agency.sandbox._chroot_cpu_pinning import CpuPinPlanner
+
+        planner, usable = CpuPinPlanner(), frozenset(range(4))
+        assert planner.claim("a", 2, usable) == [0, 1]
+        assert planner.claim("a", 2, usable) == [0, 1]
+        assert planner.claim("b", 2, usable) == [2, 3]
+        planner.release("a")
+        assert planner.claim("c", 1, usable) == [0]
+
+    def test_a_limit_that_leaves_every_cpu_holds_no_claim(self):
+        from agency.sandbox._chroot_cpu_pinning import CpuPinPlanner
+
+        planner, usable = CpuPinPlanner(), frozenset(range(4))
+        assert planner.claim("a", 2, usable) == [0, 1]
+        assert planner.claim("a", 4, usable) is None
+        assert planner.claim("b", 2, usable) == [0, 1]
+
+
+class _FakeCgroup:
+    def __init__(self, enforces):
+        self.enforces = frozenset(enforces)
+
+    def for_jail(self, _jail):
+        return self
+
+    def set_limits(self, **_limits):
+        pass
+
+    def set_cpuset(self, *_args):
+        pass
+
+
+@pytest.fixture
+def pinning_jail(monkeypatch):
+    """A jail on an 8-CPU host with no cgroup mechanism, and the CPU sets its sink receives."""
+    from agency.sandbox._chroot_cpu_pinning import CpuPinPlanner
+
+    monkeypatch.setattr(_chroot_mod, "select_cgroup_factory", lambda: None)
+    monkeypatch.setattr(_chroot_mod, "cpu_pin_planner", CpuPinPlanner())
+    monkeypatch.setattr(_chroot_mod.os, "sched_getaffinity", lambda _pid: set(range(8)))
+    sb = _make_backend()
+    sb._agconfig.resources.idle_cpus = 2.0
+    delivered = []
+    sb.set_cpu_pin_sink(delivered.append)
+    return sb, delivered
+
+
+class TestChrootCpuPinning:
+    def test_the_idle_limit_is_delivered_when_the_sink_is_registered(self, pinning_jail):
+        _sb, delivered = pinning_jail
+        assert delivered == [[0, 1]]
+
+    def test_a_changed_cpu_limit_is_delivered_and_an_unchanged_one_is_not(self, pinning_jail):
+        sb, delivered = pinning_jail
+        sb.update_limits(cpus=3)
+        sb.update_limits(cpus=3)
+        sb.update_limits(cpus=2.5)
+        assert [len(cpus) for cpus in delivered] == [2, 3]
+
+    def test_a_limit_covering_every_cpu_lifts_the_cap(self, pinning_jail):
+        sb, delivered = pinning_jail
+        sb.update_limits(cpus=8)
+        assert delivered == [[0, 1], None]
+
+    def test_a_memory_only_update_delivers_nothing(self, pinning_jail):
+        sb, delivered = pinning_jail
+        sb.update_limits(memory="1g")
+        assert delivered == [[0, 1]]
+
+    def test_cpuset_cpus_confines_the_cpus_that_can_be_chosen(self, pinning_jail):
+        sb, delivered = pinning_jail
+        sb._agconfig.sandbox.cpuset_cpus = "5-7"
+        sb.update_limits(cpus=1)
+        assert delivered[-1] == [5]
+
+    def test_a_failed_delivery_is_reported_and_retried_at_the_next_change(
+        self, pinning_jail, capsys
+    ):
+        sb, _delivered = pinning_jail
+        attempts = []
+
+        def failing(cpus):
+            attempts.append(cpus)
+            raise RuntimeError("daemon unreachable")
+
+        sb.set_cpu_pin_sink(failing)
+        sb.update_limits(cpus=2)
+        assert len(attempts) == 2
+        assert "could not pin the CPUs" in capsys.readouterr().out
+
+    def test_stopping_the_jail_stops_deliveries(self, pinning_jail):
+        sb, delivered = pinning_jail
+        sb.stop()
+        sb.update_limits(cpus=4)
+        assert delivered == [[0, 1]]
+
+    def test_the_config_flag_turns_the_fallback_off(self, pinning_jail):
+        sb, delivered = pinning_jail
+        sb._agconfig.sandbox.chroot_pin_cpus_without_cgroup = False
+        assert sb.cpu_pinning_is_fallback() is False
+        sb.update_limits(cpus=3)
+        assert delivered == [[0, 1]]
+
+    def test_a_cgroup_that_enforces_cpu_makes_pinning_unnecessary(self, monkeypatch):
+        monkeypatch.setattr(
+            _chroot_mod, "select_cgroup_factory", lambda: _FakeCgroup({"cpu", "memory"})
+        )
+        sb = _make_backend()
+        delivered = []
+        sb.set_cpu_pin_sink(delivered.append)
+        sb.update_limits(cpus=1)
+        assert sb.cpu_pinning_is_fallback() is False and delivered == []
+
+    def test_a_cgroup_without_a_cpu_controller_still_needs_pinning(self, monkeypatch):
+        monkeypatch.setattr(_chroot_mod, "select_cgroup_factory", lambda: _FakeCgroup({"memory"}))
+        assert _make_backend().cpu_pinning_is_fallback() is True
+
+    def test_a_serialized_copy_does_not_carry_the_sink(self, pinning_jail):
+        sb, _delivered = pinning_jail
+        state = sb.__getstate__()
+        assert state["_cpu_pin_sink"] is None and "_cpu_pin_lock" not in state
+        copy = _ChrootBackend.__new__(_ChrootBackend)
+        copy.__setstate__(state)
+        assert copy._cpu_pin_sink is None
+        copy._cpu_pin_lock.acquire()
+        copy._cpu_pin_lock.release()

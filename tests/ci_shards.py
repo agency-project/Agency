@@ -35,7 +35,10 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
     "all_backends_ptrace_ingest_daemons_sockets": [
         "tests/sandbox/test_all_backends_ptrace_ingest_daemons_sockets.py"
     ],
-    "all_backends_resources": ["tests/sandbox/test_all_backends_resources.py"],
+    "all_backends_resources": [
+        "tests/sandbox/test_all_backends_resources.py",
+        "tests/sandbox/test_all_backends_gpu_mount_scoping.py",
+    ],
     # The remaining sandbox files, in two halves. The first is the
     # mock-heavy container-family unit file plus the small host/liveness
     # files; the second is the real-runtime backend files (docker, podman,
@@ -43,6 +46,8 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
     "sandbox_backends": [
         "tests/sandbox/test_container_backends.py",
         "tests/sandbox/test_cpu_controller_probe.py",
+        "tests/sandbox/test_gpu_scope.py",
+        "tests/sandbox/test_gpu_scope_exec_helper.py",
         "tests/sandbox/test_layer_squash.py",
         "tests/sandbox/test_hibernation_liveness.py",
         "tests/sandbox/test_pid_diagnostics.py",
@@ -51,6 +56,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
     "sandbox_runtimes": [
         "tests/sandbox/test_chroot_backend.py",
         "tests/sandbox/test_chroot_cgroup.py",
+        "tests/sandbox/test_chroot_mode_matrix.py",
         "tests/sandbox/test_docker_backend.py",
         "tests/sandbox/test_podman_backend.py",
         "tests/sandbox/test_base.py",
@@ -95,6 +101,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_exec_environment_linux.py",
         "tests/harness/test_protocol.py",
         "tests/harness/test_gpu_exec_gate_linux.py",
+        "tests/harness/test_gpu_scope_injection_linux.py",
         "tests/harness/test_fast_resume.py",
         "tests/harness/test_native_lifecycle_boundary.py",
         "tests/harness/test_initial_exec_authorization.py",
@@ -105,6 +112,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_mcp_transport.py",
         "tests/harness/test_agharness.py",
         "tests/harness/test_ptrace_read_edge_linux.py",
+        "tests/harness/test_ptrace_cpu_pinning_linux.py",
         "tests/harness/test_native_env_passthrough.py",
     ],
     "harness_pty_adapters": [

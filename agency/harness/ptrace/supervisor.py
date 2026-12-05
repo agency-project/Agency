@@ -64,6 +64,7 @@ class _TraceDecision:
     env_overrides: "dict[str, str] | None" = None
     call_id: "str | None" = None
     gpu_state: "str | None" = None
+    hidden_devices: "list[str] | None" = None
 
 
 def ptrace_available() -> bool:
@@ -680,6 +681,9 @@ class agProxyPtrace:
                 decision[3] if isinstance(decision, tuple) and len(decision) > 3 else None
             )
             gpu_state = decision[4] if isinstance(decision, tuple) and len(decision) > 4 else None
+            hidden_devices = (
+                decision[5] if isinstance(decision, tuple) and len(decision) > 5 else None
+            )
             if allowed and env_overrides:
                 # The tracer sets these in the new image once the kernel
                 # reports the exec; the rest of the environment is untouched.
@@ -688,9 +692,13 @@ class agProxyPtrace:
                     call_id=call_id,
                     env_overrides=dict(env_overrides),
                     gpu_state=gpu_state,
+                    hidden_devices=hidden_devices,
                 )
             return _TraceDecision(
-                kind="allow" if allowed else "deny", call_id=call_id, gpu_state=gpu_state
+                kind="allow" if allowed else "deny",
+                call_id=call_id,
+                gpu_state=gpu_state,
+                hidden_devices=hidden_devices,
             )
 
         check_completion = getattr(policy, "check_completion", None)
@@ -740,6 +748,8 @@ class agProxyPtrace:
             time_control_reporter = getattr(policy, "record_time_control_event", None)
             if time_control_reporter is not None:
                 loop_args["time_control_event_hook"] = time_control_reporter
+        if self._agconfig is not None and self._agconfig.ptrace.cpu_pinning:
+            loop_args["cpu_pinning"] = True
         wait_for_gpus = getattr(policy, "wait_for_gpus", None)
         if wait_for_gpus is not None:
             loop_args["gpu_wait_hook"] = lambda stop: wait_for_gpus(stop.pid)

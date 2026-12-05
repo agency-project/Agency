@@ -87,6 +87,11 @@ class HarnessInteractionClient:
             )
         )
 
+    def set_cpu_affinity(self, cpus: "list[int] | None") -> None:
+        """Cap the harness's processes to *cpus*; None lifts the cap."""
+        response = self._client.post("/control/cpu_affinity", json={"cpus": cpus}, timeout=10)
+        response.raise_for_status()
+
     def prepare_fast_checkpoint(self) -> dict:
         response = self._client.post(
             "/lifecycle/prepare_fast_checkpoint", timeout=_LIFECYCLE_TIMEOUT_S

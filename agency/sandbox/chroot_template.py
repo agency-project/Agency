@@ -1,20 +1,21 @@
 """Builds and caches the shared chroot filesystem template.
 
 One complete minimal Debian root filesystem per host, created once and
-reused by every chroot sandbox: each jail starts as a copy of it instead of
-a read-only bind-mount view of the host. This is what makes the chroot a
-full sandbox with its own system directories -- matching what container
-sandboxes get from their base image, including the same basic tool set
-(see agency/sandbox/sandbox_tools.py).
+reused by every chroot sandbox: each jail gets its own writable view of it
+(an overlay over this read-only template, or a copy where overlay mounts are
+unavailable) instead of a bind-mount view of the host. This is what makes the
+chroot a full sandbox with its own system directories -- matching what
+container sandboxes get from their base image, including the same basic tool
+set (see agency/sandbox/sandbox_tools.py).
 
 The jail's python3 is a pinned standalone CPython installed on top of the
 host release's own system, so every host's jails run the same interpreter
 version whatever Ubuntu or Debian release the host is.
 
 The template lives under the process's temp root (alongside chroot jail
-state) and is keyed by OS release, pinned Python, tool-set content digest,
-and ownership uid, so a changed tool set or a different owner rebuilds
-rather than reusing a stale or inaccessible template.
+state) in a directory keyed by OS release, pinned Python, tool-set content
+digest, and ownership uid, so a changed tool set or a different owner builds a
+new directory rather than replacing one that running jails still read from.
 """
 
 from __future__ import annotations
@@ -76,7 +77,16 @@ def _template_marker_name() -> str:
     tool_content = ";".join(SANDBOX_SYSTEM_PACKAGES + SANDBOX_PYTHON_PACKAGES)
     pinned_python = f"{_JAIL_PYTHON_VERSION};{_JAIL_UV_VERSION}"
     digest = hashlib.sha256(f"{release};{pinned_python};{tool_content}".encode()).hexdigest()[:16]
-    return f".agency-chroot-template-ready-uid{os.getuid()}-{digest}"
+    return f"{_MARKER_PREFIX}uid{os.getuid()}-{digest}"
+
+
+_MARKER_PREFIX = ".agency-chroot-template-ready-"
+# Where templates were kept before each was given a directory of its own.
+_LEGACY_TEMPLATE_DIRECTORY = "root"
+
+
+def _template_directory_name(marker: str) -> str:
+    return "root-" + marker.removeprefix(_MARKER_PREFIX)
 
 
 def _sources_list_lines(os_release_id: str, version_codename: str) -> "list[str]":
@@ -134,26 +144,67 @@ def chroot_template_dir(timeout_s: float = 1800) -> "Path | None":
     with _template_lock:
         if _template_root_cache is not None:
             return _template_root_cache
-        existing = _existing_template_dir()
-        if existing is not None:
-            _template_root_cache = existing
-            return existing
-        if shutil.which("debootstrap") is None:
-            return None
-        built = _build_template_dir(timeout_s)
-        if built is None:
-            return None
-        _template_root_cache = built
-        return built
+        template = _existing_template_dir()
+        if template is None:
+            if shutil.which("debootstrap") is None:
+                return None
+            template = _build_template_dir(timeout_s)
+            if template is None:
+                return None
+        _make_template_shareable(template)
+        _template_root_cache = template
+        return template
 
 
 def _existing_template_dir() -> "Path | None":
     """The finished template directory if one exists for this host and
     owner, else None."""
-    candidate = _templates_dir() / "root"
-    if (candidate / _template_marker_name()).is_file():
+    marker = _template_marker_name()
+    candidate = _templates_dir() / _template_directory_name(marker)
+    if (candidate / marker).is_file():
+        return candidate
+    legacy = _templates_dir() / _LEGACY_TEMPLATE_DIRECTORY
+    if (legacy / marker).is_file():
+        # A finished template from before directories were keyed: adopt it, not rebuild.
+        try:
+            legacy.rename(candidate)
+        except OSError:
+            return candidate if (candidate / marker).is_file() else legacy
         return candidate
     return None
+
+
+def _ownership_marker_name() -> str:
+    return f".agency-chroot-template-owned-by-{os.getuid()}-{os.getgid()}"
+
+
+def _make_template_shareable(template: Path) -> None:
+    """Give every template file this process's uid and gid.
+
+    A jail's user namespace maps only that one uid and gid, so an overlay over the
+    template shows any other id as unmapped and cannot copy such a file up. A per-jail
+    copy made by this process already had these ids, so nothing changes for it."""
+    marker = template / _ownership_marker_name()
+    if marker.exists():
+        return
+    result = subprocess.run(
+        ["chown", "-R", "-h", f"{os.getuid()}:{os.getgid()}", str(template)],
+        capture_output=True,
+        timeout=600,
+    )
+    if result.returncode != 0:
+        _warn(
+            f"could not give the chroot template {template} one owner (exit {result.returncode}); "
+            f"jails will copy it instead of sharing it: "
+            f"{result.stderr.decode('utf-8', errors='replace')[-500:]}"
+        )
+        return
+    marker.write_text("ready\n")
+
+
+def chroot_template_is_shareable(template: Path) -> bool:
+    """Whether jails can overlay *template* instead of copying it."""
+    return (template / _ownership_marker_name()).is_file()
 
 
 def _publish_template(staging: Path, candidate: Path) -> None:
@@ -208,7 +259,7 @@ def _build_template_dir(timeout_s: float) -> "Path | None":
     marker = _template_marker_name()
     templates_dir = _templates_dir()
     templates_dir.mkdir(parents=True, exist_ok=True)
-    candidate = templates_dir / "root"
+    candidate = templates_dir / _template_directory_name(marker)
     staging = templates_dir / "staging"
     prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
     _remove_staging_directory(staging, prefix)

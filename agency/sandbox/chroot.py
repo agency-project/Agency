@@ -5,14 +5,27 @@ directory chrooted into via an unprivileged user+mount namespace
 `_unshare_prefix_candidates()`), needing no root/sudo/setcap.
 
 What this gets you: each agent runs in its own complete root filesystem,
-copied from a shared template (see `chroot_template.py`), so it owns its
-system directories and can write anywhere inside its jail. It cannot read or
-write anything on the host outside that, apart from the host's /proc, the
+an overlay over one shared read-only template (see `chroot_template.py`), so it
+owns its system directories and can write anywhere inside its jail. The jail's
+own directory holds only what the agent writes outside /workspace (the overlay's
+upper layer); everything it only reads comes from the single shared template, so
+a jail costs no per-file copy. Where an overlay cannot be mounted in an
+unprivileged namespace (probed once, see `_overlay_mount_options()`), or when
+`sandbox.chroot_copy_filesystem_template` is set, the jail holds a full copy of
+the template instead. /workspace is a separate host
+directory bound onto the jail's /workspace, in both cases. The agent cannot read
+or write anything on the host outside that, apart from the host's /proc, the
 device files and the caller-configured mounts bound in by `_setup_lines()`.
-"Committing"/"restoring" is a plain directory copy
+"Committing"/"restoring" is a plain directory copy of /workspace
 (`cp -a --reflink=auto`, so it's a true point-in-time copy, not a hardlink
 clone that a later in-place write would silently corrupt) instead of an
-image layer.
+image layer; restoring also gives the jail a fresh, empty upper layer.
+
+Each `exec()` is its own mount namespace, so each mounts its own overlay over
+the jail's shared upper layer. A long-lived process (the harness daemon) and a
+later `exec()` can therefore see a lower-layer file differently if one of them
+copied it up after the other first read it; /workspace and the configured mounts,
+which are plain host directories, are always seen consistently.
 
 What this does NOT get you, matching the scope this backend was built for
 (filesystem containment + independent per-agent installs, not defense
@@ -23,16 +36,15 @@ which means the jailed process can see -- though not touch, since real
 permission checks still key off the unprivileged host uid the mapped
 "root" resolves to -- every host process), CPU/memory limits only
 where a cgroup mechanism is usable (per-jail cgroup v2/systemd/v1, probed once
--- see `_chroot_cgroup.py`; update_limits() is a no-op when none is), and only best-effort GPU device scoping: a
-leased GPU's CUDA_VISIBLE_DEVICES/HIP_VISIBLE_DEVICES env vars are set
-exactly like the container backend, and `_chroot_gpu_dev_paths(gpu_id)`
-bind-mounts only that GPU's own compute node (plus the shared control
-devices every GPU needs regardless of index) into the jail -- mirroring
-what docker's `--gpus device=N`/podman's CDI actually expose, rather than
-every GPU on the host. There is still no per-GPU cgroup device filter here
-though, so this restricts what the *default* jail setup exposes, not what a
-process inside could reach if it somehow discovered and opened another
-leased jail's device node directly by path.
+-- see `_chroot_cgroup.py`; where none can enforce a CPU limit it is applied as a cap
+on the number of CPUs instead, by pinning the harness daemon's traced processes -- see
+`_chroot_cpu_pinning.py`; memory limits are then not enforced), and only GPU device scoping by device-node
+visibility (see `gpu_scope.py`): a jail binds only the per-GPU nodes of the GPUs leased to
+it, plus the shared control devices every GPU needs, so processes inside enumerate exactly
+those GPUs. A long-lived daemon's jail binds every GPU's nodes, since one lease does not
+outlast it, and the harness daemon's tracer hides the unleased nodes per traced exec. There
+is still no per-GPU cgroup device filter, so a process that could reach the host's device
+directory by some other route would not be restricted.
 
 NVIDIA GPUs specifically may not be usable inside the jail AT ALL regardless
 of the above: confirmed empirically (H100, recent driver) that `nvidia-smi`
@@ -184,7 +196,6 @@ whole-filesystem-instance boundary the devtmpfs restriction applies to.
 from __future__ import annotations
 
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -193,15 +204,22 @@ import tempfile
 import threading
 import uuid as _uuid
 from pathlib import Path
+from typing import Callable
 
 from ..configs.agconfig import agconfig as agconfig_cls
-from ..utils.agutil import agency_run_dir_name, agency_tmp_dir, amd_render_node_paths_by_pci_bus
+from ..utils.agutil import agency_run_dir_name, agency_tmp_dir
 from ._chroot_cgroup import CgroupDriver, select_cgroup_factory
+from ._chroot_cpu_pinning import cpu_pin_planner, parse_cpu_list
 from .base import (
     AgSandboxBackendFields,
     agsandbox_backend,
     run_with_unkillable_child_grace,
 )
+from .chroot_template import chroot_template_is_shareable
+from .gpu_scope import every_gpu_device_path, gpu_device_paths
+
+# Marks "no CPU set delivered yet" apart from a delivered None (no pinning).
+_NOTHING_DELIVERED = object()
 
 _chroot_available_cache: "bool | None" = None
 _chroot_available_lock = threading.Lock()
@@ -300,87 +318,28 @@ _CHROOT_DEV_FILES = ("null", "zero", "random", "urandom", "tty", "full")
 
 _MAX_JAIL_SYMLINK_HOPS = 40
 
-_gpu_dev_paths_cache: "list[str] | None" = None
-_gpu_dev_paths_lock = threading.Lock()
 
-# Matches only a per-GPU indexed NVIDIA compute node ("nvidia0", "nvidia7"),
-# never a control/shared device -- "nvidiactl", "nvidia-uvm", "nvidia-fs0",
-# "nvidia-nvswitch0" etc. all have non-digit characters right after "nvidia"
-# and so never match. Confirmed against a real 8-GPU host's /dev listing.
-_NVIDIA_INDEXED_DEV_RE = re.compile(r"^nvidia(\d+)$")
-
-
-def _chroot_gpu_dev_paths(gpu_ids: "list[int]") -> "list[str]":
-    """Host device paths to bind-mount into a jail for *gpu_ids* (or [] if
-    none leased): the leased GPU's own compute node plus the shared
-    control devices every GPU needs, mirroring what docker/podman actually
-    attach. No per-GPU cgroup filter, so this only gates the default
-    setup, not a process that opens another leased jail's device node
-    directly."""
-    if not gpu_ids:
-        return []
-    all_paths = _all_chroot_gpu_dev_paths()
-    if not all_paths:
-        return []
-    if shutil.which("nvidia-smi"):
-        control = [p for p in all_paths if not _NVIDIA_INDEXED_DEV_RE.match(os.path.basename(p))]
-        indexed = sorted(
-            (p for p in all_paths if _NVIDIA_INDEXED_DEV_RE.match(os.path.basename(p))),
-            key=lambda p: int(_NVIDIA_INDEXED_DEV_RE.match(os.path.basename(p)).group(1)),
-        )
-        return control + [indexed[g] for g in gpu_ids if g < len(indexed)]
-    # AMD/ROCm: /dev/kfd is the one shared control device; each GPU's own
-    # compute node is /dev/dri/renderD<128+N>, matched to gpu_id by PCI bus
-    # (agresources.amd_render_node_paths_by_pci_bus()) rather than assumed
-    # host enumeration order -- confirmed on real 8x MI350X hardware that
-    # naive sorted order does NOT correspond to GPU index (each GPU exposes
-    # itself plus 7 XCD/compute-partition sibling render nodes), falling
-    # back to naive order only if the PCI-bus mapping can't be built.
-    control = [p for p in all_paths if os.path.basename(p) == "kfd"]
-    naive_render_nodes = sorted(p for p in all_paths if os.path.basename(p).startswith("render"))
-    render_nodes = (
-        amd_render_node_paths_by_pci_bus(naive_render_nodes) if naive_render_nodes else None
-    )
-    if render_nodes is None:
-        render_nodes = naive_render_nodes
-    return control + [render_nodes[g] for g in gpu_ids if g < len(render_nodes)]
+def _layered_symlink_target(layers: "tuple[Path, ...]", relative: "list[str]") -> "str | None":
+    """The target of *relative* if the topmost layer holding it holds a symlink."""
+    for layer in layers:
+        entry = layer.joinpath(*relative)
+        if entry.is_symlink():
+            return os.readlink(entry)
+        if os.path.lexists(entry):
+            return None
+    return None
 
 
-def _all_chroot_gpu_dev_paths() -> "list[str]":
-    """Return every GPU-related device path present on the host (shared
-    control devices plus every per-GPU compute node), cached for the
-    process lifetime. Not scoped to any one lease -- _chroot_gpu_dev_paths()
-    is what callers should use; this is only the shared detection step it
-    further restricts."""
-    global _gpu_dev_paths_cache
-    if _gpu_dev_paths_cache is not None:
-        return _gpu_dev_paths_cache
-    with _gpu_dev_paths_lock:
-        if _gpu_dev_paths_cache is None:
-            _gpu_dev_paths_cache = _detect_chroot_gpu_dev_paths()
-        return _gpu_dev_paths_cache
-
-
-def _detect_chroot_gpu_dev_paths() -> "list[str]":
-    from ..utils.agutil import detect_gpus
-
-    if not detect_gpus():
-        return []
-    if shutil.which("nvidia-smi"):
-        return sorted(str(p) for p in Path("/dev").glob("nvidia*") if p.is_char_device())
-    paths = []
-    if os.path.exists("/dev/kfd"):
-        paths.append("/dev/kfd")
-    dri = Path("/dev/dri")
-    if dri.is_dir():
-        paths.extend(str(p) for p in sorted(dri.iterdir()) if p.is_char_device())
-    return paths
-
-
-def _jail_host_path(root: Path, container_path: str) -> str:
+def _jail_host_path(
+    root: Path, container_path: str, layers: "tuple[Path, ...] | None" = None
+) -> str:
     """Host path of *container_path* as the jail itself resolves it: a symlink
     inside the jail (an absolute `/var/run -> /run`, say) is followed from the
-    jail's root, not the host's."""
+    jail's root, not the host's.
+
+    A jail's root is only assembled inside its namespace when it is an overlay, so
+    its host-side *layers* (upper first) are searched in order instead of *root*."""
+    layers = (root,) if layers is None else layers
     pending = [part for part in container_path.split("/") if part]
     resolved: "list[str]" = []
     hops = 0
@@ -392,16 +351,85 @@ def _jail_host_path(root: Path, container_path: str) -> str:
             if resolved:
                 resolved.pop()
             continue
-        candidate = root.joinpath(*resolved, part)
-        if hops < _MAX_JAIL_SYMLINK_HOPS and candidate.is_symlink():
+        target = (
+            _layered_symlink_target(layers, [*resolved, part])
+            if hops < _MAX_JAIL_SYMLINK_HOPS
+            else None
+        )
+        if target is not None:
             hops += 1
-            target = os.readlink(candidate)
             if target.startswith("/"):
                 resolved = []
             pending = [p for p in target.split("/") if p] + pending
             continue
         resolved.append(part)
     return str(root.joinpath(*resolved))
+
+
+# What the overlay mount options probe found for this host, wrapped so a
+# "not usable" answer (None) is cached too.
+_overlay_options_cache: "tuple[str | None] | None" = None
+_overlay_options_lock = threading.Lock()
+# Tried in order. userxattr is required for an unprivileged mount on newer kernels
+# and unknown to older ones; index=off lets every exec mount the one upper layer.
+_OVERLAY_OPTION_CANDIDATES = ("userxattr,index=off", "index=off")
+
+
+def _overlay_path_is_mountable(path: "Path | str") -> bool:
+    """Whether *path* can appear in overlay mount options, which have no escaping."""
+    return not any(char in str(path) for char in ",:\\")
+
+
+def _remove_jail_directory(jail_dir: Path) -> None:
+    """Delete a jail's directory, including an overlay work directory, whose own
+    inner directory is created with mode 0 and cannot be listed."""
+    overlay_work = jail_dir / "work" / "work"
+    if overlay_work.is_dir():
+        overlay_work.chmod(0o700)
+    shutil.rmtree(jail_dir, ignore_errors=True)
+
+
+def _probe_overlay_mount_options() -> "str | None":
+    """The overlay options that mount and copy a directory up in this host's jail
+    namespaces, or None when none does."""
+    if not chroot_available():
+        return None
+    probe = _CHROOT_STATE_ROOT / f"overlay_probe-{_uuid.uuid4().hex[:8]}"
+    if not _overlay_path_is_mountable(probe):
+        return None
+    try:
+        for name in ("lower/dir", "upper", "work", "merged"):
+            (probe / name).mkdir(parents=True)
+        (probe / "lower" / "dir" / "kept").write_text("x")
+        for options in _OVERLAY_OPTION_CANDIDATES:
+            layers = f"lowerdir={probe}/lower,upperdir={probe}/upper,workdir={probe}/work,{options}"
+            script = (
+                f"mount -t overlay overlay -o {shlex.quote(layers)} {probe}/merged && "
+                f"touch {probe}/merged/dir/new && rm {probe}/merged/dir/kept"
+            )
+            proc = subprocess.run(
+                [*_chroot_unshare_prefix(), "--user", "--map-root-user", "--mount"]
+                + ["--", "sh", "-c", script],
+                capture_output=True,
+                timeout=agconfig_cls().sandbox.inspect_timeout_s,
+            )
+            if proc.returncode == 0:
+                return options
+        return None
+    except Exception as e:
+        print(f"[agsandbox_backend] chroot overlay probe failed: {e}")
+        return None
+    finally:
+        _remove_jail_directory(probe)
+
+
+def _overlay_mount_options() -> "str | None":
+    """The overlay options usable for jails on this host, probed once per process."""
+    global _overlay_options_cache
+    with _overlay_options_lock:
+        if _overlay_options_cache is None:
+            _overlay_options_cache = (_probe_overlay_mount_options(),)
+        return _overlay_options_cache[0]
 
 
 def _sanitize_tag(tag: str) -> str:
@@ -473,13 +501,27 @@ class _ChrootBackend(agsandbox_backend):
         # existing cgroup must not reset limits acquire_cpu_mem() raised.
         self._cgroup_limits_applied = False
         self._cgroup_lock = threading.Lock()
+        # Where no cgroup CPU controller exists the CPU limit is applied by pinning; the
+        # sink delivers the pinned CPUs to the jail's daemon (see set_cpu_pin_sink()).
+        self._cpu_limit: "float | None" = None
+        self._cpu_limit_requested = False
+        self._cpu_pin_sink = None
+        self._cpu_pin_delivered: "object" = _NOTHING_DELIVERED
+        self._cpu_pin_lock = threading.Lock()
         self._checkpoint_image: str | None = checkpoint_image
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
         self._validate_config(self._agconfig)
         self._name = name
         self._mounts = mounts
-        self._root = _CHROOT_JAILS_DIR / name
-        self._workspace = self._root / "workspace"
+        self._jail_dir = _CHROOT_JAILS_DIR / name
+        # The chroot's root: a full copy, or an empty mount point the overlay is
+        # mounted onto inside each exec's namespace.
+        self._root = self._jail_dir / "root"
+        self._workspace = self._jail_dir / "workspace"
+        self._overlay_upper = self._jail_dir / "upper"
+        self._overlay_work = self._jail_dir / "work"
+        # Present exactly when the jail's root is an overlay; holds its mount options.
+        self._overlay_options_file = self._jail_dir / "overlay_mount_options"
         from .chroot_template import start_chroot_template_build
 
         start_chroot_template_build()
@@ -490,11 +532,15 @@ class _ChrootBackend(agsandbox_backend):
         state = super().__getstate__()
         state["_cgroup"] = None
         state.pop("_cgroup_lock", None)
+        state.pop("_cpu_pin_lock", None)
+        state["_cpu_pin_sink"] = None
+        state["_cpu_pin_delivered"] = _NOTHING_DELIVERED
         return state
 
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
         self._cgroup_lock = threading.Lock()
+        self._cpu_pin_lock = threading.Lock()
 
     def _cgroup_driver(self) -> "CgroupDriver | None":
         """This jail's cgroup, created (with the idle limits the container
@@ -757,16 +803,51 @@ class _ChrootBackend(agsandbox_backend):
         """Create the jail's own filesystem on first use (restoring from
         `_checkpoint_image` if given); ground truth is the workspace's
         existence on disk, not a cached flag. The jail's system directories
-        come from the shared filesystem template -- a full copy per jail,
-        not host bind mounts -- so the sandbox owns its tools and can write
-        anywhere inside its root."""
+        come from the shared filesystem template -- an overlay over it, or a
+        full copy -- not host bind mounts, so the sandbox owns its tools and
+        can write anywhere inside its root."""
         if not self._workspace.is_dir():
             self._materialize_workspace(self._checkpoint_image)
 
+    def _overlay_options_for(self, template: Path) -> "str | None":
+        """The mount options for a jail overlay over *template*, or None when this
+        host or this template cannot be shared and the jail must hold a copy."""
+        if self._agconfig.sandbox.chroot_copy_filesystem_template:
+            return None
+        options = _overlay_mount_options()
+        if options is None or not chroot_template_is_shareable(template):
+            return None
+        paths = (template, self._overlay_upper, self._overlay_work, self._root)
+        if not all(_overlay_path_is_mountable(path) for path in paths):
+            return None
+        return (
+            f"lowerdir={template},upperdir={self._overlay_upper},"
+            f"workdir={self._overlay_work},{options}"
+        )
+
+    def _jail_overlay_options(self) -> "str | None":
+        """The mount options of this jail's overlay root; None when its root is a copy."""
+        try:
+            return self._overlay_options_file.read_text().strip() or None
+        except OSError:
+            return None
+
+    def _jail_layers(self, overlay_options: "str | None") -> "tuple[Path, ...] | None":
+        """The host-side directories a jail's root is assembled from, upper first."""
+        if overlay_options is None:
+            return None
+        (lower,) = [
+            Path(option.removeprefix("lowerdir="))
+            for option in overlay_options.split(",")
+            if option.startswith("lowerdir=")
+        ]
+        return (self._overlay_upper, lower)
+
     def _materialize_workspace(self, tag: "str | None") -> None:
-        """Build the jail's filesystem: copy the shared template (a complete
-        root filesystem with the basic tool set), then lay *tag*'s workspace
-        snapshot over it, or start with an empty workspace."""
+        """Build the jail's filesystem: an overlay over the shared template (a
+        complete root filesystem with the basic tool set) or, where an overlay
+        cannot be mounted, a copy of it; then lay *tag*'s workspace snapshot into
+        the workspace, or start with an empty workspace."""
         from .chroot_template import chroot_template_dir
 
         template = chroot_template_dir()
@@ -778,19 +859,24 @@ class _ChrootBackend(agsandbox_backend):
                 "passwordless sudo for the sandbox user) so the one-time "
                 "template can be built, or use a container backend instead."
             )
-        if self._root.is_dir() and any(self._root.iterdir()):
-            shutil.rmtree(self._root, ignore_errors=True)
+        if self._jail_dir.is_dir() and any(self._jail_dir.iterdir()):
+            _remove_jail_directory(self._jail_dir)
         self._root.mkdir(parents=True, exist_ok=True)
-        print(
-            f"[agsandbox] Copying the sandbox filesystem template into the jail {self._name}...",
-            file=__import__("sys").stderr,
-            flush=True,
-        )
-        subprocess.run(
-            ["cp", "-a", "--reflink=auto", f"{template}/.", f"{self._root}/"],
-            check=True,
-        )
-        shutil.rmtree(self._root / "workspace", ignore_errors=True)
+        overlay_options = self._overlay_options_for(template)
+        if overlay_options is not None:
+            self._overlay_upper.mkdir()
+            self._overlay_work.mkdir()
+            self._overlay_options_file.write_text(overlay_options + "\n")
+        else:
+            print(
+                f"[agsandbox] Copying the sandbox filesystem template into the jail {self._name}...",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+            subprocess.run(
+                ["cp", "-a", "--reflink=auto", f"{template}/.", f"{self._root}/"],
+                check=True,
+            )
         self._workspace.mkdir(parents=True, exist_ok=True)
         snapshot_dir = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag) if tag else None
         if snapshot_dir is not None and snapshot_dir.is_dir():
@@ -806,17 +892,20 @@ class _ChrootBackend(agsandbox_backend):
                     check=True,
                 )
 
-    def _setup_lines(self) -> "list[str]":
+    def _setup_lines(self, *, every_gpu: bool = False) -> "list[str]":
         """Shell lines that bind the outside world into the jail, run
         unprivileged inside the `unshare --user --map-root-user --mount`
         namespace before anything else (chroot, /proc reads) happens.
         Shared by `_build_jail_script()` and `_exec_with_pid_tracking()` so
         the two entry points into a jail agree on what it looks like.
 
-        The jail's own filesystem comes from the shared template (copied at
-        start by `_materialize_workspace`), so nothing from the host system
-        directories is mounted -- only device files, the caller-configured
-        mounts, and the fixed directory skeleton below.
+        The jail's own filesystem comes from the shared template (overlaid or
+        copied at start by `_materialize_workspace`), so nothing from the host
+        system directories is mounted -- only the workspace, device files, the
+        caller-configured mounts, and the fixed directory skeleton below.
+
+        The GPU device nodes are those of the leased GPUs, or every GPU's with
+        *every_gpu*, for a jail whose processes are scoped one by one afterwards.
 
         /proc is the host's, mounted with --rbind: a fresh procfs, or a plain
         --bind of the host's, is refused in a namespace that owns no PID
@@ -826,6 +915,25 @@ class _ChrootBackend(agsandbox_backend):
         """
         root = str(self._root)
         lines: "list[str]" = []
+        overlay_options = self._jail_overlay_options()
+        if overlay_options is not None:
+            lines.append(
+                self._checked_mount_line(
+                    f"mount -t overlay overlay -o {shlex.quote(overlay_options)} {shlex.quote(root)}",
+                    "overlay",
+                    root,
+                )
+            )
+        # Before anything else, so a configured mount under /workspace is not shadowed.
+        lines.append(f"mkdir -p {shlex.quote(root + '/workspace')}")
+        lines.append(
+            self._checked_mount_line(
+                f"mount --rbind {shlex.quote(str(self._workspace))} "
+                f"{shlex.quote(root + '/workspace')}",
+                str(self._workspace),
+                root + "/workspace",
+            )
+        )
         # /dev: individual per-file bind mounts of the device files most
         # programs assume exist, directly on a plain mkdir -- NOT inside an
         # intermediate tmpfs. A freshly created mount (tmpfs included) gets
@@ -850,9 +958,16 @@ class _ChrootBackend(agsandbox_backend):
             f"mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts {shlex.quote(pts_path)}"
         )
         lines.append(f"ln -sfn pts/ptmx {shlex.quote(dev_jail_path + '/ptmx')}")
-        dev_host_paths = [f"/dev/{name}" for name in _CHROOT_DEV_FILES] + _chroot_gpu_dev_paths(
-            self._real_gpu_ids
-        )
+        gpu_paths = every_gpu_device_path() if every_gpu else gpu_device_paths(self._real_gpu_ids)
+        base_dev_paths = [f"/dev/{name}" for name in _CHROOT_DEV_FILES]
+        dev_host_paths = base_dev_paths + gpu_paths
+        # The placeholder a bind mount of an earlier lease left in the jail's own layer would
+        # otherwise show up as a plain file where this exec has no such device.
+        for unleased in every_gpu_device_path():
+            if unleased not in dev_host_paths and unleased not in base_dev_paths:
+                lines.append(
+                    f"rm -f {shlex.quote(dev_jail_path + '/' + os.path.relpath(unleased, '/dev'))}"
+                )
         for host_dev in dev_host_paths:
             if not os.path.exists(host_dev):
                 continue
@@ -864,21 +979,20 @@ class _ChrootBackend(agsandbox_backend):
             lines.append(f"touch {shlex.quote(jail_dev)}")
             lines.append(f"mount --bind {shlex.quote(host_dev)} {shlex.quote(jail_dev)}")
         for host, container, mode in self._mounts.values():
-            jail_path = _jail_host_path(self._root, container)
+            jail_path = _jail_host_path(self._root, container, self._jail_layers(overlay_options))
             lines.append(f"mkdir -p {shlex.quote(jail_path)}")
             lines.append(f"mkdir -p {shlex.quote(host)}")
             # A configured mount that fails is fatal: running on without it
             # lets processes write into the bare jail directory instead.
             lines.append(
-                f"__mount_err=$(mount --rbind {shlex.quote(host)} {shlex.quote(jail_path)} 2>&1)"
-                f" || {{ printf 'agency jail setup: mount %s onto %s failed: %s\\n'"
-                f' {shlex.quote(host)} {shlex.quote(jail_path)} "$__mount_err" >&3; exit 97; }}'
+                self._checked_mount_line(
+                    f"mount --rbind {shlex.quote(host)} {shlex.quote(jail_path)}", host, jail_path
+                )
             )
             if mode == "ro":
                 lines.append(
                     f"mount -o remount,bind,ro {shlex.quote(jail_path)} 2>/dev/null || true"
                 )
-        lines.append(f"mkdir -p {shlex.quote(root + '/workspace')}")
         # The host's /proc, since there is no PID namespace to own a fresh one.
         # Runtimes read /proc/self/exe (Bun aborts without it, Node and Codex
         # warn), and the harness daemon reads its own /proc/self/stat.
@@ -887,11 +1001,21 @@ class _ChrootBackend(agsandbox_backend):
         lines.append(f"mkdir -p {shlex.quote(root + '/tmp')}")
         return lines
 
-    def _setup_script(self) -> str:
+    @staticmethod
+    def _checked_mount_line(mount_command: str, what: str, target: str) -> str:
+        """A mount whose failure aborts the jail setup (exit 97) and is reported on fd 3."""
+        return (
+            f"__mount_err=$({mount_command} 2>&1)"
+            f" || {{ printf 'agency jail setup: mount %s onto %s failed: %s\\n'"
+            f' {shlex.quote(what)} {shlex.quote(target)} "$__mount_err" >&3; exit 97; }}'
+        )
+
+    def _setup_script(self, *, every_gpu: bool = False) -> str:
         """The setup lines as one silenced group. Its output must never reach
         the caller (read_file() parses captured output as raw base64); only a
         fatal configured-mount failure is reported, on the saved stderr (fd 3)."""
-        return "exec 3>&2\n{ " + "; ".join(self._setup_lines()) + "; } >/dev/null 2>&1\nexec 3>&-"
+        lines = self._setup_lines(every_gpu=every_gpu)
+        return "exec 3>&2\n{ " + "; ".join(lines) + "; } >/dev/null 2>&1\nexec 3>&-"
 
     def _build_jail_script(self, sh_cmd: str, *, workdir: str, shell: str) -> str:
         root = str(self._root)
@@ -1011,11 +1135,12 @@ class _ChrootBackend(agsandbox_backend):
         )
         # Config-supplied env vars reach detached commands too, so every
         # process in the jail sees the same fixed values as the exec() path.
-        output, rc = self._exec_with_pid_tracking(
+        output, rc = self._exec_in_jail(
             self._config_env_export(),
             command,
             workdir,
             self._agconfig.sandbox.exec_quick_timeout_s,
+            every_gpu=True,
         )
         if rc != 0:
             raise RuntimeError(f"Could not launch detached chroot command: {output}")
@@ -1051,9 +1176,14 @@ class _ChrootBackend(agsandbox_backend):
         this call returns. Output goes to a temp file, not `$(...)`, since
         a pipe would block until every backgrounded descendant closes its
         write end too."""
+        return self._exec_in_jail(env_export, cmd, workdir, timeout)
+
+    def _exec_in_jail(
+        self, env_export: str, cmd: str, workdir: str, timeout: int, *, every_gpu: bool = False
+    ) -> "tuple[str, int]":
         self._ensure_started()
         root = str(self._root)
-        setup = self._setup_script()
+        setup = self._setup_script(every_gpu=every_gpu)
         inner_cmd = f"cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
         script = (
             f"{setup}\n"
@@ -1082,6 +1212,56 @@ class _ChrootBackend(agsandbox_backend):
         cgroup = self._cgroup_driver()
         if cgroup is not None:
             cgroup.set_limits(cpus=cpus, memory=memory)
+        if cpus is not None:
+            self._cpu_limit, self._cpu_limit_requested = cpus, True
+            self._deliver_cpu_pin()
+
+    def cpu_pinning_is_fallback(self) -> bool:
+        """Whether this jail's CPU limit is applied by pinning because no cgroup CPU
+        controller can enforce it."""
+        if not self._agconfig.sandbox.chroot_pin_cpus_without_cgroup:
+            return False
+        cgroup = self._cgroup_driver()
+        return cgroup is None or "cpu" not in cgroup.enforces
+
+    def set_cpu_pin_sink(self, sink: "Callable[[list[int] | None], None] | None") -> None:
+        """Register where the pinned CPUs are delivered (None to stop), and deliver the
+        current ones. The sink is called again whenever the CPU limit changes them."""
+        with self._cpu_pin_lock:
+            self._cpu_pin_sink = sink
+            self._cpu_pin_delivered = _NOTHING_DELIVERED
+        if sink is None:
+            cpu_pin_planner.release(self._name)
+        else:
+            self._deliver_cpu_pin()
+
+    def _usable_cpus(self) -> "frozenset[int]":
+        usable = frozenset(os.sched_getaffinity(0))
+        cpuset = self._agconfig.sandbox.cpuset_cpus
+        if cpuset:
+            try:
+                usable &= parse_cpu_list(cpuset)
+            except ValueError:
+                print(f"[agsandbox_backend] WARNING: ignoring unparseable cpuset_cpus {cpuset!r}")
+        return usable
+
+    def _deliver_cpu_pin(self) -> None:
+        with self._cpu_pin_lock:
+            sink = self._cpu_pin_sink
+            if sink is None or not self.cpu_pinning_is_fallback():
+                return
+            limit = (
+                self._cpu_limit if self._cpu_limit_requested else self._agconfig.resources.idle_cpus
+            )
+            cpus = cpu_pin_planner.claim(self._name, limit, self._usable_cpus())
+            if cpus == self._cpu_pin_delivered:
+                return
+            try:
+                sink(cpus)
+            except Exception as e:
+                print(f"[agsandbox_backend] WARNING: could not pin the CPUs of {self._name}: {e}")
+                return
+            self._cpu_pin_delivered = cpus
 
     def commit(self, tag: "str | None" = None) -> bool:
         """Snapshot the current workspace to *tag* (default: this jail's own
@@ -1127,6 +1307,7 @@ class _ChrootBackend(agsandbox_backend):
             self._real_gpu_holders.clear()
         self._watched_pids = {}
         self._invocation_pgids = set()
+        self.set_cpu_pin_sink(None)
 
     def rm_container(self) -> None:
         """Discard the jail's current workspace outright -- kill tracked
@@ -1170,6 +1351,7 @@ class _ChrootBackend(agsandbox_backend):
             # below removes anything left over; safe to call unconditionally
             # even though it duplicates that one step.
             self.rm_container()
+            self.set_cpu_pin_sink(None)
             with self._cgroup_lock:
                 self._destroyed = True
                 cgroup, self._cgroup = self._cgroup, None
@@ -1180,8 +1362,8 @@ class _ChrootBackend(agsandbox_backend):
                     print(
                         f"[agsandbox_backend] WARNING: cgroup removal failed for {self._name}: {_e}"
                     )
-            if self._root.exists():
-                shutil.rmtree(self._root, ignore_errors=True)
+            if self._jail_dir.exists():
+                _remove_jail_directory(self._jail_dir)
             if self._checkpoint_image:
                 self.delete_image(self._checkpoint_image, force=True)
                 self._checkpoint_image = None

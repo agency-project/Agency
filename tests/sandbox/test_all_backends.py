@@ -18,6 +18,8 @@ from tests.sandbox.test_all_backends_common import (  # noqa: F401
     _Box,
     backend_view,
     box,
+    fake_gpu_nodes,
+    gpu_node_views,
     heartbeat_advances,
     ok,
     read_heartbeat,
@@ -133,9 +135,9 @@ class TestExec:
         ok(sb, "export AGENCY_TEST_VAR=1; cd /tmp")
         assert ok(sb, "echo [$AGENCY_TEST_VAR]; pwd") == "[]\n/workspace"
 
-    def test_gpus_are_hidden_when_none_is_reserved(self, sb):
-        assert ok(sb, "echo $CUDA_VISIBLE_DEVICES") == "NoDevFiles"
-        assert ok(sb, "echo $HIP_VISIBLE_DEVICES") == "NoDevFiles"
+    def test_gpus_are_hidden_when_none_is_reserved(self, box, fake_gpu_nodes):
+        sandbox = box.sandbox(agconfig=box.config(gpu=True))
+        assert gpu_node_views(sandbox) == {0: "hidden", 1: "hidden"}
 
     def test_quotes_dollars_and_backslashes_survive(self, sb):
         out = ok(sb, "echo 'it'\"'\"'s \"quoted\" $NOT_EXPANDED \\\\ done'")
@@ -188,15 +190,20 @@ class TestExec:
         )
         assert out == "ok"
 
-    def test_cuda_env_prefix_for_a_leased_gpu(self, sb):
-        sb._real_gpu_ids = [3]
-        assert ok(sb, "echo $CUDA_VISIBLE_DEVICES") == "3"
-        sb._real_gpu_ids = []
+    def test_only_the_node_of_a_leased_gpu_is_visible(self, box, fake_gpu_nodes):
+        sandbox = box.sandbox(agconfig=box.config(gpu=True))
+        sandbox._real_gpu_ids = [1]
+        assert gpu_node_views(sandbox) == {0: "hidden", 1: "usable"}
+        sandbox._real_gpu_ids = []
 
-    def test_cuda_env_prefix_for_several_leased_gpus(self, sb):
-        sb._real_gpu_ids = [3, 5]
-        assert ok(sb, "echo $CUDA_VISIBLE_DEVICES") == "3,5"
-        sb._real_gpu_ids = []
+    def test_the_nodes_of_several_leased_gpus_are_visible(self, box, fake_gpu_nodes):
+        sandbox = box.sandbox(agconfig=box.config(gpu=True))
+        sandbox._real_gpu_ids = [0, 1]
+        assert gpu_node_views(sandbox) == {0: "usable", 1: "usable"}
+        sandbox._real_gpu_ids = []
+
+    def test_no_visible_devices_variable_is_set(self, sb):
+        assert ok(sb, "echo [$CUDA_VISIBLE_DEVICES][$HIP_VISIBLE_DEVICES]") == "[][]"
 
 
 # ---------------------------------------------------------------------------
