@@ -28,7 +28,6 @@ Installation and provider/harness setup are in [getting started](../getting-star
 | `skill.react_max_steps` | Default request step budget, 4096; per-run positive max_steps overrides. |
 | `agent.log_dir`, `output_dir`; logger/orchestrator `db_path` | Host artifacts and SQLite destinations, defaults computed by owning objects when None. Configure before construction. |
 | `tool.timeout_s` | Advertised default 1800 seconds; **direct agtool timeout is not enforced**, nor is this a universal MCP execution deadline. |
-| `sandbox.checkpoint_backend` | `image_commit` default; `cow_zfs` needs explicit local host capability/setup and restricts portability. |
 
 ## Mutation and scope
 
@@ -152,11 +151,6 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 | `backend` | `str` | `'auto'` |
 | `chroot_copy_filesystem_template` | `bool` | `False` |
 | `chroot_pin_cpus_without_cgroup` | `bool` | `True` |
-| `checkpoint_backend` | `str` | `'image_commit'` |
-| `checkpoint_fast_resume` | `bool` | `False` |
-| `checkpoint_zfs_parent` | `str &#124; None` | `None` |
-| `checkpoint_setup_timeout_s` | `float` | `900` |
-| `checkpoint_irmap_paths` | `tuple[str, ...]` | `('/tmp/agency-0', '/workspace', '/testbed')` |
 | `cpuset_cpus` | `str &#124; None` | `None` |
 | `cpuset_mems` | `str &#124; None` | `None` |
 | `inspect_timeout_s` | `float` | `120` |

@@ -5,8 +5,8 @@ Only mechanisms that exist for docker alone live here: ``docker info`` parsing
 (root dir, storage driver, rootless detection, containerd address), the
 classic ``overlay2`` layerdb and the containerd ``overlayfs`` snapshotter
 lookups (``ctr`` argv, ChainID, ``snapshots view/mounts``), rootless ``dockerd``
-discovery through ``/proc/<pid>/uid_map``, docker's CRIU ``checkpoint create``
-/ ``start --checkpoint`` flow and its native-ZFS-driver storage.
+discovery through ``/proc/<pid>/uid_map``, docker's containerd/ctr layer
+lookup and its run-flag construction.
 
 Everything docker shares with podman through ``_ContainerBackendBase`` (run
 flags, lifecycle, retries, quota, slot/GPU release, commit/squash/accumulator,

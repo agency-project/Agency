@@ -18,4 +18,4 @@ Built-in coding tools live in [tools.py](../../agency/native_harness/tools.py) a
 
 The launcher puts `agency/` on `PYTHONPATH` and invokes `native_harness` as a top-level package. As explained in [__init__.py](../../agency/native_harness/__init__.py), this avoids importing Agency's root package and its host dependencies inside the harness process.
 
-The loop owns model reasoning and tool sequencing. Scheduling, request cancellation arbitration, resource allocation and filesystem checkpoint publication stay in the surrounding runtime. Its JSON conversation snapshot is distinct from an exported agent or a CRIU process image.
+The loop owns model reasoning and tool sequencing. Scheduling, request cancellation arbitration, resource allocation and filesystem checkpoint publication stay in the surrounding runtime. Its JSON conversation snapshot is distinct from an exported agent image.

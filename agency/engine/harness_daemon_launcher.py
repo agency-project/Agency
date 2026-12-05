@@ -405,10 +405,9 @@ def ensure_harness_daemon(
     handles = getattr(sandbox, "_agency_harness_daemon_handles", None)
     if handles is None:
         handles = {}
+        # The handle map lives on the facade; the backend reaches it through
+        # the same attribute so both views share one registry per sandbox.
         sandbox._agency_harness_daemon_handles = handles
-        # Checkpointing runs on the backend while daemon discovery runs on
-        # the facade.  Share the same handle map so the backend can quiesce
-        # and resume every live daemon around a container-level CRIU dump.
         sandbox._backend._agency_harness_daemon_handles = handles
 
     existing = handles.get(engine_name)

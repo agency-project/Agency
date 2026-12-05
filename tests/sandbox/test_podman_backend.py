@@ -3,10 +3,8 @@ the podman halves of the shared modules.
 
 Only mechanisms that exist for podman alone live here: ``localhost/`` image
 qualification of bare names, ``podman info`` parsing (graph root, storage
-driver, ``host.security.rootless``, ``host.idMappings``), the containers/storage
-``layers.json`` lookup used by the fast squash path, podman's CRIU flow
-(``podman container checkpoint/restore`` with the catatonit ``--init-path``) and
-its private ZFS-clone storage.
+driver, ``host.security.rootless``, ``host.idMappings``), and the
+containers/storage ``layers.json`` lookup used by the fast squash path.
 
 Everything podman shares with docker through ``_ContainerBackendBase`` (run
 flags, lifecycle, retries, quota, slot/GPU release, commit/squash/accumulator,
