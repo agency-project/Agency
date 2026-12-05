@@ -1,4 +1,4 @@
-"""Regression coverage for Claude's pasted-tab normalization and turn fence."""
+"""Regression coverage for Claude's pasted-tab normalization and submission fence."""
 
 from types import SimpleNamespace
 import json
@@ -41,30 +41,33 @@ def test_claude_tab_normalization_does_not_accept_missing_or_different_prompt(re
     assert not driver.prompt_matches(received, "[Agency run]\n\tcurrent")
 
 
-def test_claude_acknowledgment_requires_current_turn_even_when_text_matches():
+def test_claude_acknowledgment_requires_current_submission_even_when_text_matches():
     driver = object.__new__(ClaudeDriver)
-    driver._expected_turn_id = "current-turn"
+    driver._expected_submission_id = "current-turn"
     driver._expected_prompt = "[Agency run]\n\tcurrent"
     driver.root = None
     execution = PtyExecution(driver, SimpleNamespace())
-    execution._turn_id = "current-turn"
+    execution._submission_id = "current-turn"
     execution._expected_prompt = driver._expected_prompt
 
-    def submit(turn, prompt):
+    def submit(submission_id, prompt):
         event = driver._event_from_payload(
-            {"turn_id": turn, "payload": {"hook_event_name": "UserPromptSubmit", "prompt": prompt}}
+            {
+                "submission_id": submission_id,
+                "payload": {"hook_event_name": "UserPromptSubmit", "prompt": prompt},
+            }
         )
         driver.events = lambda: [event] if event is not None else []
         execution._poll()
 
     submit("old-turn", "[Agency run]\n    current")
     assert not execution._acknowledged
-    assert execution._turn_id == "current-turn"
+    assert execution._submission_id == "current-turn"
     submit("current-turn", "[Agency run]\n    wrong")
     assert not execution._acknowledged
     submit("current-turn", "[Agency run]\n    current")
     assert execution._acknowledged
-    assert execution._turn_id == "current-turn"
+    assert execution._submission_id == "current-turn"
 
 
 def test_claude_hooks_use_the_harness_interpreter_without_replacing_task_python(
@@ -82,7 +85,7 @@ def test_claude_hooks_use_the_harness_interpreter_without_replacing_task_python(
             assert shlex.split(entry["hooks"][0]["command"])[0] == interpreter
 
 
-def test_claude_completed_turn_survives_damaged_usage_rows_without_changing_native_snapshot():
+def test_claude_completed_submission_survives_damaged_usage_rows_without_changing_native_snapshot():
     driver = object.__new__(ClaudeDriver)
     driver._attempt_offset = 0
     native = (

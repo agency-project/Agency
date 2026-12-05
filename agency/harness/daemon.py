@@ -569,7 +569,7 @@ def _run_adapter_attempt(
                 if request.prior_session_blob_b64 is not None
                 else None
             ),
-            max_steps=request.max_steps,
+            max_turns=request.max_turns,
         )
     except Exception as exc:
         return HarnessAttemptResult(ok=False, error_message=f"{type(exc).__name__}: {exc}")

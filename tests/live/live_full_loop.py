@@ -178,7 +178,7 @@ def test_live_full_loop_harness_attempt(harness, product_sandbox, live_target, t
             prompt=PromptPayload(_INSTRUCTION, prompt),
             request_id="live-full",
             attempt_token=token,
-            max_steps=8,
+            max_turns=8,
         )
         with handle.client(timeout_s=None) as client:
             worker = threading.Thread(target=run, args=([client], attempt_request), daemon=True)

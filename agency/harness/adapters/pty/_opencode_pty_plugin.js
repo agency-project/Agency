@@ -5,7 +5,7 @@ import { join } from "node:path"
 export const AgencyPlugin = async ({ client }) => {
   const root = process.env.AGENCY_PTY_STATE
   const pending = new Map()
-  const turns = new Map()
+  const submissions = new Map()
   async function emit(event) {
     const dir = join(root, "events")
     await mkdir(dir, { recursive: true })
@@ -25,52 +25,52 @@ export const AgencyPlugin = async ({ client }) => {
   }
   return {
     "chat.message": async (input, output) => {
-      const turn = { session_id: input.sessionID, turn_id: output.message.id,
+      const submission = { session_id: input.sessionID, submission_id: output.message.id,
         prompt: output.parts.filter(p => p.type === "text").map(p => p.text).join("\n") }
-      turns.set(input.sessionID, turn)
+      submissions.set(input.sessionID, submission)
     },
     event: async ({ event }) => {
       if (event.type === "message.part.updated") {
         const part = event.properties.part
-        const turn = turns.get(part.sessionID)
+        const submission = submissions.get(part.sessionID)
         // chat.message runs before persistence and other plugins can reject it.
         // A committed, matching user text part is the acceptance boundary.
-        if (turn && !turn.acknowledged && part.messageID === turn.turn_id && part.type === "text" && part.text === turn.prompt) {
-          turn.acknowledged = true
-          await emit({ session_id: turn.session_id, turn_id: turn.turn_id, kind: "submit", prompt: turn.prompt })
+        if (submission && !submission.acknowledged && part.messageID === submission.submission_id && part.type === "text" && part.text === submission.prompt) {
+          submission.acknowledged = true
+          await emit({ session_id: submission.session_id, submission_id: submission.submission_id, kind: "submit", prompt: submission.prompt })
         }
         return
       }
       if (event.type !== "session.idle" && event.type !== "session.error") return
       const sessionID = event.properties.sessionID
-      const turn = turns.get(sessionID)
-      if (!turn) return
+      const submission = submissions.get(sessionID)
+      if (!submission) return
       // Read native committed messages. An idle notification by itself is not
       // success: cancellation and errors also make the session idle. Session
-      // errors have no parent ID, so never stamp them with the newest turn;
+      // errors have no parent ID, so never stamp them with the newest submission;
       // recover the error from a committed message with the matching parent.
       const response = await client.session.messages({ path: { id: sessionID } })
       if (response.error) {
-        await emit({ ...turn, kind: "error", error: JSON.stringify(response.error) })
+        await emit({ ...submission, kind: "error", error: JSON.stringify(response.error) })
         return
       }
       const messages = response.data || []
-      // Everything the agent answered since the turn's prompt. When OpenCode
-      // compacts mid-turn it continues under a synthetic user message, so the
+      // Everything the agent answered since the submission's prompt. When OpenCode
+      // compacts mid-submission it continues under a synthetic user message, so the
       // final answer's parent is not the prompt; its summaries are not answers.
-      const start = messages.findIndex(m => m.info.id === turn.turn_id)
+      const start = messages.findIndex(m => m.info.id === submission.submission_id)
       const replies = start < 0
-        ? messages.filter(m => m.info.role === "assistant" && m.info.parentID === turn.turn_id)
+        ? messages.filter(m => m.info.role === "assistant" && m.info.parentID === submission.submission_id)
         : messages.slice(start + 1).filter(m => m.info.role === "assistant" && !m.info.summary)
       const reply = replies.at(-1)
       if (!reply) return
       if (reply.info.error) {
-        await emit({ ...turn, kind: reply.info.error.name === "MessageAbortedError" ? "interrupt" : "error", error: JSON.stringify(reply.info.error) })
+        await emit({ ...submission, kind: reply.info.error.name === "MessageAbortedError" ? "interrupt" : "error", error: JSON.stringify(reply.info.error) })
         return
       }
       if (!reply.info.time.completed || !reply.info.finish || reply.info.finish === "tool-calls") return
       const text = reply.parts.filter(p => p.type === "text" && !p.synthetic).map(p => p.text).join("\n")
-      await emit({ ...turn, kind: "stop", text,
+      await emit({ ...submission, kind: "stop", text,
         input_tokens: replies.reduce((sum, m) => sum + (m.info.tokens?.input || 0), 0),
         output_tokens: replies.reduce((sum, m) => sum + (m.info.tokens?.output || 0), 0) })
     },

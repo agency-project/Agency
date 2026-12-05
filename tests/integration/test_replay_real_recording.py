@@ -155,7 +155,7 @@ def test_replays_a_real_recording_end_to_end(
     result = ag.run(
         _bug_localizer_skill(),
         agdata(problem_statement="(replayed -- ignored)"),
-        max_steps=60,
+        max_turns=60,
     ).wait()
 
     _assert_replayed_like_the_recording(result, expected, tmp_path, recording)
@@ -232,7 +232,7 @@ def _replay_with_the_tree_frozen_during_an_admission(
     result = ag.run(
         _bug_localizer_skill(),
         agdata(problem_statement="(replayed -- ignored)"),
-        max_steps=60,
+        max_turns=60,
     ).wait()
     return result, frozen_for, recording
 

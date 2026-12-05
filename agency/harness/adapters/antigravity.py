@@ -16,10 +16,10 @@ Safety monitors: before running a tool, agy has small models
 (``gemini-3.1-flash-lite-preview``, then ``gemini-3.8-flash``) rate the pending
 call against its ``REVIEW_RUBRIC``; no setting turns this off. Through the
 gateway each review would be a full call to the agent's own model, which made
-single tool steps take minutes with a large reasoning model. Agency answers
+single tool calls take minutes with a large reasoning model. Agency answers
 these reviews itself with an untriggered verdict; tool admission is Agency's
 policy (below) and the sandbox, as for every other harness. A request counts as
-a review only when its last turn carries the rubric and it is addressed to a
+a review only when its last message carries the rubric and it is addressed to a
 model other than the one the agent itself runs under, so a conversation that
 merely mentions the rubric still reaches the agent's model.
 
@@ -32,9 +32,9 @@ Titles: agy names each new conversation with a model call of its own; Agency own
 session titles, so it answers that request itself (`is_title_request`), as the
 other adapters do, and it never reaches the agent's model.
 
-Turn events: agy has no prompt-submitted or turn-cancelled hook. ``PreInvocation``
-carries the user input of the turn it starts and ``Stop`` (reason ``NO_TOOL_CALL``)
-ends it, both through the shared lifecycle hook; the turn is identified by that
+Submission events: agy has no prompt-submitted or submission-cancelled hook. ``PreInvocation``
+carries the user input of the submission it starts and ``Stop`` (reason ``NO_TOOL_CALL``)
+ends it, both through the shared lifecycle hook; the submission is identified by that
 input, which carries the unique submission marker. The final text is read from
 the transcript file the hook names. An interrupt is recognised on the screen.
 
@@ -104,7 +104,7 @@ def is_title_request(raw_request: dict) -> bool:
 
 def is_monitor_request(raw_request: dict, target_model: str, agent_model: "str | None") -> bool:
     """Whether a request is one of agy's tool-safety monitor reviews: its last
-    turn carries the rubric, and it is sent to one of agy's small monitor models
+    message carries the rubric, and it is sent to one of agy's small monitor models
     rather than to *agent_model*, the Agency model the agent's own turns use."""
     if target_model.rsplit("/", 1)[-1] == cli_model_for(agent_model):
         return False
@@ -118,33 +118,37 @@ def is_monitor_request(raw_request: dict, target_model: str, agent_model: "str |
 
 
 def _final_text(transcript: Path, user_input: str) -> str:
-    """The model's closing text in *transcript* for the turn that began with
+    """The model's closing text in *transcript* for the submission that began with
     *user_input*: the last plain planner response after that input."""
     text = None
-    in_turn = False
+    in_submission = False
     for line in transcript.read_text().splitlines():
-        step = json.loads(line)
-        if step.get("type") == "USER_INPUT":
-            in_turn = user_input in step.get("content", "")
-            if in_turn:
+        entry = json.loads(line)
+        if entry.get("type") == "USER_INPUT":
+            in_submission = user_input in entry.get("content", "")
+            if in_submission:
                 text = None
-        elif in_turn and step.get("type") == "PLANNER_RESPONSE" and not step.get("tool_calls"):
-            text = step.get("content", text)
+        elif (
+            in_submission
+            and entry.get("type") == "PLANNER_RESPONSE"
+            and not entry.get("tool_calls")
+        ):
+            text = entry.get("content", text)
     if text is None:
-        raise RuntimeError("antigravity's transcript has no answer for the turn")
+        raise RuntimeError("antigravity's transcript has no answer for the submission")
     return text.rstrip("\n")
 
 
 class AntigravityDriver(PtyDriver):
     name = "antigravity"
-    # An interrupted turn runs no Stop hook; the screen says so (`interrupted`).
+    # An interrupted submission runs no Stop hook; the screen says so (`interrupted`).
     activity_extends_deadline = True
 
-    def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
+    def __init__(self, adapter, runtime, root, session_id, blob, max_turns):
         self._interrupt_baseline = 0
-        super().__init__(adapter, runtime, root, session_id, blob, max_steps)
+        super().__init__(adapter, runtime, root, session_id, blob, max_turns)
 
-    def _configure(self, adapter, runtime, max_steps):
+    def _configure(self, adapter, runtime, max_turns):
         # agy takes no window setting; the gateway scales the counts it reports
         # from the same limit (`AntigravityAdapter._usage_scale`).
         self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
@@ -232,23 +236,23 @@ class AntigravityDriver(PtyDriver):
             self.session_id = conversation
         if conversation != self.session_id:
             return None
-        turn = payload.get("lastUserInput")
+        submission_id = payload.get("lastUserInput")
         if kind == "PreInvocation":
-            return {"kind": "submit", "turn_id": turn, "prompt": turn}
+            return {"kind": "submit", "submission_id": submission_id, "prompt": submission_id}
         if kind != "Stop":
             return None
         reason = payload.get("terminationReason")
         if reason == "NO_TOOL_CALL":
             return {
                 "kind": "stop",
-                "turn_id": turn,
-                "text": _final_text(Path(payload["transcriptPath"]), turn),
+                "submission_id": submission_id,
+                "text": _final_text(Path(payload["transcriptPath"]), submission_id),
             }
         if reason == "USER_CANCELED":
-            return {"kind": "interrupt", "turn_id": turn}
+            return {"kind": "interrupt", "submission_id": submission_id}
         return {
             "kind": "error",
-            "turn_id": turn,
+            "submission_id": submission_id,
             "error": f"antigravity stopped: {reason}: {payload.get('error', '')}".rstrip(": "),
         }
 
@@ -298,7 +302,7 @@ class AntigravityAdapter(GeminiApiProtocol, HarnessAdapter):
         prompt: str,
         resume_session_id: "str | None",
         prior_session_blob: "bytes | None",
-        max_steps: "int | None",
+        max_turns: "int | None",
     ) -> AttemptResult:
         return run_pty_attempt(
             self,
@@ -306,7 +310,7 @@ class AntigravityAdapter(GeminiApiProtocol, HarnessAdapter):
             prompt=prompt,
             resume_session_id=resume_session_id,
             prior_session_blob=prior_session_blob,
-            max_steps=max_steps,
+            max_turns=max_turns,
         )
 
     def _write_config(self, root: Path, runtime: AdapterRuntime) -> None:
@@ -361,7 +365,7 @@ class AntigravityAdapter(GeminiApiProtocol, HarnessAdapter):
         def grouped(script: Path) -> "list[dict]":
             return [{"matcher": ".*", "hooks": flat(script)}]
 
-        # Policy hooks decide tool admission; lifecycle hooks only report turns.
+        # Policy hooks decide tool admission; lifecycle hooks only report submissions.
         (config_dir / "hooks.json").write_text(
             json.dumps(
                 {

@@ -37,7 +37,7 @@ from tests.integration.test_replay_real_recording import _bug_localizer_skill  #
 
 INSTANCE = "django__django-11066"
 IMAGE = f"agency-bench/bug-localization-py312:{INSTANCE}"
-MAX_STEPS = 60
+MAX_TURNS = 60
 
 
 def problem_statement() -> str:
@@ -80,7 +80,7 @@ def main() -> None:
         result = agent.run(
             _bug_localizer_skill(),
             agdata(problem_statement=problem_statement()),
-            max_steps=MAX_STEPS,
+            max_turns=MAX_TURNS,
         ).wait()
     finally:
         if agent.sandbox is not None:
@@ -105,7 +105,7 @@ def main() -> None:
                 "harness": args.harness,
                 "backend": "litellm",
                 "model": args.model,
-                "max_steps": MAX_STEPS,
+                "max_turns": MAX_TURNS,
                 "status": "ok",
                 "reasoning": answer.get("reasoning"),
                 "reported_files": answer["relevant_files"],

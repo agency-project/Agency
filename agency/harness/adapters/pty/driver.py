@@ -19,14 +19,14 @@ from .execution import MAX_SESSION_BYTES, PtyExecution, restore_session, snapsho
 _PROFILER_BRIDGE_TIMEOUT_S = 10.0
 
 
-def driver_for(adapter, runtime, root, session_id, blob, max_steps):
+def driver_for(adapter, runtime, root, session_id, blob, max_turns):
     driver_class = getattr(adapter, "_PTY_DRIVER", None)
     if driver_class is None:
         raise ValueError(f"no PTY driver for harness: {adapter._DEFAULT_BINARY}")
-    return driver_class(adapter, runtime, root, session_id, blob, max_steps)
+    return driver_class(adapter, runtime, root, session_id, blob, max_turns)
 
 
-def run_pty_attempt(adapter, runtime, *, prompt, resume_session_id, prior_session_blob, max_steps):
+def run_pty_attempt(adapter, runtime, *, prompt, resume_session_id, prior_session_blob, max_turns):
     if runtime.agconfig.agent.cli_mode:
         from .cli_mode import run_cli_mode_attempt
 
@@ -50,7 +50,7 @@ def run_pty_attempt(adapter, runtime, *, prompt, resume_session_id, prior_sessio
         )
         try:
             driver = driver_for(
-                adapter, runtime, root, resume_session_id, prior_session_blob, max_steps
+                adapter, runtime, root, resume_session_id, prior_session_blob, max_turns
             )
             profiler = NativeProfiler(bridge)
             try:
@@ -84,7 +84,7 @@ class PtyDriver:
     # The log file the CLI writes itself, when _configure asks it for one.
     cli_log_path = None
 
-    def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
+    def __init__(self, adapter, runtime, root, session_id, blob, max_turns):
         self.root = root
         self.session_id = session_id
         self.cwd = "/workspace"
@@ -117,13 +117,13 @@ class PtyDriver:
             "KIMI_CODE_NO_AUTO_UPDATE": "1",
         }
         self.argv = [adapter.binary()]
-        self._configure(adapter, runtime, max_steps)
+        self._configure(adapter, runtime, max_turns)
 
     def _restore(self, session_id, blob):
         restore_session(self.root, self.name, session_id, blob)
         (self.root / "events").mkdir()
 
-    def _configure(self, adapter, runtime, max_steps):
+    def _configure(self, adapter, runtime, max_turns):
         raise NotImplementedError
 
     def installed_mcp_servers(self) -> "dict[str, dict] | None":
@@ -158,14 +158,14 @@ class PtyDriver:
 
     def submission_marker(self, label):
         # Unique content also fences two submissions with identical user text,
-        # which is what a CLI-assigned turn identity is matched against.
+        # which is what a CLI-assigned submission identity is matched against.
         return f"[Agency {label} {uuid.uuid4().hex}]"
 
     def pasted(self, handle, wait_until, previous_generation):
         """Optional native composer acknowledgment before pressing Enter."""
 
-    def begin_turn(self, prompt):
-        """Return a turn identity this driver commits itself, else None."""
+    def begin_submission(self, prompt):
+        """Return a submission identity this driver commits itself, else None."""
         return
 
     def clear_input(self, handle, wait_until):
@@ -218,12 +218,12 @@ class _HookPtyDriver(PtyDriver):
     _HOOK_EVENTS = ()
     _HOOK_PATH = ()
 
-    def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
+    def __init__(self, adapter, runtime, root, session_id, blob, max_turns):
         self._rollout_offset = 0
         self._last_prompt = None
-        self._last_turn_id = None
-        self._transcript_turn_id = None
-        super().__init__(adapter, runtime, root, session_id, blob, max_steps)
+        self._last_submission_id = None
+        self._transcript_submission_id = None
+        super().__init__(adapter, runtime, root, session_id, blob, max_turns)
 
     def _rows(self):
         if not self.transcript_path or not self.transcript_path.exists():
@@ -285,13 +285,13 @@ class _HookPtyDriver(PtyDriver):
                     "stop_cancelled": "StopCancelled",
                     "stop_failure": "StopFailure",
                 }.get(payload.get("hookEventName"))
-                turn = payload.get("turn_id", payload.get("promptId"))
-                event = {"turn_id": turn}
+                submission_id = payload.get("turn_id", payload.get("promptId"))
+                event = {"submission_id": submission_id}
                 if kind == "UserPromptSubmit":
                     prompt = self._submitted_prompt(payload.get("prompt"))
                     event.update(kind="submit", prompt=prompt)
                     self._last_prompt = prompt
-                    self._last_turn_id = turn
+                    self._last_submission_id = submission_id
                     output = event
                 elif kind == "Stop":
                     output = self._stop_event(event, payload)
@@ -334,7 +334,7 @@ class _HookPtyDriver(PtyDriver):
 
     def _scan_transcript_row(self, row, pending):
         if row.get("type") == "event_msg" and row.get("payload", {}).get("type") == "turn_aborted":
-            pending.append({"kind": "interrupt", "turn_id": row["payload"].get("turn_id")})
+            pending.append({"kind": "interrupt", "submission_id": row["payload"].get("turn_id")})
         self._scan_dialect_row(row, pending)
 
     def _scan_dialect_row(self, row, pending):

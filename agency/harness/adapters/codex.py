@@ -554,7 +554,7 @@ def _responses_usage(usage: "dict | None") -> dict:
 
 def _require_actionable(output: "list[dict]", *, structured_output_complete: bool = False) -> None:
     """A completed response must carry something Codex can act on. One with
-    no message and no tool call would end the turn -- and the task -- as if
+    no message and no tool call would end the submission -- and the task -- as if
     the model had answered. The host already refuses such a response; this
     keeps the adapter from ever completing one on its own. The host may
     explicitly accept an empty finish after all structured outputs were
@@ -655,22 +655,22 @@ class CodexDriver(_HookPtyDriver):
     _HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop")
     _HOOK_PATH = ("hooks.json",)
 
-    def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
+    def __init__(self, adapter, runtime, root, session_id, blob, max_turns):
         self._trusted_directory = False
         self._model_label = (runtime.model or "").lower()
         self._reasoning_effort = adapter.agconfig.llm.reasoning_effort
-        super().__init__(adapter, runtime, root, session_id, blob, max_steps)
+        super().__init__(adapter, runtime, root, session_id, blob, max_turns)
 
     def prompt_matches(self, prompt, expected):
         # Codex trims the composer before emitting UserPromptSubmit. The
-        # unique Agency marker still fences turns with identical task text.
+        # unique Agency marker still fences submissions with identical task text.
         return (
             isinstance(prompt, str)
             and isinstance(expected, str)
             and prompt.rstrip() == expected.rstrip()
         )
 
-    def _configure(self, adapter, runtime, max_steps):
+    def _configure(self, adapter, runtime, max_turns):
         self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
         adapter._write_codex_config(
             self.root,
@@ -688,7 +688,7 @@ class CodexDriver(_HookPtyDriver):
         with (self.root / "config.toml").open("a") as config:
             config.write('\n[projects."/workspace"]\ntrust_level = "trusted"\n')
         self.env.update(CODEX_HOME=str(self.root), AGENCY_PROXY_API_KEY=runtime.token)
-        # Codex has no CLI step-limit flag, as with its previous adapter.
+        # Codex has no CLI turn-limit flag, as with its previous adapter.
         self.argv += [
             "--no-alt-screen",
             "--dangerously-bypass-approvals-and-sandbox",
@@ -734,7 +734,7 @@ class CodexDriver(_HookPtyDriver):
 
     def _stop_event(self, event, payload):
         event = super()._stop_event(event, payload)
-        # Codex reports JSON null when a turn ends immediately after a
+        # Codex reports JSON null when a submission ends immediately after a
         # successful MCP submission. The protocol represents that as
         # an empty final string so the engine can consume the output
         # collected by submit_output.
@@ -748,7 +748,7 @@ class CodexDriver(_HookPtyDriver):
             return
         event_type = payload.get("type")
         if event_type in {"task_started", "turn_started"}:
-            self._transcript_turn_id = payload.get("turn_id")
+            self._transcript_submission_id = payload.get("turn_id")
         elif event_type == "error" or (event_type == "task_complete" and payload.get("error")):
             # Native errors can omit turn_id; associate only with an observed
             # transcript start, never the host's current prompt (which may
@@ -756,7 +756,7 @@ class CodexDriver(_HookPtyDriver):
             pending.append(
                 {
                     "kind": "error",
-                    "turn_id": payload.get("turn_id") or self._transcript_turn_id,
+                    "submission_id": payload.get("turn_id") or self._transcript_submission_id,
                     "error": "Codex terminal error: "
                     + str(payload.get("error") or payload.get("message", "request failed")),
                 }
@@ -769,7 +769,7 @@ class CodexDriver(_HookPtyDriver):
             if (
                 row.get("type") == "event_msg"
                 and payload.get("type") == "task_complete"
-                and payload.get("turn_id") == event["turn_id"]
+                and payload.get("turn_id") == event["submission_id"]
             ):
                 return True
         return False
@@ -791,7 +791,7 @@ class CodexAdapter(HarnessAdapter):
         prompt: str,
         resume_session_id: "str | None",
         prior_session_blob: "bytes | None",
-        max_steps: "int | None",
+        max_turns: "int | None",
     ) -> AttemptResult:
         return run_pty_attempt(
             self,
@@ -799,7 +799,7 @@ class CodexAdapter(HarnessAdapter):
             prompt=prompt,
             resume_session_id=resume_session_id,
             prior_session_blob=prior_session_blob,
-            max_steps=max_steps,
+            max_turns=max_turns,
         )
 
     def cli_mode_overlay(self, runtime, state_dir, binary, context_limit):

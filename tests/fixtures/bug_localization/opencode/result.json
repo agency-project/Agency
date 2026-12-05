@@ -3,7 +3,7 @@
   "harness": "opencode",
   "backend": "litellm",
   "model": "claude-sonnet-5-5",
-  "max_steps": 60,
+  "max_turns": 60,
   "status": "ok",
   "reasoning": "In django/contrib/contenttypes/management/__init__.py, RenameContentType._rename() looks up the content type with ContentType.objects.db_manager(db) (line 20). It then calls content_type.save(update_fields={'model'}) at line 27 inside transaction.atomic(using=db). save() is called without using=db, so the router picks the database. With a dynamic router, that can be the default database instead of schema_editor.connection.alias. The fix is to change line 27 to content_type.save(using=db, update_fields={'model'}). Only this one file needs to change.",
   "reported_files": [

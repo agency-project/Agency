@@ -383,22 +383,22 @@ class agskill:
         self,
         ag: "agent",
         skill_input: agdata,
-        max_steps: "int | None" = None,
+        max_turns: "int | None" = None,
     ) -> agdata:
         """Submit through the global orchestrator and return its result agdata."""
         from .orchestrator import get_orchestrator
 
         orchestrator = get_orchestrator(ag.agconfig)
-        return orchestrator.submit(ag, self, skill_input, max_steps=max_steps)
+        return orchestrator.submit(ag, self, skill_input, max_turns=max_turns)
 
     async def asyncio_run(
         self,
         ag: "agent",
         skill_input: agdata,
-        max_steps: "int | None" = None,
+        max_turns: "int | None" = None,
     ) -> agdata:
         """Async wrapper returning the resolved invocation output."""
-        return await self.run(ag, skill_input, max_steps)
+        return await self.run(ag, skill_input, max_turns)
 
     def __repr__(self) -> str:
         return f"agskill(name={self.name!r})"

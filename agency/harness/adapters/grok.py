@@ -33,7 +33,7 @@ class GrokDriver(_HookPtyDriver):
     _HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "StopCancelled")
     _HOOK_PATH = ("hooks", "agency.json")
 
-    def _configure(self, adapter, runtime, max_steps):
+    def _configure(self, adapter, runtime, max_turns):
         self._trusted_directory = False
         self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
         adapter._write_grok_config(
@@ -61,8 +61,8 @@ class GrokDriver(_HookPtyDriver):
         ]
         if not adapter.agconfig.harness_adapter.allow_subagents:
             self.argv += ["--no-subagents"]
-        if max_steps is not None:
-            self.argv += ["--max-turns", str(max_steps)]
+        if max_turns is not None:
+            self.argv += ["--max-turns", str(max_turns)]
         if self.session_id:
             self.argv += ["--resume", self.session_id]
         self._write_hooks()
@@ -117,7 +117,7 @@ class GrokDriver(_HookPtyDriver):
 
     def interrupted(self, handle):
         # Cancellation before the first response can restore the prompt
-        # without a turn-end hook. Evidence is either the restored draft in
+        # without a submission-end hook. Evidence is either the restored draft in
         # the composer or an idle footer over an empty composer -- the empty
         # composer alone also exists during generation, so the cancel footer
         # must be gone either way.
@@ -159,13 +159,13 @@ class GrokDriver(_HookPtyDriver):
             reason == "cancelled"
             and row["params"].get("_meta", {}).get("cancelTrigger") == "ctrl_c"
         ):
-            pending.append({"kind": "interrupt", "turn_id": update.get("prompt_id")})
+            pending.append({"kind": "interrupt", "submission_id": update.get("prompt_id")})
         elif reason != "end_turn":
             pending.append(
                 {
                     "kind": "error",
-                    "turn_id": update.get("prompt_id"),
-                    "error": f"Grok turn ended: {reason}",
+                    "submission_id": update.get("prompt_id"),
+                    "error": f"Grok submission ended: {reason}",
                 }
             )
 
@@ -176,7 +176,7 @@ class GrokDriver(_HookPtyDriver):
             params = row.get("params", {})
             update = params.get("update", {})
             if (
-                params.get("_meta", {}).get("promptId") == event["turn_id"]
+                params.get("_meta", {}).get("promptId") == event["submission_id"]
                 and update.get("sessionUpdate") == "agent_message_chunk"
             ):
                 content = update.get("content", {})
@@ -184,7 +184,7 @@ class GrokDriver(_HookPtyDriver):
                     text.append(content["text"])
             if (
                 update.get("sessionUpdate") == "turn_completed"
-                and update.get("prompt_id") == event["turn_id"]
+                and update.get("prompt_id") == event["submission_id"]
             ):
                 event["text"] = "".join(text)
                 usage = update.get("usage", {})
@@ -210,7 +210,7 @@ class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
         prompt: str,
         resume_session_id: "str | None",
         prior_session_blob: "bytes | None",
-        max_steps: "int | None",
+        max_turns: "int | None",
     ) -> AttemptResult:
         return run_pty_attempt(
             self,
@@ -218,7 +218,7 @@ class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
             prompt=prompt,
             resume_session_id=resume_session_id,
             prior_session_blob=prior_session_blob,
-            max_steps=max_steps,
+            max_turns=max_turns,
         )
 
     def cli_mode_overlay(self, runtime, state_dir, binary, context_limit):
@@ -299,7 +299,7 @@ class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
             # 200,000 tokens (per its own docs), which can be far off from
             # what the actual proxied backend supports.
             config_toml += f"context_window = {int(context_limit)}\n"
-        # Next-prompt ghost text costs a model call after every turn, and Grok
+        # Next-prompt ghost text costs a model call after every submission, and Grok
         # exits without awaiting it, leaving an orphaned request behind.
         config_toml += "\n[ui]\nprompt_suggestions = false\n"
         # The Agency MCP servers, in Grok's own [mcp_servers.<name>] dialect
@@ -326,9 +326,9 @@ class GrokAdapter(ChatCompletionsProtocol, HarnessAdapter):
                 )
             body = await request.json()
             model = router.resolve_model(token)
-            # Grok requests UI titles and dashboard text separately from turns.
+            # Grok requests UI titles and dashboard text separately from submissions.
             # Like Claude's title request, these must not consume invocation
-            # model calls or acknowledge redirects meant for the real turn.
+            # model calls or acknowledge redirects meant for the real submission.
             is_title = any(
                 message.get("role") == "system"
                 and isinstance(message.get("content"), str)

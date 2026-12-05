@@ -17,13 +17,13 @@ transcript.parent.mkdir(parents=True)
 
 
 def event(kind, **payload):
-    state = json.loads((root / "agency-turn.json").read_text())
+    state = json.loads((root / "agency-submission.json").read_text())
     path = root / "events" / f"{time.time_ns()}-{uuid.uuid4().hex}.json"
     temporary = path.with_suffix(".tmp")
     temporary.write_text(
         json.dumps(
             {
-                "turn_id": state["turn_id"],
+                "submission_id": state["submission_id"],
                 "payload": {
                     "hook_event_name": kind,
                     "session_id": "native",

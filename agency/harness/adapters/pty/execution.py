@@ -91,7 +91,7 @@ def _jsonl_sessions(path):
 
 def _antigravity_session_file(path):
     # ~/.gemini/antigravity-cli/conversations/<id>.db holds the conversation
-    # (SQLite in WAL mode: turns not yet checkpointed are in <id>.db-wal);
+    # (SQLite in WAL mode: entries not yet checkpointed are in <id>.db-wal);
     # brain/<id>/ holds the transcripts and tool outputs it refers to.
     if path.parts[:2] != (".gemini", "antigravity-cli") or len(path.parts) < 4:
         return False
@@ -150,8 +150,8 @@ class PtyExecution:
         self._lock = threading.RLock()
         self._active = False
         self._expected_prompt = None
-        self._turn_id = None
-        self._turn_started = False
+        self._submission_id = None
+        self._submission_started = False
         self._acknowledged = False
         self._stop = None
         self._interrupted = False
@@ -180,27 +180,27 @@ class PtyExecution:
             if event.get("kind") == "submit" and self.driver.prompt_matches(
                 event.get("prompt"), self._expected_prompt
             ):
-                # A CLI that owns its turn identity reports it here; a driver
+                # A CLI that owns its submission identity reports it here; a driver
                 # that mints its own has already set it in _submit.
-                if event.get("turn_id"):
-                    self._turn_id = event["turn_id"]
+                if event.get("submission_id"):
+                    self._submission_id = event["submission_id"]
                 self._acknowledged = True
-            if self._turn_id is None:
-                # Nothing can complete or be interrupted before a turn exists,
+            if self._submission_id is None:
+                # Nothing can complete or be interrupted before a submission exists,
                 # but a CLI that fails during startup must not be waited out to
-                # the deadline. Once any turn has run, a turn-less event is
+                # the deadline. Once any submission has run, a submission-less event is
                 # stale and cannot fail its replacement.
-                if not self._turn_started and event.get("kind") == "error":
-                    self._failure = event.get("error", "native turn failed")
+                if not self._submission_started and event.get("kind") == "error":
+                    self._failure = event.get("error", "native submission failed")
                 continue
-            if event.get("turn_id") != self._turn_id:
+            if event.get("submission_id") != self._submission_id:
                 continue
             if event["kind"] == "stop":
                 self._stop = event
             elif event["kind"] == "interrupt":
                 self._interrupted = True
             elif event["kind"] == "error":
-                self._failure = event.get("error", "native turn failed")
+                self._failure = event.get("error", "native submission failed")
         return bool(events)
 
     def _check_alive(self):
@@ -235,11 +235,11 @@ class PtyExecution:
 
     def _submit(self, text, label):
         self.validate_prompt(text)
-        self._turn_started = True
+        self._submission_started = True
         self._expected_prompt = f"{self.driver.submission_marker(label)}\n{text}"
-        # A driver that fences turns itself returns the identity it just
+        # A driver that fences submissions itself returns the identity it just
         # committed; the rest learn it from the CLI's own acknowledgment.
-        self._turn_id = self.driver.begin_turn(self._expected_prompt)
+        self._submission_id = self.driver.begin_submission(self._expected_prompt)
         self._acknowledged = False
         self._stop = None
         self._interrupted = False
@@ -443,7 +443,7 @@ class PtyExecution:
                             # Driver-level completion detection (matching a CLI's
                             # own Stop hook against its local transcript) has
                             # proven unreliable across some model/CLI
-                            # combinations -- a turn can finish correctly and
+                            # combinations -- a submission can finish correctly and
                             # still never satisfy driver.completed(). Idling out
                             # is itself strong evidence the CLI is done (it kept
                             # resetting the deadline while genuinely working),

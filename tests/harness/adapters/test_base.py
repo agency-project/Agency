@@ -79,7 +79,7 @@ class TestBaseDaemonAttemptNotImplemented:
                 prompt="",
                 resume_session_id=None,
                 prior_session_blob=None,
-                max_steps=None,
+                max_turns=None,
             )
 
 

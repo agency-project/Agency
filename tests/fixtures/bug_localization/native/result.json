@@ -5,7 +5,7 @@
   "harness": "native",
   "backend": "openai",
   "model": "claude-sonnet-5",
-  "max_steps": 60,
+  "max_turns": 60,
   "agname": "agent_alex_0000",
   "dropped_caches": true,
   "status": "ok",

@@ -539,7 +539,7 @@ class LlmHandlerServer:
         self.change_config(agconfig)
 
     def _can_finish_empty(self, stop_reason, internal_kind) -> bool:
-        # Tool output submission does not itself end a harness turn. Once
+        # Tool output submission does not itself end a harness step. Once
         # every required field is recorded, a normal empty stop is a valid
         # finish. Internal helper calls still need an answer of their own.
         return (

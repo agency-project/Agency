@@ -11,8 +11,8 @@ import sys
 def main():
     root = Path(os.environ["AGENCY_CLAUDE_STATE"])
     payload = json.load(sys.stdin)
-    state = json.loads((root / "agency-turn.json").read_text())
-    event = {"turn_id": state["turn_id"], "payload": payload}
+    state = json.loads((root / "agency-submission.json").read_text())
+    event = {"submission_id": state["submission_id"], "payload": payload}
     destination = root / "events" / f"{time.time_ns()}-{uuid.uuid4().hex}.json"
     temporary = destination.with_suffix(".tmp")
     temporary.write_text(json.dumps(event))

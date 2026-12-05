@@ -264,7 +264,7 @@ def test_turn_started_carries_the_identity_and_prompt(driver):
     assert driver.started is True
     assert driver.session_id == SESSION
 
-    # UserPromptSubmit reports no turn at all, so it cannot acknowledge one.
+    # UserPromptSubmit reports no submission at all, so it cannot acknowledge one.
     _hook(
         driver,
         hook_event_name="UserPromptSubmit",
@@ -277,17 +277,19 @@ def test_turn_started_carries_the_identity_and_prompt(driver):
         origin_kind="user",
         prompt="[Agency run x]\nhi",
     )
-    assert driver.events() == [{"kind": "submit", "turn_id": "0", "prompt": "[Agency run x]\nhi"}]
+    assert driver.events() == [
+        {"kind": "submit", "submission_id": "0", "prompt": "[Agency run x]\nhi"}
+    ]
 
 
-def test_turn_zero_survives_as_a_truthy_identity(driver):
+def test_submission_id_zero_survives_as_a_truthy_identity(driver):
     """Kimi numbers turns from 0; an integer 0 would never be adopted."""
     _hook(driver, hook_event_name="SessionStart", source="startup")
     driver.events()
     _hook(driver, hook_event_name="TurnStarted", turn_id=0, prompt="p")
     event = driver.events()[0]
-    assert event["turn_id"] == "0"
-    assert event["turn_id"]
+    assert event["submission_id"] == "0"
+    assert event["submission_id"]
 
 
 def test_stop_is_stamped_with_the_turn_it_cannot_name(driver):
@@ -296,17 +298,17 @@ def test_stop_is_stamped_with_the_turn_it_cannot_name(driver):
     _hook(driver, hook_event_name="TurnStarted", turn_id=7, prompt="p")
     driver.events()
     _hook(driver, hook_event_name="Stop", stop_hook_active=False)
-    assert driver.events() == [{"kind": "stop", "turn_id": "7", "text": ""}]
+    assert driver.events() == [{"kind": "stop", "submission_id": "7", "text": ""}]
 
 
-def test_interrupt_and_failure_map_to_their_turn(driver):
+def test_interrupt_and_failure_map_to_their_submission(driver):
     _hook(driver, hook_event_name="SessionStart", source="startup")
     driver.events()
     _hook(driver, hook_event_name="Interrupt", turn_id=3, reason="cancelled")
     _hook(driver, hook_event_name="StopFailure", turn_id=3, reason="model_error")
     assert driver.events() == [
-        {"kind": "interrupt", "turn_id": "3"},
-        {"kind": "error", "turn_id": "3", "error": "Kimi StopFailure: model_error"},
+        {"kind": "interrupt", "submission_id": "3"},
+        {"kind": "error", "submission_id": "3", "error": "Kimi StopFailure: model_error"},
     ]
 
 
@@ -341,8 +343,8 @@ def test_stop_is_not_completion_until_the_transcript_agrees(driver):
         driver,
         [_loop("content.part", "0", part={"type": "text", "text": "partial"})],
     )
-    # The turn is still running: a Stop alone must not finish the attempt.
-    assert driver.completed({"turn_id": "0", "text": ""}) is False
+    # The submission is still running: a Stop alone must not finish the attempt.
+    assert driver.completed({"submission_id": "0", "text": ""}) is False
 
 
 def test_transcript_completion_survives_a_missing_stop_hook(driver):
@@ -356,14 +358,14 @@ def test_transcript_completion_survives_a_missing_stop_hook(driver):
     )
 
     assert driver.events() == [
-        {"kind": "stop", "turn_id": "0", "text": ""},
-        {"kind": "stop", "turn_id": "1", "text": ""},
+        {"kind": "stop", "submission_id": "0", "text": ""},
+        {"kind": "stop", "submission_id": "1", "text": ""},
     ]
 
 
 def test_a_cancelled_turn_is_an_interrupt_not_a_stop(driver):
     """Kimi writes turn.ended (reason cancelled) and runs its Stop hook for a
-    turn the user interrupted; neither may end the attempt, or a redirect
+    submission the user interrupted; neither may end the attempt, or a redirect
     would find the attempt already stopped."""
     driver.session_id = SESSION
     _transcript(
@@ -374,12 +376,12 @@ def test_a_cancelled_turn_is_an_interrupt_not_a_stop(driver):
         ],
     )
     assert driver.events() == [
-        {"kind": "interrupt", "turn_id": "0", "text": ""},
-        {"kind": "stop", "turn_id": "1", "text": ""},
+        {"kind": "interrupt", "submission_id": "0", "text": ""},
+        {"kind": "stop", "submission_id": "1", "text": ""},
     ]
-    driver._last_turn_id = "0"
+    driver._last_submission_id = "0"
     _hook(driver, hook_event_name="Stop", session_id=SESSION)
-    stop_hook = [event for event in driver.events() if event["turn_id"] == "0"]
+    stop_hook = [event for event in driver.events() if event["submission_id"] == "0"]
     assert {event["kind"] for event in stop_hook} == {"interrupt"}
 
 
@@ -404,7 +406,7 @@ def test_completion_reads_answer_and_usage_from_the_transcript(driver):
             {"type": "turn.ended", "turnId": 0, "reason": "completed"},
         ],
     )
-    event = {"turn_id": "0", "text": ""}
+    event = {"submission_id": "0", "text": ""}
     assert driver.completed(event) is True
     assert event["text"] == "hello world"
     assert event["input_tokens"] == 17
@@ -421,4 +423,4 @@ def test_an_aborted_turn_is_a_failure_not_an_answer(driver):
         ],
     )
     with pytest.raises(RuntimeError, match="cancelled"):
-        driver.completed({"turn_id": "0", "text": ""})
+        driver.completed({"submission_id": "0", "text": ""})

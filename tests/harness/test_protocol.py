@@ -17,7 +17,7 @@ def test_harness_attempt_request_round_trips_through_json():
     request = HarnessAttemptRequest(
         harness="claude_code",
         request_id="execution-123",
-        max_steps=20,
+        max_turns=20,
         resume_session_id="session-122",
         prior_session_blob_b64="cHJpb3I=",
         attempt_token="attempt-123",
@@ -38,7 +38,7 @@ def test_harness_attempt_request_round_trips_through_json():
         },
         "harness": "claude_code",
         "request_id": "execution-123",
-        "max_steps": 20,
+        "max_turns": 20,
         "resume_session_id": "session-122",
         "prior_session_blob_b64": "cHJpb3I=",
         "attempt_token": "attempt-123",

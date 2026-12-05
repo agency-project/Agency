@@ -187,7 +187,7 @@ def test_adapter_session_blob_crosses_daemon_protocol(monkeypatch, sandbox_paylo
     request = HarnessAttemptRequest(
         prompt=PromptPayload("system", "user"),
         harness="fake",
-        max_steps=7,
+        max_turns=7,
         resume_session_id="session-1",
         prior_session_blob_b64=base64.b64encode(b"prior session state").decode("ascii"),
         attempt_token="attempt-one",
@@ -207,7 +207,7 @@ def test_adapter_session_blob_crosses_daemon_protocol(monkeypatch, sandbox_paylo
 
     assert seen["resume_session_id"] == "session-1"
     assert seen["prior_session_blob"] == b"prior session state"
-    assert seen["max_steps"] == 7
+    assert seen["max_turns"] == 7
     assert isinstance(seen["runtime"], AdapterRuntime)
     assert seen["runtime"].engine_name == "agent-1"
     assert seen["runtime"].model == "model"
@@ -253,7 +253,7 @@ def test_daemon_dispatch_selects_adapter_from_request(monkeypatch):
     request = HarnessAttemptRequest(
         prompt=PromptPayload("system", "user"),
         harness="claude_code",
-        max_steps=4,
+        max_turns=4,
         attempt_token="attempt-one",
     )
     expected = HarnessAttemptResult(ok=True, final_text="done")
@@ -605,7 +605,7 @@ def test_harness_manager_returns_attempt_result_on_original_rpc():
     request = HarnessAttemptRequest(
         prompt=PromptPayload("system", "user", "output"),
         harness="claude_code",
-        max_steps=8,
+        max_turns=8,
         attempt_token="attempt-one",
     )
     expected = HarnessAttemptResult(

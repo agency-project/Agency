@@ -9,7 +9,7 @@ from agency.agpolicy import agpolicy
 
 `agskill(name, prompt, add_host_mcp_tools=None, add_sandbox_mcp_tools=None, input_schema=None, output_schema=None, max_output_schema_retries=10, policy=None)` defines a reusable task. Name/prompt describe the model instruction. Schema arguments are agdata templates (internally wrapped as agschema); absent schemas omit that contract. Extra tools are lists of agtool. Policy is shared, not cloned.
 
-Construction does not call a model or launch a sandbox. `skill.run(ag, skill_input, max_steps=None)` submits and returns pending agdata; `await skill.asyncio_run(...)` waits. Prefer `ag.run(skill, input)` for an application. The max-step and dependency contracts match [Agent](agents.md).
+Construction does not call a model or launch a sandbox. `skill.run(ag, skill_input, max_turns=None)` submits and returns pending agdata; `await skill.asyncio_run(...)` waits. Prefer `ag.run(skill, input)` for an application. The max-turn and dependency contracts match [Agent](agents.md).
 
 **Execution does not automatically call input schema validation.** Schemas guide prompts and input preparation. If input validity is required, first resolve dependencies and call `skill.input_schema.validate_input(payload)` explicitly (if a schema exists). It returns `None` or an error string; it does not raise merely because validation failed.
 

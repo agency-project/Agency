@@ -487,9 +487,9 @@ def test_bootstrap_retries_a_failing_install_then_reports_one_failure(monkeypatc
         server.shutdown()
 
     assert result.returncode != 0
-    assert [ping["ok"] for ping in pings if "install" in ping["step"]] == [None, None, None, False]
-    assert "retry 1/2" in pings[2]["step"] and "retry 2/2" in pings[3]["step"]
-    assert "after 2 retries" in pings[-1]["step"]
+    assert [ping["ok"] for ping in pings if "install" in ping["stage"]] == [None, None, None, False]
+    assert "retry 1/2" in pings[2]["stage"] and "retry 2/2" in pings[3]["stage"]
+    assert "after 2 retries" in pings[-1]["stage"]
 
 
 def test_ensure_harness_daemon_raises_at_once_on_a_bootstrap_failure_ping(monkeypatch, tmp_path):
@@ -512,7 +512,7 @@ def test_ensure_harness_daemon_raises_at_once_on_a_bootstrap_failure_ping(monkey
     assert time.monotonic() - start < 5
 
 
-def test_host_server_keeps_the_step_of_a_failed_bootstrap_ping():
+def test_host_server_keeps_the_stage_of_a_failed_bootstrap_ping():
     from agency.engine.host_servers.host_interaction_server import HostInteractionServer
 
     server = SimpleNamespace(
@@ -525,9 +525,9 @@ def test_host_server_keeps_the_step_of_a_failed_bootstrap_ping():
         server, "harness_bootstrap_progress", payload
     )
 
-    record({"step": "installing", "ok": None})
+    record({"stage": "installing", "ok": None})
     assert server.last_bootstrap_ping_ts is not None and server.bootstrap_failure is None
-    record({"step": "pip exploded", "ok": False})
+    record({"stage": "pip exploded", "ok": False})
     assert server.bootstrap_failure == "pip exploded"
 
 

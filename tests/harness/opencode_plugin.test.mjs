@@ -1,5 +1,5 @@
 // agency/harness/adapters/pty/_opencode_pty_plugin.js: the stop event carries
-// the turn's final answer, also when OpenCode compacted in the middle of it.
+// the submission's final answer, also when OpenCode compacted in the middle of it.
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { copyFile, mkdtemp, readdir, readFile } from "node:fs/promises"
@@ -36,17 +36,17 @@ async function stopEvent(messages) {
   return events.find(e => e.kind === "stop")
 }
 
-test("the final answer of a turn without compaction", async () => {
+test("the final answer of a submission without compaction", async () => {
   const stop = await stopEvent([
     user("u1", "task"),
     assistant("a1", "u1", null, { finish: "tool-calls" }),
     assistant("a2", "u1", "CODE-01 CODE-02"),
   ])
-  assert.equal(stop.turn_id, "u1")
+  assert.equal(stop.submission_id, "u1")
   assert.equal(stop.text, "CODE-01 CODE-02")
 })
 
-test("the final answer after OpenCode compacted mid-turn", async () => {
+test("the final answer after OpenCode compacted mid-submission", async () => {
   const stop = await stopEvent([
     user("u1", "task"),
     assistant("a1", "u1", null, { finish: "tool-calls" }),
@@ -56,6 +56,6 @@ test("the final answer after OpenCode compacted mid-turn", async () => {
     assistant("a2", "c2", null, { finish: "tool-calls" }),
     assistant("a3", "c2", "CODE-01 CODE-02"),
   ])
-  assert.equal(stop.turn_id, "u1")
+  assert.equal(stop.submission_id, "u1")
   assert.equal(stop.text, "CODE-01 CODE-02")
 })
