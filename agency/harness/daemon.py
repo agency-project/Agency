@@ -892,7 +892,7 @@ class HarnessManager:
                 self._register_redirect,
             )
             if self._agconfig.agent.cli_mode:
-                return _run_adapter_attempt(*arguments, None, None, self._request_job_stop)
+                return _run_adapter_attempt(*arguments, on_job_stop=self._request_job_stop)
             return _run_adapter_attempt(
                 *arguments, record_harness_cli_log=self._harness_api.record_harness_cli_log
             )

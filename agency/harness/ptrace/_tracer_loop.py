@@ -295,6 +295,9 @@ class TracerLoop:
         self._paused_by_gpu_wait = False
         # vfork child -> parent: the parent sleeps in the kernel until the child execs or exits.
         self._vfork_blocked_parents: "dict[int, int]" = {}
+        # True for inherited-terminal launches: PTRACE_SEIZE attach instead of
+        # TRACEME, so group stops stay distinguishable (see start()).
+        self._seize_mode = False
 
         self.root_pid: "int | None" = None
         self.stdout_r: "int | None" = None
@@ -639,7 +642,7 @@ class TracerLoop:
         self._stderr_reader.start()
 
         try:
-            _, status = os.waitpid(pid, 0)
+            _, status = os.waitpid(pid, os.WUNTRACED if self._seize_mode else 0)
             assert os.WIFSTOPPED(status), f"expected initial stop, got status={status:#x}"
             self._attach_initial(pid)
             with self._lock:
@@ -723,7 +726,7 @@ class TracerLoop:
         os.close(slave)
         self.root_pid = pid
         self._remember_spawn(pid)
-        _, status = os.waitpid(pid, 0)
+        _, status = os.waitpid(pid, os.WUNTRACED if self._seize_mode else 0)
         if not os.WIFSTOPPED(status):
             os.close(master)
             self.pty_master = None
@@ -899,7 +902,8 @@ class TracerLoop:
     def _exec_traced(self, argv, envp, cwd) -> None:
         if cwd:
             os.chdir(cwd)
-        pt.ptrace(pt.PTRACE_TRACEME, 0, 0, 0)
+        if not self._seize_mode:
+            pt.ptrace(pt.PTRACE_TRACEME, 0, 0, 0)
         # Sync with parent: it must set PTRACE_O_TRACESECCOMP before we
         # install the filter and exec, or the syscall traps ENOSYS instead.
         os.kill(os.getpid(), signal.SIGSTOP)
@@ -1269,7 +1273,15 @@ class TracerLoop:
             return self._pause_requested and self._known_pids <= self._stopped_tasks()
 
     def _attach_initial(self, pid):
-        pt.ptrace(pt.PTRACE_SETOPTIONS, pid, 0, pt.ALL_TRACE_OPTIONS)
+        if not self._seize_mode:
+            pt.ptrace(pt.PTRACE_SETOPTIONS, pid, 0, pt.ALL_TRACE_OPTIONS)
+            return
+        pt.ptrace(pt.PTRACE_SEIZE, pid, 0, pt.ALL_TRACE_OPTIONS)
+        pt.ptrace(pt.PTRACE_INTERRUPT, pid, 0, 0)
+        _, status = os.waitpid(pid, pt.WAIT_ALL)
+        if not os.WIFSTOPPED(status):
+            raise RuntimeError("Initial SEIZE attachment did not stop the child")
+        os.kill(pid, signal.SIGCONT)
 
     def resume(self) -> None:
         """Queue the deferred PTRACE_CONT for every pid pause() withheld --
