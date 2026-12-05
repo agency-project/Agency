@@ -3,15 +3,18 @@
 At PTRACE_EVENT_EXEC the task is single-threaded and has run no user code, so the
 tracer can run the scoping system calls inside it: a mount namespace of its own, each
 hidden node overmounted with ``/dev/null`` (see ``sandbox/gpu_scope.py`` for why), and
-``CAP_SYS_ADMIN`` dropped for good so it cannot be undone. The same steps are taken by
-the container exec wrapper (``sandbox/_gpu_scope_exec.py``) for commands that are not
-traced."""
+``CAP_SYS_ADMIN`` dropped for good so it cannot be undone. A task without
+``CAP_SYS_ADMIN`` of its own gets the mount namespace inside a user namespace of its own,
+with its user and group ids mapped to themselves and no capabilities left afterwards. The
+same steps are taken by the container exec wrapper (``sandbox/_gpu_scope_exec.py``) for
+commands that are not traced."""
 
 from __future__ import annotations
 
 import errno
 import os
 import struct
+from pathlib import Path
 from typing import Callable
 
 from . import _ctypes_defs as pt
@@ -22,6 +25,7 @@ _PAGE_BYTES = 4096
 _PROT_READ_WRITE = 0x3
 _MAP_PRIVATE_ANONYMOUS = 0x22
 _CLONE_NEWNS = 0x20000
+_CLONE_NEWUSER = 0x10000000
 _MS_BIND = 0x1000
 _MS_REC = 0x4000
 _MS_PRIVATE = 0x40000
@@ -60,10 +64,28 @@ def _checked(
     return result
 
 
+def map_ids_to_themselves(pid: int) -> None:
+    """Map task *pid*'s user and group ids to themselves in the user namespace it has just
+    entered, so it keeps seeing the ids it had. An unprivileged writer may map only the
+    effective ids, and must give up ``setgroups`` before mapping the group."""
+    effective: "dict[str, int]" = {}
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith(("Uid:", "Gid:")):
+            effective[line.split(":")[0]] = int(line.split()[2])
+    for name, text in (
+        ("setgroups", "deny"),
+        ("gid_map", f"{effective['Gid']} {effective['Gid']} 1"),
+        ("uid_map", f"{effective['Uid']} {effective['Uid']} 1"),
+    ):
+        with open(f"/proc/{pid}/{name}", "w") as handle:
+            handle.write(text)
+
+
 def hide_devices_in_task(
     pid: int,
     hidden_paths: "list[str]",
     run_syscall: "Callable[[int, int, tuple[int, ...]], int]" = run_syscall_in_task,
+    map_ids: "Callable[[int], None]" = map_ids_to_themselves,
 ) -> None:
     """Scope task *pid*, stopped at its exec event, so it cannot see *hidden_paths*.
 
@@ -92,7 +114,26 @@ def hide_devices_in_task(
     try:
         pt.write_bytes(pid, address, bytes(strings))
         null_device, root = address, address + len(_NULL_DEVICE)
-        _checked(pid, "unshare", (_CLONE_NEWNS,), run_syscall, "creating a mount namespace")
+        in_user_namespace = False
+        unshared = _checked(
+            pid,
+            "unshare",
+            (_CLONE_NEWNS,),
+            run_syscall,
+            "creating a mount namespace",
+            tolerated=frozenset({errno.EPERM}),
+        )
+        if unshared == -errno.EPERM:
+            # No CAP_SYS_ADMIN of its own: a user namespace of its own gives it one there.
+            _checked(
+                pid,
+                "unshare",
+                (_CLONE_NEWUSER | _CLONE_NEWNS,),
+                run_syscall,
+                "creating a mount namespace in a user namespace of its own",
+            )
+            map_ids(pid)
+            in_user_namespace = True
         # Best effort: a root that is not a mount point (a chroot) has no propagation to change.
         _run(pid, "mount", (0, root, 0, _MS_REC | _MS_PRIVATE, 0), run_syscall)
         for path, offset in zip(hidden_paths, offsets, strict=True):
@@ -118,8 +159,12 @@ def hide_devices_in_task(
         words = list(struct.unpack("<6I", pt.read_bytes(pid, data, 24)))
         bit = 1 << (_CAP_SYS_ADMIN % 32)
         word = _CAP_SYS_ADMIN // 32
-        for field in range(3):  # effective, permitted, inheritable
-            words[word * 3 + field] &= ~bit
+        if in_user_namespace:
+            # A new user namespace starts with every capability, which this task never had.
+            words[:] = [0] * 6
+        else:
+            for field in range(3):  # effective, permitted, inheritable
+                words[word * 3 + field] &= ~bit
         pt.write_bytes(pid, data, struct.pack("<6I", *words))
         _checked(pid, "capset", (header, data), run_syscall, "clearing CAP_SYS_ADMIN")
     finally:

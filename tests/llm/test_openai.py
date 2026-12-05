@@ -324,6 +324,62 @@ class TestToolCallFieldsBeyondTheBlockSlotsAreKept:
         (sent,) = kwargs["messages"][0]["tool_calls"]
         assert sent["extra_content"] == _SIGNATURE_FIELDS
 
+    def test_a_signature_from_a_g_dialect_harness_crosses_into_extra_content(self):
+        """gemini_api.py (the antigravity harness's own native dialect)
+        stores Gemini's per-call continuity marker under the same decoded
+        "signature" slot a thinking block uses, not under extra_content.
+        Dispatched here, it must still reach the real Gemini model in the
+        shape this endpoint reads it in, or the model later 400s with a
+        missing thought_signature."""
+        backend = _OpenAICompatibleBackend(_cfg())
+        tool_use = {
+            "type": "tool_use",
+            "index": 0,
+            "id": "call_a",
+            "name": "write_file",
+            "arguments": "{}",
+            "signature": "signed",
+        }
+        kwargs = backend.build_kwargs([{"role": "assistant", "blocks": [tool_use]}])
+        (sent,) = kwargs["messages"][0]["tool_calls"]
+        assert sent["extra_content"] == {"google": {"thought_signature": "c2lnbmVk"}}
+        assert "signature" not in sent
+
+    def test_a_real_g_dialect_signature_is_not_double_encoded(self):
+        """A real Gemini signature's base64 does not decode as UTF-8 text
+        (unlike a human-readable test fixture): gemini_api.py's own ingress
+        keeps it exactly as received under the "signature" slot, so it must
+        reach the wire here unchanged too, not re-encoded a second time --
+        Google rejects a double-encoded one as corrupted."""
+        backend = _OpenAICompatibleBackend(_cfg())
+        real_signature = "CrYB/wASNP6a"
+        tool_use = {
+            "type": "tool_use",
+            "index": 0,
+            "id": "call_a",
+            "name": "write_file",
+            "arguments": "{}",
+            "signature": real_signature,
+        }
+        kwargs = backend.build_kwargs([{"role": "assistant", "blocks": [tool_use]}])
+        (sent,) = kwargs["messages"][0]["tool_calls"]
+        assert sent["extra_content"] == {"google": {"thought_signature": real_signature}}
+
+    def test_an_own_extra_content_signature_wins_over_the_g_dialect_slot(self):
+        backend = _OpenAICompatibleBackend(_cfg())
+        tool_use = {
+            "type": "tool_use",
+            "index": 0,
+            "id": "call_a",
+            "name": "write_file",
+            "arguments": "{}",
+            "signature": "stale",
+            "extra_content": _SIGNATURE_FIELDS,
+        }
+        kwargs = backend.build_kwargs([{"role": "assistant", "blocks": [tool_use]}])
+        (sent,) = kwargs["messages"][0]["tool_calls"]
+        assert sent["extra_content"] == _SIGNATURE_FIELDS
+
 
 class TestSignedThinking:
     def test_message_thinking_blocks_signature_lands_on_thinking_block(self):

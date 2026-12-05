@@ -11,9 +11,11 @@ Agency blocks map onto Gemini parts as follows:
 * ``tool_use`` <-> ``{"functionCall": {"id", "name", "args"}}``.
 * ``tool_result`` <-> ``{"functionResponse": {"id", "name", "response"}}``, as
   one ``tool`` message per response.
-* A block's opaque ``signature`` travels as the part's ``thoughtSignature``,
-  base64 of its UTF-8 text (the field is bytes on the wire), so whatever the
-  backend needs replayed comes back exactly as it left.
+* A block's opaque ``signature`` travels as the part's ``thoughtSignature``:
+  a real Gemini signature is wire-form base64 that does not decode as UTF-8
+  text, kept as-is in both directions; a human-readable one (test fixtures)
+  is base64 of its UTF-8 text instead, so either comes back exactly as it
+  left.
 * Any other part kind is kept as a ``gemini_<kind>`` block and replayed verbatim.
 """
 
@@ -134,7 +136,15 @@ def _decode_signature(value) -> "str | None":
 def _encode_signature(value) -> "str | None":
     if not isinstance(value, str) or not value:
         return None
-    return base64.b64encode(value.encode("utf-8")).decode("ascii")
+    try:
+        # Already the wire's own base64 (a real signature _decode_signature
+        # could not meaningfully decode and kept as sent, above): used
+        # as-is -- re-encoding it here would double-encode it, which Google
+        # then rejects as "Corrupted thought signature" rather than missing.
+        base64.b64decode(value, validate=True)
+        return value
+    except binascii.Error:
+        return base64.b64encode(value.encode("utf-8")).decode("ascii")
 
 
 def _lower_schema_types(schema):
@@ -518,6 +528,15 @@ class GeminiApiProtocol:
                 # field instead (see _response_envelope).
                 continue
             signature = _encode_signature(b.get("signature"))
+            if not signature:
+                # No signature under this dialect's own slot: a Chat
+                # Completions-speaking backend's own ingress (openai.py)
+                # names Gemini's continuity marker extra_content instead,
+                # already in the wire's own base64 form -- used as-is, no
+                # decode/encode round trip needed.
+                signature = ((b.get("extra_content") or {}).get("google") or {}).get(
+                    "thought_signature"
+                )
             if signature:
                 part["thoughtSignature"] = signature
             parts.append(part)

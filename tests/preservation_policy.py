@@ -89,6 +89,38 @@ POLICY: "dict[tuple[str, str], str]" = {
     },  # --- tools ------------------------------------------------------------
     ("tool call identity", "egress"): {d: PRESERVED for d in DIALECTS},
     ("tool call identity", "ingress"): {d: PRESERVED for d in DIALECTS},
+    # A field the no-drop carry puts on a tool_use/tool_result block that
+    # none of that dialect's own fields collide with: not a known slot,
+    # not a modeled extra (a real field name of the wire's own, like
+    # Responses' own "status" on a function_call item). Live-measured
+    # against every live backend with a nonsense field name no dialect
+    # could coincidentally already model:
+    #   A (Anthropic Messages, direct and Bedrock-Anthropic): the real API
+    #     400s ("Extra inputs are not permitted") -- the content block
+    #     schema is closed, so this must never reach the wire.
+    #   R (OpenAI Responses): the real API 400s ("Unknown parameter") the
+    #     same way. Bedrock's own Responses-compatible route (gpt-6-luna)
+    #     currently accepts it, but that is that gateway's own leniency,
+    #     not the documented contract, and it has 400'd other unmodeled
+    #     fields in this same family (see "tool result error flag"); R is
+    #     DROPPED here to match the spec every R-speaking harness is
+    #     written against, not the one gateway that happens not to check.
+    #   C (Chat Completions): the real OpenAI API, the real Gemini API and
+    #     a third-party Chat Completions gateway (litellm) all accept it.
+    #   B (Bedrock Converse): no model in the live product currently
+    #     routes to this backend (every OpenAI model on Bedrock now
+    #     matches the Responses route, which supersedes Converse for
+    #     every id that used to need it -- see bedrock.py's routing
+    #     predicates). Not live-verified; DROPPED here only because
+    #     Converse's wire shape is as strongly-typed as Anthropic
+    #     Messages', so the same rejection is the expected failure mode
+    #     if a model ever does route there, not a measurement.
+    ("tool call block (field no dialect models)", "egress"): {
+        "A": DROPPED,
+        "R": DROPPED,
+        "C": PRESERVED,
+        "B": DROPPED,
+    },
     ("tool result text", "egress"): {d: PRESERVED for d in DIALECTS},
     ("tool result text", "ingress"): {d: PRESERVED for d in DIALECTS},
     ("tool result raw content", "egress"): {
@@ -105,8 +137,18 @@ POLICY: "dict[tuple[str, str], str]" = {
     },
     ("tool result error flag", "egress"): {
         "A": PRESERVED,
+        # Live-verified: a literal "is_error" key on Responses'
+        # function_call_output is a real 400 ("Unknown parameter"). R has no
+        # slot for it, and the real wire does not tolerate an unmodeled one
+        # the way C's does (see "tool call block (field no dialect
+        # models)"); code must stop sending it, matching this cell.
         "R": DROPPED,
-        "C": DROPPED,
+        # Live-verified against the real OpenAI, Gemini and a third-party
+        # Chat Completions gateway: an unmodeled field on the tool-role
+        # message (Chat Completions has no is_error slot either) is
+        # accepted, not rejected -- consistent with C's general leniency
+        # about fields none of its own dialect models (see that same row).
+        "C": TRANSLATED,
         "B": TRANSLATED,
     },
     ("tool result error flag", "ingress"): {

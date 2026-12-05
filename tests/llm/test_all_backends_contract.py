@@ -618,11 +618,41 @@ def test_tool_result_families_follow_the_preservation_policy(backend):
     assert "abc123" in rendered
     assert "sunny, 18C" in rendered
 
+    dialect = dialect_of(type(backend))
+    expected = policy("tool result error flag", "egress", dialect)
     messages = [assistant_tool_call(), tool_result_message(is_error=True)]
     rendered = _wire_text(_egress_request(backend, messages))
-    # The error flag rides on every wire: as is_error (A), as status (B),
-    # as a message/item field (C/R). Zero dropped information.
-    assert "is_error" in rendered or "error" in rendered
+    if expected == DROPPED:
+        # Live-verified (test_the_error_flag_or_an_unmodeled_field_is_never_
+        # sent_as_a_bare_key_the_real_wire_rejects): a literal "is_error" key
+        # on R's function_call_output is a real 400, not a carried field --
+        # it must not reach the wire at all, only stay recorded.
+        assert "is_error" not in rendered, f"{dialect} sends is_error as a bare key"
+    else:
+        # The error flag rides on every other wire: as is_error (A), as
+        # status (B), as a message/item field (C). Zero dropped information.
+        assert "is_error" in rendered or "error" in rendered
+
+
+def test_a_tool_call_field_no_dialect_models_follows_the_preservation_policy(backend):
+    """A field the no-drop carry puts on a tool_use block that collides with
+    none of its own slots: a real field name on one dialect's own tool_use/
+    function_call item (e.g. Responses' own "status") would pass through by
+    coincidence, telling us nothing about whether an unmodeled field is
+    actually carried -- this uses a name no dialect could already have."""
+    from tests.llm.corpus import assistant_tool_call
+
+    dialect = dialect_of(type(backend))
+    expected = policy("tool call block (field no dialect models)", "egress", dialect)
+    call = assistant_tool_call()
+    call["blocks"][0]["xyz_no_dialect_models_this"] = "NO_DIALECT_MODELS_THIS_FIELD"
+    rendered = _wire_text(_egress_request(backend, [call]))
+    if expected == DROPPED:
+        assert "NO_DIALECT_MODELS_THIS_FIELD" not in rendered, (
+            f"{dialect} carries an unmodeled tool_use field onto the wire"
+        )
+    else:
+        assert "NO_DIALECT_MODELS_THIS_FIELD" in rendered
 
 
 def test_system_messages_follow_the_preservation_policy(backend):
