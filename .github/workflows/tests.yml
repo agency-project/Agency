@@ -167,12 +167,15 @@ jobs:
           if-no-files-found: ignore
 
   # Everything outside tests/sandbox, tests/harness and tests/interactive, including the
-  # tests that start real chroot, docker and podman sandboxes, in two shards that each run
-  # with pytest-xdist (-n auto). The recorded-replay integration tests, which boot a sandbox
-  # per harness and backend, take as long as all the rest together, so they have a runner
-  # of their own. The interactive tests run in the job after this one.
+  # tests that start real chroot, docker and podman sandboxes, split into shards that
+  # each run with pytest-xdist (-n auto). The recorded-replay integration tests, which
+  # boot a sandbox per harness and backend, take as long as all the rest together, so
+  # they have a runner of their own. test_golden_execution drives a real sandbox per
+  # harness-backend cell and needs the installed harness CLIs and the chroot template,
+  # so it is a runner of its own too; the remaining general tests are pure units over
+  # mocks and need none of that setup. The interactive tests run in the job after this.
   general:
-    # Shown as "integration" and "general", one check per shard.
+    # Shown as "integration", "general_golden" and "general_fast", one check per shard.
     name: ${{ matrix.shard }}
     runs-on: ubuntu-latest
     strategy:
@@ -181,8 +184,18 @@ jobs:
         include:
           - shard: integration
             paths: tests/integration
-          - shard: general
-            paths: tests --ignore=tests/sandbox --ignore=tests/harness --ignore=tests/integration --ignore=tests/interactive
+           # test_golden_execution needs the harness CLIs (its cells fail rather
+           # than skip under CI) and runs chroot cells, so it keeps the heavy setup.
+          - shard: general_golden
+            paths: tests/test_golden_execution.py
+            needs_harnesses: "true"
+            needs_chroot: "true"
+           # The rest of the general tests are units over mocks: no harness CLIs,
+           # no chroot template.
+          - shard: general_fast
+            paths: tests --ignore=tests/sandbox --ignore=tests/harness --ignore=tests/integration --ignore=tests/interactive --ignore=tests/test_golden_execution.py
+            needs_harnesses: "false"
+            needs_chroot: "false"
     steps:
       - uses: actions/checkout@v4
 
@@ -199,10 +212,11 @@ jobs:
         run: uv sync --locked --extra dev --python 3.12
 
       - name: Install harness CLIs
-        # Needed by test_golden_execution, which runs real containers with
-        # pinned harness CLIs (it fails rather than skips under CI).
+        # Needed by the golden-execution cells, which run real containers with
+        # pinned harness CLIs (they fail rather than skip under CI).
         # Same retry discipline as the sandbox shards: the download comes
         # from an external CDN that occasionally times out under bursts.
+        if: matrix.needs_harnesses == 'true'
         run: |
           for attempt in 1 2 3; do
             uv run agency install-harnesses && break
@@ -212,8 +226,9 @@ jobs:
           done
 
       - name: Install the chroot sandbox backend prerequisites
-        # The product-space tests also run on the chroot backend, so this job
+        # The golden cells also run on the chroot backend, so that shard
         # needs what the sandbox shards install for it.
+        if: matrix.needs_chroot == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y debootstrap
@@ -223,6 +238,7 @@ jobs:
 
       - name: Restore the chroot filesystem template from cache
         # Same cache key and path as the sandbox shards; see the sandbox job.
+        if: matrix.needs_chroot == 'true'
         id: template_cache
         uses: actions/cache@v4
         with:
@@ -233,7 +249,7 @@ jobs:
 
       - name: Build the chroot filesystem template (cache miss only)
         # Built once here so the parallel pytest workers never race to build it.
-        if: steps.template_cache.outputs.cache-hit != 'true'
+        if: matrix.needs_chroot == 'true' && steps.template_cache.outputs.cache-hit != 'true'
         run: uv run python -c "from agency.sandbox.chroot_template import chroot_template_dir; assert chroot_template_dir() is not None"
 
       - name: Run pytest in parallel (shard ${{ matrix.shard }})
