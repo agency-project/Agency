@@ -26,6 +26,7 @@ _CLOCK_SLACK_NS = 5_000_000
 if TYPE_CHECKING:
     from ...observability.agdatalogger import agDataLogger
     from ...agskill import agskill
+    from ...plugin_infra.runtime import PluginRuntime
     from ...sandbox.agsandbox import agSandbox
 
 # execve/execveat are the only syscalls a pending GPU reservation needs to
@@ -61,7 +62,11 @@ class HostInteractionServer:
         is_cancelled: "Callable[[], bool] | None" = None,
         parent_context=None,
         profile_attributes: dict | None = None,
+        plugin_runtime: "PluginRuntime | None" = None,
     ) -> None:
+        # Plugin hooks run where a tool call is admitted and completed and where an exec is
+        # admitted; None runs none.
+        self._plugin_runtime = plugin_runtime
         self._profile_context = parent_context
         self._profile_attributes = dict(profile_attributes or {})
         self._profile_attributes["agency.agent_id"] = str(agname)
@@ -134,6 +139,8 @@ class HostInteractionServer:
         gpu_state = None
         hidden_devices = None
         sandbox = self._sandbox
+        if allowed and self._plugin_runtime is not None:
+            env_overrides = self._plugin_runtime.apply_sandbox_exec(syscall)
         if allowed and syscall.syscall in _GPU_GATED_SYSCALLS and sandbox is not None:
             reserved = sandbox._virtual_gpu_count_requested > 0
             gpu_ids = (
@@ -334,6 +341,8 @@ class HostInteractionServer:
             end_ts,
             {**attributes, "call_id": call_id, "outcome": outcome, "timing": timing},
         )
+        if kind == "tool" and self._plugin_runtime is not None:
+            self._plugin_runtime.tool_call_completed(name, call_id, outcome, end_ts - start_ts)
 
     def finalize_profile(self) -> None:
         """Retired attempts cannot finish later; retain unmatched starts explicitly."""
@@ -410,6 +419,15 @@ class HostInteractionServer:
     ) -> dict:
         """Admission + telemetry entry point for a tool call."""
         allowed, reason = self.check_tool(tool_name, tool_input)
+        runtime = self._plugin_runtime
+        if allowed and runtime is not None:
+            # The permission policy decides first; plugins can only narrow its answer.
+            allowed, reason = runtime.check_tool_admission(
+                tool_name,
+                tool_input,
+                annotation if isinstance(annotation, dict) else None,
+                model_tool_call_id,
+            )
         sandbox = self._sandbox
         call_id = uuid.uuid4().hex
         gpu_ids = sandbox.current_real_gpu_ids() if sandbox is not None else None
@@ -439,6 +457,8 @@ class HostInteractionServer:
             reason,
             call_id=call_id,
         )
+        if allowed and runtime is not None:
+            runtime.tool_call_admitted(tool_name, call_id, identity)
         return {"allowed": allowed, "reason": reason, "call_id": call_id}
 
     def complete_tool_call(

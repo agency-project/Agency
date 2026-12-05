@@ -261,6 +261,7 @@ class agskill:
         output_schema: agdata | None = None,
         max_output_schema_retries: int = 10,
         policy: "agpolicy | None" = None,
+        plugins: "list | None" = None,
     ):
         self.name = name
         self.prompt = prompt
@@ -270,6 +271,9 @@ class agskill:
         self.policy = policy if policy is not None else agpolicy()
         self.host_mcp_tools = list(_DEFAULT_HOST_MCP_TOOLS) + (add_host_mcp_tools or [])
         self.sandbox_mcp_tools = list(add_sandbox_mcp_tools or [])
+        # Plugins (agency/plugin_infra/) active while this skill runs, after the agent's own
+        # (``agconfig.plugin.specs``). The permission policy stays separate from them.
+        self.plugins = list(plugins or [])
 
     # ------------------------------------------------------------------
     # Internal helpers

@@ -453,6 +453,16 @@ class hostserverconfig(confignamespace):
     shutdown_timeout_s: float = 10.0
 
 
+@dataclass(slots=True)
+class pluginconfig(confignamespace):
+    """Plugins every skill run of the agent uses (agency/plugin_infra/)."""
+
+    # Each entry is a Plugin instance, a PluginSpec or a dict of PluginSpec's fields (a plugin
+    # type registered by name). Specs and dicts build a fresh plugin for every run; the plugins
+    # of the skill being run (agskill's ``plugins``) follow these.
+    specs: "list" = field(default_factory=list)
+
+
 @dataclass(slots=True, init=False)
 class agconfig:
     llm: llmconfig
@@ -467,6 +477,7 @@ class agconfig:
     ptrace: ptraceconfig
     data_logger: dataloggerconfig
     host_server: hostserverconfig
+    plugin: pluginconfig
 
     # Maps each namespace dataclass to the agconfig field it lives on --
     # __init__ dispatches by the *type* of each positional argument, so
@@ -484,6 +495,7 @@ class agconfig:
         ptraceconfig: "ptrace",
         dataloggerconfig: "data_logger",
         hostserverconfig: "host_server",
+        pluginconfig: "plugin",
     }
 
     def __init__(self, *namespaces: Any) -> None:
@@ -499,6 +511,7 @@ class agconfig:
         self.ptrace = ptraceconfig()
         self.data_logger = dataloggerconfig()
         self.host_server = hostserverconfig()
+        self.plugin = pluginconfig()
 
         seen: "set[str]" = set()
         for namespace in namespaces:

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from ...agent import agent
     from ...orchestrator.agresources import agResourcePool
     from ...agskill import agskill
+    from ...plugin_infra.runtime import PluginRuntime
     from ...sandbox.agsandbox import agSandbox
 
 
@@ -87,6 +88,7 @@ class HostServerManager:
         is_cancelled: "Callable[[], bool] | None" = None,
         request_id: "str | None" = None,
         context: "agcontext | None" = None,
+        plugin_runtime: "PluginRuntime | None" = None,
     ) -> None:
         from ...observability.profiler import agprof
 
@@ -114,6 +116,7 @@ class HostServerManager:
             skill_name=skill.name,
             context=context,
             outputs_complete=lambda: self._host_mcp_server.has_complete_output(),
+            plugin_runtime=plugin_runtime,
         )
         self._interaction_server = HostInteractionServer(
             skill,
@@ -129,7 +132,12 @@ class HostServerManager:
                 "agency.agent_id": str(agent.agname),
                 "agency.sandbox_id": agprof.sandbox_identity(sandbox),
             },
+            plugin_runtime=plugin_runtime,
         )
+        if plugin_runtime is not None:
+            # The plugins reach the run's servers through the runtime's handle.
+            plugin_runtime.handle.llm_handler_server = self._llm_handler_server
+            plugin_runtime.handle.interaction_server = self._interaction_server
         self._llm_handler_server._profile_context_provider = (
             self._interaction_server.current_open_context
         )

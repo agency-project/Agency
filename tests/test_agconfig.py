@@ -215,6 +215,7 @@ def test_top_level_safe_snapshot_is_nested_one_key_per_namespace():
         "ptrace",
         "data_logger",
         "host_server",
+        "plugin",
     ):
         assert name in snap
         assert isinstance(snap[name], dict)
