@@ -346,7 +346,6 @@ class _HarnessApiServer:
         port: int,
         harness_backend: HarnessAdapter,
         *,
-        live_session: bool = False,
         ports: "list[int] | None" = None,
     ) -> None:
         self._bridge = HostServicesClient(host_uds_path)
@@ -359,7 +358,6 @@ class _HarnessApiServer:
         self._thread: "threading.Thread | None" = None
         self._loop: "asyncio.AbstractEventLoop | None" = None
         self._sandbox_mcp_app = None
-        self._persistent = live_session
 
     @property
     def base_url(self) -> str:
@@ -432,12 +430,10 @@ class _HarnessApiServer:
             return
         await app(scope, receive, send)
 
-    async def run_sandbox_attempt(
-        self, request, handler, *, local_token: "str | None" = None
-    ) -> HarnessAttemptResult:
+    async def run_sandbox_attempt(self, request, handler) -> HarnessAttemptResult:
         # Enter and exit MCP's task-group lifespan in the same API-loop task.
         # Closing it drains admitted tool calls before another attempt can start.
-        accepted_token = local_token if local_token is not None else request.attempt_token
+        accepted_token = request.attempt_token
         async with AsyncExitStack() as stack:
             try:
                 app = sandbox_mcp.build_app(
@@ -445,7 +441,6 @@ class _HarnessApiServer:
                     lambda: (
                         self._sandbox_mcp_app is app and self._bridge.validate_token(accepted_token)
                     ),
-                    live_session=self._persistent,
                 )
                 await stack.enter_async_context(app.router.lifespan_context(app))
             except Exception as exc:
@@ -475,14 +470,6 @@ class _HarnessApiServer:
 
     def clear_attempt_token(self, token: str) -> bool:
         return self._bridge.clear_attempt_token(token)
-
-    def prepare_fast_checkpoint(self) -> None:
-        # Drop idle host-UDS keepalive sockets.  A restored daemon reconnects
-        # lazily through the same mounted path when the next attempt starts.
-        self._bridge.quiesce_connections()
-
-    def complete_fast_restore(self) -> None:
-        return None
 
     def resolve_model(self, token: str) -> str:
         return self._bridge.resolve_model(token)
@@ -531,13 +518,11 @@ def _run_adapter_attempt(
     syscall_policy,
     register_control_handle: "Callable[[object], None]",
     register_redirect: "Callable[[Callable[[str], bool]], None]",
-    run_pty_execution=None,
-    local_attempt_token: "str | None" = None,
     on_job_stop: "Callable[[int], None] | None" = None,
     *,
     record_harness_cli_log: "Callable[[str, dict], None] | None" = None,
 ) -> HarnessAttemptResult:
-    attempt_token = local_attempt_token or request.attempt_token
+    attempt_token = request.attempt_token
     if not isinstance(attempt_token, str) or not attempt_token:
         return HarnessAttemptResult(ok=False, error_message="missing harness attempt token")
     try:
@@ -554,10 +539,6 @@ def _run_adapter_attempt(
         # The daemon is already inside the sandbox. Native uses a local
         # filesystem facade; external CLIs launch directly in this process's
         # namespace. No host-side agent or skill object crosses this boundary.
-        if run_pty_execution is None:
-            from .adapters.base import _run_one_pty_execution
-
-            run_pty_execution = _run_one_pty_execution
         runtime = AdapterRuntime(
             agconfig=agconfig,
             model=model,
@@ -572,7 +553,6 @@ def _run_adapter_attempt(
             ),
             register_control_handle=register_control_handle,
             register_redirect=register_redirect,
-            run_pty_execution=run_pty_execution,
             **(
                 {"record_cli_log": lambda payload: record_harness_cli_log(attempt_token, payload)}
                 if record_harness_cli_log is not None
@@ -627,7 +607,6 @@ class HarnessManager:
         self._engine_name = engine_name
         self._harness = harness
         self._bootstrapped = False
-        self._persistent = bool(self._agconfig.sandbox.checkpoint_fast_resume)
         harness_backend = HarnessAdapter.for_config(harness, self._agconfig)
         # A port the caller passes explicitly (0 = system-chosen) always wins;
         # else the candidate list, else the fixed default port.
@@ -644,7 +623,6 @@ class HarnessManager:
             host_uds_path,
             ports[0],
             harness_backend,
-            live_session=self._persistent,
             ports=ports,
         )
         self._attempt_handler = (
@@ -667,10 +645,6 @@ class HarnessManager:
         self._current_cancel_force = True
         self._current_request_id: "str | None" = None
         self._redirect_handler: "Callable[[str], bool] | None" = None
-        self._live_execution = None
-        self._live_execution_key = None
-        self._live_local_token: "str | None" = None
-        self._fast_checkpoint_prepared = False
         # Sticky: persists across attempts for this daemon's whole life, so
         # a pause requested between attempts (or before the first one ever
         # ran) still applies the instant the next harness process exists --
@@ -686,76 +660,7 @@ class HarnessManager:
             control_handler=self.control,
             observation_handler=self._control_observation,
             redirect_handler=self.redirect,
-            lifecycle_handler=self.lifecycle,
         )
-
-    def _retire_live_execution(self) -> None:
-        execution = getattr(self, "_live_execution", None)
-        self._live_execution = None
-        self._live_execution_key = None
-        self._live_local_token = None
-        if execution is not None:
-            execution.close()
-
-    def _run_pty_execution(self, key, factory, prompt):
-        """Run one prompt, retaining an idle PTY only for CRIU fast resume."""
-        if not self._persistent:
-            return factory().run(prompt)
-        execution = self._live_execution
-        if execution is not None and (
-            self._live_execution_key != key
-            or execution.handle is None
-            or execution.handle.returncode is not None
-        ):
-            self._retire_live_execution()
-            execution = None
-        if execution is None:
-            execution = factory()
-            self._live_execution = execution
-            self._live_execution_key = key
-        try:
-            return execution.run(prompt, keep_alive=True)
-        except BaseException:
-            self._retire_live_execution()
-            raise
-
-    def lifecycle(self, action: str) -> dict:
-        """Quiesce or resume the retained ptrace tree around runtime CRIU."""
-        with self._attempt_lock:
-            execution = self._live_execution
-            handle = execution.handle if execution is not None else None
-
-            def status():
-                return {
-                    "ok": True,
-                    "live_pty": execution is not None,
-                    "daemon_pid": os.getpid(),
-                    "root_pid": handle.root_pid if handle is not None else None,
-                    "pids": sorted(handle.pids()) if handle is not None else [],
-                }
-
-            if action == "prepare_fast_checkpoint":
-                if self._fast_checkpoint_prepared:
-                    return status()
-                self._harness_api.prepare_fast_checkpoint()
-                if execution is not None:
-                    execution.prepare_fast_checkpoint()
-                self._fast_checkpoint_prepared = True
-                return status()
-            if action == "seize_fast_restore":
-                if not self._fast_checkpoint_prepared:
-                    raise RuntimeError("fast checkpoint handoff is not prepared")
-                if execution is not None:
-                    execution.seize_fast_restore()
-                return status()
-            if action in {"complete_fast_restore", "abort_fast_checkpoint"}:
-                if self._fast_checkpoint_prepared:
-                    if execution is not None:
-                        execution.complete_fast_restore()
-                    self._harness_api.complete_fast_restore()
-                    self._fast_checkpoint_prepared = False
-                return status()
-            raise ValueError(f"unknown lifecycle action {action!r}")
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
         self._agconfig = agconfig
@@ -774,10 +679,6 @@ class HarnessManager:
                     handle.pause()
                 except Exception as exc:
                     print(f"[harness_daemon] WARNING: pause() on new attempt failed: {exc}")
-            elif self._persistent:
-                # A restored tracee remains parked until the next invocation
-                # has installed its token and syscall policy.
-                handle.resume()
 
     def _request_job_stop(self, _signal: int) -> None:
         """Called from the tracer when the CLI's process group is stopped in CLI mode."""
@@ -917,12 +818,8 @@ class HarnessManager:
         if not isinstance(token, str) or not token:
             return HarnessAttemptResult(ok=False, error_message="missing harness attempt token")
         with self._attempt_lock:
-            local_token = getattr(self, "_live_local_token", None) or token
             try:
-                if local_token == token:
-                    self._harness_api.register_attempt_token(token)
-                else:
-                    self._harness_api.register_attempt_token(token, local_token=local_token)
+                self._harness_api.register_attempt_token(token)
             except Exception as exc:
                 return HarnessAttemptResult(
                     ok=False,
@@ -945,9 +842,7 @@ class HarnessManager:
             try:
                 if request.sandbox_mcp_tools_b64 is not None:
                     result = asyncio.run_coroutine_threadsafe(
-                        self._harness_api.run_sandbox_attempt(
-                            request, self._attempt_handler, local_token=local_token
-                        ),
+                        self._harness_api.run_sandbox_attempt(request, self._attempt_handler),
                         self._harness_api._loop,
                     ).result()
                 else:
@@ -956,11 +851,6 @@ class HarnessManager:
                 self._clear_control_handle()
                 self._current_attempt_token = None
                 self._harness_api.clear_attempt_token(token)
-                if (
-                    getattr(self, "_live_execution", None) is not None
-                    and getattr(self, "_live_local_token", None) is None
-                ):
-                    self._live_local_token = local_token
             # Fires only once an actual result exists -- an attempt_handler
             # exception propagates straight through the finally above
             # instead of reaching here, so this never claims "completed" for
@@ -979,7 +869,6 @@ class HarnessManager:
         token = self._current_attempt_token
         if token is None or request.attempt_token != token:
             return HarnessAttemptResult(ok=False, error_message="no active harness attempt token")
-        local_token = getattr(self, "_live_local_token", None) or token
         try:
             if not self._bootstrapped:
                 # Runs once, on the first real attempt, so a failure here is
@@ -992,10 +881,10 @@ class HarnessManager:
                 request,
                 self._agconfig,
                 self._harness_api.base_url,
-                self._harness_api.resolve_model(local_token),
+                self._harness_api.resolve_model(token),
                 self._engine_name,
                 self._harness_api.syscall_policy(
-                    local_token,
+                    token,
                     default_to_deny=request.syscall_default_to_deny,
                     hooked_syscalls=frozenset(request.syscall_hooked_names or ()),
                 ),
@@ -1004,20 +893,6 @@ class HarnessManager:
             )
             if self._agconfig.agent.cli_mode:
                 return _run_adapter_attempt(*arguments, None, None, self._request_job_stop)
-            if getattr(self, "_persistent", False):
-                policy_key = (
-                    bool(request.syscall_default_to_deny),
-                    tuple(sorted(request.syscall_hooked_names or ())),
-                )
-                runner = lambda key, factory, prompt: self._run_pty_execution(
-                    (policy_key, key), factory, prompt
-                )
-                return _run_adapter_attempt(
-                    *arguments,
-                    runner,
-                    local_token,
-                    record_harness_cli_log=self._harness_api.record_harness_cli_log,
-                )
             return _run_adapter_attempt(
                 *arguments, record_harness_cli_log=self._harness_api.record_harness_cli_log
             )
@@ -1038,7 +913,6 @@ class HarnessManager:
             raise
 
     def stop(self) -> None:
-        self._retire_live_execution()
         self._interaction_server.stop()
         self._harness_api.stop()
 

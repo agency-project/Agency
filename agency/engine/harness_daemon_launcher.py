@@ -112,7 +112,6 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
             "time_realtime": agconfig.ptrace.time_realtime,
         },
         "sandbox": {
-            "checkpoint_fast_resume": agconfig.sandbox.checkpoint_fast_resume,
             # Whether the daemon may pip-install a missing required package
             # into itself: only the unpinned default ("python3") interpreter
             # is allowed to self-heal that way -- see HarnessManager's own
@@ -413,11 +412,6 @@ def ensure_harness_daemon(
         sandbox._backend._agency_harness_daemon_handles = handles
 
     existing = handles.get(engine_name)
-    if existing is not None and config.sandbox.checkpoint_fast_resume:
-        # Restoring the sandbox is what makes the retained daemon's UDS
-        # listener reachable again. A failed CRIU restore falls back inside
-        # the backend, after which this path launches a fresh daemon below.
-        sandbox._backend._ensure_started()
     if existing is not None and _is_ready(existing):
         _register_daemon(sandbox, existing)
         return existing
@@ -434,7 +428,7 @@ def ensure_harness_daemon(
         ),
         engine_name=engine_name,
     )
-    daemon_config = _daemon_config(config if config.sandbox.checkpoint_fast_resume else agconfig)
+    daemon_config = _daemon_config(config)
     pins_cpus = getattr(sandbox._backend, "cpu_pinning_is_fallback", None)
     if pins_cpus is not None and pins_cpus() is True:
         daemon_config.setdefault("ptrace", {})["cpu_pinning"] = True
@@ -447,13 +441,6 @@ def ensure_harness_daemon(
     log_path = _daemon_log_path(engine_name)
     if on_host:
         log_path = str(_host_daemon_log_path(sandbox, engine_name))
-        _preclaim_host_daemon_log(sandbox, engine_name)
-    elif config.sandbox.checkpoint_zfs_parent:
-        # Keep the open log descriptor inside the snapshotted filesystem so
-        # CRIU never has to restore a host-owned bind-file handle. Already
-        # unique per container -- no shared-mount collision to avoid here.
-        log_path = "/var/log/agency-daemon.log"
-    else:
         _preclaim_host_daemon_log(sandbox, engine_name)
 
     if on_host:

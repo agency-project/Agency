@@ -144,8 +144,6 @@ class RuntimeSpec:
     add_layer: Callable
     # Wall-clock budget of the real end-to-end fast squash.
     fast_squash_budget_s: int
-    # Order destroy() uses for private-storage cleanup vs container removal.
-    destroy_order: tuple
     # CLI flags the real-GPU probe uses to attach NVIDIA GPUs.
     gpu_probe_flags: tuple
 
@@ -170,7 +168,6 @@ RUNTIMES = {
         fake_root=_docker_fake_root,
         add_layer=_docker_add_layer,
         fast_squash_budget_s=45,
-        destroy_order=("storage.destroy", "rm_container"),
         gpu_probe_flags=("--gpus", "all"),
     ),
     "podman": RuntimeSpec(
@@ -192,7 +189,6 @@ RUNTIMES = {
         fake_root=_podman_fake_root,
         add_layer=_podman_add_layer,
         fast_squash_budget_s=45,
-        destroy_order=("rm_container", "storage.destroy"),
         gpu_probe_flags=("--device", "nvidia.com/gpu=all"),
     ),
 }
@@ -970,15 +966,6 @@ class TestRun:
         assert fake_sem.release.call_count == attempts
         assert real_sem.acquire(blocking=False)  # real pool untouched by the fake
         real_sem.release()
-
-    def test_private_storage_never_contacts_the_shared_store_before_provisioning(
-        self, backend, container_runtime
-    ):
-        backend._checkpoint_storage = MagicMock(prepared=False)
-        with patch("subprocess.run") as mock_run:
-            result = backend._run([container_runtime, "ps"], timeout=5)
-        mock_run.assert_not_called()
-        assert result.returncode == 1
 
 
 # ===========================================================================
@@ -2224,15 +2211,6 @@ class TestContainerExec:
                 with pytest.raises(RuntimeError, match="gone"):
                     backend._container_exec_detached("serve")
 
-    def test_detached_exec_under_fast_resume_double_forks_instead_of_exec_d(self, backend):
-        backend._agconfig.sandbox.checkpoint_fast_resume = True
-        calls, patcher = self._capture(backend)
-        with patcher, patch.object(backend, "_ensure_started"):
-            backend._container_exec_detached("serve it")
-        args = calls[0]["args"]
-        assert "-d" not in args
-        assert args[-1].startswith("nohup bash -c ") and args[-1].endswith("&")
-
 
 # ===========================================================================
 # update_limits
@@ -2492,27 +2470,6 @@ class TestDestroySlot:
                 backend.destroy()
         rm.assert_called_once_with()
         assert "failed to kill PIDs" in capsys.readouterr().out
-
-    def test_private_storage_cleanup_order_differs_per_runtime(self, backend, spec):
-        """docker tears the private storage down first and keeps it available
-        (prepared) through container removal; podman removes the container
-        before the storage."""
-        order = []
-        storage = MagicMock(prepared=True, dataset="tank/x/writable")
-        storage.destroy.side_effect = lambda: order.append("storage.destroy")
-
-        def remove():
-            assert storage.prepared is True, "private runtime must stay available through rm"
-            order.append("rm_container")
-
-        backend._checkpoint_storage = storage
-        with patch.object(backend, "rm_container", side_effect=remove):
-            backend.destroy()
-        assert order == list(spec.destroy_order)
-        assert backend._destroyed is True
-        if spec.name == "docker":
-            storage.destroy.assert_called_once_with()
-            assert storage.prepared is False and storage.dataset is None
 
 
 class TestGpuReleaseGating:
@@ -4006,7 +3963,6 @@ def test_backend_destroy_remains_retryable_after_removal_failure(runtime, tmp_pa
     backend._checkpoint_image = None
     backend._accumulator_dir = None
     backend._runtime = runtime
-    backend._checkpoint_storage = None
     backend.rm_container.side_effect = [RuntimeError("removal failed"), None]
     with pytest.raises(RuntimeError, match="removal failed"):
         cls.destroy(backend)
@@ -4263,110 +4219,6 @@ class TestAmdRenderNodeLiveHardware:
                 f"gpu_id={gpu_id}: _gpu_flags() attached {device_paths[gpu_id]} "
                 f"(bus={actual_bus}), but rocm-smi says GPU {gpu_id} is on bus {expected_bus}"
             )
-
-
-# ===========================================================================
-# Private ZFS (cow_zfs) checkpoint transactions over a container backend
-# ===========================================================================
-
-
-@pytest.fixture
-def cow_backend(container_runtime):
-    """A container backend wired for filesystem-only ZFS checkpoints, with the
-    runtime and storage calls mocked."""
-    from types import SimpleNamespace
-
-    from agency.sandbox import checkpoint as cp
-
-    cfg = agconfig_cls()
-    cfg.sandbox.backend = container_runtime
-    cfg.sandbox.checkpoint_backend = "cow_zfs"
-    cfg.sandbox.checkpoint_zfs_parent = "tank/agency"
-    state = {"running": True, "slots": 1}
-    events = []
-    sb = _container._ContainerBackendBase.__new__(_container._ContainerBackendBase)
-    sb._agconfig = cfg
-    sb._runtime = container_runtime
-    sb._name = "test-container"
-    sb._checkpointer = cp.CowZfsCheckpoint()
-    sb._normalized_checkpoint_manifest = MagicMock(return_value={"schema_version": 1})
-    sb._container_running = lambda: state["running"]
-    sb._register_prof_container = MagicMock()
-
-    def stop():
-        events.append("stop")
-        state["running"] = False
-        state["slots"] -= 1
-
-    def start():
-        events.append("start")
-        state["running"] = True
-        state["slots"] += 1
-
-    sb._stop_image = MagicMock(side_effect=stop)
-    sb._ensure_started_profiled = MagicMock(side_effect=start)
-    sb._checkpoint_storage = SimpleNamespace(
-        prepared=True,
-        dataset="tank/agency/private",
-        prepare=MagicMock(),
-        capture_dataset=MagicMock(return_value="tank/agency/private"),
-        snapshot=MagicMock(side_effect=lambda _ref: events.append("snapshot")),
-        snapshot_stats=MagicMock(return_value={"zfs_snapshot_used_bytes": 0}),
-        rollback=MagicMock(side_effect=lambda _ref: events.append("rollback")),
-        delete=MagicMock(),
-    )
-    return sb, state, events
-
-
-class TestCowZfsCheckpoint:
-    def test_checkpoint_stops_all_processes_before_snapshot_and_restore_starts_fresh(
-        self, cow_backend
-    ):
-        sb, state, events = cow_backend
-        handle = sb.checkpoint()
-        assert handle.backend == "cow_zfs"
-        assert events == ["stop", "snapshot"]
-        assert state == {"running": False, "slots": 0}
-        sb.stop()  # the engine's commit+stop path must not checkpoint twice
-        assert events == ["stop", "snapshot"]
-        sb._ensure_started()
-        assert events == ["stop", "snapshot", "rollback", "start"]
-        assert state == {"running": True, "slots": 1}
-
-    def test_repeated_checkpoints_keep_only_latest_snapshot(self, cow_backend):
-        sb, _state, _events = cow_backend
-        first = sb.checkpoint()
-        sb._ensure_started()
-        second = sb.checkpoint()
-        sb._checkpoint_storage.delete.assert_called_once_with(first.reference)
-        assert sb._checkpointer.latest == second
-
-    def test_snapshot_failure_does_not_publish_checkpoint_or_require_criu(self, cow_backend):
-        sb, state, events = cow_backend
-        sb._checkpoint_storage.snapshot.side_effect = RuntimeError("ZFS failed")
-        with pytest.raises(RuntimeError, match="ZFS failed"):
-            sb.checkpoint()
-        assert sb._checkpointer.latest is None
-        assert state == {"running": False, "slots": 0}
-        assert events == ["stop"]
-
-    def test_profiler_has_filesystem_only_component_spans(self, cow_backend, monkeypatch):
-        from agency.sandbox import checkpoint as cp
-
-        sb, _state, _events = cow_backend
-        spans = []
-
-        @contextmanager
-        def span(name):
-            spans.append(name)
-            yield
-
-        monkeypatch.setattr(cp.agprof, "span", span)
-        sb._ensure_started_profiled = MagicMock()
-        sb._checkpointer.restore(sb, sb.checkpoint())
-        assert {"checkpoint.total", "checkpoint.quiesce", "checkpoint.fs_snapshot"} <= set(spans)
-        assert {"restore.total", "restore.fs"} <= set(spans)
-        assert not any("criu" in name or "process" in name for name in spans)
 
 
 # ===========================================================================

@@ -986,8 +986,7 @@ def test_grok_readiness_finds_the_composer_when_the_cursor_is_on_the_footer(
     assert driver.ready(handle) is ready
 
 
-def test_cow_success_closes_pty_at_invocation_boundary(runtime, tmp_path, monkeypatch):
-    runtime.agconfig.sandbox.checkpoint_backend = "cow_zfs"
+def test_success_closes_pty_at_invocation_boundary(runtime, tmp_path, monkeypatch):
     execution = PtyExecution(FakeDriver(tmp_path), runtime)
     handle = Mock(returncode=None)
     handle.terminal_screen.return_value = ([""], 0, 0, 0)
@@ -1057,45 +1056,11 @@ def test_profiler_bridge_timeout_is_not_too_tight_for_container_startup():
     assert _PROFILER_BRIDGE_TIMEOUT_S >= 5.0
 
 
-def test_retained_unified_pty_prepares_once_and_reuses_handle(runtime, tmp_path, monkeypatch):
-    driver = FakeDriver(tmp_path)
-    driver.prepare_launch = Mock()
-    execution = PtyExecution(driver, runtime)
-    handle = Mock(returncode=None)
-    handle.terminal_screen.return_value = ([""], 0, 0, 0)
-    handle.is_paused.return_value = False
-    launch = Mock(return_value=handle)
-    monkeypatch.setattr("agency.harness.ptrace.supervisor.agProxyPtrace.launch", launch)
-
-    def write(data):
-        if data == b"\r":
-            driver.pending += [
-                {"kind": "submit", "turn_id": "turn", "prompt": execution._expected_prompt},
-                {"kind": "stop", "turn_id": "turn", "text": "done"},
-            ]
-
-    handle.write_terminal.side_effect = write
-    try:
-        assert execution.run("first", keep_alive=True).ok
-        execution.prepare_fast_checkpoint()
-        execution.seize_fast_restore()
-        execution.complete_fast_restore()
-        assert execution.run("second", keep_alive=True).ok
-        driver.prepare_launch.assert_called_once()
-        launch.assert_called_once()
-        handle.close.assert_not_called()
-        handle.checkpoint_detach.assert_called_once()
-        handle.checkpoint_seize_frozen.assert_called_once()
-        handle.checkpoint_reattach.assert_called_once()
-    finally:
-        execution.close()
-    handle.close.assert_called_once()
-
-
-def _retained_execution_writing_cli_log(runtime, tmp_path, monkeypatch, lines_per_attempt):
+def _execution_writing_cli_log(runtime, tmp_path, monkeypatch, lines_per_attempt, recorded=None):
     driver = FakeDriver(tmp_path)
     driver.cli_log_path = tmp_path / "cli.log"
-    recorded = []
+    if recorded is None:
+        recorded = []
     execution = PtyExecution(driver, replace(runtime, record_cli_log=recorded.append))
     handle = Mock(returncode=None)
     handle.terminal_screen.return_value = ([""], 0, 0, 0)
@@ -1121,22 +1086,28 @@ def _retained_execution_writing_cli_log(runtime, tmp_path, monkeypatch, lines_pe
 def test_each_attempt_records_only_what_the_cli_added_to_its_own_log(
     runtime, tmp_path, monkeypatch
 ):
-    execution, recorded = _retained_execution_writing_cli_log(
-        runtime, tmp_path, monkeypatch, ["first attempt\n", "second attempt\n"]
+    # One execution per attempt: closing the previous execution removed its
+    # config home (and the log inside it), so every attempt starts a fresh log.
+    first_dir = tmp_path / "first"
+    first_dir.mkdir()
+    first, recorded = _execution_writing_cli_log(
+        runtime, first_dir, monkeypatch, ["first attempt\n"]
     )
-    try:
-        assert execution.run("first", keep_alive=True).ok
-        assert execution.run("second", keep_alive=True).ok
-    finally:
-        execution.close()
+    assert first.run("first").ok
+    second_dir = tmp_path / "second"
+    second_dir.mkdir()
+    second, _ = _execution_writing_cli_log(
+        runtime, second_dir, monkeypatch, ["second attempt\n"], recorded=recorded
+    )
+    assert second.run("second").ok
     assert recorded == [
         {"harness": "fake", "log_file": "cli.log", "offset": 0, "text": "first attempt\n"},
-        {"harness": "fake", "log_file": "cli.log", "offset": 14, "text": "second attempt\n"},
+        {"harness": "fake", "log_file": "cli.log", "offset": 0, "text": "second attempt\n"},
     ]
 
 
 def test_a_cli_log_is_recorded_before_a_failed_launch_is_cleaned_up(runtime, tmp_path, monkeypatch):
-    execution, recorded = _retained_execution_writing_cli_log(runtime, tmp_path, monkeypatch, [])
+    execution, recorded = _execution_writing_cli_log(runtime, tmp_path, monkeypatch, [])
     execution.driver.is_ready = False
     execution.START_TIMEOUT = 0.05
     execution.driver.cli_log_path.write_text("waiting for tools\n")
@@ -1149,7 +1120,7 @@ def test_a_cli_log_is_recorded_before_a_failed_launch_is_cleaned_up(runtime, tmp
 def test_a_cli_log_that_cannot_be_recorded_does_not_fail_the_attempt(
     runtime, tmp_path, monkeypatch
 ):
-    execution, _ = _retained_execution_writing_cli_log(runtime, tmp_path, monkeypatch, ["a line\n"])
+    execution, _ = _execution_writing_cli_log(runtime, tmp_path, monkeypatch, ["a line\n"])
 
     def unreachable(payload):
         raise RuntimeError("host unreachable")
@@ -1161,9 +1132,7 @@ def test_a_cli_log_that_cannot_be_recorded_does_not_fail_the_attempt(
 def test_the_attempt_token_is_replaced_in_a_recorded_cli_log(runtime, tmp_path, monkeypatch):
     monkeypatch.setattr("agency.harness.adapters.pty.execution.CLI_LOG_PART_BYTES", 8)
     line = f"Authorization: Bearer {runtime.token}\n"
-    execution, recorded = _retained_execution_writing_cli_log(
-        runtime, tmp_path, monkeypatch, [line]
-    )
+    execution, recorded = _execution_writing_cli_log(runtime, tmp_path, monkeypatch, [line])
     assert execution.run("prompt").ok
     text = "".join(part["text"] for part in recorded)
     assert runtime.token not in text
@@ -1171,22 +1140,18 @@ def test_the_attempt_token_is_replaced_in_a_recorded_cli_log(runtime, tmp_path, 
 
 
 def test_each_cli_log_file_is_recorded_from_its_own_offset(runtime, tmp_path, monkeypatch):
-    execution, recorded = _retained_execution_writing_cli_log(
-        runtime, tmp_path, monkeypatch, ["first\n", "second\n"]
-    )
-    other = tmp_path / "logs" / "other.log"
+    # One execution per attempt. A log inside the execution's config home
+    # starts empty; a log outside it keeps whatever was written before the
+    # execution existed, and is recorded from offset 0 once.
+    other = tmp_path / "outside" / "other.log"
     other.parent.mkdir()
     other.write_text("other log\n")
+    execution, recorded = _execution_writing_cli_log(runtime, tmp_path, monkeypatch, ["first\n"])
     execution.driver.cli_log_files = lambda: [execution.driver.cli_log_path, other]
-    try:
-        assert execution.run("first", keep_alive=True).ok
-        assert execution.run("second", keep_alive=True).ok
-    finally:
-        execution.close()
+    assert execution.run("first").ok
     assert [(part["log_file"], part["offset"], part["text"]) for part in recorded] == [
         ("cli.log", 0, "first\n"),
-        ("logs/other.log", 0, "other log\n"),
-        ("cli.log", 6, "second\n"),
+        ("outside/other.log", 0, "other log\n"),
     ]
 
 
@@ -1222,9 +1187,7 @@ def test_opencode_logs_are_every_log_file_in_its_data_directory(runtime, tmp_pat
 
 def test_a_cli_log_is_recorded_in_parts(runtime, tmp_path, monkeypatch):
     monkeypatch.setattr("agency.harness.adapters.pty.execution.CLI_LOG_PART_BYTES", 4)
-    execution, recorded = _retained_execution_writing_cli_log(
-        runtime, tmp_path, monkeypatch, ["abcdefghij"]
-    )
+    execution, recorded = _execution_writing_cli_log(runtime, tmp_path, monkeypatch, ["abcdefghij"])
     assert execution.run("prompt").ok
     assert [(part["offset"], part["text"]) for part in recorded] == [
         (0, "abcd"),

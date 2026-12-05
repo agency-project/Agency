@@ -32,8 +32,6 @@ Helpers (import from ``tests.sandbox.conftest``)
 ``checkpoint_exists(kind, tag)``  does a committed checkpoint *tag* still exist?
 ``started_run_cmd(backend)``  drive ``_ensure_started`` with every external
                              call mocked; returns the ``run`` argv.
-``make_cow_backend(runtime)``  container backend wired for cow_zfs + CRIU
-                             fast-resume, runtime/storage calls mocked.
 ``requires(kind, *caps)``    end the test as a pass when *kind* lacks a
                              capability; ``box.requires`` asserts the absence
                              first (see ``BACKEND_CAPABILITIES``).
@@ -46,9 +44,7 @@ import shutil
 import subprocess
 import uuid
 from contextlib import ExitStack
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -227,51 +223,6 @@ def started_run_cmd(sb, *, status=(False, ""), extra=(), cfs=False, cpu_count=No
         sb._ensure_started()
     assert retry.call_count == 1, "expected exactly one run invocation"
     return retry.call_args.args[0]
-
-
-def make_cow_backend(runtime: str = "podman"):
-    """A bare container backend configured for ``cow_zfs`` checkpoints with CRIU
-    fast resume, whose runtime and storage calls are mocks. Returns
-    ``(backend, state)``; ``state["running"]`` tracks the fake container."""
-    from agency.configs.agconfig import agconfig as agconfig_cls
-    from agency.sandbox import checkpoint as cp
-    from agency.sandbox.container import _ContainerBackendBase
-
-    cfg = agconfig_cls()
-    cfg.sandbox.backend = runtime
-    cfg.sandbox.checkpoint_backend = "cow_zfs"
-    cfg.sandbox.checkpoint_zfs_parent = "tank/agency"
-    cfg.sandbox.checkpoint_fast_resume = True
-    state = {"running": True}
-    backend = _ContainerBackendBase.__new__(_ContainerBackendBase)
-    backend._agconfig = cfg
-    backend._runtime = runtime
-    backend._name = "sandbox"
-    backend._virtual_gpu_count_requested = 0
-    backend._checkpointer = cp.CowZfsCheckpoint()
-    backend._normalized_checkpoint_manifest = Mock(return_value={"schema_version": 1})
-    backend._container_running = lambda: state["running"]
-    backend._stop_image = Mock(side_effect=lambda: state.update(running=False))
-    backend._ensure_started_profiled = Mock(side_effect=lambda: state.update(running=True))
-    backend._register_prof_container = Mock()
-    backend._checkpoint_storage = SimpleNamespace(
-        prepared=True,
-        dataset="tank/agency/private",
-        prepare=Mock(),
-        capture_dataset=Mock(return_value="tank/agency/private"),
-        snapshot=Mock(),
-        snapshot_stats=Mock(return_value={"zfs_snapshot_used_bytes": 0}),
-        rollback=Mock(),
-        delete=Mock(),
-        criu_ready=True,
-        criu_setup_error=None,
-        fast_root=Path("/zfs/agency-fast-resume"),
-        init_path="/zfs/agency-fast-resume/init",
-        criu_config="/zfs/agency-fast-resume/criu.conf",
-        prepare_restore_mounts=Mock(),
-        runtime_files_restored=Mock(),
-    )
-    return backend, state
 
 
 @pytest.fixture(params=ALL_BACKENDS)

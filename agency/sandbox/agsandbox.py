@@ -271,13 +271,6 @@ class agSandbox:
 
     @property
     def _checkpoint_image(self) -> "str | None":
-        if self.agconfig.sandbox.checkpoint_backend == "cow_zfs":
-            from .checkpoint import CheckpointCapabilityError
-
-            raise CheckpointCapabilityError(
-                "Private ZFS checkpoints cannot be saved/exported as portable agent images; "
-                "use the same sandbox's CheckpointHandle"
-            )
         return self._backend._checkpoint_image
 
     @_checkpoint_image.setter
@@ -426,10 +419,6 @@ class agSandbox:
         auto-deduplicated). Without *agconfig*, inherits this sandbox's
         own config unchanged. Caller must destroy() the result."""
         with self._lock, agprof.span("sandbox:fork"):
-            if self.agconfig.sandbox.checkpoint_backend == "cow_zfs":
-                raise ValueError(
-                    "Private ZFS checkpoints currently support same-sandbox restore only"
-                )
             cfg = agconfig if agconfig is not None else self.agconfig
             fork_sb = agSandbox(new_name, agconfig=cfg)
             checkpoint_image = self._backend._checkpoint_image

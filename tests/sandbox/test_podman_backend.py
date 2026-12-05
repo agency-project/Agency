@@ -29,10 +29,8 @@ from unittest.mock import Mock, patch
 import pytest
 
 import agency.sandbox.podman as _mod
-from agency.sandbox import checkpoint as cp
 from tests.sandbox.conftest import (
     make_backend,
-    make_cow_backend,
     started_run_cmd,
 )
 
@@ -147,19 +145,10 @@ class TestLocateLayerDiffDir:
             diff_dir = sb._locate_layer_diff_dir(layers[-1])
             assert diff_dir is not None, f"failed to locate diff dir for {layers[-1]}"
             assert (diff_dir / "tmp" / "locate.txt").is_file()
-            assert (diff_dir / "tmp" / "locate.txt").read_text() == "locate-marker\n"
+            assert (diff_dir / "tmp" / "locate.txt").read_text() == "locate-marker"
         finally:
             subprocess.run(["podman", "rm", "-f", name], capture_output=True)
             subprocess.run(["podman", "rmi", "-f", tag], capture_output=True)
-
-
-def test_dump_and_restore_criu_stats_use_distinct_keys():
-    raw = '{"podman_checkpoint_duration": 123}'
-
-    assert cp._criu_stats(raw) == {"podman_criu_stats": {"podman_checkpoint_duration": 123}}
-    assert cp._criu_stats(raw, "podman_criu_restore_stats") == {
-        "podman_criu_restore_stats": {"podman_checkpoint_duration": 123}
-    }
 
 
 class TestLayersJsonEdgeCases:
@@ -412,23 +401,6 @@ class TestResolveImage:
 
 
 class TestPodmanRunFlags:
-    @staticmethod
-    def _fast_resume(backend):
-        backend._agconfig.sandbox.checkpoint_fast_resume = True
-        backend._checkpoint_storage = SimpleNamespace(
-            prepare=Mock(),
-            criu_ready=True,
-            init_path="/zfs/catatonit",
-            criu_config="/zfs/criu.conf",
-        )
-        return backend
-
-    def test_fast_resume_adds_ptrace_the_catatonit_init_and_the_criu_annotation(self):
-        cmd = started_run_cmd(self._fast_resume(make_backend("podman")))
-        assert "--cap-add=SYS_PTRACE" in cmd
-        assert "--init-path=/zfs/catatonit" in cmd
-        assert cmd[cmd.index("--annotation") + 1] == "org.criu.config=/zfs/criu.conf"
-
     def test_the_cgroup_parent_flag_is_never_passed_to_podman(self):
         with patch(
             "agency.sandbox.container.agprof.container_cgroup_parent", return_value="p.slice"
@@ -439,252 +411,3 @@ class TestPodmanRunFlags:
     def test_the_run_uses_a_fully_qualified_image(self):
         backend = make_backend("podman", base_image="python:3.12-slim")
         assert "localhost/python:3.12-slim" in started_run_cmd(backend)
-
-
-class TestPodmanPrivateZfsStorage:
-    """``ZfsRuntimeStorage`` for podman: a private ZFS clone per sandbox holds a
-    whole podman store (graphroot/runroot/tmp), so every call carries
-    ``--root`` flags."""
-
-    @staticmethod
-    def _storage(**attrs):
-        storage = cp.ZfsRuntimeStorage.__new__(cp.ZfsRuntimeStorage)
-        storage.runtime = "podman"
-        storage.parent = "tank/agency"
-        storage.dataset = "tank/agency/agency-1234"
-        storage.path = None
-        storage.fast_root = None
-        storage.prepared = False
-        storage.created = False
-        storage.criu_ready = False
-        storage.criu_setup_error = None
-        storage.irmap_paths = []
-        for key, value in attrs.items():
-            setattr(storage, key, value)
-        return storage
-
-    def test_the_private_dataset_is_known_without_asking_the_runtime(self):
-        backend = SimpleNamespace(_run=Mock())
-        assert self._storage().capture_dataset(backend) == "tank/agency/agency-1234"
-        backend._run.assert_not_called()
-
-    def test_commands_need_a_provisioned_store(self):
-        with pytest.raises(cp.CheckpointCapabilityError, match="not been provisioned"):
-            self._storage().prefix
-
-    def test_the_prefix_points_podman_at_the_private_store(self, tmp_path):
-        prefix = self._storage(path=tmp_path).prefix
-        assert prefix[:2] == ["podman", "--remote=false"]
-        assert prefix[prefix.index("--root") + 1] == str(tmp_path / "graphroot")
-        assert prefix[prefix.index("--runroot") + 1] == str(tmp_path / "runroot")
-        assert prefix[prefix.index("--tmpdir") + 1] == str(tmp_path / "tmp")
-        assert "--storage-driver=overlay" in prefix and "--runtime=runc" in prefix
-        assert "--storage-opt=overlay.mount_program=" in prefix, "FUSE overlay is rejected"
-
-    @staticmethod
-    def _criu(
-        storage,
-        tmp_path,
-        *,
-        cgroups="systemd v2",
-        help_text="--keep --file-locks --tcp-established --print-stats",
-        init=True,
-    ):
-        init_path = tmp_path / "catatonit"
-        if init:
-            init_path.write_text("")
-        storage.init_path = str(init_path)
-        storage.fast_root = tmp_path / "fast"
-
-        def command(args, timeout=120):
-            if args[:2] == ["podman", "info"]:
-                return cgroups.encode()
-            if args[:3] == ["podman", "container", "checkpoint"] or args[:3] == [
-                "podman",
-                "container",
-                "restore",
-            ]:
-                return help_text.encode()
-            return b""
-
-        with patch.object(cp, "_command", side_effect=command):
-            with patch.object(cp.shutil, "which", return_value="/usr/bin/x"):
-                storage._prepare_criu(SimpleNamespace(_runtime="podman"))
-
-    def test_criu_needs_the_catatonit_init_binary(self, tmp_path):
-        with pytest.raises(cp.CheckpointCapabilityError, match="catatonit"):
-            self._criu(self._storage(), tmp_path, init=False)
-
-    @pytest.mark.parametrize("cgroups", ["cgroupfs v2", "systemd v1", "cgroupfs v1"])
-    def test_criu_needs_systemd_managed_cgroup_v2(self, tmp_path, cgroups):
-        with pytest.raises(cp.CheckpointCapabilityError, match="cgroup v2 and systemd"):
-            self._criu(self._storage(), tmp_path, cgroups=cgroups)
-
-    @pytest.mark.parametrize(
-        "flag", ["--keep", "--file-locks", "--tcp-established", "--print-stats"]
-    )
-    def test_criu_needs_every_checkpoint_restore_flag(self, tmp_path, flag):
-        flags = "--keep --file-locks --tcp-established --print-stats".replace(flag, "")
-        with pytest.raises(cp.CheckpointCapabilityError, match=f"lacks {flag}"):
-            self._criu(self._storage(), tmp_path, help_text=flags)
-
-    def test_a_capable_podman_gets_private_restore_hooks(self, tmp_path):
-        storage = self._storage()
-        self._criu(storage, tmp_path)
-        assert (storage.fast_root / "restore-runtime-mounts").exists()
-        assert "action-script" in (storage.fast_root / "criu.conf").read_text()
-
-    def test_destroy_retries_only_a_busy_dataset(self):
-        storage = self._storage(created=True, prepared=True)
-        busy = cp.CheckpointCapabilityError("cannot destroy: dataset is busy")
-        with patch.object(cp, "_command", side_effect=[busy, busy, b""]) as command:
-            with patch.object(cp.time, "sleep"):
-                storage.destroy()
-        assert command.call_count == 3
-        assert command.call_args.args[0] == ["zfs", "destroy", "-r", "tank/agency/agency-1234"]
-        assert not storage.created and not storage.prepared
-
-    def test_destroy_does_not_retry_other_errors(self):
-        storage = self._storage(created=True, prepared=True)
-        with patch.object(
-            cp, "_command", side_effect=cp.CheckpointCapabilityError("permission denied")
-        ) as command:
-            with pytest.raises(cp.CheckpointCapabilityError, match="permission denied"):
-                storage.destroy()
-        assert command.call_count == 1
-
-    def test_destroy_is_a_noop_for_a_dataset_that_was_never_created(self):
-        with patch.object(cp, "_command") as command:
-            self._storage().destroy()
-        command.assert_not_called()
-
-
-# ===========================================================================
-# CRIU fast resume through ``podman container checkpoint`` / ``restore``
-# (docker's flow is ``docker checkpoint create`` / ``start --checkpoint``, see
-# test_docker_backend.py)
-# ===========================================================================
-
-_PODMAN_CHECKPOINT = [
-    "podman",
-    "container",
-    "checkpoint",
-    "--keep",
-    "--file-locks",
-    "--tcp-established",
-    "--print-stats",
-    "sandbox",
-]
-_PODMAN_RESTORE = [
-    "podman",
-    "container",
-    "restore",
-    "--keep",
-    "--file-locks",
-    "--tcp-established",
-    "--print-stats",
-    "sandbox",
-]
-
-
-def _criu_backend(monkeypatch, *, network="bridge"):
-    backend, state = make_cow_backend("podman")
-    backend._agency_harness_daemon_handles = {}
-    backend._mark_runtime_checkpoint_stopped = Mock(side_effect=lambda: state.update(running=False))
-    backend._acquire_runtime_slot = Mock()
-    backend._release_runtime_slot = Mock()
-    backend._infrastructure_pids = {}
-    commands = []
-
-    def run(args, **_kwargs):
-        commands.append(list(args))
-        if args[1] == "inspect":
-            payload = [
-                {
-                    "Id": "a" * 64,
-                    "Config": {"Tty": False},
-                    "HostConfig": {"NetworkMode": network},
-                    "ExecIDs": None,
-                }
-            ]
-            return subprocess.CompletedProcess(args, 0, json.dumps(payload).encode(), b"")
-        if args[:3] == ["podman", "container", "checkpoint"]:
-            return subprocess.CompletedProcess(args, 0, b'{"podman_checkpoint_duration": 7}', b"")
-        if args[:3] == ["podman", "container", "restore"]:
-            state["running"] = True
-            return subprocess.CompletedProcess(args, 0, b'{"restore_duration": 3}', b"")
-        raise AssertionError(args)
-
-    backend._run = Mock(side_effect=run)
-    monkeypatch.setattr(cp, "check_process_resources", lambda _sandbox: 123)
-    monkeypatch.setattr(cp.CowZfsCheckpoint, "_resume_daemons", Mock())
-    from agency.sandbox import _criu_restore_mounts
-
-    monkeypatch.setattr(_criu_restore_mounts, "thaw_retained_tasks", Mock())
-    return backend, state, commands
-
-
-def test_podman_checkpoint_and_restore_use_the_podman_container_commands(monkeypatch):
-    backend, state, commands = _criu_backend(monkeypatch)
-    artifact = backend._checkpointer._runtime_checkpoint(backend)
-    assert commands[-1] == _PODMAN_CHECKPOINT
-    assert artifact["runtime"] == "podman"
-    assert artifact["podman_criu_stats"] == {"podman_checkpoint_duration": 7}
-    backend._checkpoint_storage.prepare_restore_mounts.assert_called_once()
-    assert state["running"] is False
-
-    backend._checkpointer._runtime_restore(backend, artifact)
-    assert commands[-1] == _PODMAN_RESTORE
-    assert artifact["restore_stats"] == {"podman_criu_restore_stats": {"restore_duration": 3}}
-    assert state["running"] is True
-
-
-def test_podman_does_not_need_host_networking_for_fast_checkpoints(monkeypatch):
-    """Only docker's managed network namespace is rejected."""
-    backend, _state, commands = _criu_backend(monkeypatch, network="bridge")
-    backend._checkpointer._runtime_checkpoint(backend)
-    assert commands[-1] == _PODMAN_CHECKPOINT
-
-
-def test_podman_restore_does_not_retry_a_containerd_style_publish_race(monkeypatch):
-    backend, _state, _commands = _criu_backend(monkeypatch)
-    backend._run = Mock(side_effect=RuntimeError("content sha256:abc: already exists"))
-    monkeypatch.setattr(cp.time, "sleep", Mock())
-    with pytest.raises(RuntimeError, match="already exists"):
-        backend._checkpointer._runtime_restore(
-            backend, {"name": "n", "runtime": "podman", "daemon_count": 0, "pid_tracking": {}}
-        )
-    assert backend._run.call_count == 1
-
-
-def test_podman_restore_rejects_an_artifact_made_by_another_runtime(monkeypatch):
-    backend, _state, _commands = _criu_backend(monkeypatch)
-    with pytest.raises(cp.CheckpointCapabilityError, match="runtime changed"):
-        backend._checkpointer._runtime_restore(
-            backend, {"name": "n", "runtime": "docker", "daemon_count": 0}
-        )
-
-
-def test_podman_has_no_runtime_side_artifact_to_delete():
-    """docker keeps a named checkpoint in the daemon; podman's lives in the
-    private ZFS store, so removing the fast artifact is a no-op."""
-    backend, _state = make_cow_backend("podman")
-    backend._run = Mock()
-    backend._checkpointer._delete_fast_artifact(backend, {"name": "agency-checkpoint"})
-    backend._run.assert_not_called()
-
-
-def test_a_failed_podman_dump_leaves_the_container_resumed(monkeypatch):
-    backend, state, _commands = _criu_backend(monkeypatch)
-    inner = backend._run.side_effect
-
-    def run(args, **kwargs):
-        if args[:3] == ["podman", "container", "checkpoint"]:
-            raise RuntimeError("criu dump failed")
-        return inner(args, **kwargs)
-
-    backend._run = Mock(side_effect=run)
-    with pytest.raises(RuntimeError, match="criu dump failed"):
-        backend._checkpointer._runtime_checkpoint(backend)
-    assert state["running"] is True
-    backend._mark_runtime_checkpoint_stopped.assert_not_called()

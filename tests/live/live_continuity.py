@@ -5,8 +5,7 @@ cannot show is whether a second invocation on the same conversation actually
 resumes: the same native session, the first turn's history inside the second
 model request, and file state written in the first turn still readable in the
 second. This file closes that gap -- the functional core of the retired
-AGENCY_HOST_LUNA_E2E host suite (minus its ZFS/CRIU checkpoint assertions,
-which need a rootful ZFS host and stay with the sandbox test suite).
+AGENCY_HOST_LUNA_E2E host suite.
 
 Like the other live files these spend real tokens, are never collected by the
 default suite (live_*.py), and each cell skips without its backend's

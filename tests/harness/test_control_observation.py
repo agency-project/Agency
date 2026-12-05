@@ -45,8 +45,6 @@ def test_pause_intent_resume_queue_and_root_exit_are_not_application():
     loop._exit_observation_lost = True
     assert loop._control_snapshot()["local_state"] == "unknown"
     loop._exit_observation_lost = False
-    loop._checkpoint_detached = True
-    assert loop._control_snapshot()["local_state"] == "unknown"
 
 
 @pytest.mark.parametrize(

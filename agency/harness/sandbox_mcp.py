@@ -20,7 +20,7 @@ class SandboxMcpSetupError(RuntimeError):
     """Setup diagnostics safe to return across the attempt RPC."""
 
 
-def build_app(payload: str, is_active: Callable[[], bool], *, live_session=False):
+def build_app(payload: str, is_active: Callable[[], bool]):
     try:
         tools = cloudpickle.loads(base64.b64decode(payload, validate=True))
         if (
@@ -49,7 +49,7 @@ def build_app(payload: str, is_active: Callable[[], bool], *, live_session=False
                 f"sandbox MCP setup failed registering tool {tool.name!r} ({type(exc).__name__})"
             ) from None
 
-    return build_http_app(server, live_session=live_session)
+    return build_http_app(server)
 
 
 def _register_tool(server, tool, persistent_vars, persistent_lock, is_active) -> None:
