@@ -256,7 +256,7 @@ class sandboxconfig(confignamespace):
     # explicitly takes precedence over this list.
     harness_api_ports: "list[int]" = field(default_factory=list)
 
-    backend: str = "auto"  # podman | docker | chroot | auto
+    backend: str = "auto"  # podman | docker | chroot | host | auto
     # Chroot only: give each jail a full copy of the filesystem template instead
     # of an overlay over the shared one (copies are always used where overlays fail).
     chroot_copy_filesystem_template: bool = False
@@ -375,6 +375,10 @@ class agentconfig(confignamespace):
     checkpoint_save_timeout_s: int = 600
     checkpoint_load_timeout_s: int = 600
     harness: str = "native"
+    # Run the harness's real CLI on the caller's terminal and project, on the
+    # host sandbox, until it exits. `cli_arguments` go to the CLI unchanged.
+    cli_mode: bool = False
+    cli_arguments: "list[str]" = field(default_factory=list)
     annotation_arm: str = "baseline"
     native_trace_file: "str | None" = None
     experiment_run_id: "str | None" = None

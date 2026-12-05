@@ -166,6 +166,10 @@ class agsandbox_backend(AgSandboxBackendFields):
     # than assuming the container backend unconditionally.
     IMAGE_KIND: "str" = ""
 
+    # Whether processes here get GPU visibility scoped by environment (no
+    # device visible unless leased). Off where the sandbox is the host itself.
+    SCOPES_GPU_VISIBILITY: bool = True
+
     # Fields with no viable fallback for a given agconfig.sandbox.backend --
     # checked eagerly by _validate_config() on every construction/
     # change_config() call. Empty today: docker/podman/chroot's own timeout
@@ -200,7 +204,7 @@ class agsandbox_backend(AgSandboxBackendFields):
             )
         if agconfig.sandbox.checkpoint_fast_resume and checkpoint != "cow_zfs":
             raise ValueError("checkpoint_fast_resume requires checkpoint_backend='cow_zfs'")
-        if backend == "chroot" and (
+        if backend in ("chroot", "host") and (
             checkpoint != "image_commit" or agconfig.sandbox.checkpoint_zfs_parent
         ):
             raise ValueError("ZFS checkpoints require a Docker or Podman sandbox runtime")
@@ -231,6 +235,23 @@ class agsandbox_backend(AgSandboxBackendFields):
         from .container import _runtime_works
 
         requested = (agconfig.sandbox.backend if agconfig else None) or "auto"
+        if agconfig is not None and agconfig.agent.cli_mode:
+            if requested == "auto":
+                requested = "host"
+            assert requested == "host", (
+                f"CLI mode runs on the host sandbox; sandbox.backend={requested!r} is not supported"
+            )
+
+        if requested == "host":
+            from .host import _HostBackend
+
+            return _HostBackend(
+                agname,
+                name=name,
+                checkpoint_image=checkpoint_image,
+                mounts=mounts,
+                agconfig=agconfig,
+            )
 
         if requested == "auto":
             runtime = _auto_detect_runtime()
@@ -254,7 +275,8 @@ class agsandbox_backend(AgSandboxBackendFields):
         else:
             raise ValueError(
                 f"Unknown agsandbox_backend.backend {requested!r} "
-                f"(expected 'auto' or one of {', '.join(map(repr, registered_backends()))})"
+                f"(expected 'auto', 'host' or one of "
+                f"{', '.join(map(repr, registered_backends()))})"
             )
 
         if runtime == "chroot":
@@ -897,6 +919,11 @@ def backend_for_image_kind(kind: str, runtime: "str | None" = None) -> type:
         from .chroot import _ChrootBackend
 
         return _ChrootBackend
+    if kind == "host":
+        from .host import _HostBackend
+
+        return _HostBackend
     raise ValueError(
-        f"Unknown sandbox checkpoint image kind {kind!r} (expected one of ['chroot', 'container'])"
+        f"Unknown sandbox checkpoint image kind {kind!r} "
+        "(expected one of ['chroot', 'container', 'host'])"
     )

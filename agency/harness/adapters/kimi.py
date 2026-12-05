@@ -378,6 +378,51 @@ class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
             max_steps=max_steps,
         )
 
+    def cli_mode_overlay(self, runtime, state_dir, binary, context_limit):
+        """Kimi in the caller's own project and terminal.
+
+        Kimi takes its model from environment variables, so that part layers
+        over the caller's config. Tool hooks exist only in config.toml, so
+        Kimi runs from Agency's own home that links the caller's entries and
+        holds their config.toml with the hooks added.
+        """
+        from .pty.cli_mode import (
+            CliModeOverlay,
+            cli_home,
+            home_with_replaced_files,
+            merged_toml_text,
+            permission_hook_command,
+        )
+
+        command = permission_hook_command()
+        hooks = [
+            {"event": event, "command": command, "timeout": 30}
+            for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure")
+        ]
+        real_home = Path(os.environ.get("KIMI_CODE_HOME") or Path.home() / ".kimi-code")
+        config_file = real_home / "config.toml"
+        existing = config_file.read_text() if config_file.is_file() else ""
+        text = merged_toml_text(existing, {"hooks": hooks})
+        overlay = CliModeOverlay()
+        home = home_with_replaced_files(
+            real_home,
+            cli_home("kimi", state_dir, overlay.cleanups),
+            {"config.toml": text},
+        )
+        env = {
+            "KIMI_CODE_HOME": str(home),
+            "KIMI_CODE_NO_AUTO_UPDATE": "1",
+            "KIMI_MODEL_NAME": runtime.model or "default",
+            "KIMI_MODEL_API_KEY": runtime.token,
+            "KIMI_MODEL_BASE_URL": f"{runtime.harness_base_url.rstrip('/')}/v1",
+            "KIMI_MODEL_PROVIDER_TYPE": "openai",
+            "KIMI_MODEL_CAPABILITIES": "tool_use",
+        }
+        if context_limit is not None:
+            env["KIMI_MODEL_MAX_CONTEXT_SIZE"] = str(int(context_limit))
+        overlay.env.update(env)
+        return overlay
+
     def _write_kimi_config(
         self, config_home, base_url, token, model, max_steps, hooks, *, context_limit=None
     ):

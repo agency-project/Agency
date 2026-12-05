@@ -5,6 +5,7 @@ from __future__ import annotations
 import anyio
 import json
 import os
+import subprocess
 import uuid
 from functools import partial
 from pathlib import Path
@@ -20,6 +21,71 @@ from ..pins import managed_binary
 from ..common import extract_bearer_token
 from .pty.driver import _HookPtyDriver, run_pty_attempt
 from .streaming import start_streaming_response, stream_response, upstream_error
+
+
+def _supports_no_daemon(binary: str) -> bool:
+    """Whether this Codex build has the shared background server, and with it
+    the ``--no-daemon`` option that keeps a session's tools in the launched
+    process tree. Asked without a terminal so the probe cannot read the tty."""
+    try:
+        help_text = subprocess.run(
+            [binary, "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            start_new_session=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--no-daemon" in help_text
+
+
+# Top-level Codex CLI options that consume the following argv token as a value,
+# so we can locate the subcommand (if any) in caller-supplied `cli_args`.
+_CODEX_VALUE_OPTIONS = frozenset(
+    {
+        "-c",
+        "--config",
+        "--enable",
+        "--disable",
+        "--remote",
+        "--remote-auth-token-env",
+        "-i",
+        "--image",
+        "-m",
+        "--model",
+        "--local-provider",
+        "-p",
+        "--profile",
+        "-s",
+        "--sandbox",
+        "-C",
+        "--cd",
+        "--add-dir",
+        "-a",
+        "--ask-for-approval",
+    }
+)
+
+
+def _is_codex_exec(cli_args) -> bool:
+    """Whether *cli_args* invokes Codex's non-interactive `exec` subcommand."""
+    i = 0
+    args = list(cli_args or ())
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return False
+        if arg in _CODEX_VALUE_OPTIONS:
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        return arg in ("exec", "e")
+    return False
 
 
 def codex_available() -> bool:
@@ -646,6 +712,66 @@ class CodexAdapter(HarnessAdapter):
             resume_session_id=resume_session_id,
             prior_session_blob=prior_session_blob,
             max_steps=max_steps,
+        )
+
+    def cli_mode_overlay(self, runtime, state_dir, binary, context_limit):
+        """Codex in the caller's own project and terminal.
+
+        Everything Agency adds is passed as ``-c`` overrides, so the caller's
+        Codex home (config, instructions, history) is used unchanged and
+        Codex's own approval prompts decide whether a tool runs.
+        """
+        from .pty.cli_mode import CliModeOverlay, permission_hook_command
+
+        model = runtime.model or "default"
+        provider = f"model_providers.{self._PROVIDER_NAME}"
+        settings: "list[tuple[str, object]]" = [
+            ("model", model),
+            ("model_provider", self._PROVIDER_NAME),
+            (f"{provider}.name", "Agency Proxy"),
+            (f"{provider}.base_url", f"{runtime.harness_base_url}/v1"),
+            (f"{provider}.env_key", self._ENV_KEY_NAME),
+            (f"{provider}.wire_api", "responses"),
+        ]
+        for config_name, field in (
+            ("model_reasoning_effort", "reasoning_effort"),
+            ("model_reasoning_summary", "reasoning_summary"),
+        ):
+            value = getattr(self.agconfig.llm, field, None)
+            if value is not None:
+                settings.append((config_name, value))
+        for name in ("request_max_retries", "stream_max_retries"):
+            value = getattr(self.agconfig.llm, "codex_" + name, None)
+            if value is not None:
+                settings.append((f"{provider}.{name}", int(value)))
+        if context_limit is not None:
+            settings.append(("model_context_window", int(context_limit)))
+        # Custom providers like `agency-proxy` have no built-in Codex catalog,
+        # so Codex emits a missing-metadata warning unless a catalog entry is
+        # supplied for the configured model slug.
+        catalog_window = (
+            int(context_limit) if context_limit is not None else CODEX_UNKNOWN_MODEL_MAX_WINDOW
+        )
+        catalog = state_dir / "model_catalog.json"
+        catalog.write_text(json.dumps(codex_model_catalog(model, catalog_window)))
+        settings.append(("model_catalog_json", str(catalog)))
+        overrides: "list[str]" = []
+        for key, value in settings:
+            overrides += ["-c", f"{key}={json.dumps(value)}"]
+        command = json.dumps(permission_hook_command())
+        for event in ("PreToolUse", "PostToolUse", "Stop", "Interrupt"):
+            overrides += [
+                "-c",
+                f'hooks.{event}=[{{hooks=[{{type="command",command={command}}}]}}]',
+            ]
+        cli_args = runtime.agconfig.agent.cli_arguments
+        return CliModeOverlay(
+            argv=[
+                *(["--no-daemon"] if _supports_no_daemon(binary) else []),
+                *(["--dangerously-bypass-hook-trust"] if _is_codex_exec(cli_args) else []),
+                *overrides,
+            ],
+            env={self._ENV_KEY_NAME: runtime.token},
         )
 
     def _write_codex_config(

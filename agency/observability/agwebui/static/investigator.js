@@ -990,7 +990,7 @@ const compactCount=value=>new Intl.NumberFormat('en',{notation:'compact',maximum
 // reported tokens. Never a host or workload value; unavailable shows as a dash.
 function agentUsage(id) {
   const tokens=agentTokens(state.run,id),resources=agentResources(state.run,[id]),cpu=resources.cpu?.value,memory=resources.memory?.value;
-  const cpuNote=cpu!=null?'CPU: all processes in this agent\'s sandbox container, latest sample · 100% = one core':resources.shared?'CPU unavailable: sandbox shared with other agents':resources.sandboxes?'CPU unavailable: no current container sample':'CPU unavailable: no sandbox measurement recorded for this agent';
+  const cpuNote=cpu!=null?'CPU: all processes in this agent\'s owned workload cgroup, latest sample · 100% = one core':resources.shared?'CPU unavailable: workload shared with other agents':resources.sandboxes?'CPU unavailable: no current workload sample':'CPU unavailable: no workload measurement recorded for this agent';
   const tokenNote=tokens?`Tokens: ${count(tokens.input)} input + ${count(tokens.output)} output reported · ${tokens.reported}/${tokens.models} model calls report usage`:'Tokens: no usage reported';
   const cpuText=cpu==null?'—':(cpu<10?cpu.toFixed(1):Math.round(cpu))+'%',ramText=memory==null?'—':compactCount(memory)+' MiB',tokenText=tokens?compactCount(tokens.total):'—';
   return {text:`CPU ${cpuText} · ${memory==null?'RAM —':ramText+' RAM'} · ${tokenText} tok`,html:`<span class="usage-label">CPU</span> <span class="usage-value">${esc(cpuText)}</span> · <span class="usage-label">RAM</span> <span class="usage-value">${esc(ramText)}</span> · <span class="usage-value">${esc(tokenText)}</span> <span class="usage-label">tok</span>`,title:`${cpuNote} · ${tokenNote}`};

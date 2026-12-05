@@ -33,6 +33,7 @@ policy gateway is unavailable. Completion telemetry is best-effort; its
 failure never revokes an already-admitted tool call.
 """
 
+from contextlib import suppress
 import json
 import os
 import sys
@@ -75,12 +76,16 @@ def main() -> int:
         "post_tool_use_failure": "PostToolUseFailure",
         "PreToolUse": "PreToolUse",
         "PostToolUse": "PostToolUse",
+        "stop": "Stop",
+        "interrupt": "Interrupt",
     }.get(payload.get("hookEventName"), "PreToolUse")
     if hook_event_name != "PreToolUse":
         if hook_event_name in ("PostToolUse", "PostToolUseFailure"):
             _report_completion(payload, hook_event_name)
             if _ANTIGRAVITY:
                 print("{}")
+        elif hook_event_name in ("Stop", "Interrupt"):
+            _sweep_orphaned_calls(payload)
         else:
             _emit("deny", "Cannot check invocation admission: unknown hook event")
         return 0
@@ -88,7 +93,10 @@ def main() -> int:
     kind, reason, call_id = _check_tool_policy(payload)
     if kind == "allow":
         _remember_call_id(payload, call_id)
-        _emit("allow", reason)
+        # An explicit allow would skip the CLI's own approval prompt; an
+        # CLI mode session leaves that decision to the CLI.
+        if os.environ.get("AGPOLICY_NATIVE_APPROVALS") != "1":
+            _emit("allow", reason)
     elif kind == "deny":
         _emit("deny", reason or "denied by agpolicy")
     else:
@@ -178,17 +186,30 @@ def _tool_use_id(payload: dict) -> "str | None":
     return None
 
 
+_CALL_STATE_PREFIX = ".agpolicy_call_"
+_CALL_STATE_SUFFIX = ".json"
+
+
 def _call_state_path(tool_use_id: str) -> "str | None":
     state_dir = os.environ.get("AGPOLICY_STATE_DIR")
     if not state_dir:
         return None
-    return os.path.join(state_dir, f".agpolicy_call_{tool_use_id}.json")
+    return os.path.join(state_dir, f"{_CALL_STATE_PREFIX}{tool_use_id}{_CALL_STATE_SUFFIX}")
+
+
+def _session_id(payload: dict) -> "str | None":
+    for key in ("session_id", "sessionId"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 def _remember_call_id(payload: dict, call_id: "str | None") -> None:
-    """Persist *call_id* so the separate PostToolUse subprocess can find it
-    -- best-effort: a missing/unwritable state dir just means completion
-    telemetry is skipped later, never that admission itself fails."""
+    """Persist *call_id* (and *session_id* when present) so the separate
+    PostToolUse or Stop/Interrupt subprocess can find it -- best-effort: a
+    missing/unwritable state dir just means completion telemetry is skipped
+    later, never that admission itself fails."""
     if not call_id:
         return
     tool_use_id = _tool_use_id(payload)
@@ -197,11 +218,47 @@ def _remember_call_id(payload: dict, call_id: "str | None") -> None:
     path = _call_state_path(tool_use_id)
     if path is None:
         return
+    record = {"call_id": call_id}
+    session_id = _session_id(payload)
+    if session_id is not None:
+        record["session_id"] = session_id
     try:
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"call_id": call_id}, f)
+            json.dump(record, f)
     except OSError as exc:
         print(f"[agpolicy hook] could not persist call_id: {exc!r}", file=sys.stderr)
+
+
+def _post_completion(call_id: str, result, error: "str | None") -> bool:
+    base_url = os.environ.get("AGPOLICY_BASE_URL")
+    token = os.environ.get("AGPOLICY_TOKEN")
+    if not base_url or not token:
+        return False
+
+    encoded_result = json.dumps(result, default=str)
+    if len(encoded_result) > _MAX_RESULT_FIELD_CHARS:
+        result = {"_truncated_json": encoded_result[:_MAX_RESULT_FIELD_CHARS] + "…[truncated]"}
+    if isinstance(error, str) and len(error) > _MAX_RESULT_FIELD_CHARS:
+        error = error[:_MAX_RESULT_FIELD_CHARS] + "…[truncated]"
+
+    body = json.dumps({"call_id": call_id, "result": result, "error": error}).encode()
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/agpolicy/complete_tool",
+        data=body,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    try:
+        # A gateway outage must add a small bounded hiccup, never block the
+        # harness's own PostToolUse handling on Agency's telemetry.
+        with urllib.request.urlopen(req, timeout=_COMPLETION_TIMEOUT_S) as resp:
+            resp.read()
+        return True
+    except Exception as exc:
+        # DATACOLLECTOR: append, correlate (tool_use_id) -- this subprocess has no transport
+        # to agDataCollector today; folding needs a new HTTP call here, not just a type name.
+        print(f"[agpolicy hook] complete_tool request failed: {exc!r}", file=sys.stderr)
+        return False
 
 
 def _report_completion(payload: dict, hook_event_name: str) -> None:
@@ -230,11 +287,6 @@ def _report_completion(payload: dict, hook_event_name: str) -> None:
     if not call_id:
         return
 
-    base_url = os.environ.get("AGPOLICY_BASE_URL")
-    token = os.environ.get("AGPOLICY_TOKEN")
-    if not base_url or not token:
-        return
-
     # Kimi reports the tool's result as `tool_output`; the others use
     # `tool_response`, which may legitimately be null.
     result = payload["tool_response"] if "tool_response" in payload else payload.get("tool_output")
@@ -242,28 +294,44 @@ def _report_completion(payload: dict, hook_event_name: str) -> None:
     error = payload.get("error") or None
     if hook_event_name == "PostToolUseFailure" and error is None:
         error = "Tool reported failure"
-    encoded_result = json.dumps(result, default=str)
-    if len(encoded_result) > _MAX_RESULT_FIELD_CHARS:
-        result = {"_truncated_json": encoded_result[:_MAX_RESULT_FIELD_CHARS] + "…[truncated]"}
-    if isinstance(error, str) and len(error) > _MAX_RESULT_FIELD_CHARS:
-        error = error[:_MAX_RESULT_FIELD_CHARS] + "…[truncated]"
+    _post_completion(call_id, result, error)
 
-    body = json.dumps({"call_id": call_id, "result": result, "error": error}).encode()
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/agpolicy/complete_tool",
-        data=body,
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-        method="POST",
-    )
+
+def _sweep_orphaned_calls(payload: dict) -> None:
+    """Close pending tool spans for this session left behind at Stop/Interrupt,
+    leaving concurrent parent/subagent sessions untouched."""
+    state_dir = os.environ.get("AGPOLICY_STATE_DIR")
+    if not state_dir:
+        return
     try:
-        # A gateway outage must add a small bounded hiccup, never block the
-        # harness's own PostToolUse handling on Agency's telemetry.
-        with urllib.request.urlopen(req, timeout=_COMPLETION_TIMEOUT_S) as resp:
-            resp.read()
-    except Exception as exc:
-        # DATACOLLECTOR: append, correlate (tool_use_id) -- this subprocess has no transport
-        # to agDataCollector today; folding needs a new HTTP call here, not just a type name.
-        print(f"[agpolicy hook] complete_tool request failed: {exc!r}", file=sys.stderr)
+        names = sorted(
+            n
+            for n in os.listdir(state_dir)
+            if n.startswith(_CALL_STATE_PREFIX) and n.endswith(_CALL_STATE_SUFFIX)
+        )
+    except OSError:
+        return
+
+    event_session_id = _session_id(payload)
+    gateway_ok = True
+    for name in names:
+        path = os.path.join(state_dir, name)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            with suppress(OSError):
+                os.remove(path)
+            continue
+        if isinstance(data, dict) and _session_id(data) != event_session_id:
+            continue
+        with suppress(OSError):
+            os.remove(path)
+        call_id = data.get("call_id") if isinstance(data, dict) else None
+        if call_id and gateway_ok:
+            gateway_ok = _post_completion(
+                call_id, None, "Tool did not complete (rejected or aborted)"
+            )
 
 
 def _emit(decision: str, reason: "str | None") -> None:

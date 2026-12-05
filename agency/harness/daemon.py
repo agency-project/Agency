@@ -533,6 +533,7 @@ def _run_adapter_attempt(
     register_redirect: "Callable[[Callable[[str], bool]], None]",
     run_pty_execution=None,
     local_attempt_token: "str | None" = None,
+    on_job_stop: "Callable[[int], None] | None" = None,
     *,
     record_harness_cli_log: "Callable[[str, dict], None] | None" = None,
 ) -> HarnessAttemptResult:
@@ -577,6 +578,7 @@ def _run_adapter_attempt(
                 if record_harness_cli_log is not None
                 else {}
             ),
+            **({"on_job_stop": on_job_stop} if on_job_stop is not None else {}),
         )
         result: AttemptResult = adapter.run_daemon_attempt(
             runtime,
@@ -603,6 +605,7 @@ def _run_adapter_attempt(
             else None
         ),
         error_message=result.error_message,
+        exit_code=result.exit_code,
     )
 
 
@@ -673,6 +676,10 @@ class HarnessManager:
         # ran) still applies the instant the next harness process exists --
         # see _register_control_handle().
         self._agent_paused = False
+        # Set whenever the main thread has work: shutdown, or a keyboard job
+        # stop of the CLI in CLI mode, whose terminal handoff must run there.
+        self.main_thread_wake = threading.Event()
+        self._job_stop_pending = False
         self._interaction_server = HarnessInteractionServer(
             sandbox_uds_path,
             self._dispatch_attempt,
@@ -771,6 +778,20 @@ class HarnessManager:
                 # A restored tracee remains parked until the next invocation
                 # has installed its token and syscall policy.
                 handle.resume()
+
+    def _request_job_stop(self, _signal: int) -> None:
+        """Called from the tracer when the CLI's process group is stopped in CLI mode."""
+        with self._control_lock:
+            self._job_stop_pending = True
+        self.main_thread_wake.set()
+
+    def handle_job_stop(self) -> None:
+        """Run on the main thread: forward a keyboard stop to the shell."""
+        with self._control_lock:
+            pending, self._job_stop_pending = self._job_stop_pending, False
+            handle = self._current_control_handle
+        if pending and handle is not None:
+            handle.suspend_terminal()
 
     def _clear_control_handle(self) -> None:
         with self._control_lock:
@@ -981,6 +1002,8 @@ class HarnessManager:
                 self._register_control_handle,
                 self._register_redirect,
             )
+            if self._agconfig.agent.cli_mode:
+                return _run_adapter_attempt(*arguments, None, None, self._request_job_stop)
             if getattr(self, "_persistent", False):
                 policy_key = (
                     bool(request.syscall_default_to_deny),
@@ -1083,7 +1106,18 @@ def _ping_daemon_lifecycle(
         print(f"daemon ping failed: {exc}", file=sys.stderr)
 
 
+def _redirect_python_output_to_log() -> None:
+    """Move this process's own prints off the terminal it shares with the
+    CLI of a CLI mode session. File descriptors 1 and 2 stay as inherited for that CLI."""
+    log_path = os.environ.get("AGENCY_DAEMON_LOG")
+    if log_path:
+        log = open(log_path, "a", buffering=1, encoding="utf-8")  # noqa: SIM115
+        sys.stdout = log
+        sys.stderr = log
+
+
 def main(argv: "list[str] | None" = None) -> None:
+    _redirect_python_output_to_log()
     args = _parse_args(argv)
     _ping_daemon_lifecycle(args.host_uds, "harness_daemon_setting_up_env", args.engine_name)
     payload = json.loads(args.config_json)
@@ -1113,13 +1147,17 @@ def main(argv: "list[str] | None" = None) -> None:
             reason=f"signal {signum}",
         )
         stopped.set()
+        manager.main_thread_wake.set()
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     manager.start()
     _ping_daemon_lifecycle(args.host_uds, "harness_daemon_started", args.engine_name)
     try:
-        stopped.wait()
+        while not stopped.is_set():
+            manager.main_thread_wake.wait()
+            manager.main_thread_wake.clear()
+            manager.handle_job_stop()
     finally:
         exc = sys.exc_info()[1]
         reason = (
