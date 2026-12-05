@@ -66,6 +66,7 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 - ptrace: traced syscall names, opt-in file-access metadata, native sandbox switch, and harness time control (`time_control`, on by default, and opt-in `time_realtime`); profiler field is reserved and has no current heavyweight-profiler effect.
 - data_logger: per-object SQLite path/batching.
 - host_server: per-agent UDS path and service startup/shutdown deadlines.
+- plugin: the plugins every skill run of the agent uses (see [Plugin infrastructure](../architecture/plugin_infra.md)).
 
 ### llmconfig
 
@@ -279,6 +280,12 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 | `uds_path` | `str &#124; None` | `None` |
 | `startup_timeout_s` | `float` | `10.0` |
 | `shutdown_timeout_s` | `float` | `10.0` |
+
+### pluginconfig
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `specs` | `list` | `[]` |
 
 
 Process helper constants in the configuration module (e.g. Docker semaphore and minimum CPU/memory floors) are implementation constants, not configuration namespaces or tunable per-agent fields.
