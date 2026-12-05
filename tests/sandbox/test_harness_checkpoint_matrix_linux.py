@@ -33,7 +33,7 @@ from tests.product_space import (
 
 from ._rootful_zfs_detect import criu_available, rootful_linux, zfs_parent
 
-MATRIX_TURNS = 3
+MATRIX_STEPS = 3
 # Harnesses with no terminal session to carry through a fast resume: one
 # process per attempt, resumed from its session files.
 NO_LIVE_PTY_HARNESSES = NATIVE_HARNESSES
@@ -134,15 +134,15 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
     identities, checkpoints = [], []
     host = None
     try:
-        turns = MATRIX_TURNS
-        assert turns >= 3
-        for turn in range(turns):
-            if turn:
+        steps = MATRIX_STEPS
+        assert steps >= 3
+        for step in range(steps):
+            if step:
                 sandbox.restore(checkpoints[-1])
-                assert sandbox.read_file("/workspace/matrix-state") == str(turn - 1)
+                assert sandbox.read_file("/workspace/matrix-state") == str(step - 1)
                 if fast:
                     assert checkpoints[-1].stats["fast_resume_used"] is True
-            host = HostServerManager(agent, sandbox, skill, SimpleNamespace(), request_id=str(turn))
+            host = HostServerManager(agent, sandbox, skill, SimpleNamespace(), request_id=str(step))
             host.llm_handler_server._backend = backend
             token = uuid.uuid4().hex
             host.bind_attempt_token(token)
@@ -154,18 +154,18 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
                 harness,
                 agconfig=cfg,
             )
-            requests_before_turn = len(backend.requests)
+            requests_before_step = len(backend.requests)
             with daemon.client(timeout_s=150) as client:
                 identities.append(client.daemon_identity())
                 result = client.run_harness_attempt(
                     HarnessAttemptRequest(
                         harness=harness,
-                        prompt=PromptPayload("", f"CHECKPOINT_TURN_{turn}: say hello"),
-                        request_id=str(turn),
+                        prompt=PromptPayload("", f"CHECKPOINT_STEP_{step}: say hello"),
+                        request_id=str(step),
                         attempt_token=token,
                         resume_session_id=prior.session_id if prior else None,
                         prior_session_blob_b64=prior.session_blob_b64 if prior else None,
-                        max_steps=4,
+                        max_turns=4,
                     )
                 )
             assert result.ok, result.error_message
@@ -173,16 +173,16 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
             if prior:
                 assert result.session_id == prior.session_id
                 # Grok and Codex also send a small title request that can
-                # arrive after the turn's main request.
+                # arrive after the step's main request.
                 assert any(
-                    "CHECKPOINT_TURN_0" in json.dumps(request)
-                    for request in backend.requests[requests_before_turn:]
+                    "CHECKPOINT_STEP_0" in json.dumps(request)
+                    for request in backend.requests[requests_before_step:]
                 )
             prior = result
             host.clear_attempt_token(token)
             host.stop()
             host = None
-            sandbox.write_file("/workspace/matrix-state", str(turn))
+            sandbox.write_file("/workspace/matrix-state", str(step))
             checkpoint = sandbox.checkpoint()
             checkpoints.append(checkpoint)
             assert not sandbox._backend._container_running()
@@ -198,7 +198,7 @@ def test_harness_continues_after_checkpoint(runtime, fast, harness, tmp_path, mo
                 roots = [cp.stats["sessions"][0]["root_pid"] for cp in checkpoints]
                 assert len(set(roots)) == 1
         else:
-            assert len({tuple(identity) for identity in identities}) == turns
+            assert len({tuple(identity) for identity in identities}) == steps
     finally:
         destination = tmp_path
         destination.mkdir(parents=True, exist_ok=True)

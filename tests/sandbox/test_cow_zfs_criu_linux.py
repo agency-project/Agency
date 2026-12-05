@@ -403,7 +403,7 @@ def test_codex_agent_run_continues_same_cli_after_restore(tmp_path):
                 result = agent.run(
                     skill,
                     agency.agdata(payload_instruction=payload_instruction(size)),
-                    max_steps=80,
+                    max_turns=80,
                 )
                 result.wait()
                 assert "error" not in result.to_dict(), result.to_dict()

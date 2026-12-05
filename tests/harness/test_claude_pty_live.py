@@ -297,7 +297,7 @@ def test_real_claude_interrupt_acknowledgment_and_resumed_transcript(mode, monke
                 print(
                     "STATE",
                     execution._expected_prompt,
-                    execution._turn_id,
+                    execution._submission_id,
                     execution._stop,
                     execution._failure,
                 )

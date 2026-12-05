@@ -56,7 +56,7 @@ class ShellDriver(PtyDriver):
         )
         if match:
             self.offset = len(output)
-            return [{"kind": "stop", "turn_id": self.marker, "text": match[1]}]
+            return [{"kind": "stop", "submission_id": self.marker, "text": match[1]}]
         return []
 
     def completed(self, event):
@@ -69,7 +69,7 @@ class ShellDriver(PtyDriver):
 class ShellExecution(PtyExecution):
     def _submit(self, text, label):
         self.validate_prompt(text)
-        self.driver.marker = self._turn_id = uuid.uuid4().hex
+        self.driver.marker = self._submission_id = uuid.uuid4().hex
         self._stop = None
         self._deadline = time.monotonic() + 20
         command = (
@@ -77,7 +77,7 @@ class ShellExecution(PtyExecution):
             + "; /bin/true; "
             + (
                 "printf '\\nRESULT_%s=%s|%s|%s|%s|%s\\n' "
-                f'{self._turn_id} $$ "$SESSION_RAM" "$COUNT" "$PWD" "$RAM_TTY" >&9'
+                f'{self._submission_id} $$ "$SESSION_RAM" "$COUNT" "$PWD" "$RAM_TTY" >&9'
             )
         )
         self.handle.write_terminal(command.encode() + b"\r")

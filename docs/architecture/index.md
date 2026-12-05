@@ -56,6 +56,12 @@ flowchart TB
 
 The host owns scheduling, provider credentials and host Python tool closures. The sandbox owns the daemon and harness processes. Control and callback traffic use separate local socket connections; the sandbox gateway presents the HTTP and MCP interfaces the harness expects. This layout comes from [engine execution](../../agency/engine/engine.py), [host service assembly](../../agency/engine/host_servers/host_server_manager.py) and [the harness daemon](../../agency/harness/daemon.py).
 
+## Units of a run
+
+- A **turn** is one LLM invocation: one model request and its response. `max_turns` caps the turns of one step.
+- A **step** is one harness invocation. The engine starts one step per attempt it sends to the sandbox daemon; a retry for missing structured output starts another.
+- A **submission** is one prompt delivered to an external CLI, from the submit to the CLI's stop. A redirect starts a new submission inside the same step.
+
 ## One request through the system
 
 1. `agent.run()` submits a skill and returns a pending `agdata`. Submission registers the request and publishes a new context future together. Later work on that agent depends on this context; pending input values can introduce dependencies on other agents.

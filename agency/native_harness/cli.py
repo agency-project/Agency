@@ -48,10 +48,10 @@ _DEFAULT_OFFLOAD_DIR = "./long_tool_call_outputs"
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="native_harness")
-    p.add_argument("-p", "--prompt", required=True, help="The task prompt for this turn.")
+    p.add_argument("-p", "--prompt", required=True, help="The task prompt for this step.")
     p.add_argument("--model", required=True)
     p.add_argument("--system", default=None, help="System prompt (only used for a fresh session).")
-    p.add_argument("--max-steps", type=int, default=4096)
+    p.add_argument("--max-turns", type=int, default=4096)
     p.add_argument("--annotation-arm", choices=ARMS, default="baseline")
     p.add_argument("--trace-file", default=None)
     p.add_argument("--agent-id", default="standalone")
@@ -80,7 +80,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--progress-file",
         default=None,
-        help="Path to checkpoint per-step progress to, for a bridged caller to poll for "
+        help="Path to checkpoint per-turn progress to, for a bridged caller to poll for "
         "liveness and recover a partial answer from if it gives up waiting.",
     )
     return p
@@ -143,7 +143,7 @@ def main(argv: "list[str] | None" = None) -> int:
         mcp=mcp,
         bridge=bridge,
         context_limit=context_limit,
-        max_steps=args.max_steps,
+        max_turns=args.max_turns,
         offload_dir=args.offload_dir,
         progress_path=args.progress_file,
         annotation_arm=args.annotation_arm,

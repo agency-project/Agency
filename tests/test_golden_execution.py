@@ -277,7 +277,7 @@ def _exercise_golden_lifecycle(harness, sandbox, golden_image, directory, monkey
         with agprof.span("ag.queue_message(): before run"):
             ag.queue_message(QUEUED)
         with agprof.span("ag.run(): first"):
-            result = ag.run(skill, agdata(instruction=INPUT), max_steps=4)
+            result = ag.run(skill, agdata(instruction=INPUT), max_turns=4)
         assert backend.entered.wait(WAIT_SECONDS), "first model request never arrived"
         if harness not in QUEUED_REDIRECT_HARNESSES:
             # The model request can precede native prompt acknowledgment. The
@@ -319,7 +319,7 @@ def _exercise_golden_lifecycle(harness, sandbox, golden_image, directory, monkey
         with agprof.span("ag.redirect(): completed execution"):
             ag.redirect(result, LATE)
         with agprof.span("ag.run(): future context"):
-            result = ag.run(skill, agdata(instruction="golden next run"), max_steps=4)
+            result = ag.run(skill, agdata(instruction="golden next run"), max_turns=4)
             result.wait(timeout=WAIT_SECONDS)
         assert result.to_dict() == {"answer": ANSWER}
         future_requests = backend.requests[len(current_requests) :]
@@ -332,7 +332,7 @@ def _exercise_golden_lifecycle(harness, sandbox, golden_image, directory, monkey
 
         backend.arm()
         with agprof.span("ag.run(): cancellation target"):
-            result = ag.run(skill, agdata(instruction="golden cancel target"), max_steps=4)
+            result = ag.run(skill, agdata(instruction="golden cancel target"), max_turns=4)
         assert backend.entered.wait(WAIT_SECONDS), "cancellation target never reached the model"
         with agprof.span("ag.cancel(): active execution"):
             ag.cancel(result)

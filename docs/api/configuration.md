@@ -25,7 +25,7 @@ Installation and provider/harness setup are in [getting started](../getting-star
 | `sandbox.mounts` | Named host-to-sandbox mappings; fresh dict by default. Mounted writes survive rollback/save. Use add_mount/remove_mount before starting sandbox. |
 | `orchestrator.max_concurrent_engines` | Process admission ceiling, default None (unbounded admission). Positive int required if supplied. Configure before first orchestrator initialization. |
 | `resources.idle_cpus`, `idle_memory` | Idle sandbox limits (8.0 CPUs, no memory cap). These are per-sandbox resting limits, not spare host capacity. See the initial resource-pool issue below. |
-| `skill.react_max_steps` | Default request step budget, 4096; per-run positive max_steps overrides. |
+| `skill.react_max_turns` | Default turn budget (most model calls one harness invocation may make), 4096; per-run positive max_turns overrides. |
 | `agent.log_dir`, `output_dir`; logger/orchestrator `db_path` | Host artifacts and SQLite destinations, defaults computed by owning objects when None. Configure before construction. |
 | `tool.timeout_s` | Advertised default 1800 seconds; **direct agtool timeout is not enforced**, nor is this a universal MCP execution deadline. |
 | `sandbox.checkpoint_backend` | `image_commit` default; `cow_zfs` needs explicit local host capability/setup and restricts portability. |
@@ -60,7 +60,7 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 - resources: each idle sandbox's CPU/memory limits.
 - agent: harness, paths, checkpoint archive timeouts, native annotation/experiment fields.
 - schema: long-input offloading thresholds, model context fraction and character/token estimate.
-- skill: step budget, binary validation probe timeout and error/output log truncation.
+- skill: turn budget, binary validation probe timeout and error/output log truncation.
 - tool: advertised timeout, large output offloading and generated identifier length.
 - harness_adapter: CLI path, session resume hint and subagent permission.
 - ptrace: traced syscall names, opt-in file-access metadata, native sandbox switch, and harness time control (`time_control`, on by default, and opt-in `time_realtime`); profiler field is reserved and has no current heavyweight-profiler effect.
@@ -230,7 +230,7 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 
 | Field | Type | Default |
 | --- | --- | --- |
-| `react_max_steps` | `int` | `4096` |
+| `react_max_turns` | `int` | `4096` |
 | `agbinary_validate_exec_timeout` | `float` | `5` |
 | `error_log_truncate` | `int` | `300` |
 | `last_output_log_truncate` | `int` | `2000` |

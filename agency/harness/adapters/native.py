@@ -110,7 +110,7 @@ class NativeAdapter(HarnessAdapter):
         prompt: str,
         resume_session_id: "str | None",
         prior_session_blob: "bytes | None",
-        max_steps: "int | None",
+        max_turns: "int | None",
     ) -> AttemptResult:
         from .. import agharness
         from ..ptrace.supervisor import agProxyPtrace
@@ -159,8 +159,8 @@ class NativeAdapter(HarnessAdapter):
                 prompt,
                 "--model",
                 runtime.model or "",
-                "--max-steps",
-                str(runtime.agconfig.skill.react_max_steps if max_steps is None else max_steps),
+                "--max-turns",
+                str(runtime.agconfig.skill.react_max_turns if max_turns is None else max_turns),
                 "--output-format",
                 "json",
                 "--bridge-base-url",
@@ -295,7 +295,7 @@ class NativeAdapter(HarnessAdapter):
         that may still be genuinely working -- mirrors the PTY-based
         harnesses' own timeout-as-completion fallback (see
         `harness/adapters/pty/execution.py`), since the underlying reason is
-        the same: a step-driven completion signal that can arrive late (or
+        the same: a hook-driven completion signal that can arrive late (or
         not at all) is not evidence the run itself failed.
 
         `scratch_dir`/`session_id` are the caller's own pre-decided id (see

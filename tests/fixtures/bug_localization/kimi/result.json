@@ -3,7 +3,7 @@
   "harness": "kimi",
   "backend": "litellm",
   "model": "claude-sonnet-5-5",
-  "max_steps": 60,
+  "max_turns": 60,
   "status": "ok",
   "reasoning": "In django/contrib/contenttypes/management/__init__.py, RenameContentType._rename() calls content_type.save(update_fields={'model'}) at line 27 inside transaction.atomic(using=db). The save() call has no using=db, so the router picks the database and may choose the default one instead of the schema editor's connection alias. The fix is content_type.save(using=db, update_fields={'model'}). That line is the only place that needs to change. A grep for content_type.save under django/contrib/contenttypes found only this call.",
   "reported_files": [

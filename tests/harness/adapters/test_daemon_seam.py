@@ -64,7 +64,7 @@ def test_external_adapters_use_the_shared_pty_runner(monkeypatch, harness, tmp_p
         prompt="do the thing",
         resume_session_id=None,
         prior_session_blob=None,
-        max_steps=4,
+        max_turns=4,
     )
     assert result.ok and result.final_text == "native-final"
     assert captured["runtime"] is runtime
@@ -173,7 +173,7 @@ def test_native_reaps_process_before_removing_scratch_files(monkeypatch, outcome
 
     monkeypatch.setattr("agency.harness.agharness.cleanup_config_home_in_container", cleanup)
     runtime = replace(_runtime(sandbox=sandbox), register_control_handle=register)
-    kwargs = dict(prompt="work", resume_session_id=None, prior_session_blob=None, max_steps=1)
+    kwargs = dict(prompt="work", resume_session_id=None, prior_session_blob=None, max_turns=1)
     if outcome == "nonzero_exit":
         assert not NativeAdapter(agconfig()).run_daemon_attempt(runtime, **kwargs).ok
     else:
@@ -209,7 +209,7 @@ def test_native_kills_before_reaping_an_already_exited_process():
             prompt="work",
             resume_session_id=None,
             prior_session_blob=None,
-            max_steps=1,
+            max_turns=1,
         )
     assert calls == ["kill", "wait"]
     assert handle.wait.call_args.kwargs.get("timeout") == native_module._REAP_TIMEOUT_S
@@ -239,7 +239,7 @@ def test_native_idle_deadline_returns_empty_success_with_no_progress_checkpoint(
         prompt="work",
         resume_session_id=None,
         prior_session_blob=None,
-        max_steps=1,
+        max_turns=1,
     )
     assert result.ok
     assert result.final_text == ""
@@ -275,7 +275,7 @@ def test_native_idle_deadline_recovers_partial_output_from_progress_checkpoint(m
         prompt="work",
         resume_session_id=None,
         prior_session_blob=None,
-        max_steps=1,
+        max_turns=1,
     )
     assert result.ok
     assert result.final_text == "partial answer from step 3"
@@ -303,7 +303,7 @@ def test_native_always_passes_a_session_id_even_when_not_resuming(monkeypatch):
         prompt="work",
         resume_session_id=None,
         prior_session_blob=None,
-        max_steps=1,
+        max_turns=1,
     )
 
     assert result.ok
@@ -344,7 +344,7 @@ def test_native_idle_deadline_also_recovers_the_session_for_resume(monkeypatch):
         prompt="work",
         resume_session_id=None,
         prior_session_blob=None,
-        max_steps=1,
+        max_turns=1,
     )
 
     assert result.ok
@@ -394,7 +394,7 @@ def test_native_idle_deadline_resets_on_progress_and_still_reaches_real_completi
             prompt="work",
             resume_session_id=None,
             prior_session_blob=None,
-            max_steps=1,
+            max_turns=1,
         )
     finally:
         thread.join(timeout=2)
@@ -418,16 +418,16 @@ def test_native_adapter_launches_through_typed_runtime(monkeypatch):
         prompt="do the thing",
         resume_session_id=None,
         prior_session_blob=None,
-        max_steps=4,
+        max_turns=4,
     )
 
     assert result.ok
     assert result.final_text == "native-ok"
     argv = captured["argv"]
-    assert argv[argv.index("--max-steps") + 1] == "4"
+    assert argv[argv.index("--max-turns") + 1] == "4"
 
 
-def test_native_adapter_falls_back_to_configured_react_max_steps_when_none(monkeypatch):
+def test_native_adapter_falls_back_to_configured_react_max_turns_when_none(monkeypatch):
     sandbox = _NativeSandbox()
     captured: dict = {}
     monkeypatch.setattr(
@@ -444,12 +444,12 @@ def test_native_adapter_falls_back_to_configured_react_max_steps_when_none(monke
         prompt="do the thing",
         resume_session_id=None,
         prior_session_blob=None,
-        max_steps=None,
+        max_turns=None,
     )
 
     assert result.ok
     argv = captured["argv"]
-    assert argv[argv.index("--max-steps") + 1] == str(runtime.agconfig.skill.react_max_steps)
+    assert argv[argv.index("--max-turns") + 1] == str(runtime.agconfig.skill.react_max_turns)
 
 
 @pytest.mark.parametrize("backend_cls", [NativeAdapter, ClaudeCodeAdapter])
@@ -477,7 +477,7 @@ def test_mcp_adapters_include_separate_sandbox_config(monkeypatch, backend_cls, 
         cleanup_config_home(config_home)
     else:
         result = backend_cls(external_config()).run_daemon_attempt(
-            runtime, prompt="test", resume_session_id=None, prior_session_blob=None, max_steps=2
+            runtime, prompt="test", resume_session_id=None, prior_session_blob=None, max_turns=2
         )
         assert result.ok
         argv = captured["argv"]

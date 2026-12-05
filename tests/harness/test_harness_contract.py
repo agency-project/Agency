@@ -241,7 +241,7 @@ def test_every_launch_carries_the_agency_mcp_servers(monkeypatch, harness, has_s
     # needs the captured launch, so the exception is incidental.
     try:
         adapter.run_daemon_attempt(
-            runtime, prompt="work", resume_session_id=None, prior_session_blob=None, max_steps=2
+            runtime, prompt="work", resume_session_id=None, prior_session_blob=None, max_turns=2
         )
     except RuntimeError:
         pass

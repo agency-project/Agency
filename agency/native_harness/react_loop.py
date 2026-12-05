@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from .llm_client import LLMClient
     from .mcp_client import McpToolset
 
-_DEFAULT_MAX_STEPS = 4096
+_DEFAULT_MAX_TURNS = 4096
 
 # Prompt-cache markers, opencode's auto placement: the last tool definition
 # and the conversation tail mark the cacheable prefix for providers with
@@ -135,7 +135,7 @@ def run_react_loop(
     mcp: "McpToolset | None" = None,
     bridge: "BridgeClient | None" = None,
     context_limit: "int | None" = None,
-    max_steps: int = _DEFAULT_MAX_STEPS,
+    max_turns: int = _DEFAULT_MAX_TURNS,
     offload_dir: str = "./long_tool_call_outputs",
     progress_path: "str | None" = None,
     on_checkpoint: "Callable[[list], None] | None" = None,
@@ -179,8 +179,8 @@ def run_react_loop(
         )
 
     measured = None
-    for step in range(max_steps):
-        with profile_span(bridge, f"turn{step}"):
+    for turn in range(max_turns):
+        with profile_span(bridge, f"turn{turn}"):
             before_compaction = messages
             messages, previous_summary = maybe_compact(
                 messages, context_limit, llm, model, previous_summary, measured
@@ -188,7 +188,7 @@ def run_react_loop(
             if messages is not before_compaction:
                 measured = None
             if observer is not None and messages != before_compaction:
-                observer("compaction", {"exchange": step, "messages": messages})
+                observer("compaction", {"exchange": turn, "messages": messages})
 
             dispatch_started = time.perf_counter_ns()
             dispatch_messages, dispatch_tools = _with_cache_markers(messages, tool_schemas or None)
@@ -197,14 +197,14 @@ def run_react_loop(
                 observer(
                     "model_exchange",
                     {
-                        "exchange": step,
+                        "exchange": turn,
                         "response": resp,
                         "duration_ns": time.perf_counter_ns() - dispatch_started,
                     },
                 )
             if "error" in resp:
                 return ReactLoopResult(
-                    status="error", message=str(resp["error"]), turn_count=step + 1
+                    status="error", message=str(resp["error"]), turn_count=turn + 1
                 )
 
             usage = resp.get("usage") or {}
@@ -225,10 +225,10 @@ def run_react_loop(
                     final_text=message.get("content") or "",
                     total_input_tokens=total_input_tokens,
                     total_output_tokens=total_output_tokens,
-                    turn_count=step + 1,
+                    turn_count=turn + 1,
                 )
             _write_progress(
-                progress_path, messages, total_input_tokens, total_output_tokens, step + 1
+                progress_path, messages, total_input_tokens, total_output_tokens, turn + 1
             )
 
             prepared_calls = []
@@ -240,7 +240,7 @@ def run_react_loop(
                 correlation = {
                     "event_id": trace_id,
                     "model_tool_call_id": tc["id"],
-                    "exchange": step,
+                    "exchange": turn,
                     "batch_size": len(tool_calls),
                     "execution": "serial",
                     "tool_name": fn_name,
@@ -361,8 +361,8 @@ def run_react_loop(
                     pass
     return ReactLoopResult(
         status="error",
-        message=f"exceeded max_steps={max_steps} without a final answer",
-        turn_count=max_steps,
+        message=f"exceeded max_turns={max_turns} without a final answer",
+        turn_count=max_turns,
     )
 
 

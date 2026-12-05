@@ -398,7 +398,8 @@ class schemaconfig(confignamespace):
 class skillconfig(confignamespace):
     """agency/agskill.py."""
 
-    react_max_steps: int = 4096
+    # Most model calls (turns) one harness invocation (step) may make.
+    react_max_turns: int = 4096
     agbinary_validate_exec_timeout: float = 5
     error_log_truncate: int = 300
     last_output_log_truncate: int = 2000

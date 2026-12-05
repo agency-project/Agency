@@ -366,7 +366,7 @@ class GeminiApiProtocol:
 
         # Calls without an id are answered by name, in order.
         unanswered: "dict[str, list[str]]" = {}
-        for turn, content in enumerate(raw_request.get("contents") or []):
+        for content_index, content in enumerate(raw_request.get("contents") or []):
             role = "assistant" if content.get("role") == "model" else "user"
             message_fields = copy.deepcopy(remainder(content, "role", "parts"))
             blocks: "list[dict]" = []
@@ -375,7 +375,7 @@ class GeminiApiProtocol:
                     continue
                 if "functionCall" in part:
                     call = part["functionCall"] or {}
-                    call_id = call.get("id") or f"call_{turn}_{position}"
+                    call_id = call.get("id") or f"call_{content_index}_{position}"
                     unanswered.setdefault(call.get("name", ""), []).append(call_id)
                     block = {
                         **_block_fields_from_part(
@@ -396,7 +396,7 @@ class GeminiApiProtocol:
                     if call_id in pending:
                         pending.remove(call_id)
                     elif not call_id:
-                        call_id = pending.pop(0) if pending else f"call_{turn}_{position}"
+                        call_id = pending.pop(0) if pending else f"call_{content_index}_{position}"
                     messages.append(
                         {
                             **message_fields,

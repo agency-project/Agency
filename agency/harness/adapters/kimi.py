@@ -1,6 +1,6 @@
 """Kimi Code interactive PTY adapter.
 
-Verified against Kimi Code CLI 0.42.0. Its lifecycle hooks report a turn
+Verified against Kimi Code CLI 0.42.0. Its lifecycle hooks report a submission
 identity on `TurnStarted` but not on `Stop`, so completion is reconciled
 against the session's own `wire.jsonl` rather than trusted from the event.
 
@@ -46,23 +46,23 @@ _LIFECYCLE_EVENTS = (
 
 
 class KimiDriver(PtyDriver):
-    """Kimi Code: CLI-assigned turn IDs, transcript-reconciled completion.
+    """Kimi Code: CLI-assigned submission IDs, transcript-reconciled completion.
 
     `TurnStarted` carries `turn_id` and the submitted prompt; `Stop` carries
-    neither, so it is stamped with the turn last started and only counts once
-    `wire.jsonl` records a matching `turn.ended`. Turn IDs arrive as integers
+    neither, so it is stamped with the submission last started and only counts once
+    `wire.jsonl` records a matching `turn.ended`. Submission IDs arrive as integers
     from the hooks and as strings inside the transcript, so every one of them
     is normalized to `str` before comparison.
     """
 
     name = "kimi"
 
-    def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
+    def __init__(self, adapter, runtime, root, session_id, blob, max_turns):
         self.started = False
         self._trusted_directory = False
-        self._last_turn_id = None
+        self._last_submission_id = None
         self._prior_blob = blob
-        super().__init__(adapter, runtime, root, session_id, blob, max_steps)
+        super().__init__(adapter, runtime, root, session_id, blob, max_turns)
 
     def _restore(self, session_id, blob):
         restore_session(self.root, self.name, session_id, blob)
@@ -104,14 +104,14 @@ class KimiDriver(PtyDriver):
                 if previous in text:
                     path.write_text(text.replace(previous, current))
 
-    def _configure(self, adapter, runtime, max_steps):
+    def _configure(self, adapter, runtime, max_turns):
         self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
         adapter._write_kimi_config(
             self.root,
             runtime.harness_base_url,
             runtime.token,
             runtime.model or "default",
-            max_steps,
+            max_turns,
             self._hook_commands(),
             context_limit=self.context_limit,
         )
@@ -231,7 +231,7 @@ class KimiDriver(PtyDriver):
                     yield json.loads(line)
 
     @staticmethod
-    def _turn(value):
+    def _submission_id(value):
         return None if value is None else str(value)
 
     def _event_from_payload(self, payload):
@@ -247,30 +247,34 @@ class KimiDriver(PtyDriver):
                 output = None
             elif kind == "TurnStarted":
                 # The only event carrying both the identity and the prompt.
-                self._last_turn_id = self._turn(payload.get("turn_id"))
+                self._last_submission_id = self._submission_id(payload.get("turn_id"))
                 output = {
                     "kind": "submit",
-                    "turn_id": self._last_turn_id,
+                    "submission_id": self._last_submission_id,
                     "prompt": payload.get("prompt"),
                 }
             elif kind == "Stop":
-                # Stop reports no turn of its own; completed() refuses to honour
-                # this until the transcript shows that turn actually ended. A
-                # turn the user cancelled also runs it, but that is an
+                # Stop reports no submission of its own; completed() refuses to honour
+                # this until the transcript shows that submission actually ended. A
+                # submission the user cancelled also runs it, but that is an
                 # interrupt, not an answer.
                 kind = (
                     "interrupt"
-                    if self._turn_end_reason(self._last_turn_id) == "cancelled"
+                    if self._submission_end_reason(self._last_submission_id) == "cancelled"
                     else "stop"
                 )
-                output = {"kind": kind, "turn_id": self._last_turn_id, "text": ""}
+                output = {"kind": kind, "submission_id": self._last_submission_id, "text": ""}
             elif kind == "Interrupt":
-                output = {"kind": "interrupt", "turn_id": self._turn(payload.get("turn_id"))}
+                output = {
+                    "kind": "interrupt",
+                    "submission_id": self._submission_id(payload.get("turn_id")),
+                }
             elif kind in {"StopFailure", "SessionEnd"}:
                 reason = payload.get("reason") or payload.get("error") or "session ended"
                 output = {
                     "kind": "error",
-                    "turn_id": self._turn(payload.get("turn_id")) or self._last_turn_id,
+                    "submission_id": self._submission_id(payload.get("turn_id"))
+                    or self._last_submission_id,
                     "error": f"Kimi {kind}: {reason}",
                 }
         return output
@@ -281,28 +285,37 @@ class KimiDriver(PtyDriver):
         Kimi writes ``turn.ended`` to the durable wire transcript before it
         invokes the Stop hook. The hook can occasionally be absent on a
         resumed session, so use that authoritative record to wake the runner.
-        ``completed()`` still validates the turn identity and end reason and
+        ``completed()`` still validates the submission identity and end reason and
         reconstructs the answer from the transcript.
         """
         events = []
         for row in self._rows():
             if row.get("type") == "turn.ended":
                 kind = "interrupt" if row.get("reason") == "cancelled" else "stop"
-                events.append({"kind": kind, "turn_id": self._turn(row.get("turnId")), "text": ""})
+                events.append(
+                    {
+                        "kind": kind,
+                        "submission_id": self._submission_id(row.get("turnId")),
+                        "text": "",
+                    }
+                )
         return events
 
-    def _turn_end_reason(self, turn):
-        """Why *turn* ended according to the transcript, or None if it has not."""
+    def _submission_end_reason(self, submission_id):
+        """Why *submission_id* ended according to the transcript, or None if it has not."""
         reason = None
         for row in self._rows():
-            if row.get("type") == "turn.ended" and self._turn(row.get("turnId")) == turn:
+            if (
+                row.get("type") == "turn.ended"
+                and self._submission_id(row.get("turnId")) == submission_id
+            ):
                 reason = row.get("reason")
         return reason
 
     def completed(self, event):
         super().completed(event)
-        turn = event["turn_id"]
-        if turn is None:
+        submission_id = event["submission_id"]
+        if submission_id is None:
             return False
         text, usage = [], {"input_tokens": 0, "output_tokens": 0}
         ended = False
@@ -310,7 +323,7 @@ class KimiDriver(PtyDriver):
             kind = row.get("type")
             if kind == "context.append_loop_event":
                 loop = row.get("event", {})
-                if self._turn(loop.get("turnId")) != turn:
+                if self._submission_id(loop.get("turnId")) != submission_id:
                     continue
                 if loop.get("type") == "content.part":
                     part = loop.get("part", {})
@@ -334,9 +347,9 @@ class KimiDriver(PtyDriver):
                     usage["cache_write_tokens"] = usage.get("cache_write_tokens", 0) + counts.get(
                         "inputCacheCreation", 0
                     )
-            elif kind == "turn.ended" and self._turn(row.get("turnId")) == turn:
+            elif kind == "turn.ended" and self._submission_id(row.get("turnId")) == submission_id:
                 if row.get("reason") != "completed":
-                    raise RuntimeError(f"Kimi turn ended: {row.get('reason')}")
+                    raise RuntimeError(f"Kimi submission ended: {row.get('reason')}")
                 ended = True
         if not ended:
             return False
@@ -367,7 +380,7 @@ class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
         prompt: str,
         resume_session_id: "str | None",
         prior_session_blob: "bytes | None",
-        max_steps: "int | None",
+        max_turns: "int | None",
     ) -> AttemptResult:
         return run_pty_attempt(
             self,
@@ -375,7 +388,7 @@ class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
             prompt=prompt,
             resume_session_id=resume_session_id,
             prior_session_blob=prior_session_blob,
-            max_steps=max_steps,
+            max_turns=max_turns,
         )
 
     def cli_mode_overlay(self, runtime, state_dir, binary, context_limit):
@@ -424,7 +437,7 @@ class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
         return overlay
 
     def _write_kimi_config(
-        self, config_home, base_url, token, model, max_steps, hooks, *, context_limit=None
+        self, config_home, base_url, token, model, max_turns, hooks, *, context_limit=None
     ):
         # type = "openai" is Kimi's OpenAI Chat Completions protocol, which
         # agproxy_llm already serves unchanged -- the same passthrough route
@@ -456,8 +469,8 @@ class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
             'capabilities = ["tool_use"]',
         ]
         loop_control = []
-        if max_steps is not None:
-            loop_control.append(f"max_steps_per_turn = {int(max_steps)}")
+        if max_turns is not None:
+            loop_control.append(f"max_steps_per_turn = {int(max_turns)}")
         if loop_control:
             lines += ["", "[loop_control]", *loop_control]
         for event, command in hooks:

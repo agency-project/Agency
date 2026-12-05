@@ -184,7 +184,7 @@ class FakeDriver(PtyDriver):
         return b"durable-native-session"
 
 
-def test_codex_transcript_error_keeps_original_turn(runtime, tmp_path):
+def test_codex_transcript_error_keeps_original_submission(runtime, tmp_path):
     driver = driver_for(
         HarnessAdapter.for_config("codex", runtime.agconfig), runtime, tmp_path, None, None, 4
     )
@@ -201,7 +201,7 @@ def test_codex_transcript_error_keeps_original_turn(runtime, tmp_path):
     )
     events = driver.events()
     assert events == [
-        {"kind": "error", "turn_id": "old", "error": "Codex terminal error: bad request"}
+        {"kind": "error", "submission_id": "old", "error": "Codex terminal error: bad request"}
     ]
     assert driver.events() == []
 
@@ -233,7 +233,7 @@ def test_codex_accepts_empty_completion_after_mcp_submission(runtime, tmp_path):
     )
 
     event = driver.events()[0]
-    assert event == {"turn_id": "turn", "kind": "stop", "text": ""}
+    assert event == {"submission_id": "turn", "kind": "stop", "text": ""}
     assert driver.completed(event)
 
 
@@ -249,7 +249,7 @@ def execution(runtime, tmp_path):
     handle.is_paused.return_value = False
     execution.handle = handle
     execution._active = True
-    execution._turn_id = "old-turn"
+    execution._submission_id = "old-turn"
     execution._expected_prompt = "old prompt"
     return execution
 
@@ -261,25 +261,27 @@ def test_terminal_control_characters_cannot_be_injected(execution, text):
 
 
 @pytest.mark.parametrize("state", ["inactive", "paused", "completed"])
-def test_redirect_rejects_unavailable_turn_without_writing(execution, state):
+def test_redirect_rejects_unavailable_submission_without_writing(execution, state):
     if state == "inactive":
         execution._active = False
     elif state == "paused":
         execution.handle.is_paused.return_value = True
     else:
-        execution.driver.pending.append({"kind": "stop", "turn_id": "old-turn", "text": "final"})
+        execution.driver.pending.append(
+            {"kind": "stop", "submission_id": "old-turn", "text": "final"}
+        )
     assert not execution.redirect("replacement")
     execution.handle.write_terminal.assert_not_called()
 
 
-def test_delayed_stop_and_wrong_prompt_do_not_acknowledge_current_turn(execution):
-    execution._turn_id = None
+def test_delayed_stop_and_wrong_prompt_do_not_acknowledge_current_submission(execution):
+    execution._submission_id = None
     execution.driver.pending = [
-        {"kind": "stop", "turn_id": "old-turn", "text": "stale"},
-        {"kind": "submit", "turn_id": "wrong", "prompt": "different"},
+        {"kind": "stop", "submission_id": "old-turn", "text": "stale"},
+        {"kind": "submit", "submission_id": "wrong", "prompt": "different"},
     ]
     execution._poll()
-    assert execution._turn_id is None
+    assert execution._submission_id is None
     assert execution._stop is None
 
 
@@ -292,34 +294,38 @@ def test_codex_acknowledges_prompt_after_composer_trims_trailing_whitespace(exec
     execution.driver.pending = [
         {
             "kind": "submit",
-            "turn_id": "current",
+            "submission_id": "current",
             "prompt": "[Agency run stale]\nRepair the redirect chain",
         },
     ]
     execution._poll()
     assert not execution._acknowledged
     execution.driver.pending = [
-        {"kind": "submit", "turn_id": "current", "prompt": execution._expected_prompt.rstrip()},
+        {
+            "kind": "submit",
+            "submission_id": "current",
+            "prompt": execution._expected_prompt.rstrip(),
+        },
     ]
     execution._poll()
     assert execution._acknowledged
-    assert execution._turn_id == "current"
+    assert execution._submission_id == "current"
 
 
-def test_startup_failure_is_reported_before_any_turn_exists(execution):
-    execution._turn_id = None
-    execution._turn_started = False
-    execution.driver.pending = [{"kind": "error", "turn_id": None, "error": "bad credential"}]
+def test_startup_failure_is_reported_before_any_submission_exists(execution):
+    execution._submission_id = None
+    execution._submission_started = False
+    execution.driver.pending = [{"kind": "error", "submission_id": None, "error": "bad credential"}]
     execution._poll()
     assert execution._failure == "bad credential"
 
 
-def test_turnless_error_cannot_fail_a_replacement_turn(execution):
-    # A delayed error from a retired turn must not kill the redirect that
-    # replaced it, which is still waiting to learn its own turn identity.
-    execution._turn_id = None
-    execution._turn_started = True
-    execution.driver.pending = [{"kind": "error", "turn_id": None, "error": "stale failure"}]
+def test_submissionless_error_cannot_fail_a_replacement_submission(execution):
+    # A delayed error from a retired submission must not kill the redirect that
+    # replaced it, which is still waiting to learn its own submission identity.
+    execution._submission_id = None
+    execution._submission_started = True
+    execution.driver.pending = [{"kind": "error", "submission_id": None, "error": "stale failure"}]
     execution._poll()
     assert execution._failure is None
 
@@ -327,16 +333,20 @@ def test_turnless_error_cannot_fail_a_replacement_turn(execution):
 def test_redirect_interrupts_then_requires_exact_native_ack(execution):
     def write(data):
         if data == b"\x1b":
-            execution.driver.pending.append({"kind": "interrupt", "turn_id": "old-turn"})
+            execution.driver.pending.append({"kind": "interrupt", "submission_id": "old-turn"})
         elif data == b"\r":
             execution.driver.pending += [
-                {"kind": "submit", "turn_id": "new-turn", "prompt": execution._expected_prompt},
-                {"kind": "stop", "turn_id": "old-turn", "text": "stale"},
+                {
+                    "kind": "submit",
+                    "submission_id": "new-turn",
+                    "prompt": execution._expected_prompt,
+                },
+                {"kind": "stop", "submission_id": "old-turn", "text": "stale"},
             ]
 
     execution.handle.write_terminal.side_effect = write
     assert execution.redirect("replacement\nwith second line")
-    assert execution._turn_id == "new-turn"
+    assert execution._submission_id == "new-turn"
     assert execution._stop is None
     calls = [call.args[0] for call in execution.handle.write_terminal.call_args_list]
     assert calls[0] == b"\x1b" and calls[-1] == b"\r"
@@ -348,7 +358,7 @@ def test_completion_can_win_interrupt_race(execution):
     execution.handle.write_terminal.side_effect = lambda _: execution.driver.pending.append(
         {
             "kind": "stop",
-            "turn_id": "old-turn",
+            "submission_id": "old-turn",
             "text": "finished",
         }
     )
@@ -362,7 +372,7 @@ def test_completion_can_win_interrupt_race(execution):
 def test_partial_redirect_reaps_process_before_returning_false(execution, ack_interrupt):
     if ack_interrupt:
         execution.handle.write_terminal.side_effect = lambda data: (
-            execution.driver.pending.append({"kind": "interrupt", "turn_id": "old-turn"})
+            execution.driver.pending.append({"kind": "interrupt", "submission_id": "old-turn"})
             if data == b"\x1b"
             else None
         )
@@ -379,8 +389,8 @@ def test_pty_attempt_registers_controls_and_returns_only_native_completion(execu
     def write(data):
         if data == b"\r":
             execution.driver.pending += [
-                {"kind": "submit", "turn_id": "fresh", "prompt": execution._expected_prompt},
-                {"kind": "stop", "turn_id": "fresh", "text": "native final"},
+                {"kind": "submit", "submission_id": "fresh", "prompt": execution._expected_prompt},
+                {"kind": "stop", "submission_id": "fresh", "text": "native final"},
             ]
 
     handle.write_terminal.side_effect = write
@@ -413,8 +423,8 @@ def test_attempt_deadline_completes_with_captured_stop_text_when_driver_never_co
     def write(data):
         if data == b"\r":
             execution.driver.pending += [
-                {"kind": "submit", "turn_id": "fresh", "prompt": execution._expected_prompt},
-                {"kind": "stop", "turn_id": "fresh", "text": "native final"},
+                {"kind": "submit", "submission_id": "fresh", "prompt": execution._expected_prompt},
+                {"kind": "stop", "submission_id": "fresh", "text": "native final"},
             ]
 
     handle.write_terminal.side_effect = write
@@ -435,7 +445,7 @@ def test_attempt_deadline_completes_even_with_no_stop_event_ever_observed(execut
     def write(data):
         if data == b"\r":
             execution.driver.pending.append(
-                {"kind": "submit", "turn_id": "fresh", "prompt": execution._expected_prompt}
+                {"kind": "submit", "submission_id": "fresh", "prompt": execution._expected_prompt}
             )
 
     handle.write_terminal.side_effect = write
@@ -609,10 +619,10 @@ def test_terminal_confirmation_is_required_before_second_escape(execution):
         if data == b"\x1b":
             escapes.append(data)
             if len(escapes) == 2:
-                execution.driver.pending.append({"kind": "interrupt", "turn_id": "old-turn"})
+                execution.driver.pending.append({"kind": "interrupt", "submission_id": "old-turn"})
         if data == b"\r":
             execution.driver.pending.append(
-                {"kind": "submit", "turn_id": "fresh", "prompt": execution._expected_prompt}
+                {"kind": "submit", "submission_id": "fresh", "prompt": execution._expected_prompt}
             )
 
     execution.handle.write_terminal.side_effect = write
@@ -622,7 +632,7 @@ def test_terminal_confirmation_is_required_before_second_escape(execution):
 
 
 @pytest.mark.parametrize("name", ["codex", "grok"])
-def test_driver_fences_native_turns_and_rejects_child_events(name, runtime, tmp_path):
+def test_driver_fences_native_submissions_and_rejects_child_events(name, runtime, tmp_path):
     driver = driver_for(
         HarnessAdapter.for_config(name, runtime.agconfig), runtime, tmp_path, None, None, None
     )
@@ -644,7 +654,7 @@ def test_driver_fences_native_turns_and_rejects_child_events(name, runtime, tmp_
         child = {**payload, "subagentType": "child", "sessionId": "child-s"}
     (tmp_path / "events/1.json").write_text(json.dumps(child))
     (tmp_path / "events/2.json").write_text(json.dumps(payload))
-    assert driver.events() == [{"kind": "submit", "turn_id": "t", "prompt": "prompt"}]
+    assert driver.events() == [{"kind": "submit", "submission_id": "t", "prompt": "prompt"}]
     assert driver.session_id == "s"
 
 
@@ -657,7 +667,7 @@ def test_driver_requires_matching_complete_native_record_and_ignores_partial_tai
     )
     path = tmp_path / "transcript.jsonl"
     driver.transcript_path = path
-    event = {"kind": "stop", "turn_id": "t", "text": "clipped"}
+    event = {"kind": "stop", "submission_id": "t", "text": "clipped"}
 
     def complete(turn):
         if name == "codex":
@@ -698,7 +708,7 @@ def test_grok_full_answer_is_read_from_committed_updates_not_clipped_stop_hook(r
         },
     ]
     driver.transcript_path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
-    event = {"kind": "stop", "turn_id": "t", "text": "clipped"}
+    event = {"kind": "stop", "submission_id": "t", "text": "clipped"}
     assert driver.completed(event)
     assert event["text"] == text
     assert (event["input_tokens"], event["output_tokens"]) == (10, 20)
@@ -767,7 +777,7 @@ def test_grok_interrupt_accepts_an_already_cleared_input(runtime, tmp_path):
         HarnessAdapter.for_config("grok", runtime.agconfig), runtime, tmp_path, None, None, None
     )
     driver._last_prompt = "[Agency run test]\nprevious prompt"
-    driver._last_turn_id = "turn"
+    driver._last_submission_id = "turn"
     handle = SimpleNamespace(
         terminal_screen=lambda: (["│ ❯   │"], 4, 0, 1),
         write_terminal=Mock(),
@@ -784,12 +794,12 @@ def test_grok_interrupt_accepts_an_already_cleared_input(runtime, tmp_path):
     handle.write_terminal.assert_not_called()
 
 
-def test_grok_empty_composer_is_not_interrupt_evidence_while_the_turn_runs(runtime, tmp_path):
+def test_grok_empty_composer_is_not_interrupt_evidence_while_the_submission_runs(runtime, tmp_path):
     driver = driver_for(
         HarnessAdapter.for_config("grok", runtime.agconfig), runtime, tmp_path, None, None, None
     )
     driver._last_prompt = "[Agency run test]\nprevious prompt"
-    driver._last_turn_id = "turn"
+    driver._last_submission_id = "turn"
     running = [
         "  ⠙ Waiting for response… 0.2s   [stop]",
         "  ╭──────╮",
@@ -906,16 +916,16 @@ def test_opencode_acknowledges_native_trailing_whitespace(execution, suffix):
     execution.driver.name = "opencode"
     execution.driver.prompt_matches = OpencodeDriver.prompt_matches.__get__(execution.driver)
     execution._expected_prompt = "[Agency run test]\ncurrent instruction"
-    execution._turn_id = None
+    execution._submission_id = None
     execution.driver.pending = [
         {
             "kind": "submit",
-            "turn_id": "current",
+            "submission_id": "current",
             "prompt": execution._expected_prompt + suffix,
         }
     ]
     execution._poll()
-    assert execution._turn_id == "current"
+    assert execution._submission_id == "current"
 
 
 @pytest.mark.parametrize("cursor_in_composer", [True, False])
@@ -924,7 +934,7 @@ def test_grok_interrupt_clears_collapsed_multiline_paste(runtime, tmp_path, curs
         HarnessAdapter.for_config("grok", runtime.agconfig), runtime, tmp_path, None, None, None
     )
     driver._last_prompt = "\n".join(["[Agency run test]"] + ["previous line"] * 10)
-    driver._last_turn_id = "turn"
+    driver._last_submission_id = "turn"
     lines = [
         "╭──────────────────────╮",
         "│ ❯ [Pasted: 11 lines]  │",
@@ -998,8 +1008,8 @@ def test_cow_success_closes_pty_at_invocation_boundary(runtime, tmp_path, monkey
     def write(data):
         if data == b"\r":
             execution.driver.pending += [
-                {"kind": "submit", "turn_id": "turn", "prompt": execution._expected_prompt},
-                {"kind": "stop", "turn_id": "turn", "text": "done"},
+                {"kind": "submit", "submission_id": "turn", "prompt": execution._expected_prompt},
+                {"kind": "stop", "submission_id": "turn", "text": "done"},
             ]
 
     handle.write_terminal.side_effect = write
@@ -1033,7 +1043,7 @@ def test_codex_reports_failed_task_complete_without_waiting_for_stop_hook(runtim
     assert events == [
         {
             "kind": "error",
-            "turn_id": "failed-turn",
+            "submission_id": "failed-turn",
             "error": "Codex terminal error: {'message': 'model configuration rejected'}",
         }
     ]
@@ -1070,8 +1080,8 @@ def test_retained_unified_pty_prepares_once_and_reuses_handle(runtime, tmp_path,
     def write(data):
         if data == b"\r":
             driver.pending += [
-                {"kind": "submit", "turn_id": "turn", "prompt": execution._expected_prompt},
-                {"kind": "stop", "turn_id": "turn", "text": "done"},
+                {"kind": "submit", "submission_id": "turn", "prompt": execution._expected_prompt},
+                {"kind": "stop", "submission_id": "turn", "text": "done"},
             ]
 
     handle.write_terminal.side_effect = write
@@ -1110,8 +1120,8 @@ def _retained_execution_writing_cli_log(runtime, tmp_path, monkeypatch, lines_pe
             with driver.cli_log_path.open("a") as log:
                 log.write(next(lines))
             driver.pending += [
-                {"kind": "submit", "turn_id": "turn", "prompt": execution._expected_prompt},
-                {"kind": "stop", "turn_id": "turn", "text": "done"},
+                {"kind": "submit", "submission_id": "turn", "prompt": execution._expected_prompt},
+                {"kind": "stop", "submission_id": "turn", "text": "done"},
             ]
 
     handle.write_terminal.side_effect = write

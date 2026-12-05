@@ -21,7 +21,7 @@ from agency.observability.agwebui import agwebui
 | `flush(timeout_s=None)` | Blocks flushing SQLite; returns None. **timeout_s is currently ignored.** |
 | `shutdown(wait=True, timeout_s=None)` | Stops admission and drains accepted work; returns None. With wait false returns before drain. Wait timeout can raise TimeoutError without undoing shutdown; scheduler callbacks force nonwaiting to avoid joining their own thread. Worker teardown can outlast the supplied timeout; not a hard overall deadline. Singleton remains stopped; later get_orchestrator does not restart it. |
 | `change_config(config)` | Retains config, validates engine ceiling, cascades logger/resource settings; returns None. Doesn't resize the original worker executor. |
-| `submit(ag, skill, skill_input, max_steps=None)` | Advanced equivalent of Agent.run, pending agdata with scheduler acknowledgement. Outer input must be agdata, positive step budget if supplied; stopped process raises RuntimeError. |
+| `submit(ag, skill, skill_input, max_turns=None)` | Advanced equivalent of Agent.run, pending agdata with scheduler acknowledgement. Outer input must be agdata, positive turn budget if supplied; stopped process raises RuntimeError. |
 | `submit_context_message(ag, message)` | Advanced Agent.queue_message operation; returns None. |
 | `redirect_request(ag, request_id, message)` | Returns bool for request delivery, unlike Agent.redirect this low-level call has no queued-message fallback. |
 | `cancel_request(ag, future)` | Marks an owned request and returns its active engine or None; Agent.cancel performs the follow-up best-effort engine cancellation. Use original Agent handle API in applications. |

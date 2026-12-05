@@ -181,7 +181,7 @@ def main():
         prepare_workspace(actor, task)
         # Dataset rows can contain CRLF, which the terminal harness rejects.
         issue = task["problem_statement"].replace("\r\n", "\n").replace("\r", "\n")
-        result = actor.run(skill, agdata(issue=issue), max_steps=50)
+        result = actor.run(skill, agdata(issue=issue), max_turns=50)
         report = wait_for_report(actor, result, args.timeout, directory / "agent-result.json")
         patch = extract_patch(actor)
         (directory / "prediction.patch").write_text(patch)

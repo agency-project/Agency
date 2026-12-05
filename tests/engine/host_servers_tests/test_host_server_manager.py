@@ -524,10 +524,12 @@ def test_daemon_pings_reach_the_interaction_server_without_an_attempt_token():
             ping = lambda event_type, **payload: client.post(  # noqa: E731
                 "/interaction/daemon_ping", json={"type": event_type, "payload": payload}
             )
-            assert ping("harness_bootstrap_progress", step="installing", ok=None).status_code == 200
+            assert (
+                ping("harness_bootstrap_progress", stage="installing", ok=None).status_code == 200
+            )
             assert manager.interaction_server.bootstrap_failure is None
             assert (
-                ping("harness_bootstrap_progress", step="pip failed", ok=False).status_code == 200
+                ping("harness_bootstrap_progress", stage="pip failed", ok=False).status_code == 200
             )
             assert manager.interaction_server.bootstrap_failure == "pip failed"
             assert ping("harness_daemon_started", engine="agent-1").status_code == 200

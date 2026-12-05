@@ -770,7 +770,7 @@ def test_websocket_update_config_writes_command_file(server):
                 {
                     "type": "update_config",
                     "agname": "alex_0000",
-                    "config": {"agskill": {"react_max_steps": 5}},
+                    "config": {"agskill": {"react_max_turns": 5}},
                 }
             )
         )
@@ -781,7 +781,7 @@ def test_websocket_update_config_writes_command_file(server):
         {
             "type": "update_config",
             "agname": "alex_0000",
-            "config": {"agskill": {"react_max_steps": 5}},
+            "config": {"agskill": {"react_max_turns": 5}},
         }
     ]
 
@@ -794,7 +794,7 @@ def test_websocket_update_config_all_writes_command_file(server):
             json.dumps(
                 {
                     "type": "update_config_all",
-                    "config": {"agskill": {"react_max_steps": 9}},
+                    "config": {"agskill": {"react_max_turns": 9}},
                 }
             )
         )
@@ -805,7 +805,7 @@ def test_websocket_update_config_all_writes_command_file(server):
         {
             "type": "update_config_all",
             "agname": None,
-            "config": {"agskill": {"react_max_steps": 9}},
+            "config": {"agskill": {"react_max_turns": 9}},
         }
     ]
 
@@ -927,7 +927,7 @@ def test_agent_detail_endpoint_reads_selected_agent_database(server):
     agent_path = run_dir / "LateAgent_data.sqlite3"
     agent_logger = _make_data_logger(agent_path)
     agent_logger.record_event(
-        "agent_config", {"agskill": {"react_max_steps": 7}}, update_latest_snapshot=True
+        "agent_config", {"agskill": {"react_max_turns": 7}}, update_latest_snapshot=True
     )
     # One exchange's response chain, matching record_llm_exchange()'s real
     # behavior, with the metadata block carrying the token counts and a
@@ -955,7 +955,7 @@ def test_agent_detail_endpoint_reads_selected_agent_database(server):
     response = client.get("/api/agents/LateAgent")
     assert response.status_code == 200
     detail = response.json()
-    assert detail["config"]["agskill"]["react_max_steps"] == 7
+    assert detail["config"]["agskill"]["react_max_turns"] == 7
     # The two llm_block rows share call_label=None and default to
     # role="assistant", so they get reconstructed and grouped into one
     # message (see _reconstruct_in_progress_messages) -- the metadata block

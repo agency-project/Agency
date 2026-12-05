@@ -40,7 +40,7 @@ def _route_unit_execution_stubs_through_agent_engine(monkeypatch):
         skill_input,
         resource_pool,
         sandbox,
-        max_steps=None,
+        max_turns=None,
         is_cancelled=lambda: False,
         request_id=None,
         claim_completion=lambda: True,
@@ -54,13 +54,13 @@ def _route_unit_execution_stubs_through_agent_engine(monkeypatch):
                 skill_input=skill_input,
                 resource_pool=resource_pool,
                 sandbox=sandbox,
-                max_steps=max_steps,
+                max_turns=max_turns,
                 is_cancelled=is_cancelled,
                 request_id=request_id,
                 claim_completion=claim_completion,
             )
         output, updated_context, _delta = stub(
-            self._agent, context, skill_input, max_steps=max_steps
+            self._agent, context, skill_input, max_turns=max_turns
         )
         context.set_transcript(updated_context.get_resolved_transcript())
         context.harness_sessions = updated_context.harness_sessions
@@ -125,7 +125,7 @@ def test_run_returns_pending_bare_agdata():
     no wrapper object."""
     skill = agskill(name="s", prompt="")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         return agdata(done=True), prev_ctx, []
 
     skill._test_execute = fake_execute_react
@@ -139,7 +139,7 @@ def test_run_returns_pending_bare_agdata():
 def test_run_calls_named_agskill():
     called = []
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         called.append(inp.to_dict())
         return agdata(done=True), prev_ctx, []
 
@@ -157,7 +157,7 @@ def test_run_retains_and_reuses_injected_sandbox():
     seen = []
 
     class FakeSkill:
-        def run(self, ag, skill_input, max_steps=None):
+        def run(self, ag, skill_input, max_turns=None):
             seen.append(ag.sandbox)
             return agdata(done=True)
 
@@ -185,7 +185,7 @@ def test_scheduled_run_creates_sandbox_facade_with_output_mount(monkeypatch, tmp
 
     skill = agskill(name="s", prompt="")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         return agdata(done=True), prev_ctx, []
 
     skill._test_execute = fake_execute_react
@@ -257,24 +257,24 @@ def test_run_dispatches_to_agent_engine(harness_name, monkeypatch):
     ag.sandbox = sandbox
     monkeypatch.setattr("agency.orchestrator.orchestrator.AgentEngine", FakeAgentEngine)
 
-    result = ag.run(skill, agdata(task="go"), max_steps=7)
+    result = ag.run(skill, agdata(task="go"), max_turns=7)
 
     assert result.done is True
     assert len(calls) == 1
     assert calls[0]["skill"] is skill
     assert calls[0]["skill_input"].to_dict() == {"task": "go"}
     assert calls[0]["sandbox"] is sandbox
-    assert calls[0]["max_steps"] == 7
+    assert calls[0]["max_turns"] == 7
     assert isinstance(ag.engine, FakeAgentEngine)
 
 
-@pytest.mark.parametrize("max_steps", [0, -1, 1.5, "2", True, False])
-def test_run_rejects_invalid_max_steps(max_steps):
+@pytest.mark.parametrize("max_turns", [0, -1, 1.5, "2", True, False])
+def test_run_rejects_invalid_max_turns(max_turns):
     skill = agskill(name="s", prompt="")
     ag = agent(agconfig=_llm_agconfig({"api_key": "k", "model": ""}))
 
-    with pytest.raises(ValueError, match="max_steps must be a positive integer or None"):
-        ag.run(skill, agdata(task="go"), max_steps=max_steps)
+    with pytest.raises(ValueError, match="max_turns must be a positive integer or None"):
+        ag.run(skill, agdata(task="go"), max_turns=max_turns)
 
 
 # ---------------------------------------------------------------------------
@@ -285,7 +285,7 @@ def test_run_rejects_invalid_max_steps(max_steps):
 def test_history_updated_after_run():
     skill = agskill(name="s", prompt="")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         new_msgs = list(prev_ctx.get_resolved_transcript()) + [
             {"role": "user", "content": inp.to_json()},
             {"role": "assistant", "content": "{}"},
@@ -310,7 +310,7 @@ def test_sequential_calls_serialize_via_history_chain():
     def make_skill(name):
         sk = agskill(name, "")
 
-        def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+        def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
             with lock:
                 order.append(name)
             new_msgs = list(prev_ctx.get_resolved_transcript()) + [
@@ -338,7 +338,7 @@ def test_history_passed_to_agskill():
 
     received = {}
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         received["hist"] = prev_ctx
         return agdata(), prev_ctx, []
 
@@ -360,7 +360,7 @@ def test_skill_add_host_mcp_tools_used_in_run():
     skill = agskill("s", "", add_host_mcp_tools=[t])
     captured = {}
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         captured["host_mcp_tools"] = skill.host_mcp_tools
         return agdata(), prev_ctx, []
 
@@ -379,7 +379,7 @@ def test_skill_add_host_mcp_tools_used_in_run():
 
 def test_run_returns_direct_answer_from_engine():
     skill = agskill(name="qa", prompt="Answer questions.")
-    skill._test_execute = lambda ag, context, inp, max_steps=None: (
+    skill._test_execute = lambda ag, context, inp, max_turns=None: (
         agdata(result='{"answer": "Paris"}'),
         context,
         [],
@@ -403,10 +403,10 @@ def test_multiple_agskills_coexist():
     skill_a = agskill("a", "")
     skill_b = agskill("b", "")
 
-    def fake_a(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_a(ag, prev_ctx, inp, max_turns=None, **_):
         return agdata(from_skill="a"), prev_ctx, []
 
-    def fake_b(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_b(ag, prev_ctx, inp, max_turns=None, **_):
         return agdata(from_skill="b"), prev_ctx, []
 
     skill_a._test_execute = fake_a
@@ -480,7 +480,7 @@ def test_fork_waits_for_inflight_task():
     """agent.fork(src) blocks until src's current task finishes before copying history."""
     skill = agskill("s", "")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         new_ctx = agcontext.from_messages([{"role": "user", "content": str(inp.v)}])
         return agdata(v=inp.v), new_ctx, []
 
@@ -502,7 +502,7 @@ def test_fork_waits_for_inflight_task():
 def test_fork_runs_do_not_update_parent_history():
     skill = agskill("s", "")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         new_ctx = agcontext.from_messages([{"role": "user", "content": "fork_msg"}])
         return agdata(ok=True), new_ctx, []
 
@@ -533,7 +533,7 @@ def test_fork_runs_in_parallel():
     barrier = threading.Barrier(3)
     skill = agskill("s", "")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         barrier.wait(timeout=60)
         return agdata(n=inp.n), prev_ctx, []
 
@@ -548,7 +548,7 @@ def test_fork_sees_parent_history_at_fork_time():
     seen = {}
     skill = agskill("s", "")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         seen["hist"] = list(prev_ctx.get_resolved_transcript())
         return agdata(), prev_ctx, []
 
@@ -574,7 +574,7 @@ def test_run_accepts_pending_agdata_as_input():
 
     skill = agskill("s", "")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         received["inp"] = inp.to_dict()
         return agdata(ok=True), prev_ctx, []
 
@@ -598,7 +598,7 @@ def test_run_resolves_list_of_pending_in_input():
 
     skill = agskill("s", "")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         received["items"] = inp.items
         return agdata(ok=True), prev_ctx, []
 
@@ -622,7 +622,7 @@ def test_chained_run_output_as_next_input():
     skill = agskill("s", "")
     received_inputs = []
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         received_inputs.append(dict(inp._data))
         return agdata(done=True), prev_ctx, []
 
@@ -813,7 +813,7 @@ def test_save_and_load_restores_history_and_filesystem(tmp_path, monkeypatch):
 
     skill_write = agskill(name="write", prompt="")
 
-    def fake_write(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_write(ag, prev_ctx, inp, max_turns=None, **_):
         new_ctx = agcontext.from_messages([{"role": "assistant", "content": "42"}])
         return agdata(answer="42"), new_ctx, []
 
@@ -955,7 +955,7 @@ def test_save_scrubs_and_load_restamps_owner_pid_label(tmp_path, monkeypatch):
 
     skill_write = agskill(name="write", prompt="")
 
-    def fake_write(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_write(ag, prev_ctx, inp, max_turns=None, **_):
         ag.sandbox.write_file("/workspace/id.txt", f"{inp.agname}\n")
         # This execution double bypasses AgentEngine's transaction commit.
         ag.sandbox.commit()
@@ -1002,7 +1002,7 @@ def test_save_all_and_load_all(tmp_path, monkeypatch):
 
     skill_write = agskill(name="write", prompt="")
 
-    def fake_write(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_write(ag, prev_ctx, inp, max_turns=None, **_):
         ag.sandbox.write_file("/workspace/id.txt", f"{inp.agname}\n")
         return agdata(ok=True), prev_ctx, []
 
@@ -1045,7 +1045,7 @@ def test_load_all_skips_already_live_agent(tmp_path, monkeypatch):
 
     skill = agskill(name="s", prompt="")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         return agdata(ok=True), prev_ctx, []
 
     skill._test_execute = fake_execute_react
@@ -1090,7 +1090,7 @@ def test_load_raises_if_agname_already_live(tmp_path, monkeypatch):
 
     skill = agskill(name="s", prompt="")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         return agdata(done=True), prev_ctx, []
 
     skill._test_execute = fake_execute_react
@@ -1169,7 +1169,7 @@ def test_skill_error_recorded_when_skill_returns_error():
     """skill_error is recorded when the skill returns agerror(...)."""
     skill = agskill(name="s", prompt="")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         return agerror("something went wrong"), prev_ctx, []
 
     skill._test_execute = fake_execute_react
@@ -1183,7 +1183,7 @@ def test_skill_success_recorded_on_success():
     """skill_success is recorded when the skill returns without error."""
     skill = agskill(name="s", prompt="")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         return agdata(answer="ok"), prev_ctx, []
 
     skill._test_execute = fake_execute_react
@@ -1197,7 +1197,7 @@ def test_skill_error_recorded_on_skill_exception():
     """skill_error is recorded when the skill raises an unexpected exception."""
     skill = agskill(name="s", prompt="")
 
-    def fake_execute_react(ag, prev_ctx, inp, max_steps=None, **_):
+    def fake_execute_react(ag, prev_ctx, inp, max_turns=None, **_):
         raise RuntimeError("unexpected crash")
 
     skill._test_execute = fake_execute_react

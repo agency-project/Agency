@@ -2,8 +2,8 @@
 
 live_full_loop.py runs ONE attempt per (harness, backend) cell. What that
 cannot show is whether a second invocation on the same conversation actually
-resumes: the same native session, the first turn's history inside the second
-model request, and file state written in the first turn still readable in the
+resumes: the same native session, the first step's history inside the second
+model request, and file state written in the first step still readable in the
 second. This file closes that gap -- the functional core of the retired
 AGENCY_HOST_LUNA_E2E host suite (minus its ZFS/CRIU checkpoint assertions,
 which need a rootful ZFS host and stay with the sandbox test suite).
@@ -11,7 +11,7 @@ which need a rootful ZFS host and stay with the sandbox test suite).
 Like the other live files these spend real tokens, are never collected by the
 default suite (live_*.py), and each cell skips without its backend's
 credentials or its harness CLI. A harness whose second request provably drops
-the first turn's context fails its cell.
+the first step's context fails its cell.
 
 Usage:
     AGENCY_TMP_ROOT=/tmp/agency-1000 python -m pytest tests/live/live_continuity.py
@@ -71,7 +71,7 @@ def _harness_binary(harness):
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_live_second_invocation_resumes_the_first(harness, product_sandbox, live_target, tmp_path):
     """Two attempts on one conversation: the second must carry the first's
-    session identity and history, and file state written in the first turn
+    session identity and history, and file state written in the first step
     must still be readable in the second."""
     backend_name = live_target.backend
     cfg = _backend_config(live_target.backend, live_target.model)
@@ -162,7 +162,7 @@ def test_live_second_invocation_resumes_the_first(harness, product_sandbox, live
             harness,
             agconfig=config,
         )
-        for turn, (marker, instruction) in enumerate(
+        for step, (marker, instruction) in enumerate(
             (
                 (
                     marker_first,
@@ -182,9 +182,9 @@ def test_live_second_invocation_resumes_the_first(harness, product_sandbox, live
             request = HarnessAttemptRequest(
                 harness=harness,
                 prompt=PromptPayload(_INSTRUCTION, instruction),
-                request_id=f"live-cont-{turn}",
+                request_id=f"live-cont-{step}",
                 attempt_token=token,
-                max_steps=8,
+                max_turns=8,
                 resume_session_id=prior.session_id if prior else None,
                 prior_session_blob_b64=prior.session_blob_b64 if prior else None,
             )
@@ -192,11 +192,11 @@ def test_live_second_invocation_resumes_the_first(harness, product_sandbox, live
                 worker = threading.Thread(target=run, args=([client], request), daemon=True)
                 worker.start()
                 worker.join(840)
-            assert not worker.is_alive(), f"{harness}->{backend_name}: turn {turn} did not finish"
+            assert not worker.is_alive(), f"{harness}->{backend_name}: step {step} did not finish"
             assert not errors, errors
             result = results[-1]
-            assert result.ok, f"{harness}->{backend_name} turn {turn}: {result.error_message}"
-            assert result.final_text, f"{harness}->{backend_name} turn {turn}: no final text"
+            assert result.ok, f"{harness}->{backend_name} step {step}: {result.error_message}"
+            assert result.final_text, f"{harness}->{backend_name} step {step}: no final text"
             if prior:
                 assert result.session_id == prior.session_id, (
                     f"{harness}->{backend_name}: second invocation created a new session "
@@ -204,12 +204,12 @@ def test_live_second_invocation_resumes_the_first(harness, product_sandbox, live
                 )
             prior = result
             manager.clear_attempt_token(token)
-        # The second turn's model request carries the first turn's marker:
+        # The second step's model request carries the first step's marker:
         # the conversation resumed, not restarted.
         assert len(dispatched) >= 2, "fewer than two model requests were dispatched"
         second_text = json.dumps(dispatched[-1]["messages"])
         assert marker_first in second_text or marker_second in second_text, (
-            f"{harness}->{backend_name}: the second request carries neither turn's "
+            f"{harness}->{backend_name}: the second request carries neither step's "
             "instruction -- history did not resume"
         )
         # Session identity was present on every request. Stability is only
@@ -224,10 +224,10 @@ def test_live_second_invocation_resumes_the_first(harness, product_sandbox, live
             assert prompt_cache.resolved_affinity_key(envelope, None), (
                 f"{harness}->{backend_name}: a request carried no session identity"
             )
-        # File state from the first turn is still present in the sandbox.
+        # File state from the first step is still present in the sandbox.
         out, rc = sandbox.exec("cat /workspace/continuity-state.txt", workdir="/", timeout=60)
         assert rc == 0, out
-        assert marker_first in out, f"first turn's file state was lost: {out!r}"
+        assert marker_first in out, f"first step's file state was lost: {out!r}"
     finally:
         if worker is not None and worker.is_alive():
             try:

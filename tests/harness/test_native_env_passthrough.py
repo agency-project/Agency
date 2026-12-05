@@ -73,7 +73,7 @@ def _run_attempt(monkeypatch, tmp_path, config):
         sandbox=_FakeSandbox(),
     )
     result = adapter.run_daemon_attempt(
-        runtime, prompt="hi", resume_session_id=None, prior_session_blob=None, max_steps=None
+        runtime, prompt="hi", resume_session_id=None, prior_session_blob=None, max_turns=None
     )
     assert result.ok
     return captured

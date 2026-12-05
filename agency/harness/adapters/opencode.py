@@ -24,7 +24,7 @@ class OpencodeDriver(PtyDriver):
     name = "opencode"
     confirm_interrupt = True
 
-    def _configure(self, adapter, runtime, max_steps):
+    def _configure(self, adapter, runtime, max_turns):
         self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
         plugin = adapter._write_agpolicy_plugin(self.root)
         adapter._seed_config_dependencies(Path(self.env["XDG_CONFIG_HOME"]) / "opencode")
@@ -34,7 +34,7 @@ class OpencodeDriver(PtyDriver):
             runtime.token,
             runtime.model or "default",
             plugin,
-            max_steps,
+            max_turns,
             has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
             context_limit=self.context_limit,
         )
@@ -130,7 +130,7 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
         prompt: str,
         resume_session_id: "str | None",
         prior_session_blob: "bytes | None",
-        max_steps: "int | None",
+        max_turns: "int | None",
     ) -> AttemptResult:
         return run_pty_attempt(
             self,
@@ -138,7 +138,7 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
             prompt=prompt,
             resume_session_id=resume_session_id,
             prior_session_blob=prior_session_blob,
-            max_steps=max_steps,
+            max_turns=max_turns,
         )
 
     def cli_mode_overlay(self, runtime, state_dir, binary, context_limit):
@@ -202,7 +202,7 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
         token: str,
         model: str,
         plugin_path,
-        max_steps: "int | None",
+        max_turns: "int | None",
         *,
         has_sandbox_mcp_tools: bool = False,
         context_limit: "int | None" = None,
@@ -219,8 +219,8 @@ class OpenCodeAdapter(ChatCompletionsProtocol, HarnessAdapter):
                 "plugin": [f"file://{plugin_path}"],
             }
         )
-        if max_steps is not None:
-            config["agent"]["build"] = {"steps": max_steps}
+        if max_turns is not None:
+            config["agent"]["build"] = {"steps": max_turns}
         # The Agency MCP servers, in OpenCode's own dialect (1.19.x maps
         # server names directly under `mcp`, each discriminated on `type`).
         # oauth: false keeps its OAuth auto-detection off the bearer header.

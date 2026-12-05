@@ -116,7 +116,7 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
             # Whether the daemon may pip-install a missing required package
             # into itself: only the unpinned default ("python3") interpreter
             # is allowed to self-heal that way -- see HarnessManager's own
-            # bootstrap step in harness/daemon.py.
+            # bootstrap stage in harness/daemon.py.
             "harness_python_path": agconfig.sandbox.harness_python_path,
             "env_vars": dict(agconfig.sandbox.env_vars),
             "harness_api_ports": list(agconfig.sandbox.harness_api_ports),
@@ -155,7 +155,7 @@ def _package_bootstrap_command(
     `agency` is already a given.
 
     Pings the host's existing `/interaction/daemon_ping` over `--host-uds` at each
-    step (pure stdlib HTTP-over-AF_UNIX -- no `httpx`, since nothing from
+    stage (pure stdlib HTTP-over-AF_UNIX -- no `httpx`, since nothing from
     `agency` is importable yet either): both to print a live "still
     booting, here's what" line in place of the old silent wait (previously
     visible only via the daemon log's tail, and only after a timeout), and
@@ -174,12 +174,12 @@ def _package_bootstrap_command(
         "        self.sock.settimeout(self.timeout)\n"
         "        self.sock.connect(HOST_UDS)\n"
         "\n"
-        "def ping(step, ok=True):\n"
+        "def ping(stage, ok=True):\n"
         "    mark = '▶' if ok is None else ('✓' if ok else '✗')\n"
         "    body = json.dumps({\n"
         "        'type': 'harness_bootstrap_progress',\n"
-        "        'payload': {'engine': ENGINE, 'step': step, 'ok': ok},\n"
-        "        'term_message': f'[{ENGINE}] BOOT {mark}   {step}',\n"
+        "        'payload': {'engine': ENGINE, 'stage': stage, 'ok': ok},\n"
+        "        'term_message': f'[{ENGINE}] BOOT {mark}   {stage}',\n"
         "        'print_to_terminal': True,\n"
         "    }).encode()\n"
         "    try:\n"
@@ -496,7 +496,7 @@ def ensure_harness_daemon(
         f"--config-json {shlex.quote(config_json)}"
     )
     # `exec > log 2>&1` (redirecting the launch shell's own fds) rather than
-    # a trailing `> log 2>&1` on one command -- the bootstrap step must land
+    # a trailing `> log 2>&1` on one command -- the bootstrap stage must land
     # in the same log a ready-timeout tails, and it runs as its own command
     # ahead of the final `exec` into the daemon module. `export` (not a bare
     # assignment) is what makes PYTHONPATH -- a variable that, unlike PATH,

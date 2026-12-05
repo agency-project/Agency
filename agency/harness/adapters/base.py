@@ -180,7 +180,7 @@ class HarnessAdapter:
         prompt: str,
         resume_session_id: "str | None",
         prior_session_blob: "bytes | None",
-        max_steps: "int | None",
+        max_turns: "int | None",
     ) -> AttemptResult:
         """Run one CLI attempt through the narrow sandbox-daemon seam."""
         raise NotImplementedError
