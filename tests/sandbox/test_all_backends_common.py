@@ -35,8 +35,12 @@ from tests.sandbox.conftest import (
 # ---------------------------------------------------------------------------
 
 # A busy loop that stamps the time into a file: lets a test observe, from
-# inside the sandbox only, whether a background process is still running.
-_HEARTBEAT_LOOP = "while true; do date +%s%N > /workspace/{name}; sleep 0.2; done"
+# inside the sandbox only, whether a background process is still running. Each
+# stamp is renamed into place, so a kill mid-write never leaves the file empty.
+_HEARTBEAT_LOOP = (
+    "while true; do date +%s%N > /workspace/{name}.writing"
+    " && mv /workspace/{name}.writing /workspace/{name}; sleep 0.2; done"
+)
 
 
 class _Box:

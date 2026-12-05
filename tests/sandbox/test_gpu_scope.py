@@ -16,6 +16,7 @@ import pytest
 
 from agency.sandbox import gpu_scope
 from agency.sandbox.gpu_scope import gpu_device_paths, hidden_gpu_device_paths
+from tests.product_space import CONTAINER_SANDBOXES
 
 
 class TestGpuDevicePaths:
@@ -395,7 +396,7 @@ class TestContainerScopeFlags:
         monkeypatch.setattr(container, "_apparmor_is_enabled", lambda: False)
         assert container._gpu_scope_flags("docker") == ["--cap-add=SYS_ADMIN"]
 
-    @pytest.mark.parametrize("runtime", ["docker", "podman"])
+    @pytest.mark.parametrize("runtime", CONTAINER_SANDBOXES)
     def test_a_host_without_per_gpu_nodes_adds_nothing(self, runtime, monkeypatch):
         from agency.sandbox import container
 
@@ -441,6 +442,21 @@ class TestChrootJailSetup:
         ]
         assert len(removed) == 1
         assert lines.index(removed[0]) < lines.index(self._bound(lines)[0])
+
+    @pytest.mark.parametrize("every_gpu", [False, True])
+    @pytest.mark.parametrize("gpu_ids", [[], [0]])
+    def test_a_host_without_per_gpu_nodes_binds_and_removes_no_gpu_node(
+        self, every_gpu, gpu_ids, monkeypatch
+    ):
+        from agency.sandbox import chroot
+
+        backend = _backend_with_fake_nodes("chroot", monkeypatch, nodes=())
+        backend._real_gpu_ids = gpu_ids
+        lines = backend._setup_lines(every_gpu=every_gpu)
+        bound = {line.split()[2] for line in lines if line.startswith("mount --bind ")}
+        always_bound = {f"/dev/{name}" for name in chroot._CHROOT_DEV_FILES}
+        assert bound <= always_bound
+        assert not [line for line in lines if line.startswith("rm -f ")]
 
     def test_a_detached_launch_uses_the_every_gpu_jail(self, backend, monkeypatch):
         calls = []
