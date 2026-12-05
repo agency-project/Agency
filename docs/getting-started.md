@@ -23,8 +23,7 @@ assertions, and returns a summary. The native harness is included with Agency.
   missing Python dependencies inside it, and contact the model provider.
 
 The example explicitly uses `sandboxconfig(gpu_passthrough=False)`, so no GPU
-or GPU container toolkit is required. ZFS, CRIU, and `agency setup-host` are
-optional checkpoint features and are unnecessary here.
+or GPU container toolkit is required.
 
 ## Install from source
 

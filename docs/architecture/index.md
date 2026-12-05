@@ -16,7 +16,6 @@ The source package lives in `agency/` at the repository root. These pages follow
 | [`agency/llm/`](llm.md) | Provider selection and translation between Agency messages and provider protocols. |
 | [`agency/sandbox/`](sandbox.md) | Runtime backends, filesystem access, resource limits and checkpoints. |
 | [`agency/observability/`](observability.md) | Event storage, profiling, trajectory reconstruction and the Web UI. |
-| [`agency/host/`](host.md) | Explicit machine provisioning and validated runtime profiles. |
 | [`agency/utils/`](utils.md) | Python workflow helpers and shared runtime utilities. |
 
 Nested directories are described on their parent package's page. The modules directly under `agency/` define the public objects that connect these packages.

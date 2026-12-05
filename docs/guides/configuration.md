@@ -169,5 +169,3 @@ to provide project dependencies. The default is `docker.io/library/python:3.12-s
 
 - [Configuration and resources example](../../examples/06_configuration_and_resources.py):
   resource limits, concurrency settings, and updating an agent's configuration.
-- [Optional Ubuntu host setup](host-setup.md): ZFS checkpoints and CRIU resume.
-  Ordinary container runs use image checkpoints and need no `setup-host` command.

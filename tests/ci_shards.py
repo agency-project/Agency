@@ -42,7 +42,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
     # The remaining sandbox files, in two halves. The first is the
     # mock-heavy container-family unit file plus the small host/liveness
     # files; the second is the real-runtime backend files (docker, podman,
-    # chroot, cgroup), base-class tests and the ZFS/CRIU files.
+    # chroot, cgroup) and base-class tests.
     "sandbox_backends": [
         "tests/sandbox/test_container_backends.py",
         "tests/sandbox/test_cpu_controller_probe.py",
@@ -61,11 +61,6 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/sandbox/test_podman_backend.py",
         "tests/sandbox/test_base.py",
         "tests/sandbox/test_base_gpu_lease.py",
-        "tests/sandbox/test_cow_zfs_criu_linux.py",
-        "tests/sandbox/test_cow_zfs_fast_resume.py",
-        "tests/sandbox/test_cow_zfs_linux.py",
-        "tests/sandbox/test_cow_zfs.py",
-        "tests/sandbox/test_harness_checkpoint_matrix_linux.py",
     ],
     # The remaining harness files split in two by runtime profile. The
     # *_live tier drives real harness TUIs through full container
@@ -105,7 +100,6 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_fast_resume.py",
         "tests/harness/test_native_lifecycle_boundary.py",
         "tests/harness/test_initial_exec_authorization.py",
-        "tests/harness/test_checkpoint_handoff_linux.py",
         "tests/harness/test_attribution_smoke.py",
         "tests/harness/test_host_services_client_mount.py",
         "tests/harness/test_dual_uds_rpc.py",
