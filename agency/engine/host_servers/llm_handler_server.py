@@ -11,7 +11,7 @@ import time
 import uuid
 from concurrent.futures import Future
 from contextlib import suppress
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Sequence
 
 import httpx
 from fastapi import FastAPI, Request
@@ -38,6 +38,7 @@ from ...llm.message_store import (
     replace_envelope_headers,
     split_request_envelope,
     split_tool_schema,
+    with_tool_schema,
 )
 from ...llm.usage_tracker import LlmUsageTracker
 
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     from ...configs.agconfig import agconfig as agconfig_cls
     from ...agcontext import agcontext
     from ...observability.agdatalogger import agDataLogger
+    from ...plugin_infra.runtime import PluginRuntime
 
 TRANSIENT_DISPATCH_EXCS = (
     RATE_LIMIT_EXCS + API_CONN_EXCS + API_ERROR_EXCS + (ssl.SSLError, OSError, httpx.TransportError)
@@ -488,9 +490,13 @@ class LlmHandlerServer:
         skill_name: "str | None" = None,
         context: "agcontext | None" = None,
         outputs_complete: "Callable[[], bool] | None" = None,
+        plugin_runtime: "PluginRuntime | None" = None,
     ) -> None:
         self._data_logger = data_logger
         self._usage_tracker = usage_tracker
+        # Plugin hooks run at the LLM egress (``_stage_request``) and ingress (the response
+        # about to be delivered) of every request; None runs none.
+        self._plugin_runtime = plugin_runtime
         self._handles: "list[_StreamHandle]" = []
         self._handles_lock = threading.Lock()
         self._stopping = False
@@ -817,6 +823,9 @@ class LlmHandlerServer:
                                 ttft_ms=ttft_ms,
                                 retries=retries,
                             )
+                            result["message"] = self._apply_llm_ingress(
+                                result["message"], call_label, internal_kind
+                            )
                             with self._transcript_lock:
                                 self._transcript.append(
                                     {
@@ -879,6 +888,47 @@ class LlmHandlerServer:
             if not finalized:
                 complete_failure(error)
             raise
+
+    def _apply_llm_ingress(
+        self, message: dict, call_label: "str | None", internal_kind: "str | None"
+    ) -> dict:
+        """The response as the harness is to receive it, after the plugins' LLM ingress and
+        tool input rewrite hooks. The message recorded for the exchange is this one."""
+        if self._plugin_runtime is None:
+            return message
+        return self._plugin_runtime.apply_llm_ingress(
+            message, call_label=call_label, internal_kind=internal_kind
+        )
+
+    def dispatch_internal(
+        self,
+        harness_messages: "list[dict]",
+        extra_messages: "Sequence[dict]" = (),
+        *,
+        kind: str,
+        tool_choice=None,
+        abort_event: "threading.Event | None" = None,
+    ) -> dict:
+        """Ask the model once more on a harness's request (*harness_messages*, with its
+        request envelope) followed by *extra_messages*, as a call Agency makes on its own
+        behalf: it carries ``agency_internal_kind`` *kind*, so it is not a turn and runs no
+        egress hooks unless a hook asks for internal requests. The patches in the message
+        store apply. *tool_choice* replaces the harness's own (and the dialect fields that
+        belong to it); ``None`` keeps them. Returns what ``dispatch`` returns."""
+        chat, envelope = split_request_envelope(copy.deepcopy(list(harness_messages)))
+        consumed = {**envelope["consumed"], "agency_internal_kind": kind}
+        replaced = tool_choice is not None
+        messages = with_tool_schema(
+            [*chat, *copy.deepcopy(list(extra_messages))],
+            tools=envelope["tools"],
+            tool_choice=tool_choice if replaced else envelope["tool_choice"],
+            extra=envelope["extra"],
+            consumed=consumed,
+            headers=envelope["headers"],
+            query=envelope["query"],
+            tool_choice_fields=None if replaced else envelope["tool_choice_fields"],
+        )
+        return self.dispatch({"messages": messages}, abort_event=abort_event)
 
     def _new_stream_handle(
         self,
@@ -1185,7 +1235,12 @@ class LlmHandlerServer:
         if call_label is not None:
             # Hash once, right after translation; everything below (the patches,
             # the record, the committed history) reuses these hashes.
-            self._stage_request(prepared, call_label, internal_kind=internal_kind)
+            try:
+                self._stage_request(prepared, call_label, internal_kind=internal_kind)
+            except BaseException:
+                if self._plugin_runtime is not None:
+                    self._plugin_runtime.end_turn(call_label, "error")
+                raise
         return prepared
 
     def _inject_session_affinity_messages(self, messages: "list[dict]") -> None:
@@ -1239,6 +1294,19 @@ class LlmHandlerServer:
         applied_patch_keys: "set[str]" = set()
         with self._message_store:
             harness_message_hashes = self._message_store.add_messages(harness_messages)
+        runtime = self._plugin_runtime
+        if runtime is not None:
+            # A request the harness made is a turn; the egress hooks add their patches to
+            # the message store before the request is rebuilt through it.
+            runtime.begin_turn(call_label, internal_kind)
+            runtime.apply_llm_egress(
+                self._message_store,
+                harness_messages,
+                harness_message_hashes,
+                call_label,
+                internal_kind,
+            )
+        with self._message_store:
             patched_messages = self._message_store.materialize(
                 harness_message_hashes, applied_patch_keys
             )
@@ -1313,6 +1381,8 @@ class LlmHandlerServer:
         """Record this exchange's non-success outcome, retaining the attempted
         prompt even when a request fails or is cancelled. The response is one
         assistant message holding a single ``error`` or ``cancelled`` block."""
+        if self._plugin_runtime is not None and call_label is not None:
+            self._plugin_runtime.end_turn(call_label, kind)
         agname = getattr(self._data_logger, "_default_name", None)
         if kind == "cancelled":
             block = {"type": "cancelled"}
@@ -1368,6 +1438,8 @@ class LlmHandlerServer:
         *,
         internal_kind: "str | None" = None,
     ) -> None:
+        if self._plugin_runtime is not None and call_label is not None:
+            self._plugin_runtime.end_turn(call_label, "ok", response_message)
         tag = _display_tag(internal_kind)
         if tag is not None:
             response_message = _tag_response_message_for_display(response_message, tag)
@@ -1640,6 +1712,7 @@ class LlmHandlerServer:
             return output
 
         def deliver(message, usage, stop_reason, ttft_ms) -> None:
+            message = self._apply_llm_ingress(message, handle.call_label, internal_kind)
             enqueued = handle.register_stream_exchange(
                 {
                     "type": "done",
