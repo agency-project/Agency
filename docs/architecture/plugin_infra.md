@@ -87,7 +87,7 @@ A plugin is named by a reference wherever one is accepted. A reference is a plug
 - a plugin type registered in the plugin registry;
 - a type an installed package registered in the `agency.plugins` entry-point group;
 - an import reference, `package.module:ClassName`, resolved on the host's Python path;
-- a file reference, `/path/to/file.py:ClassName`. The file is read again on every load, so loading it again picks up its current content. Each load makes a new module, and the old one stays in the interpreter.
+- a file reference, `/path/to/file.py:ClassName`. The file is read again on every load, so loading it again picks up its current content. The file can import the files next to it with relative imports, and those are read again too. Each load makes a package and modules of its own, and the old ones stay in the interpreter.
 
 Everything a reference names must already be on the host, and it runs with the host's full privileges. A reference that does not resolve is a `PluginReferenceError` that says why.
 

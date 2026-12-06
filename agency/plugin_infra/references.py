@@ -20,6 +20,7 @@ import importlib.util
 import itertools
 import sys
 import threading
+import types
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,19 +41,28 @@ def is_import_reference(name: str) -> bool:
 
 
 def _load_module_from_file(path: Path):
+    """Load *path* as a module of a package made for this load, whose directory is the file's
+    own, so the file can import its sibling files with relative imports. Every load makes a
+    package of its own, so the file and its siblings are read again."""
     digest = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:12]
     with _file_load_lock:
-        module_name = f"agency_plugin_file_{digest}_{next(_file_load_counter)}"
+        package_name = f"agency_plugin_file_{digest}_{next(_file_load_counter)}"
+    module_name = f"{package_name}.{path.stem.replace('.', '_')}"
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
         raise PluginReferenceError(f"{str(path)!r} is not a Python file that can be loaded")
+    package = types.ModuleType(package_name)
+    package.__path__ = [str(path.parent)]
     module = importlib.util.module_from_spec(spec)
-    # Registered before it runs: dataclasses and pickling look a class's module up by name.
+    # Registered before the file runs: dataclasses, pickling and relative imports look a module
+    # up by name.
+    sys.modules[package_name] = package
     sys.modules[module_name] = module
     try:
         spec.loader.exec_module(module)
     except BaseException:
-        sys.modules.pop(module_name, None)
+        for name in [name for name in sys.modules if name.startswith(package_name)]:
+            del sys.modules[name]
         raise
     return module
 
