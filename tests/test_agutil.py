@@ -293,16 +293,18 @@ def test_reap_keeps_a_live_runs_gateway_dir(_fresh_gateway):
     assert live.exists()
 
 
-def test_reap_keeps_a_dir_whose_socket_still_has_a_listener(_fresh_gateway):
+@pytest.mark.parametrize("subdirectory", ["", "agent-private"])
+def test_reap_keeps_a_dir_whose_socket_still_has_a_listener(_fresh_gateway, subdirectory):
     """An owner record can be stale or hand-copied. Deleting a directory whose
     sockets are still being served would recreate the exact failure this
     layout exists to prevent, so liveness on the socket itself vetoes."""
     agharness_llm_gateway_dir()
     stale_label = _fresh_gateway / "2020-01-01_00-00-00_rstalepid"
-    (stale_label / "gw").mkdir(parents=True)
+    gateway = stale_label / "gw" / subdirectory
+    gateway.mkdir(parents=True)
     (stale_label / "owner.pid").write_text(f"{_dead_pid()}\n")
     server = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-    server.bind(str(stale_label / "gw" / "agllm_terminus-deadbeef.sock"))
+    server.bind(str(gateway / "host.sock"))
     server.listen(1)
     try:
         _agutil._run_dir_reap_done = False

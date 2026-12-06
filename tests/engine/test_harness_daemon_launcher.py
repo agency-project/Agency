@@ -67,6 +67,7 @@ def _fake_sandbox(tmp_path, *namespaces, stand_in_cli=True) -> _FakeSandbox:
 
 def test_ensure_harness_daemon_launches_module_with_gateway_socket_paths(monkeypatch, tmp_path):
     sandbox = _fake_sandbox(tmp_path, harnessadapterconfig(binary_path=str(FAKE_CLAUDE)))
+    sandbox._gateway_directory = Path("/tmp/agency/gw/agent-private").resolve()
     readiness = iter([False, True])
     monkeypatch.setattr(
         launcher, "_is_ready", lambda _handle, timeout_s=0.5, **_kw: next(readiness)
@@ -74,14 +75,14 @@ def test_ensure_harness_daemon_launches_module_with_gateway_socket_paths(monkeyp
 
     handle = launcher.ensure_harness_daemon(
         sandbox,
-        "/tmp/agency/gw/run/host-agent.sock",
+        str(sandbox._gateway_directory / "host-agent.sock"),
         "agent-1",
         "claude_code",
         agconfig=sandbox.agconfig,
         timeout_s=1.0,
     )
 
-    assert handle.sandbox_uds_path == "/tmp/agency/gw/run/sandbox-agent.sock"
+    assert handle.sandbox_uds_path == str(sandbox._gateway_directory / "sandbox-agent.sock")
     assert handle.container_host_uds_path == "/var/run/agency_llm_gateway/host-agent.sock"
     assert handle.container_sandbox_uds_path == ("/var/run/agency_llm_gateway/sandbox-agent.sock")
     command, workdir = sandbox.detached[0]
@@ -92,6 +93,14 @@ def test_ensure_harness_daemon_launches_module_with_gateway_socket_paths(monkeyp
     assert f'"binary_path":"{FAKE_CLAUDE}"' in command
     assert f"> {launcher.AGENCY_LOGS_CONTAINER_MOUNT}/daemon-agent-1.log" in command
     assert workdir == "/workspace"
+
+
+def test_daemon_launcher_requires_the_mounted_socket_directory(tmp_path):
+    sandbox = _fake_sandbox(tmp_path)
+    sandbox._gateway_directory = tmp_path / "private-gateway"
+    with pytest.raises(ValueError, match="inside the sandbox gateway"):
+        launcher.ensure_harness_daemon(sandbox, "/tmp/host.sock", "agent-1", "claude_code")
+    assert sandbox.detached == []
 
 
 def _launch_command(monkeypatch, tmp_path, backend_kind, *namespaces):

@@ -446,7 +446,7 @@ class dataloggerconfig(confignamespace):
 @dataclass(slots=True)
 class hostserverconfig(confignamespace):
     """Host server manager (agency/engine/host_servers/host_server_manager.py).
-    uds_path is computed once per agent if not already set."""
+    An explicit uds_path for an isolated sandbox must be inside its private gateway."""
 
     uds_path: "str | None" = None
     startup_timeout_s: float = 10.0

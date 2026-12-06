@@ -372,12 +372,7 @@ def _agency_run_dir() -> Path:
 
 
 def agharness_llm_gateway_dir():
-    """Per-run `gw/` directory (under `_agency_run_dir`) holding this run's
-    harness LLM-gateway UDS socket. Bind-mounted into every container-backed
-    sandbox by agsandbox.py; the harness backend places its socket file
-    here once launched. Scoped per-run so cleanup, isolation between
-    concurrent runs, and attribution all fall out of the directory
-    boundary."""
+    """Per-run parent of the private sandbox gateway directories."""
     global _gateway_dir
     if _gateway_dir is not None:
         return _gateway_dir
@@ -436,7 +431,13 @@ def _dir_has_live_listener(d) -> bool:
     gateways_dir = d / "gw"
     if not gateways_dir.is_dir():
         return False
-    for sock in gateways_dir.glob("*.sock"):
+    sockets = (
+        sock
+        for pattern in ("*.sock", "agent-*/*")
+        for sock in gateways_dir.glob(pattern)
+        if not sock.is_symlink() and sock.is_socket()
+    )
+    for sock in sockets:
         s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
         try:
             s.settimeout(0.5)
@@ -499,10 +500,23 @@ def new_uds_path(prefix: str) -> str:
     deep inside uvicorn as a bare, unlabeled `OSError`."""
     import uuid
 
-    path = str(agharness_llm_gateway_dir() / f"{prefix}-{uuid.uuid4().hex[:8]}.sock")
-    if len(path) >= UDS_SUN_PATH_MAX:
+    return validate_uds_path(agharness_llm_gateway_dir() / f"{prefix}-{uuid.uuid4().hex[:8]}.sock")
+
+
+def validate_uds_path(path: Path | str, *, directory: Path | None = None) -> str:
+    """Check the socket path and, when mounted, require a direct entry in the mount source."""
+    if directory is not None:
+        socket_path = Path(path)
+        if socket_path.parent.resolve() != directory or socket_path.is_symlink():
+            raise ValueError(
+                f"Unix-domain socket must be directly inside the sandbox gateway {directory}: {path!r}"
+            )
+        path = directory / socket_path.name
+    path = os.fspath(path)
+    path_bytes = len(os.fsencode(path))
+    if path_bytes >= UDS_SUN_PATH_MAX:
         raise RuntimeError(
-            f"Unix-domain socket path is {len(path)} bytes, which exceeds the "
+            f"Unix-domain socket path is {path_bytes} bytes, which exceeds the "
             f"{UDS_SUN_PATH_MAX}-byte sockaddr_un.sun_path limit: {path!r}. "
             "This is a kernel ABI limit on socket paths, unrelated to PATH_MAX -- "
             "shorten the gateway directory (see agutil.agency_tmp_dir)."

@@ -252,6 +252,26 @@ def uds_root():
     shutil.rmtree(root, ignore_errors=True)
 
 
+def test_harness_gateway_exposes_only_the_sandboxes_own_sockets(box):
+    from agency.utils.agutil import AGENCY_LLM_GATEWAY_CONTAINER_MOUNT
+
+    first = box.sandbox()
+    second = box.sandbox()
+    first_socket = first._gateway_directory / "first.sock"
+    second_socket = second._gateway_directory / "second.sock"
+    gateway = AGENCY_LLM_GATEWAY_CONTAINER_MOUNT
+    with _host_uds_server(first_socket), _host_uds_server(second_socket):
+        assert ok(first, _UDS_CLIENT + f"{gateway}/first.sock") == "pong-from-host"
+        assert ok(second, _UDS_CLIENT + f"{gateway}/second.sock") == "pong-from-host"
+        ok(first, f"test ! -e {gateway}/second.sock")
+        ok(second, f"test ! -e {gateway}/first.sock")
+        first.stop()
+        assert ok(first, _UDS_CLIENT + f"{gateway}/first.sock") == "pong-from-host"
+        first.destroy()
+        assert not first_socket.parent.exists()
+        assert ok(second, _UDS_CLIENT + f"{gateway}/second.sock") == "pong-from-host"
+
+
 @pytest.mark.parametrize("long_paths", [False, True], ids=["short-path", "100-char-path"])
 class TestUnixSockets:
     def _sandbox(self, box, uds_root, long_paths):
