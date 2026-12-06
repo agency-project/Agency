@@ -34,6 +34,10 @@ _BARE_THREAD_ALLOWLIST = {
         "agency/harness/servers/harness_interaction_server.py",
         "HarnessInteractionServer.start",
     ): (1, "sandbox interaction server"),
+    (
+        "agency/engine/plugin_server/host_plugin_server.py",
+        "HostPluginServer.start",
+    ): (1, "plugin control server"),
     # ptrace supervision and subprocess pipe plumbing.
     (
         "agency/harness/ptrace/_tracer_loop.py",
