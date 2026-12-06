@@ -176,7 +176,8 @@ jobs:
   # (plus the provenance test, which needs the codex CLI) and need no chroot setup.
   # The interactive tests run in the job after this.
   general:
-    # Shown as "integration", "general_golden" and "general_fast", one check per shard.
+    # Shown as "integration", "general_golden", "plugins_end_to_end" and "general_fast", one
+    # check per shard.
     name: ${{ matrix.shard }}
     runs-on: ubuntu-latest
     strategy:
@@ -196,11 +197,18 @@ jobs:
             paths: tests/test_golden_execution.py
             needs_harnesses: "true"
             needs_chroot: "true"
+           # The plugin end-to-end tests run skills through the real orchestrator, engine,
+           # servers and native harness on a real sandbox per backend (chroot included), with
+           # only the model scripted. The native harness needs no installed harness CLI.
+          - shard: plugins_end_to_end
+            paths: tests/plugins/end_to_end
+            needs_harnesses: "false"
+            needs_chroot: "true"
            # The remaining general tests are units over mocks, except the
            # provenance test, which fails (never skips) without the codex CLI
            # installed -- so harnesses yes, but no chroot steps.
           - shard: general_fast
-            paths: tests --ignore=tests/sandbox --ignore=tests/harness --ignore=tests/integration --ignore=tests/interactive --ignore=tests/test_golden_execution.py
+            paths: tests --ignore=tests/sandbox --ignore=tests/harness --ignore=tests/integration --ignore=tests/interactive --ignore=tests/test_golden_execution.py --ignore=tests/plugins/end_to_end
             needs_harnesses: "true"
             needs_chroot: "false"
     steps:
