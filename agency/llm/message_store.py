@@ -9,10 +9,16 @@ One scheme serves both the SQLite data collector and ``agcontext``:
   message: a harness that inserts a block in front of another (Claude Code's
   ``<system-reminder>`` blocks, say) does not change it, and a patch still
   applies. Two identical blocks are one entry, and a patch replaces both;
-* a **message** is a record ``{"role", "blocks": [block hashes], "extra"?}``
-  keyed the same way. It keeps message boundaries, the order of the blocks and
-  any message-level fields (a flat chain of blocks cannot tell two messages
-  from one);
+* a **message** is a record ``{"role", "blocks": [block hashes], "extra"?,
+  "cache_markers"?}`` keyed the same way. It keeps message boundaries, the
+  order of the blocks and any message-level fields (a flat chain of blocks
+  cannot tell two messages from one);
+* a **cache marker** a harness put on a block (``cache_control``) is not part of
+  the block's content: it sits where the harness last put it, which changes
+  from one request to the next, so a block that carries it would get a new key
+  on every request and no patch of it would match again. The record keeps it
+  by block position in ``cache_markers``, and a rebuilt message shows it again
+  on the last block that stands where the marked block was;
 * a **history** is just an ordered list of message hashes.
 
 The patch lookup sits on top: it maps the hash of an original block to the
@@ -32,6 +38,9 @@ import json
 import functools
 import threading
 from typing import Any, Iterable, Mapping
+
+# The field a harness's prompt-cache marker rides in (see llm/prompt_cache.py).
+CACHE_MARKER_FIELD = "cache_control"
 
 # A block that itself has a top-level "role" key cannot be flattened next to the
 # message role without one overwriting the other, so it is nested instead.
@@ -434,10 +443,22 @@ class MessageStore:
             record: dict = {"opaque": message}
         else:
             role = message.get("role")
+            markers = {
+                str(position): copy.deepcopy(b[CACHE_MARKER_FIELD])
+                for position, b in enumerate(blocks)
+                if CACHE_MARKER_FIELD in b
+            }
             record = {
                 "role": role,
-                "blocks": [self.add_block(MessageBlock(role, b)) for b in blocks],
+                "blocks": [
+                    self.add_block(
+                        MessageBlock(role, {k: v for k, v in b.items() if k != CACHE_MARKER_FIELD})
+                    )
+                    for b in blocks
+                ],
             }
+            if markers:
+                record["cache_markers"] = markers
             extra = {k: v for k, v in message.items() if k not in ("role", "blocks")}
             if extra:
                 record["extra"] = extra
@@ -522,7 +543,9 @@ class MessageStore:
             return copy.deepcopy(record["opaque"])
         blocks: "list[dict]" = []
         patched = False
-        for block_hash in record["blocks"]:
+        markers = record.get("cache_markers") or {}
+        for position, block_hash in enumerate(record["blocks"]):
+            first_shown = len(blocks)
             replacement = self.message_patch_lookup.get(block_hash)
             if replacement is None:
                 blocks.append(block_of(self.message_block_lookup[block_hash]))
@@ -531,6 +554,9 @@ class MessageStore:
                 if applied is not None:
                     applied.add(block_hash)
                 blocks.extend(block_of(self.message_block_lookup[h]) for h in replacement)
+            marker = markers.get(str(position))
+            if marker is not None and len(blocks) > first_shown:
+                blocks[-1] = {**blocks[-1], CACHE_MARKER_FIELD: copy.deepcopy(marker)}
         if patched and not blocks and record["blocks"]:
             return None
         message = {"role": record["role"], **record.get("extra", {}), "blocks": blocks}
