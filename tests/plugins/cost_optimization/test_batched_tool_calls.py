@@ -17,6 +17,7 @@ from tests.engine.host_servers_tests.test_llm_handler_unusable_responses import 
     server_with,
 )
 from tests.plugin_infra.test_wiring import RecordingBackend
+from tests.product_space import EXTERNAL_HARNESSES
 
 VERBATIM_RULES = (
     "Calling tools:\n"
@@ -94,7 +95,7 @@ def test_the_calling_rules_are_the_measured_text_word_for_word():
 # -- where the rules go -----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex"])
+@pytest.mark.parametrize("harness", EXTERNAL_HARNESSES)
 def test_a_cli_harness_gets_the_rules_as_a_new_block_ending_its_first_user_message(harness):
     server, backend, _runtime = make_server(harness=harness)
     server.dispatch({"messages": first_request()})
