@@ -6,13 +6,11 @@ import threading
 
 import pytest
 
-from agency import agdata, agerror, agent, agskill
+from agency import agdata, agent, agskill
 from agency.configs.agconfig import agconfig, agentconfig, llmconfig
 from agency.agcontext import agcontext
-from agency.engine import AgentEngine
+from agency.engine.process_controller import ProcessEngine
 from agency.orchestrator import get_orchestrator
-
-pytestmark = pytest.mark.usefixtures("threaded_engine")
 
 
 def _request_for(handle: agdata):
@@ -28,8 +26,13 @@ class _TransactionSandbox:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._execution_lock = threading.RLock()
         self._checkpoint_image = None
         self.events: list[str] = []
+        self._virtual_gpu_count_requested = 0
+        self._real_gpu_ids = []
+        self._cpu_acquired = 0
+        self._memory_acquired_mb = 0
 
     def change_config(self, _agconfig) -> None:
         pass
@@ -73,16 +76,22 @@ def _committed_context() -> agcontext:
     )
 
 
-def _stage_uncommitted_updates(engine: AgentEngine, context: agcontext) -> None:
-    """What a finished harness attempt leaves staged on its engine: the engine
-    writes these into the agcontext only once the run has committed."""
-    engine._pending_message_hash_list = context.message_store.add_messages(
+def _worker_proposal(context: agcontext, *, output=None) -> dict:
+    proposed = context.copy()
+    hashes = proposed.message_store.add_messages(
         [
             *context.get_resolved_transcript(),
             {"role": "assistant", "content": "uncommitted harness transcript"},
         ]
     )
-    engine._pending_session_update = (context, "native", "uncommitted-session", "blob", 6)
+    return {
+        "success": True,
+        "output": output or {"ok": True},
+        "context_changes": proposed.message_state(),
+        "message_hashes": hashes,
+        "session_update": ("native", "uncommitted-session", "blob", 6),
+        "history_sequence": 0,
+    }
 
 
 def test_cancel_after_harness_success_wins_before_commit_and_discards(monkeypatch, tmp_path):
@@ -93,13 +102,13 @@ def test_cancel_after_harness_success_wins_before_commit_and_discards(monkeypatc
     harness_succeeded = threading.Event()
     release_harness_return = threading.Event()
 
-    def successful_harness(self, context, *_args, **_kwargs):
-        _stage_uncommitted_updates(self, context)
+    def successful_worker(self, context, *_args):
+        proposal = _worker_proposal(context)
         harness_succeeded.set()
         assert release_harness_return.wait(timeout=2)
-        return agdata(ok=True)
+        return proposal
 
-    monkeypatch.setattr(AgentEngine, "_execute_harness", successful_harness)
+    monkeypatch.setattr(ProcessEngine, "_run_worker", successful_worker)
     invocation = ag.run(agskill("controlled-transaction", ""), agdata())
     request = _request_for(invocation)
     assert harness_succeeded.wait(timeout=2)
@@ -129,11 +138,14 @@ def test_ordinary_failure_discards_and_appends_exactly_one_context_notice(monkey
     ag = _agent(tmp_path, sandbox)
     ag.context = _committed_context()
 
-    def failed_harness(self, context, *_args, **_kwargs):
-        _stage_uncommitted_updates(self, context)
-        return agerror("ordinary harness failure")
+    def failed_worker(self, context, *_args):
+        return {
+            **_worker_proposal(context),
+            "success": False,
+            "output": {"error": "ordinary harness failure"},
+        }
 
-    monkeypatch.setattr(AgentEngine, "_execute_harness", failed_harness)
+    monkeypatch.setattr(ProcessEngine, "_run_worker", failed_worker)
     invocation = ag.run(agskill("ordinary-failure", ""), agdata())
     output_context = ag.context  # the pending agcontext this run settles
 
@@ -161,11 +173,9 @@ def test_commit_publishes_the_staged_message_chain_and_session(monkeypatch, tmp_
     ag = _agent(tmp_path, sandbox)
     ag.context = _committed_context()
 
-    def successful_harness(self, context, *_args, **_kwargs):
-        _stage_uncommitted_updates(self, context)
-        return agdata(ok=True)
-
-    monkeypatch.setattr(AgentEngine, "_execute_harness", successful_harness)
+    monkeypatch.setattr(
+        ProcessEngine, "_run_worker", lambda self, context, *_args: _worker_proposal(context)
+    )
     invocation = ag.run(agskill("commit-publishes", ""), agdata())
     output_context = ag.context  # the pending agcontext this run settles
 
@@ -190,14 +200,17 @@ def test_cancel_during_claimed_commit_cannot_discard_the_committed_context(monke
         committing.set()
         assert release_commit.wait(2)
 
-    def harness(self, context, *_args, **_kwargs):
-        context.set_transcript(
-            [*context.get_resolved_transcript(), {"role": "assistant", "content": "committed"}]
-        )
-        return agdata(answer=42)
+    def worker(self, context, *_args):
+        proposed = agcontext.from_messages([{"role": "assistant", "content": "committed"}])
+        return {
+            **_worker_proposal(context, output={"answer": 42}),
+            "context_changes": proposed.message_state(),
+            "message_hashes": proposed.message_hash_list,
+            "session_update": None,
+        }
 
     sandbox.commit = commit
-    monkeypatch.setattr(AgentEngine, "_execute_harness", harness)
+    monkeypatch.setattr(ProcessEngine, "_run_worker", worker)
     result = ag.run(agskill("commit", ""), agdata())
     assert committing.wait(2)
     try:
@@ -207,6 +220,78 @@ def test_cancel_during_claimed_commit_cannot_discard_the_committed_context(monke
     assert result.wait(timeout=2).to_dict() == {"answer": 42}
     assert ag.history.messages == [{"role": "assistant", "content": "committed"}]
     assert "discard" not in sandbox.events
+
+
+@pytest.mark.parametrize("background_work", [False, True])
+def test_parent_commits_the_reserved_sandbox_and_hibernates_only_when_idle(
+    monkeypatch, tmp_path, background_work
+):
+    supplied = _TransactionSandbox()
+    owner = _agent(tmp_path, _TransactionSandbox())
+    controller = ProcessEngine(owner)
+
+    def propose(context, *_args):
+        assert controller._sandbox is supplied
+        assert supplied._execution_lock._is_owned()
+        return _worker_proposal(context)
+
+    def commit():
+        assert supplied._execution_lock._is_owned()
+        supplied.events.append("commit")
+
+    monkeypatch.setattr(controller, "_run_worker", propose)
+    monkeypatch.setattr(supplied, "commit", commit)
+    monkeypatch.setattr(supplied, "_has_pending_background_work", lambda: background_work)
+    result = controller.execute(agcontext(), agskill("test", ""), agdata(), None, supplied)
+
+    assert result.ok
+    assert not supplied._execution_lock._is_owned()
+    assert supplied.events == (["commit"] if background_work else ["commit", "stop"])
+    assert owner.sandbox.events == []
+
+
+@pytest.mark.parametrize("failure_stage", ["worker", "commit", "discard"])
+def test_parent_releases_the_sandbox_reservation_when_execution_fails(
+    monkeypatch, tmp_path, failure_stage
+):
+    sandbox = _TransactionSandbox()
+    controller = ProcessEngine(_agent(tmp_path, sandbox))
+    context = _committed_context()
+
+    def fail(*_args):
+        raise RuntimeError(f"{failure_stage} failed")
+
+    def propose(context, *_args):
+        proposal = _worker_proposal(context)
+        if failure_stage == "discard":
+            return {**proposal, "success": False, "output": {"error": "harness failed"}}
+        return proposal
+
+    monkeypatch.setattr(controller, "_run_worker", fail if failure_stage == "worker" else propose)
+    if failure_stage == "commit":
+        monkeypatch.setattr(sandbox, "commit", fail)
+    if failure_stage == "discard":
+        monkeypatch.setattr(sandbox, "rm_container", fail)
+        with pytest.raises(RuntimeError, match="discard failed"):
+            controller.execute(context, agskill("test", ""), agdata(), None, sandbox)
+        assert sandbox._execution_cleanup_error == "discard failed"
+    else:
+        result = controller.execute(context, agskill("test", ""), agdata(), None, sandbox)
+        assert f"{failure_stage} failed" in result.error
+        assert sandbox.events == ["discard"]
+    assert not sandbox._execution_lock._is_owned()
+    assert context.harness_sessions == _committed_context().harness_sessions
+
+
+def test_cancelled_controller_never_launches_a_worker(monkeypatch, tmp_path):
+    sandbox = _TransactionSandbox()
+    controller = ProcessEngine(_agent(tmp_path, sandbox))
+    monkeypatch.setattr(controller, "_run_worker", lambda *_args: pytest.fail("worker launched"))
+    result = controller.execute(
+        agcontext(), agskill("test", ""), agdata(), None, sandbox, is_cancelled=lambda: True
+    )
+    assert result.error == "agent invocation cancelled"
+    assert not sandbox.events
 
 
 def test_fork_retries_when_context_advances_while_waiting_for_sandbox(tmp_path):

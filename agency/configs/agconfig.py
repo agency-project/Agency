@@ -340,7 +340,6 @@ class orchestratorconfig(confignamespace):
     """The global orchestrator (agency/orchestrator/orchestrator.py)"""
 
     max_concurrent_engines: "int | None" = None
-    engine_execution: str = "process"
     db_path: "str | None" = None
     flush_batch_size: int = 500
     flush_interval_s: float = 1.0

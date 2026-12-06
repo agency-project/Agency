@@ -35,7 +35,7 @@ _HEALTH_CHECK_FAILURE_LIMIT = 3
 
 
 class AgentEngine:
-    """Host-side execution owner for one agent."""
+    """Harness execution and host services inside a host engine process."""
 
     def __init__(self, agent: "agent") -> None:
         self._agent = agent
@@ -54,23 +54,8 @@ class AgentEngine:
         self._pending_message_hash_list: "list[str] | None" = None
         self._agtype_cleanup_paths: set[str] = set()
 
-    def _sync_daemon_pause(self, handle: "DaemonHandle") -> None:
-        with self._agent._control_lock:
-            try:
-                with handle.client(timeout_s=10) as client:
-                    if self._agent.is_paused():
-                        client.pause_harness(wait_timeout_s=10)
-                    else:
-                        client.resume_harness()
-            except Exception as exc:
-                print(f"[engine] WARNING: pause state sync failed for {self._agent.agname}: {exc}")
-
-    def control_daemon(self):
-        if self._services_closed or self._agent.sandbox is None:
-            return None
-        return getattr(self._agent.sandbox, "_agency_harness_daemon_handles", {}).get(
-            str(self._agent.agname)
-        )
+    def _on_daemon_ready(self, handle: "DaemonHandle") -> None:
+        pass
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
         with self._services_lock:
@@ -144,106 +129,6 @@ class AgentEngine:
             raise RuntimeError("execute() has not built a HostServerManager yet")
         return self._host_server_manager
 
-    def execute(
-        self,
-        context: "agcontext",
-        skill: "agskill",
-        skill_input: "agdata",
-        resource_pool: "agResourcePool",
-        sandbox: agSandbox,
-        max_turns: "int | None" = None,
-        is_cancelled: "Callable[[], bool]" = lambda: False,
-        request_id: "str | None" = None,
-        claim_completion: "Callable[[], bool]" = lambda: True,
-    ) -> "agdata":
-        """Execute one request and own its complete sandbox transaction."""
-
-        from ..agdata import agerror
-
-        sandbox_lock = getattr(sandbox, "_execution_lock", sandbox._lock)
-        sandbox_lock.acquire()
-        try:
-            cleanup_error = getattr(sandbox, "_execution_cleanup_error", None)
-            if isinstance(cleanup_error, str) and cleanup_error:
-                return agerror(f"Sandbox cannot be reused: {cleanup_error}")
-            failed = True
-            self._pending_session_update = None
-            self._pending_message_hash_list = None
-            try:
-                if is_cancelled():
-                    return self._controlled_error()
-
-                output = self._execute_harness(
-                    context,
-                    skill,
-                    skill_input,
-                    resource_pool,
-                    sandbox,
-                    max_turns=max_turns,
-                    is_cancelled=is_cancelled,
-                    request_id=request_id,
-                )
-                if is_cancelled():
-                    return self._controlled_error()
-                if isinstance(output, agerror):
-                    return output
-                if not claim_completion():
-                    return self._controlled_error()
-                with agprof.span("teardown:commit"):
-                    try:
-                        sandbox.commit()
-                    finally:
-                        pending = sandbox._has_pending_background_work()
-                        diagnostic = None
-                        if getattr(self.agconfig.sandbox, "hibernation_diagnostics", False):
-                            from ..sandbox.pid_diagnostics import decision_snapshot
-
-                            diagnostic = decision_snapshot(sandbox._backend, pending)
-                            diagnostic["request_id"] = request_id
-                            self._agent.data_logger.record_event(
-                                type="hibernation_decision", payload=diagnostic, flush=True
-                            )
-                        hibernation = "skipped_pending_work" if pending else "performed"
-                        if not pending:
-                            try:
-                                sandbox.stop()
-                            except Exception as exc:
-                                hibernation = "failed"
-                                # DATACOLLECTOR: append -- ad-hoc print, uncaptured by any structured channel today.
-                                print(
-                                    f"[engine] WARNING: post-commit hibernate failed "
-                                    f"for {self._agent.agname}: {exc}"
-                                )
-                        if diagnostic is not None:
-                            self._agent.data_logger.record_event(
-                                type="hibernation_outcome",
-                                payload={
-                                    "request_id": diagnostic["request_id"],
-                                    "outcome": hibernation,
-                                    "decision_epoch": diagnostic["decision_epoch"],
-                                },
-                                flush=True,
-                            )
-                self._commit_pending_session_update()
-                if self._pending_message_hash_list is not None:
-                    context.message_hash_list = self._pending_message_hash_list
-                failed = False
-                return output
-            finally:
-                self._pending_message_hash_list = None
-                if failed:
-                    self._pending_session_update = None
-                    with agprof.span("teardown:discard"):
-                        sandbox.rm_container()
-        finally:
-            try:
-                sandbox_lock.release()
-            finally:
-                # _execute_harness() closes services before commit.  This
-                # outer idempotent pass retries only a component whose first
-                # close/stop raised, while successful components stay detached.
-                self.close()
-
     @staticmethod
     def _controlled_error() -> "agdata":
         from ..agdata import agcanceled
@@ -262,7 +147,7 @@ class AgentEngine:
         is_cancelled: "Callable[[], bool]" = lambda: False,
         request_id: "str | None" = None,
     ) -> "agdata":
-        """Run host services and the sandbox-side harness while locked."""
+        """Run host services and the sandbox-side harness for one request."""
 
         self._request_id = request_id
         self._agtype_cleanup_paths = set()
@@ -291,16 +176,6 @@ class AgentEngine:
             self._host_server_manager = manager
             self._services_closed = False
         try:
-            input_schema = getattr(skill, "input_schema", None)
-            if input_schema is not None:
-                prepared_paths, _offloaded = input_schema.prepare_inputs_in_sandbox(
-                    skill_input,
-                    sandbox,
-                    skill.name,
-                    context_limit=self.agconfig.llm.context_limit,
-                    agconfig=self.agconfig,
-                )
-                self._agtype_cleanup_paths.update(prepared_paths)
             with agprof.span("agency:services_start"):
                 host_uds_path = manager.start()
             # start harness manager daemon
@@ -318,14 +193,8 @@ class AgentEngine:
                 )
             self._daemon_handle = handle
 
-            # Sync current pause state to the daemon before this attempt
-            # starts -- closes the race where pause() was requested before
-            # the sandbox/daemon existed at all, or between attempts (the
-            # daemon's own sticky state, see HarnessManager._agent_paused,
-            # is what actually holds it; agent.pause()/resume() reach the
-            # SAME daemon directly whenever one already exists). No
-            # blocking wait, no Event -- the daemon is what stays paused.
-            self._sync_daemon_pause(handle)
+            # The parent synchronizes pending pause intent before the first attempt.
+            self._on_daemon_ready(handle)
 
             # Obtain Host -> Sandbox handle
             with self._services_lock:
@@ -475,20 +344,6 @@ class AgentEngine:
             role = str(message.get("role", "user")).upper()
             parts.append(f"[{role}]\n{message.get('content', '')}")
         return "\n\n".join(parts)
-
-    def _commit_pending_session_update(self) -> None:
-        """Publish a restorable session only after its sandbox checkpoint."""
-        update = self._pending_session_update
-        self._pending_session_update = None
-        if update is None:
-            return
-        context, harness, session_id, blob_b64, retained_sequence = update
-        context.harness_sessions[harness] = {
-            "session_id": session_id,
-            "blob_b64": blob_b64,
-        }
-        if retained_sequence is not None:
-            context.advance_retained_cursor(harness, retained_sequence)
 
     def _build_retry_prompt(
         self, missing: "list[str]", *, system_instruction: str = ""

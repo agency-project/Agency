@@ -12,10 +12,8 @@ import pytest
 from agency import agdata, agerror, agent, agskill
 from agency.configs.agconfig import agconfig, agentconfig, llmconfig, orchestratorconfig
 from agency.agcontext import agcontext
-from agency.engine import AgentEngine
+from agency.engine.process_controller import ProcessEngine
 from agency.orchestrator import get_orchestrator
-
-pytestmark = pytest.mark.usefixtures("threaded_engine")
 
 
 def _agent(tmp_path, *, max_engines: int | None = None) -> agent:
@@ -44,7 +42,7 @@ def test_agerror_leaves_the_context_unchanged_apart_from_the_failure_notice(monk
     def execute(self, *, context, **_kwargs):
         return agerror("ordinary skill failure")
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     ag = _agent(tmp_path)
     ag.context = agcontext.from_messages(
         seed,
@@ -218,7 +216,7 @@ def test_shutdown_settles_request_with_unmanaged_predecessor(tmp_path):
 
 def test_shutdown_wait_from_result_callback_does_not_self_deadlock(monkeypatch, tmp_path):
     monkeypatch.setattr(
-        AgentEngine,
+        ProcessEngine,
         "execute",
         lambda self, **_kwargs: agdata(ok=True),
     )
@@ -279,7 +277,7 @@ def test_structured_dependencies_find_and_materialize_dataclass_and_dump_model(
         consumer_started[skill.name].set()
         return agdata(observed=skill_input.envelope.payload.answer)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     producer_agent = _agent(tmp_path)
     dataclass_agent = _agent(tmp_path)
     model_agent = _agent(tmp_path)

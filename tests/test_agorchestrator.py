@@ -25,9 +25,7 @@ from agency.orchestrator import get_orchestrator
 from agency.orchestrator.scheduler import ExecutionScheduler
 from agency.observability.profiler import agprof
 from agency.agskill import agskill
-from agency.engine import AgentEngine
-
-pytestmark = pytest.mark.usefixtures("threaded_engine")
+from agency.engine.process_controller import ProcessEngine
 
 
 def _agent(tmp_path, *, max_engines=None):
@@ -60,7 +58,7 @@ def test_unresolved_dependency_uses_no_engine_thread_or_slot(monkeypatch, tmp_pa
         called.set()
         return _result(context, ok=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     upstream: Future[agdata] = Future()
     ag = _agent(tmp_path)
     pending = ag.run(agskill("s", ""), agdata(value=agdata(_future=upstream)))
@@ -76,7 +74,7 @@ def test_unresolved_dependency_uses_no_engine_thread_or_slot(monkeypatch, tmp_pa
     upstream.set_result(agdata(value=42))
     assert pending.ok is True
     assert called.is_set()
-    assert isinstance(ag.engine, AgentEngine)
+    assert isinstance(ag.engine, ProcessEngine)
 
 
 def test_optional_global_capacity_refills_on_completion_notification(monkeypatch, tmp_path):
@@ -98,7 +96,7 @@ def test_optional_global_capacity_refills_on_completion_notification(monkeypatch
             second_started.set()
         return _result(context, call=call)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     first_agent = _agent(tmp_path, max_engines=1)
     second_agent = _agent(tmp_path, max_engines=1)
     skill = agskill("s", "")
@@ -114,7 +112,7 @@ def test_optional_global_capacity_refills_on_completion_notification(monkeypatch
 
     release_first.set()
     assert second_started.wait(1)
-    assert isinstance(second_agent.engine, AgentEngine)
+    assert isinstance(second_agent.engine, ProcessEngine)
     assert {first.call, second.call} == {1, 2}
 
 
@@ -131,7 +129,7 @@ def test_completion_cycle_promotes_dependencies_before_scheduling(monkeypatch, t
             assert release_producer.wait(2)
         return _result(context, label=label)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     producer_agent = _agent(tmp_path, max_engines=1)
     dependent_agent = _agent(tmp_path, max_engines=1)
     independent_agent = _agent(tmp_path, max_engines=1)
@@ -174,7 +172,7 @@ def test_same_agent_requests_never_reorder_even_when_earlier_is_blocked(monkeypa
         )
         return _result(context, label=label)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     dependency: Future[agdata] = Future()
     ag = _agent(tmp_path)
     skill = agskill("s", "")
@@ -196,7 +194,7 @@ def test_same_agent_requests_never_reorder_even_when_earlier_is_blocked(monkeypa
 
 def test_dependency_error_fails_without_launching_engine(monkeypatch, tmp_path):
     execute = MagicMock()
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     dependency: Future[agdata] = Future()
     ag = _agent(tmp_path)
     result = ag.run(agskill("s", ""), agdata(value=agdata(_future=dependency)))
@@ -215,7 +213,7 @@ def test_nested_dict_list_and_tuple_dependencies_are_materialized(monkeypatch, t
         seen.append(skill_input.nested["items"][0][0].answer)
         return _result(context, ok=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     dependency: Future[agdata] = Future()
     ag = _agent(tmp_path)
     pending = ag.run(
@@ -231,7 +229,7 @@ def test_nested_dict_list_and_tuple_dependencies_are_materialized(monkeypatch, t
 
 def test_cancelled_and_exceptional_dependencies_fail_without_engine(monkeypatch, tmp_path):
     execute = MagicMock()
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     first_future: Future[agdata] = Future()
     second_future: Future[agdata] = Future()
     first_agent = _agent(tmp_path)
@@ -263,7 +261,7 @@ def test_default_capacity_allows_different_agents_to_run_concurrently(monkeypatc
         assert release.wait(2)
         return _result(context, ok=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     first_agent = _agent(tmp_path)
     second_agent = _agent(tmp_path)
     skill = agskill("s", "")
@@ -286,7 +284,7 @@ def test_each_dispatched_request_gets_a_fresh_engine_on_a_reused_worker(monkeypa
         workers.append(threading.current_thread())
         return _result(context, run=len(engines))
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     ag = _agent(tmp_path, max_engines=1)
     skill = agskill("s", "")
 
@@ -323,7 +321,7 @@ def test_reused_worker_gets_fresh_context_and_exact_profile_parent(monkeypatch, 
             observed_parents.append(parent_context)
         return nullcontext()
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     ag = _agent(tmp_path, max_engines=1)
     monkeypatch.setattr(agprof, "current_span_context", lambda: active_parent[0])
     monkeypatch.setattr(agprof, "span", tracked_span)
@@ -347,7 +345,7 @@ def test_engine_exception_preserves_context_and_releases_agent_slot(monkeypatch,
     def fail(self, **_kwargs):
         raise RuntimeError("engine exploded")
 
-    monkeypatch.setattr(AgentEngine, "execute", fail)
+    monkeypatch.setattr(ProcessEngine, "execute", fail)
     failed = ag.run(agskill("fail", ""), agdata())
     assert "engine exploded" in failed.error
     assert ag.history.messages == [{"role": "user", "content": "committed"}]
@@ -358,7 +356,7 @@ def test_engine_exception_preserves_context_and_releases_agent_slot(monkeypatch,
         )
         return _result(context, ok=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", succeed)
+    monkeypatch.setattr(ProcessEngine, "execute", succeed)
     assert ag.run(agskill("next", ""), agdata()).ok is True
     assert [message["content"] for message in ag.history.messages] == [
         "committed",
@@ -370,7 +368,7 @@ def test_completion_callback_can_submit_followup_without_deadlocking(monkeypatch
     def execute(self, *, context, skill_input, **_kwargs):
         return _result(context, value=skill_input.value)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     ag = _agent(tmp_path)
     skill = agskill("s", "")
     first = ag.run(skill, agdata(value=1))
@@ -396,7 +394,7 @@ def test_completion_callback_can_read_committed_history(monkeypatch, tmp_path):
         )
         return _result(context, ok=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     ag = _agent(tmp_path)
     result = ag.run(agskill("s", ""), agdata())
     result_future = object.__getattribute__(result, "_future")
@@ -430,7 +428,7 @@ def test_thread_start_failure_resolves_request_and_releases_capacity(monkeypatch
             raise RuntimeError("cannot start thread")
         real_start(thread)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     skill = agskill("s", "")
     with monkeypatch.context() as start_failure:
         start_failure.setattr(threading.Thread, "start", fail_execution_worker_start)
@@ -449,7 +447,7 @@ def test_thread_start_failure_resolves_request_and_releases_capacity(monkeypatch
 
 def test_managed_dependency_cycle_fails_all_members(monkeypatch, tmp_path):
     execute = MagicMock()
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     forward: Future[agdata] = Future()
     first_agent = _agent(tmp_path)
     second_agent = _agent(tmp_path)
@@ -471,7 +469,7 @@ def test_shutdown_rejects_new_submissions(monkeypatch, tmp_path):
         workers.append(threading.current_thread())
         return _result(context, ok=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     ag = _agent(tmp_path)
     assert ag.run(agskill("s", ""), agdata()).ok is True
     orchestrator = get_orchestrator()
@@ -491,7 +489,7 @@ def test_shutdown_rejects_new_submissions(monkeypatch, tmp_path):
 
 
 def test_shutdown_fails_permanently_blocked_requests(monkeypatch, tmp_path):
-    monkeypatch.setattr(AgentEngine, "execute", MagicMock())
+    monkeypatch.setattr(ProcessEngine, "execute", MagicMock())
     dependency: Future[agdata] = Future()
     ag = _agent(tmp_path)
     result = ag.run(
@@ -515,7 +513,7 @@ def test_request_spans_are_not_recorded_when_profiling_is_disabled(monkeypatch, 
     def execute(self, *, context, **_kwargs):
         return _result(context, ok=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     ag = _agent(tmp_path)
     result = ag.run(
         agskill("profiled", ""),
@@ -548,7 +546,7 @@ def test_profiler_routes_all_spans_to_agprofs_own_data_logger(monkeypatch, tmp_p
         with agprof.span("engine:inner"):
             return _result(context, ok=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     profile_dir = tmp_path / "profile"
     agprof.start(profile_dir, sample_hz=0, sample_gpu=False)
     try:
@@ -617,8 +615,8 @@ def test_stop_cancels_running_and_queued_work_for_only_the_named_agent(
     def cancel(self, *, force=True):
         cancellations.append(force)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
-    monkeypatch.setattr(AgentEngine, "cancel", cancel)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "cancel", cancel)
     a, b = _agent(tmp_path), _agent(tmp_path)
     skill = agskill("s", "")
     running = a.run(skill, agdata())

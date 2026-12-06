@@ -1,6 +1,6 @@
 # engine — one request's execution lifecycle
 
-`agency/engine/` connects a scheduled skill request to the sandbox harness. By default each admitted skill request runs in a fresh host engine process. The engine owns attempts, the host gateway, model dispatch and output handling. The [orchestrator](orchestrator.md) owns scheduling, sandbox state, checkpoint publication and result settlement.
+`agency/engine/` connects a scheduled skill request to the sandbox harness. Each admitted skill request runs in a fresh host engine process. The engine owns attempts, the host gateway, model dispatch and output handling. The [orchestrator](orchestrator.md) owns scheduling, sandbox state, checkpoint publication and result settlement.
 
 ## Internal responsibilities
 

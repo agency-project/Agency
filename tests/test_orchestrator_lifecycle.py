@@ -11,10 +11,8 @@ import pytest
 from agency import agdata, agerror, agent, agskill
 from agency.configs.agconfig import agconfig, agentconfig, llmconfig, orchestratorconfig
 from agency.agcontext import agcontext
-from agency.engine import AgentEngine
+from agency.engine.process_controller import ProcessEngine
 from agency.orchestrator import get_orchestrator
-
-pytestmark = pytest.mark.usefixtures("threaded_engine")
 
 
 def _agent(tmp_path, *, max_engines: int | None = None) -> agent:
@@ -56,7 +54,7 @@ def test_cancel_takes_effect_only_once_naturally_launched_not_immediately(monkey
     release_capacity = threading.Event()
     executed: list[str] = []
     constructed_for: list[agent] = []
-    original_init = AgentEngine.__init__
+    original_init = ProcessEngine.__init__
 
     def tracked_init(self, owner):
         constructed_for.append(owner)
@@ -71,8 +69,8 @@ def test_cancel_takes_effect_only_once_naturally_launched_not_immediately(monkey
             return agerror("agent invocation cancelled")
         return agdata(label=skill_input.label)
 
-    monkeypatch.setattr(AgentEngine, "__init__", tracked_init)
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "__init__", tracked_init)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
 
     capacity_agent = _agent(tmp_path, max_engines=1)
     blocked_agent = _agent(tmp_path, max_engines=1)
@@ -134,7 +132,7 @@ def test_running_invocation_cancel_is_observed_by_its_exact_safe_boundary(monkey
             return agerror("agent invocation cancelled")
         return agdata(unexpected_success=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     ag = _agent(tmp_path)
     seed = [{"role": "user", "content": "committed"}]
     ag.context = agcontext.from_messages(seed)

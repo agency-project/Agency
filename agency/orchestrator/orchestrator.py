@@ -18,7 +18,6 @@ from ..observability.agdatalogger import agDataLogger, resolve_global_db_path
 from ..configs.agconfig import agconfig as agconfig_cls, dataloggerconfig
 from ..agcontext import agcontext
 from ..agdata import agdata, agerror, agcanceled
-from ..engine import AgentEngine
 from ..engine.process_controller import ProcessEngine
 from ..observability.agdatalogger import _ts
 from ..utils.agutil import _DEFAULT_LOG_DIR, format_exception
@@ -87,7 +86,7 @@ class _ExecutionRequest:
     submitted_by_request_id: str | None = None
     submitted_by_agent_id: str | None = None
     launcher_span_id: str | None = None
-    engine: "AgentEngine | ProcessEngine | None" = None
+    engine: "ProcessEngine | None" = None
     run_span: object = None
     phase_span: object = None
     terminal_output: "agdata | None" = None
@@ -349,7 +348,7 @@ class GlobalAgentOrchestrator:
         for context, engine in live:
             # A running skill run's dependencies have settled, so this returns at once.
             context.resolve_prev_dependencies()
-            if isinstance(engine, ProcessEngine):
+            if engine is not None:
                 engine.history_update(context, patch)
             else:
                 self._apply_context_patch(context, patch)
@@ -402,7 +401,7 @@ class GlobalAgentOrchestrator:
         # belongs only to the requested execution, even if it finishes now.
         return engine.redirect(message) if engine is not None else False
 
-    def cancel_request(self, ag: "agent", future: "Future") -> "AgentEngine | ProcessEngine | None":
+    def cancel_request(self, ag: "agent", future: "Future") -> "ProcessEngine | None":
         """Cancel an owned request unless its transaction already claimed completion.
 
         Return its exact active engine for a request-scoped kill RPC. Queued
@@ -418,7 +417,7 @@ class GlobalAgentOrchestrator:
             request.cancelled = True
             return request.engine if request.state == "running" else None
 
-    def cancel_agent(self, ag: "agent") -> "list[AgentEngine | ProcessEngine]":
+    def cancel_agent(self, ag: "agent") -> "list[ProcessEngine]":
         """Cancel all currently outstanding work using request-owned engines."""
         with self._event_cond:
             engines = []
@@ -697,7 +696,7 @@ class GlobalAgentOrchestrator:
         if request.skill is None:
             raise RuntimeError("skill request has no skill")
         try:
-            # Always launch: a cancelled invocation costs only an AgentEngine
+            # A cancelled invocation costs only a process controller
             # construction here -- its own pre-checkpoint returns a controlled
             # error before any harness is ever spawned. Every exception from
             # this point must produce an engine_done event, or the request
@@ -709,11 +708,7 @@ class GlobalAgentOrchestrator:
             self._record_request_event("request_started", request, {})
             # An engine belongs to exactly one dispatched request.  The agent
             # retains a compatibility/inspection reference to the latest one.
-            mode = request.agent.agconfig.orchestrator.engine_execution
-            if mode not in {"process", "thread"}:
-                raise ValueError(f"Unknown host engine execution mode: {mode!r}")
-            engine_class = ProcessEngine if mode == "process" else AgentEngine
-            request.engine = engine_class(request.agent)
+            request.engine = ProcessEngine(request.agent)
             request.agent.engine = request.engine
             self._submit_engine_worker(request)
         except BaseException as exc:
@@ -844,13 +839,8 @@ class GlobalAgentOrchestrator:
             sandbox = ag._ensure_sandbox()
             engine = request.engine
             if engine is None:
-                raise RuntimeError("dispatched request has no AgentEngine")
+                raise RuntimeError("dispatched request has no host engine")
             execution_started = True
-            options = (
-                {"parent_operation_context": lambda: _engine_callback_context(request)}
-                if isinstance(engine, ProcessEngine)
-                else {}
-            )
             outer_result = engine.execute(
                 context=context,
                 skill=skill,
@@ -861,7 +851,7 @@ class GlobalAgentOrchestrator:
                 is_cancelled=lambda: request.cancelled,
                 claim_completion=lambda: self._claim_completion(request),
                 request_id=request.request_id,
-                **options,
+                parent_operation_context=lambda: _engine_callback_context(request),
             )
         except Exception as exc:
             outer_result = agerror(format_exception(exc))

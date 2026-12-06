@@ -6,14 +6,10 @@ import threading
 from concurrent.futures import Future
 from unittest.mock import MagicMock
 
-import pytest
-
 from agency import agdata, agent, agskill
 from agency.configs.agconfig import agconfig, agentconfig, llmconfig, orchestratorconfig
-from agency.engine import AgentEngine
+from agency.engine.process_controller import ProcessEngine
 from agency.orchestrator import get_orchestrator
-
-pytestmark = pytest.mark.usefixtures("threaded_engine")
 
 
 def _agent(tmp_path, *, max_engines=None) -> agent:
@@ -48,7 +44,7 @@ def test_agent_and_skill_run_return_bare_pending_agdata_bound_to_one_request(mon
     def execute(self, *, skill_input, **_kwargs):
         return agdata(label=skill_input.label)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     skill = agskill("identity", "")
     first_agent = _agent(tmp_path)
     second_agent = _agent(tmp_path)
@@ -94,7 +90,7 @@ def test_direct_and_nested_invocation_dependencies_materialize(monkeypatch, tmp_
             return agdata(observed=skill_input.answer)
         return agdata(observed=skill_input.payload["items"][0][0].answer)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     producer_agent = _agent(tmp_path)
     direct_agent = _agent(tmp_path)
     nested_agent = _agent(tmp_path)
@@ -124,7 +120,7 @@ def test_concurrent_run_and_send_publish_and_register_in_one_order(monkeypatch, 
         execution_started.set()
         return agdata(label=skill_input.label)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     ag = _agent(tmp_path)
     skill = agskill("concurrent", "")
     gate = ag.run(skill, agdata(label="gate", dependency=agdata(_future=gate_dependency)))
@@ -191,7 +187,7 @@ def test_managed_dependency_cycle_through_invocations_fails_without_an_engine(
     monkeypatch, tmp_path
 ):
     execute = MagicMock()
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     forward: Future[object] = Future()
     first_agent = _agent(tmp_path)
     second_agent = _agent(tmp_path)

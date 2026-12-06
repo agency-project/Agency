@@ -92,14 +92,22 @@ def test_exec_retains_original_pid_tracking_and_records_registration_identity():
 
 
 def test_engine_preserves_skip_even_when_probe_finds_stale_pid(monkeypatch):
-    from agency.engine.engine import AgentEngine
-    from agency.agdata import agdata
+    from agency.agcontext import agcontext
+    from agency.engine import process_controller
 
     cfg = agconfig(sandboxconfig(hibernation_diagnostics=True))
     agent = SimpleNamespace(agconfig=cfg, agname="test", data_logger=Mock())
-    engine = AgentEngine(agent)
-    engine._execute_harness = Mock(return_value=agdata())
-    engine._commit_pending_session_update = Mock()
+    engine = process_controller.ProcessEngine(agent)
+    engine._run_worker = Mock(
+        return_value={
+            "success": True,
+            "output": {},
+            "context_changes": agcontext().message_state(),
+            "message_hashes": None,
+            "session_update": None,
+            "history_sequence": 0,
+        }
+    )
     sandbox = SimpleNamespace(
         _lock=threading.RLock(),
         _backend=object(),
@@ -109,17 +117,14 @@ def test_engine_preserves_skip_even_when_probe_finds_stale_pid(monkeypatch):
         rm_container=Mock(),
     )
     monkeypatch.setattr(
-        diag,
+        process_controller,
         "decision_snapshot",
         lambda backend, pending: {
             "decision_epoch": 1,
             "watched_evidence": [{"classification": "absent_at_decision_probe"}],
         },
     )
-    engine.execute(None, None, None, None, sandbox)
+    assert engine.execute(agcontext(), None, None, None, sandbox).to_dict() == {}
     sandbox.stop.assert_not_called()
     sandbox.rm_container.assert_not_called()
-    assert (
-        agent.data_logger.record_event.call_args.kwargs["payload"]["outcome"]
-        == "skipped_pending_work"
-    )
+    assert agent.data_logger.record_event.call_args.args[1]["outcome"] == "skipped_pending_work"

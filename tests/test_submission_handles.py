@@ -4,11 +4,7 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
-
 from agency import Agent, agdata, agent
-
-pytestmark = pytest.mark.usefixtures("threaded_engine")
 
 
 def test_public_agent_exports_and_lifecycle_surface():
@@ -62,12 +58,12 @@ def test_cancel_on_an_already_settled_or_unknown_future_is_a_harmless_no_op(tmp_
 
 def test_cancel_cannot_cancel_another_agents_result(tmp_path, monkeypatch):
     from agency import agskill
-    from agency.engine import AgentEngine
+    from agency.engine.process_controller import ProcessEngine
 
     owner = _agent(tmp_path)
     other = _agent(tmp_path)
     dependency = Future()
-    monkeypatch.setattr(AgentEngine, "execute", lambda *args, **kwargs: agdata(answer=42))
+    monkeypatch.setattr(ProcessEngine, "execute", lambda *args, **kwargs: agdata(answer=42))
     result = owner.run(agskill("owned", ""), agdata(input=agdata(_future=dependency)))
     other.cancel(result)
     dependency.set_result(agdata())
@@ -136,7 +132,7 @@ def test_pause_resume_skips_stale_daemon_when_latest_engine_services_are_closed(
     ag = _agent(tmp_path)
     daemon = MagicMock()
     ag.sandbox._agency_harness_daemon_handles = {str(ag.agname): daemon}
-    ag.engine = SimpleNamespace(_services_closed=True)
+    ag.engine = SimpleNamespace(control_daemon=lambda: None)
 
     ag.pause()
     ag.resume()
@@ -148,7 +144,7 @@ def test_pause_resume_skips_unreachable_cached_daemon(tmp_path, monkeypatch):
     ag = _agent(tmp_path)
     daemon = MagicMock()
     ag.sandbox._agency_harness_daemon_handles = {str(ag.agname): daemon}
-    ag.engine = SimpleNamespace(_services_closed=False)
+    ag.engine = SimpleNamespace(control_daemon=lambda: daemon)
     monkeypatch.setattr("agency.engine.harness_daemon_launcher._is_ready", lambda _handle: False)
 
     ag.pause()

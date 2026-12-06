@@ -16,6 +16,7 @@ from agency.agpolicy import agpolicy
 from agency.configs.agconfig import agconfig as agconfig_cls
 from agency.engine import engine as mod
 from agency.engine.engine import AgentEngine
+from agency.engine.process_controller import ProcessEngine
 from agency.harness.protocol import HarnessAttemptResult
 from agency.orchestrator.agresources import agResourcePool
 from agency.sandbox.docker import _DockerBackend
@@ -27,6 +28,10 @@ class _LeasedSandbox:
     def __init__(self, pool):
         self._name = "leased-sandbox"
         self._lock = threading.RLock()
+        self._execution_lock = threading.RLock()
+        self._paths = set()
+        self._cpu_acquired = 0
+        self._memory_acquired_mb = 0
         self.running = True
         self.slots_released = 0
         backend = _DockerBackend(
@@ -68,6 +73,13 @@ class _LeasedSandbox:
     def rm_container(self):
         self._backend.rm_container()
 
+    @property
+    def _virtual_gpu_count_requested(self):
+        return self._backend._virtual_gpu_count_requested
+
+    def release_virtual_and_real_resources(self, pool):
+        self._backend._virtual_gpu_count_requested = 0
+
 
 @pytest.fixture
 def leased():
@@ -90,8 +102,20 @@ def _engine(monkeypatch):
     return engine
 
 
-def _execute(engine, sandbox):
-    return engine.execute(agcontext(), _skill(), SimpleNamespace(), SimpleNamespace(), sandbox)
+def _execute(monkeypatch, worker, pool, sandbox):
+    def propose(_controller, context, *_args):
+        result = worker._execute_harness(context, _skill(), SimpleNamespace(), pool, sandbox)
+        return {
+            "success": not isinstance(result, agerror),
+            "output": result.to_dict(),
+            "context_changes": context.message_state(),
+            "message_hashes": None,
+            "session_update": None,
+            "history_sequence": 0,
+        }
+
+    monkeypatch.setattr(ProcessEngine, "_run_worker", propose)
+    return ProcessEngine(worker._agent).execute(agcontext(), _skill(), agdata(), pool, sandbox)
 
 
 def _assert_everything_released(pool, sandbox, holder):
@@ -101,7 +125,8 @@ def _assert_everything_released(pool, sandbox, holder):
     assert sandbox.running is False
     assert sandbox.slots_released == 1
     assert holder["manager"].stopped is True
-    assert sandbox._lock.acquire(blocking=False)
+    assert sandbox._execution_lock.acquire(blocking=False)
+    sandbox._execution_lock.release()
 
 
 def test_successful_run_gives_back_the_lease_when_the_container_hibernates(monkeypatch, leased):
@@ -112,7 +137,7 @@ def test_successful_run_gives_back_the_lease_when_the_container_hibernates(monke
     engine = _engine(monkeypatch)
     monkeypatch.setattr(engine, "_build_execution_result", lambda *_args: agdata(done=True))
 
-    _execute(engine, sandbox)
+    _execute(monkeypatch, engine, pool, sandbox)
 
     _assert_everything_released(pool, sandbox, holder)
 
@@ -132,7 +157,7 @@ def test_failed_attempt_gives_back_the_lease(monkeypatch, leased, message):
     )
     engine = _engine(monkeypatch)
 
-    result = _execute(engine, sandbox)
+    result = _execute(monkeypatch, engine, pool, sandbox)
 
     assert isinstance(result, agerror)
     assert message in result.error
@@ -152,7 +177,7 @@ def test_daemon_that_stops_answering_gives_back_the_lease(monkeypatch, leased):
     engine = _engine(monkeypatch)
 
     try:
-        result = _execute(engine, sandbox)
+        result = _execute(monkeypatch, engine, pool, sandbox)
     finally:
         never_returns.set()
 
@@ -175,7 +200,8 @@ def test_host_engine_exception_gives_back_the_lease(monkeypatch, leased, raised_
         holder["client"].run_harness_attempt = MagicMock(side_effect=RuntimeError("rpc failed"))
     engine = _engine(monkeypatch)
 
-    with pytest.raises(RuntimeError, match="failed"):
-        _execute(engine, sandbox)
+    result = _execute(monkeypatch, engine, pool, sandbox)
+    assert isinstance(result, agerror)
+    assert "failed" in result.error
 
     _assert_everything_released(pool, sandbox, holder)

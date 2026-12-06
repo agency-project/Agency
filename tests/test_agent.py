@@ -19,18 +19,18 @@ from agency.configs.agconfig import (
     llmconfig,
     sandboxconfig,
 )
-from agency.engine import AgentEngine
+from agency.engine.process_controller import ProcessEngine
 
 
 @pytest.fixture(autouse=True)
-def _route_unit_execution_stubs_through_agent_engine(monkeypatch, threaded_engine):
+def _route_unit_execution_stubs_through_agent_engine(monkeypatch):
     """Keep scheduling tests isolated from container provisioning.
 
-    ``agskill.run`` now delegates to ``AgentEngine.execute``.  These tests
+    ``agskill.run`` delegates to the process controller. These tests
     exercise run/future/history behavior, so their execution doubles belong
     at that engine seam.
     """
-    real_execute = AgentEngine.execute
+    real_execute = ProcessEngine.execute
 
     def execute(
         self,
@@ -44,6 +44,7 @@ def _route_unit_execution_stubs_through_agent_engine(monkeypatch, threaded_engin
         is_cancelled=lambda: False,
         request_id=None,
         claim_completion=lambda: True,
+        parent_operation_context=None,
     ):
         stub = getattr(skill, "_test_execute", None)
         if stub is None:
@@ -58,6 +59,7 @@ def _route_unit_execution_stubs_through_agent_engine(monkeypatch, threaded_engin
                 is_cancelled=is_cancelled,
                 request_id=request_id,
                 claim_completion=claim_completion,
+                parent_operation_context=parent_operation_context,
             )
         output, updated_context, _delta = stub(
             self._agent, context, skill_input, max_turns=max_turns
@@ -66,7 +68,7 @@ def _route_unit_execution_stubs_through_agent_engine(monkeypatch, threaded_engin
         context.harness_sessions = updated_context.harness_sessions
         return output
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
 
 
 # ---------------------------------------------------------------------------
@@ -255,7 +257,7 @@ def test_run_dispatches_to_agent_engine(harness_name, monkeypatch):
     sandbox._lock = threading.RLock()
     sandbox._has_pending_background_work.return_value = False
     ag.sandbox = sandbox
-    monkeypatch.setattr("agency.orchestrator.orchestrator.AgentEngine", FakeAgentEngine)
+    monkeypatch.setattr("agency.orchestrator.orchestrator.ProcessEngine", FakeAgentEngine)
 
     result = ag.run(skill, agdata(task="go"), max_turns=7)
 
@@ -957,7 +959,7 @@ def test_save_scrubs_and_load_restamps_owner_pid_label(tmp_path, monkeypatch):
 
     def fake_write(ag, prev_ctx, inp, max_turns=None, **_):
         ag.sandbox.write_file("/workspace/id.txt", f"{inp.agname}\n")
-        # This execution double bypasses AgentEngine's transaction commit.
+        # This execution double bypasses the process controller's transaction commit.
         ag.sandbox.commit()
         return agdata(ok=True), prev_ctx, []
 

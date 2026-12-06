@@ -56,7 +56,6 @@ from .observability.profiler import agprof
 _queue_receipt_capture = contextvars.ContextVar("agency_queue_receipt_capture", default=None)
 
 if TYPE_CHECKING:
-    from .engine import AgentEngine
     from .engine.process_controller import ProcessEngine
     from .llm.message_store import MessageBlock
 
@@ -159,7 +158,7 @@ class agent:
             # Sandbox is created lazily on first skill run; container provisioning
             # is expensive and agents may be constructed without ever running a skill.
             self.sandbox: "agSandbox | None" = sandbox
-            self.engine: "AgentEngine | ProcessEngine | None" = None
+            self.engine: "ProcessEngine | None" = None
 
             from .agteam import _active_team
 
@@ -368,14 +367,7 @@ class agent:
         engine = self.engine
         if engine is None:
             return None
-        if hasattr(engine, "control_daemon"):
-            handle = engine.control_daemon()
-        elif self.sandbox is not None and not getattr(engine, "_services_closed", True):
-            handle = getattr(self.sandbox, "_agency_harness_daemon_handles", {}).get(
-                str(self.agname)
-            )
-        else:
-            return None
+        handle = engine.control_daemon()
         if handle is None:
             return None
 
