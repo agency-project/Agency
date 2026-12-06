@@ -20,6 +20,8 @@ device files and the caller-configured mounts bound in by `_setup_lines()`.
 (`cp -a --reflink=auto`, so it's a true point-in-time copy, not a hardlink
 clone that a later in-place write would silently corrupt) instead of an
 image layer; restoring also gives the jail a fresh, empty upper layer.
+A copy-mode jail's system directories are streamed from the template through
+a tar pipe (see `_copy_filesystem_template`) rather than walked file-by-file.
 
 Each `exec()` is its own mount namespace, so each mounts its own overlay over
 the jail's shared upper layer. A long-lived process (the harness daemon) and a
@@ -387,6 +389,29 @@ def _remove_jail_directory(jail_dir: Path) -> None:
     if overlay_work.is_dir():
         overlay_work.chmod(0o700)
     shutil.rmtree(jail_dir, ignore_errors=True)
+
+
+def _copy_filesystem_template(template: Path, root: Path) -> None:
+    """Fill the jail's *root* with a full copy of *template* by streaming a
+    tar pipe: one sequential pass over the shared template's files instead of
+    a per-file tree walk, so many concurrent jail copies do not each churn
+    through the same directory metadata. Preserves what ``cp -a`` would
+    (modes via ``-p``, timestamps, symlinks, hard links); ``--no-same-owner``
+    is exact rather than a downgrade, because the template is already chowned
+    to the sandbox user (see `chroot_template._make_template_shareable`).
+    ``set -o pipefail`` so a failure of the reading tar is an error too."""
+    stream = (
+        "set -o pipefail; "
+        f"tar -C {shlex.quote(str(template))} --numeric-owner -cf - ."
+        f" | tar -C {shlex.quote(str(root))} --numeric-owner --no-same-owner -xpf -"
+    )
+    result = subprocess.run(["bash", "-c", stream], capture_output=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"tar-stream copy of the filesystem template {template} into {root} "
+            f"failed (exit {result.returncode}): "
+            f"{result.stderr.decode('utf-8', errors='replace')[-2000:]}"
+        )
 
 
 def _probe_overlay_mount_options() -> "str | None":
@@ -873,10 +898,7 @@ class _ChrootBackend(agsandbox_backend):
                 file=__import__("sys").stderr,
                 flush=True,
             )
-            subprocess.run(
-                ["cp", "-a", "--reflink=auto", f"{template}/.", f"{self._root}/"],
-                check=True,
-            )
+            _copy_filesystem_template(template, self._root)
         self._workspace.mkdir(parents=True, exist_ok=True)
         snapshot_dir = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag) if tag else None
         if snapshot_dir is not None and snapshot_dir.is_dir():
