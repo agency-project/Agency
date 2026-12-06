@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import atexit
+import os
+import posixpath
+import shutil
+import tempfile
 import threading
 import weakref
 from pathlib import Path
@@ -98,18 +102,6 @@ class agSandbox:
             host_path.mkdir(parents=True, exist_ok=True)
             mounts[mount_name] = (str(host_path.resolve()), container, mode)
 
-        # Unconditional, harmless-if-unused default mount for a
-        # docker/podman-backed harness launch's Unix-domain-socket host
-        # services bridge (see agutil.agharness_llm_gateway_dir's docstring).
-        # Added here rather than requiring each
-        # harness backend to configure it per-agent, for the same reason
-        # GPU passthrough flags are attached to every container
-        # unconditionally (container.py's _gpu_flags): neither runtime
-        # supports adding a bind mount to an already-created container, so
-        # this must be present at creation time regardless of whether this
-        # particular agent ever actually runs a harness. A bind mount is a
-        # live view, not a copy -- the socket file inside this directory
-        # doesn't need to exist yet.
         from ..utils.agutil import (
             _DEFAULT_LOG_DIR,
             AGENCY_LLM_GATEWAY_CONTAINER_MOUNT,
@@ -119,15 +111,21 @@ class agSandbox:
             agharness_llm_gateway_dir,
         )
 
-        mounts.setdefault(
-            "_agharness_llm_gateway",
-            (str(agharness_llm_gateway_dir()), AGENCY_LLM_GATEWAY_CONTAINER_MOUNT, "rw"),
+        gateway_mount_name = "_agharness_llm_gateway"
+        gateway_destinations = (
+            AGENCY_LLM_GATEWAY_CONTAINER_MOUNT,
+            AGENCY_LLM_GATEWAY_CONTAINER_MOUNT.removeprefix("/var"),
         )
-        # Same rationale, for this agent's logs/ directory (the harness
-        # daemon's crash log, see harness_daemon_launcher.py). Derived from
-        # db_path's parent, not _DEFAULT_LOG_DIR, so it follows a caller-set
-        # agconfig.agent.log_dir; falls back for a sandbox built outside
-        # agent.py (e.g. a test).
+        for mount_name, (_, destination, _) in mounts.items():
+            destination = posixpath.normpath("/" + destination.lstrip("/")).rstrip("/")
+            if mount_name == gateway_mount_name or any(
+                destination == gateway or destination.startswith(gateway + "/")
+                for gateway in gateway_destinations
+            ):
+                raise ValueError(
+                    f"Sandbox gateway mount is reserved: {mount_name!r} at {destination}"
+                )
+        # The harness daemon's crash log follows the agent's configured log directory.
         _log_dir = (
             Path(self.agconfig.data_logger.db_path).parent
             if self.agconfig.data_logger.db_path
@@ -157,14 +155,28 @@ class agSandbox:
             (str(agency_package_dir()), AGENCY_PACKAGE_CONTAINER_MOUNT, "ro"),
         )
 
-        self._backend = agsandbox_backend.for_config(
-            self.agconfig,
-            agname=self._agname,
-            name=self._name,
-            checkpoint_image=checkpoint_image,
-            base_image=base_image,
-            mounts=mounts,
+        # Keep the mount source for the sandbox's lifetime, including daemon reuse.
+        self._gateway_directory = Path(
+            tempfile.mkdtemp(prefix="agent-", dir=agharness_llm_gateway_dir().resolve())
         )
+        self._gateway_owner_pid = os.getpid()
+        mounts[gateway_mount_name] = (
+            str(self._gateway_directory),
+            AGENCY_LLM_GATEWAY_CONTAINER_MOUNT,
+            "rw",
+        )
+        try:
+            self._backend = agsandbox_backend.for_config(
+                self.agconfig,
+                agname=self._agname,
+                name=self._name,
+                checkpoint_image=checkpoint_image,
+                base_image=base_image,
+                mounts=mounts,
+            )
+        except BaseException:
+            shutil.rmtree(self._gateway_directory, ignore_errors=True)
+            raise
         _live_sandboxes.add(self)
 
     # ------------------------------------------------------------------
@@ -302,6 +314,8 @@ class agSandbox:
         # nothing meaningful to carry if a caller explicitly serializes a sandbox.
         state = self.__dict__.copy()
         del state["_lock"]
+        # A serialized view reuses the gateway, but does not own its directory.
+        state["_gateway_owner_pid"] = None
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -400,7 +414,8 @@ class agSandbox:
         # __del__'s exceptions are silently swallowed by Python, so this
         # print is the only way a destroy() failure here ever surfaces.
         try:
-            self.destroy()
+            if hasattr(self, "_backend"):
+                self.destroy()
         except Exception as _e:
             # DATACOLLECTOR: append, agname=self._agname -- exceptional, low priority.
             print(f"[agsandbox] WARNING: destroy() failed during __del__ for {self._agname}: {_e}")
@@ -410,6 +425,8 @@ class agSandbox:
             if not self._destroyed:
                 with agprof.span("sandbox:destroy"):
                     self._backend.destroy()
+                    if getattr(self, "_gateway_owner_pid", None) == os.getpid():
+                        shutil.rmtree(self._gateway_directory, ignore_errors=True)
                     self._destroyed = True
                     _live_sandboxes.discard(self)
 

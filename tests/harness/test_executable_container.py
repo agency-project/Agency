@@ -27,7 +27,6 @@ from agency.harness.executable import (
     resolve_harness_binary,
 )
 from agency.sandbox.agsandbox import agSandbox
-from agency.utils.agutil import agharness_llm_gateway_dir
 from agency.harness.daemon import _REQUIRED_HARNESS_PACKAGES
 from tests.harness_installs import container_image_problem, require_harness, fail_missing
 from tests.product_space import CONTAINER_SANDBOXES, EXTERNAL_HARNESSES
@@ -116,7 +115,7 @@ def test_real_installed_cli_launches_from_read_only_installation(harness, explic
 
         # Use the real launcher and real daemon too, rather than checking a
         # hand-constructed container run with mounts different from Agency's.
-        host_socket = str(agharness_llm_gateway_dir() / f"host-{sandbox._agname}.sock")
+        host_socket = str(sandbox._gateway_directory / "host.sock")
         handle = ensure_harness_daemon(
             sandbox, host_socket, sandbox._agname, harness, agconfig=config, timeout_s=45
         )

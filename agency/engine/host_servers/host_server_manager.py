@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
 import threading
 import time
@@ -13,7 +14,7 @@ from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers
 
 from ...harness.protocol import ATTEMPT_TOKEN_HEADER
-from ...utils.agutil import new_uds_path
+from ...utils.agutil import new_uds_path, validate_uds_path
 from ...observability.profiler import agprof
 from .host_interaction_server import HostInteractionServer
 from .host_mcp_server import HostMcpServer, bind_data_logger_for_current_thread
@@ -90,7 +91,19 @@ class HostServerManager:
         from ...observability.profiler import agprof
 
         agprof.register_engine(getattr(agent, "harness", "unknown"))
-        self._ensure_runtime_configs(agent.agconfig)
+        gateway_directory = getattr(sandbox, "_gateway_directory", None)
+        host_path = agent.agconfig.host_server.uds_path
+        if host_path is None:
+            if gateway_directory is None:
+                host_path = new_uds_path("host")
+            else:
+                # The daemon can outlive the manager, and a shared sandbox can host multiple agents.
+                engine_digest = hashlib.sha256(str(agent.agname).encode()).hexdigest()[:16]
+                host_path = gateway_directory / f"host-{engine_digest}.sock"
+        on_host = getattr(getattr(sandbox, "_backend", None), "HOST_PATHS_ARE_SANDBOX_PATHS", False)
+        self._host_uds_path = validate_uds_path(
+            host_path, directory=None if on_host else gateway_directory
+        )
         self._data_logger = agent.data_logger
         self._llm_handler_server = LlmHandlerServer(
             agent.agconfig,
@@ -160,7 +173,6 @@ class HostServerManager:
         return self._llm_handler_server
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
-        self._ensure_runtime_configs(agconfig)
         self._configs = agconfig
         self._llm_handler_server.change_config(agconfig)
 
@@ -235,15 +247,6 @@ class HostServerManager:
                 self._attempt_inflight[token] = count - 1
             self._attempt_token_condition.notify_all()
 
-    def _ensure_runtime_configs(self, agconfig: "agconfig_cls") -> None:
-        if agconfig.host_server.uds_path is None:
-            existing = getattr(self, "_configs", None)
-            agconfig.host_server.uds_path = (
-                existing.host_server.uds_path
-                if existing is not None and existing.host_server.uds_path is not None
-                else new_uds_path("host")
-            )
-
     def start(self) -> str:
         with self._lifecycle_lock:
             if self._server is not None:
@@ -252,7 +255,7 @@ class HostServerManager:
                     with self._attempt_token_condition:
                         if self._attempt_admission_closed:
                             raise RuntimeError("HostServerManager shutdown is still in progress")
-                    return self._configs.host_server.uds_path
+                    return self._host_uds_path
                 if thread is not None and thread.is_alive():
                     raise RuntimeError("HostServerManager startup is already in progress")
                 # A prior failed worker must never masquerade as a live server.
@@ -264,7 +267,7 @@ class HostServerManager:
             with self._attempt_token_condition:
                 self._attempt_admission_closed = True
 
-            Path(self._configs.host_server.uds_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(self._host_uds_path).parent.mkdir(parents=True, exist_ok=True)
             mcp_app = self._host_mcp_server.build_app()
             sub_apps = [
                 ("/llm", self._llm_handler_server.build_app()),
@@ -288,9 +291,7 @@ class HostServerManager:
 
             for prefix, sub_app in sub_apps:
                 app.mount(prefix, sub_app)
-            config = uvicorn.Config(
-                app, uds=self._configs.host_server.uds_path, log_level="warning"
-            )
+            config = uvicorn.Config(app, uds=self._host_uds_path, log_level="warning")
             server = uvicorn.Server(config)
 
             data_logger = self._data_logger
@@ -332,7 +333,7 @@ class HostServerManager:
             with self._attempt_token_condition:
                 self._attempt_admission_closed = False
                 self._attempt_token_condition.notify_all()
-            return self._configs.host_server.uds_path
+            return self._host_uds_path
 
     def stop(self) -> None:
         with self._lifecycle_lock:

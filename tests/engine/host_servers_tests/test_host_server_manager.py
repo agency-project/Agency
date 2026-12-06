@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import threading
 import uuid
 from pathlib import Path
@@ -28,10 +29,14 @@ from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.profiler import agprof
 
 
-def _make_manager(tmp_path, policy=None, is_cancelled=None, harness="claude_code"):
+def _make_manager(
+    tmp_path, policy=None, is_cancelled=None, harness="claude_code", *, gateway_directory=None
+):
     cfg = agconfig(
         llmconfig(model="test-model", base_url="http://x/v1"),
-        hostserverconfig(uds_path=str(tmp_path / "host.sock")),
+        hostserverconfig(
+            uds_path=str(tmp_path / "host.sock") if gateway_directory is None else None
+        ),
         dataloggerconfig(db_path=str(tmp_path / "agent.db")),
     )
     agent = SimpleNamespace(
@@ -42,6 +47,7 @@ def _make_manager(tmp_path, policy=None, is_cancelled=None, harness="claude_code
         llm_usage_tracker=LlmUsageTracker(),
     )
     sandbox = SimpleNamespace(
+        _gateway_directory=gateway_directory,
         ensure_real_gpu_acquired=lambda _agname, *, is_cancelled, holder=None: None,
         current_real_gpu_ids=lambda: None,
     )
@@ -68,8 +74,26 @@ def _make_manager(tmp_path, policy=None, is_cancelled=None, harness="claude_code
 def test_construction_uses_the_agents_own_data_logger(tmp_path):
     manager, agent, _ = _make_manager(tmp_path)
 
-    assert manager._configs.host_server.uds_path.endswith(".sock")
+    assert manager._host_uds_path == str(tmp_path / "host.sock")
     assert manager._data_logger is agent.data_logger
+
+
+def test_gateway_socket_path_survives_manager_replacement_without_leaking_into_agent_config(
+    tmp_path,
+):
+    with tempfile.TemporaryDirectory(prefix="agency-test-", dir="/tmp") as directory:
+        gateway = Path(directory).resolve()
+        manager, agent, skill = _make_manager(tmp_path, gateway_directory=gateway)
+        replacement = HostServerManager(
+            agent, SimpleNamespace(_gateway_directory=gateway), skill, None
+        )
+        assert Path(manager._host_uds_path).parent == gateway
+        assert replacement._host_uds_path == manager._host_uds_path
+        assert agent.agconfig.host_server.uds_path is None
+
+        agent.agconfig.host_server.uds_path = str(gateway.parent / "outside.sock")
+        with pytest.raises(ValueError, match="inside the sandbox gateway"):
+            HostServerManager(agent, SimpleNamespace(_gateway_directory=gateway), skill, None)
 
 
 def test_construction_wires_skill_into_interaction_server(tmp_path):

@@ -38,6 +38,7 @@ from ..utils.agutil import (
     AGENCY_LLM_GATEWAY_CONTAINER_MOUNT,
     AGENCY_LOGS_CONTAINER_MOUNT,
     AGENCY_PACKAGE_CONTAINER_MOUNT,
+    validate_uds_path,
 )
 from ..harness.daemon import _REQUIRED_HARNESS_PACKAGES
 from ..harness.executable import HARNESS_PATH, resolve_harness_binary
@@ -402,6 +403,12 @@ def ensure_harness_daemon(
     fixed total; only actual silence (a hung or crashed bootstrap) times out.
     """
     config = agconfig if agconfig is not None else sandbox.agconfig
+    on_host = getattr(sandbox._backend, "HOST_PATHS_ARE_SANDBOX_PATHS", False)
+    gateway_directory = None if on_host else getattr(sandbox, "_gateway_directory", None)
+    host_path = Path(validate_uds_path(host_uds_path, directory=gateway_directory))
+    sandbox_path = _sandbox_socket_path(str(host_path))
+    validate_uds_path(sandbox_path, directory=gateway_directory)
+
     handles = getattr(sandbox, "_agency_harness_daemon_handles", None)
     if handles is None:
         handles = {}
@@ -412,18 +419,23 @@ def ensure_harness_daemon(
 
     existing = handles.get(engine_name)
     if existing is not None and _is_ready(existing):
+        if existing.host_uds_path != str(host_path):
+            raise ValueError(
+                "Cannot change the host socket path while the harness daemon is running"
+            )
         _register_daemon(sandbox, existing)
         return existing
 
-    on_host = getattr(sandbox._backend, "HOST_PATHS_ARE_SANDBOX_PATHS", False)
-    host_path = Path(host_uds_path)
-    sandbox_path = _sandbox_socket_path(host_uds_path)
     handle = DaemonHandle(
         host_uds_path=str(host_path),
         sandbox_uds_path=str(sandbox_path),
-        container_host_uds_path=str(host_path) if on_host else _container_socket_path(host_path),
+        container_host_uds_path=(
+            str(host_path) if on_host else validate_uds_path(_container_socket_path(host_path))
+        ),
         container_sandbox_uds_path=(
-            str(sandbox_path) if on_host else _container_socket_path(sandbox_path)
+            str(sandbox_path)
+            if on_host
+            else validate_uds_path(_container_socket_path(sandbox_path))
         ),
         engine_name=engine_name,
     )
