@@ -28,12 +28,16 @@ from .contexts import (
     ToolInputRewriteContext,
     ToolOutputContext,
 )
+from .errors import PluginNameConflictError, PluginReferenceError, UnknownPluginError
 from .events import (
     AGENT_END,
     AGENT_START,
     METRICS_SAMPLE,
+    PLUGIN_ADDED,
     PLUGIN_APPLIED,
     PLUGIN_ERROR,
+    PLUGIN_REMOVED,
+    PLUGIN_REPLACED,
     STEP_END,
     STEP_START,
     TOOL_CALL_ADMITTED,
@@ -44,6 +48,7 @@ from .events import (
 )
 from .plugin import ErrorPolicy, Hook, Plugin, PluginSpec
 from .points import HookPoint
+from .references import normalize_reference, with_instance_name
 from .registry import PluginRegistry, default_registry
 from .state import AgentLifetimeState, RunState
 
@@ -114,14 +119,18 @@ class PluginRuntime:
         # How many hooks each plugin had bound before attach(); detach() drops the ones attach()
         # bound, so a plugin object reused by a later run does not bind them twice.
         self._bound_before_attach: "dict[int, int]" = {}
+        # Origins of patches left in the message store by plugins removed during the run.
+        self._orphan_origins: "set[str]" = set()
         self._hooks: "dict[HookPoint, list[Hook]]" = {}
         self._collect_hooks()
 
     # -- hooks ----------------------------------------------------------------------
 
-    def _collect_hooks(self) -> None:
-        position = {plugin.instance_name: i for i, plugin in enumerate(self.plugins)}
-        every: "list[Hook]" = [hook for plugin in self.plugins for hook in plugin.hooks()]
+    def _build_hooks(self, plugins: "list[Plugin]") -> "dict[HookPoint, list[Hook]]":
+        """The ordered hooks of *plugins*, checked against the registries. Raises on a hook that
+        names an unknown plugin, counter, metric or event, and on a cycle in the ordering."""
+        position = {plugin.instance_name: i for i, plugin in enumerate(plugins)}
+        every: "list[Hook]" = [hook for plugin in plugins for hook in plugin.hooks()]
         for hook in every:
             unknown = [name for name in hook.after if name not in position]
             if unknown:
@@ -130,10 +139,13 @@ class PluginRuntime:
                 self._check_trigger(hook)
             if hook.point is HookPoint.EVENT:
                 self.registry.events.get(hook.event_name)
-        self._hooks = {point: [] for point in HookPoint}
-        for point in HookPoint:
-            at_point = [hook for hook in every if hook.point is point]
-            self._hooks[point] = _ordered(at_point, position)
+        return {
+            point: _ordered([hook for hook in every if hook.point is point], position)
+            for point in HookPoint
+        }
+
+    def _collect_hooks(self) -> None:
+        self._hooks = self._build_hooks(self.plugins)
 
     def _check_trigger(self, hook: Hook) -> None:
         refs = hook.when.references()
@@ -172,20 +184,28 @@ class PluginRuntime:
             return
         self._attached = False
         for plugin in reversed(self.plugins):
-            try:
-                plugin.detach(self.handle)
-            except Exception as exc:  # noqa: BLE001 - one plugin must not keep the rest attached
-                self._record_error(plugin.instance_name, "detach", exc)
-            del plugin._bound[self._bound_before_attach.get(id(plugin), len(plugin._bound)) :]
+            self._detach_one(plugin)
         self.withdraw_patches()
 
-    def withdraw_patches(self) -> int:
-        """Remove every patch in the message store tagged with one of this run's plugins."""
+    def _detach_one(self, plugin: Plugin) -> None:
+        try:
+            plugin.detach(self.handle)
+        except Exception as exc:  # noqa: BLE001 - one plugin must not keep the rest attached
+            self._record_error(plugin.instance_name, "detach", exc)
+        del plugin._bound[self._bound_before_attach.get(id(plugin), len(plugin._bound)) :]
+
+    def withdraw_patches(self, origins: "set[str] | None" = None) -> int:
+        """Remove the patches in the message store tagged with *origins*: by default the origins
+        of this run's plugins, including plugins removed during the run that left patches."""
         server = self.handle.llm_handler_server
         store = getattr(server, "message_store", None)
         if store is None:
             return 0
-        origins = {plugin.origin for plugin in self.plugins}
+        if origins is None:
+            origins = {plugin.origin for plugin in self.plugins} | self._orphan_origins
+            self._orphan_origins = set()
+        else:
+            self._orphan_origins -= origins
         removed = 0
         with store:
             for key in list(store.message_patch_lookup):
@@ -193,6 +213,149 @@ class PluginRuntime:
                     store.remove_patch(key)
                     removed += 1
         return removed
+
+    # -- changing the plugins of a run in progress ----------------------------------
+
+    def plugin_names(self) -> "list[str]":
+        """The instance names of the attached plugins, in plugin order."""
+        return [plugin.instance_name for plugin in self.plugins]
+
+    def get_plugin(self, instance_name: str) -> Plugin:
+        for plugin in self.plugins:
+            if plugin.instance_name == instance_name:
+                return plugin
+        raise UnknownPluginError(
+            f"no plugin {instance_name!r} is attached; attached: {self.plugin_names()}"
+        )
+
+    def _position_for(self, after: "str | None", position: "int | None") -> int:
+        if after is not None and position is not None:
+            raise ValueError("give either `after` or `position`, not both")
+        if after is not None:
+            return self.plugins.index(self.get_plugin(after)) + 1
+        if position is None:
+            return len(self.plugins)
+        if not 0 <= position <= len(self.plugins):
+            raise ValueError(f"position {position} is outside 0..{len(self.plugins)}")
+        return position
+
+    def _attach_new(self, plugin: Plugin) -> bool:
+        """Attach a plugin joining a run already attached. Returns whether it did."""
+        if not self._attached:
+            return False
+        self._bound_before_attach[id(plugin)] = len(plugin._bound)
+        try:
+            plugin.attach(self.handle)
+        except BaseException:
+            self._detach_one(plugin)
+            raise
+        return True
+
+    def _forget_handled(self, instance_name: str, *, keep_state: bool) -> None:
+        """Drop what the runtime remembers about the hooks of *instance_name*, so a plugin that
+        takes the name later handles requests and results afresh."""
+        prefix = f"{instance_name}."
+        self._handled_requests = {m for m in self._handled_requests if not m[0].startswith(prefix)}
+        self._handled_outputs = {m for m in self._handled_outputs if not m[0].startswith(prefix)}
+        if not keep_state:
+            self.state.drop_plugin_run_state(instance_name)
+
+    def add_plugin(
+        self,
+        reference: Any,
+        *,
+        instance_name: "str | None" = None,
+        after: "str | None" = None,
+        position: "int | None" = None,
+    ) -> Plugin:
+        """Add a plugin (a reference, see references.py) to the run, last in plugin order unless
+        *after* names a plugin it goes behind or *position* is its index. It is attached at
+        once when the run is attached, and its hooks apply from the next time each point runs.
+        Nothing changes if the plugin cannot be added."""
+        entry = with_instance_name(normalize_reference(reference), instance_name)
+        with self._egress_lock:
+            plugin = self.registry.create(entry)
+            if plugin.instance_name in self.plugin_names():
+                raise PluginNameConflictError(
+                    f"a plugin named {plugin.instance_name!r} is already attached"
+                )
+            index = self._position_for(after, position)
+            candidate = [*self.plugins[:index], plugin, *self.plugins[index:]]
+            attached = self._attach_new(plugin)
+            try:
+                hooks = self._build_hooks(candidate)
+            except BaseException:
+                if attached:
+                    self._detach_one(plugin)
+                raise
+            self._forget_handled(plugin.instance_name, keep_state=False)
+            self.plugins, self._hooks = candidate, hooks
+        self.publish(
+            PLUGIN_ADDED.name,
+            {
+                "plugin": plugin.instance_name,
+                "plugin_type": type(plugin).__name__,
+                "position": index,
+            },
+        )
+        return plugin
+
+    def remove_plugin(self, instance_name: str, *, withdraw_patches: bool = False) -> int:
+        """Remove a plugin from the run: detach it and drop its hooks. Its message patches stay
+        for the rest of the run, and are withdrawn when the run detaches, unless
+        *withdraw_patches* removes them now. Returns the number of patches withdrawn now."""
+        with self._egress_lock:
+            plugin = self.get_plugin(instance_name)
+            candidate = [other for other in self.plugins if other is not plugin]
+            hooks = self._build_hooks(candidate)
+            if self._attached:
+                self._detach_one(plugin)
+            self.plugins, self._hooks = candidate, hooks
+            self._forget_handled(instance_name, keep_state=False)
+            self._orphan_origins.add(plugin.origin)
+            withdrawn = self.withdraw_patches({plugin.origin}) if withdraw_patches else 0
+        self.publish(PLUGIN_REMOVED.name, {"plugin": instance_name, "withdrawn_patches": withdrawn})
+        return withdrawn
+
+    def replace_plugin(
+        self, instance_name: str, reference: Any, *, withdraw_patches: bool = False
+    ) -> Plugin:
+        """Replace a plugin by another that takes its instance name and its place in plugin
+        order. The plugin's run-scope state dictionary is kept. The old plugin's message patches
+        stay unless *withdraw_patches* removes them. Nothing changes if the new plugin cannot be
+        attached or its hooks are rejected."""
+        with self._egress_lock:
+            old = self.get_plugin(instance_name)
+            entry = with_instance_name(normalize_reference(reference), instance_name)
+            new = self.registry.create(entry)
+            if new.instance_name != instance_name:
+                raise PluginReferenceError(
+                    f"the replacement is named {new.instance_name!r}, not {instance_name!r}"
+                )
+            index = self.plugins.index(old)
+            candidate = [*self.plugins[:index], new, *self.plugins[index + 1 :]]
+            attached = self._attach_new(new)
+            try:
+                hooks = self._build_hooks(candidate)
+            except BaseException:
+                if attached:
+                    self._detach_one(new)
+                raise
+            if self._attached:
+                self._detach_one(old)
+            self.plugins, self._hooks = candidate, hooks
+            self._forget_handled(instance_name, keep_state=True)
+            self._orphan_origins.add(old.origin)
+            withdrawn = self.withdraw_patches({old.origin}) if withdraw_patches else 0
+        self.publish(
+            PLUGIN_REPLACED.name,
+            {
+                "plugin": instance_name,
+                "plugin_type": type(new).__name__,
+                "withdrawn_patches": withdrawn,
+            },
+        )
+        return new
 
     # -- events ---------------------------------------------------------------------
 
@@ -362,11 +525,15 @@ class PluginRuntime:
         serialized: they patch one shared store."""
         output_hooks = self._hooks[HookPoint.TOOL_OUTPUT]
         egress_hooks = self._hooks[HookPoint.LLM_EGRESS]
-        if not output_hooks and not egress_hooks:
-            return
         internal = internal_kind is not None
         key = tuple(harness_message_hashes)
         request = LlmRequestView(store, harness_messages, key, call_label, internal_kind)
+        if not internal:
+            # Noted even when no hook wants results yet: a plugin added later must not take
+            # the results of earlier turns for ones that just arrived.
+            self._note_arrivals(request)
+        if not output_hooks and not egress_hooks:
+            return
         with self._egress_lock:
             if output_hooks and not internal:
                 self._apply_tool_outputs(request, output_hooks)
@@ -379,6 +546,13 @@ class PluginRuntime:
                 context = LlmEgressContext(self.handle, hook.plugin, request)
                 if self._run(hook, context, call_label=call_label):
                     self._handled_requests.add(memo)
+
+    def _note_arrivals(self, request: LlmRequestView) -> None:
+        turns_now = self.state.counter("turns")
+        for view in request.blocks():
+            block = view.original
+            if block.get("type") == "tool_result" and isinstance(block.get("text"), str):
+                self._first_seen_turn.setdefault(view.block_hash, turns_now)
 
     def _apply_tool_outputs(self, request: LlmRequestView, hooks: "list[Hook]") -> None:
         views = request.blocks()

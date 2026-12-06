@@ -53,6 +53,9 @@ def test_every_built_in_event_kind_is_registered_with_a_description():
             "metrics_sample",
             "plugin_applied",
             "plugin_error",
+            "plugin_added",
+            "plugin_removed",
+            "plugin_replaced",
         ]
     )
     assert all(registry.events.get(name).description for name in registry.events.names())
