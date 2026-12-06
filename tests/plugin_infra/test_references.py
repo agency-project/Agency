@@ -138,3 +138,31 @@ def test_an_entry_point_that_is_not_a_plugin_is_rejected(monkeypatch):
     monkeypatch.setattr("importlib.metadata.entry_points", lambda group=None: [entry_point])
     with pytest.raises(PluginReferenceError, match="not a Plugin subclass"):
         PluginRegistry().plugin_type("packaged")
+
+
+def test_a_file_can_import_its_sibling_files_with_relative_imports(tmp_path):
+    (tmp_path / "_sibling.py").write_text("MARKER = 'first'\n")
+    (tmp_path / "with_sibling.py").write_text(
+        "from agency.plugin_infra import Plugin\n"
+        "from . import _sibling\n"
+        "from ._sibling import MARKER\n"
+        "class WithSibling(Plugin):\n"
+        "    name = 'with_sibling'\n"
+        "    marker = MARKER\n"
+        "    via_module = _sibling.MARKER\n"
+    )
+    first = load_plugin_type(f"{tmp_path / 'with_sibling.py'}:WithSibling")
+    assert (first.marker, first.via_module) == ("first", "first")
+    (tmp_path / "_sibling.py").write_text("MARKER = 'second'\n")
+    second = load_plugin_type(f"{tmp_path / 'with_sibling.py'}:WithSibling")
+    assert (second.marker, second.via_module) == ("second", "second")
+
+
+def test_a_file_whose_sibling_import_fails_leaves_nothing_behind(tmp_path):
+    (tmp_path / "needs_missing.py").write_text(
+        "from agency.plugin_infra import Plugin\nfrom . import _missing\n"
+    )
+    before = set(sys.modules)
+    with pytest.raises(PluginReferenceError, match="_missing"):
+        load_plugin_type(f"{tmp_path / 'needs_missing.py'}:Anything")
+    assert set(sys.modules) == before
