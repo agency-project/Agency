@@ -43,6 +43,21 @@ class RunHandle:
         """Publish a registered event."""
         return self.runtime.publish(event_name, payload)
 
+    def add_plugin(self, reference: Any, **options: Any) -> "Plugin":
+        """Add a plugin to this run (``PluginRuntime.add_plugin``)."""
+        return self.runtime.add_plugin(reference, **options)
+
+    def remove_plugin(self, instance_name: str, **options: Any) -> int:
+        """Remove a plugin from this run (``PluginRuntime.remove_plugin``)."""
+        return self.runtime.remove_plugin(instance_name, **options)
+
+    def replace_plugin(self, instance_name: str, reference: Any, **options: Any) -> "Plugin":
+        """Replace a plugin of this run (``PluginRuntime.replace_plugin``)."""
+        return self.runtime.replace_plugin(instance_name, reference, **options)
+
+    def plugin_names(self) -> "list[str]":
+        return self.runtime.plugin_names()
+
     def record_event(self, type: str, payload: dict, call_label: "str | None" = None) -> None:
         """Write an event to the agent's data log, if there is one."""
         if self.data_logger is not None:

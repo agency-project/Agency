@@ -38,6 +38,7 @@ Event kinds are registered by name with a description; publishing or referring t
 | `metrics_sample` | The metrics were updated from a finished turn. |
 | `plugin_applied` | A handler ran and changed something. Written to the agent's data log. |
 | `plugin_error` | A handler raised. Written to the agent's data log. |
+| `plugin_added`, `plugin_removed`, `plugin_replaced` | The plugins of a run in progress changed. Written to the agent's data log. |
 
 A plugin can register more kinds and publish them.
 
@@ -79,15 +80,75 @@ An LLM egress handler can ask the model once more on the request's messages and 
 
 When a handler raises, the runtime records a `plugin_error` event. The plugin's error policy decides what follows: by default the run goes on as if the handler had not run; a plugin can instead have the exception raised into the code that dispatched the hook. A broken trigger is recorded the same way and the handler does not run.
 
+## Plugin references
+
+A plugin is named by a reference wherever one is accepted. A reference is a plugin instance, used as it is; a `PluginSpec` or a dictionary of its fields (`name`, `options`, `instance_name`); or a string, which is a spec with that name and no options. A spec's `name` is one of:
+
+- a plugin type registered in the plugin registry;
+- a type an installed package registered in the `agency.plugins` entry-point group;
+- an import reference, `package.module:ClassName`, resolved on the host's Python path;
+- a file reference, `/path/to/file.py:ClassName`. The file is read again on every load, so loading it again picks up its current content. Each load makes a new module, and the old one stays in the interpreter.
+
+Everything a reference names must already be on the host, and it runs with the host's full privileges. A reference that does not resolve is a `PluginReferenceError` that says why.
+
 ## Attaching plugins
 
-Plugins come from two places, in this order: the agent's configuration (`agconfig.plugin.specs`) and the skill (`agskill(plugins=...)`). An entry is a plugin instance, a `PluginSpec` or a dictionary of its fields; a spec names a plugin type registered in the plugin registry and builds a fresh plugin for every run.
+Plugins come from two places, in this order: the agent's configuration (`agconfig.plugin.specs`) and the skill (`agskill(plugins=...)`). Specs, dictionaries and strings build a fresh plugin for every run. A plugin instance in the configuration stays the same object when the configuration is cloned, because it is the program's own and may hold locks or files; the same instance then serves every run, and it is the program's job to keep it fit for that.
 
-The engine builds one runtime for each run that has plugins. It attaches the plugins after the host services exist, publishes `agent_start`, runs the sandbox engine-start handlers, and publishes a step's events around each harness invocation. After the host services are closed it detaches the plugins in reverse order, withdraws their patches from the message store and publishes `agent_end`. Handlers bound during `attach` are dropped at detach, so a plugin object reused by a later run does not bind them twice.
+The engine builds one runtime for each run that has plugins, or that takes plugin changes because `agconfig.plugin.dynamic_updates` or `agconfig.plugin.server_enabled` is set. It attaches the plugins after the host services exist, publishes `agent_start`, runs the sandbox engine-start handlers, and publishes a step's events around each harness invocation. After the host services are closed it detaches the plugins in reverse order, withdraws their patches from the message store, including patches left by plugins removed during the run, and publishes `agent_end`. Handlers bound during `attach` are dropped at detach, so a plugin object reused by a later run does not bind them twice.
 
-A run with no plugins builds no runtime: it publishes no plugin events and every hook site returns at once.
+A run with neither plugins nor a setting for changes builds no runtime: it publishes no plugin events and every hook site returns at once.
 
-State plugins keep lives in dictionaries the run provides, private to each plugin, for the run or for the agent's whole life. Agent-scope counters and plugin dictionaries survive across the runs of one agent.
+State plugins keep lives in dictionaries the run provides, private to each plugin, for the run or for the agent's whole life. Every run has an engine of its own, so the agent-scope counters and plugin dictionaries live on the agent and survive across its runs.
+
+## Changing plugins during a run
+
+The runtime adds, removes and replaces plugins while the run is in progress, and lists their instance names.
+
+- **Add.** The plugin is created from a reference, attached at once if the run is attached, and its hooks are ordered in. It goes last in plugin order, right behind the plugin an `after` names, or at a `position`. A name that is taken, a hook that names an unregistered counter, metric or event, a cycle in the ordering, or an attach that raises leaves the run exactly as it was.
+- **Remove.** The plugin is detached and its hooks dropped, and its run-scope state dictionary is discarded. Removal is refused if another plugin's hook is ordered after it. Its message patches stay for the rest of the run, so the prompt prefix does not change, and are withdrawn when the run detaches; a flag withdraws them at once.
+- **Replace.** The new plugin takes the old one's instance name and place in plugin order. The run-scope state dictionary is kept. If the new plugin cannot be attached or its hooks are rejected, the old one stays.
+
+Changes take the lock that serializes LLM egress handlers, so a request in flight sees either the old plugin set or the new one, never half a change. A change takes effect the next time each hook point runs, and a request already being handled finishes with the handlers it started with. The runtime forgets which requests and results the old plugin handled, so a plugin that takes a name handles requests and results afresh.
+
+A plugin added during a run is offered the tool results that arrive after it joins. Results of earlier turns are not offered to a handler that is offered each result once, because the runtime notes when each result first appeared whether or not a handler existed then. A handler that asks to be offered every result on every request sees the older ones too.
+
+A plugin changes the plugins of its own run through the run handle it receives, with the same four operations.
+
+## Controlling an agent's plugins from outside
+
+`agent.plugins` is the one object that changes an agent's plugins from the program that owns it, and the HTTP server below is a thin layer over it. It lists the plugins of the run in progress (`active`), the agent's configured plugins (`configured`) and whether a run that takes changes is in progress (`running`). Every change has a scope:
+
+| Scope | Effect |
+| --- | --- |
+| `agent` (default) | Changes the run in progress, if there is one that takes changes, and the agent's configured plugin list, so later runs take it. With no run, it takes effect at the next one. |
+| `run` | Changes the run in progress only. It is an error when no run that takes changes is in progress. |
+
+Each change reports where it took effect (`applied_to_run`, `persisted`) and the resulting lists. A plugin a skill brought is not in the configured list: removing it with `agent` scope removes it from the run in progress and leaves the skill alone. The configured list is replaced whole by `agent.change_config`, so a configuration passed there replaces the agent's plugin list with its own.
+
+The controller finds the run in progress through the agent's latest engine; each run has its own engine.
+
+## The plugin control server
+
+With `agconfig.plugin.server_enabled`, the agent serves the controller over HTTP on a Unix socket for as long as the agent lives. It starts when the agent is built or its configuration changes to enable it, restarts if the configured socket path or token changes, and stops when the configuration disables it or the agent is destroyed.
+
+Anyone who can use the socket runs Python on the host as the agent's user: a reference can name any importable class or readable file. The server is therefore separate from the host servers a run's harness talks to, which accept the attempt token the sandboxed harness holds. Its protections are:
+
+- the socket is in an owner-only directory that is not among the directories mounted into sandboxes (the gateway directory next to it is), and the socket and the token file are owner-only;
+- there is no TCP listener;
+- every request needs the token in a header. With no configured token, one is generated at each start and written to `<socket>.token`; the token is never logged and is left out of configuration snapshots;
+- a reference over HTTP can only name what is already on the host: it is a string or a dictionary, never a live object, and no code is accepted in a request.
+
+| Route | Body | Does |
+| --- | --- | --- |
+| `GET /plugins` | none | Lists the plugins, as the controller does. |
+| `POST /plugins/add` | `reference`, optional `instance_name`, `after`, `scope` | Adds a plugin. |
+| `POST /plugins/remove` | `instance_name`, optional `scope`, `withdraw_patches` | Removes a plugin. |
+| `POST /plugins/replace` | `instance_name`, `reference`, optional `scope`, `withdraw_patches` | Replaces a plugin. |
+
+A reference in a body is a string, or an object with `name`, `options` and `instance_name`. A body with a field the route does not know is rejected. The statuses are 401 for a missing or wrong token, 404 for an unknown plugin, 409 for a taken name or a `run` scope change with no run that takes changes, and 422 for a body that does not validate, a reference that does not resolve, and a plugin that raises while it attaches; the body of an error response carries the message. The agent's `plugin_server` property gives the running server, whose `uds_path` and `token` a client needs.
+
+The settings are in the plugin namespace of the [configuration](../api/configuration.md): `dynamic_updates`, `server_enabled`, `server_uds_path`, `server_token` and the two timeouts. An explicit socket path serves one agent: starting a server on a path that something already listens on is an error, and a forked agent gets a socket and token of its own.
 
 ## Sandbox environment
 
@@ -97,4 +158,4 @@ Exec handlers return variables for one process. The host interaction server hand
 
 ## Source
 
-[plugin.py](../../agency/plugin_infra/plugin.py) defines the plugin base class and hook declarations, [runtime.py](../../agency/plugin_infra/runtime.py) orders and invokes hooks, [state.py](../../agency/plugin_infra/state.py) holds run and agent state, and [events.py](../../agency/plugin_infra/events.py), [counters.py](../../agency/plugin_infra/counters.py) and [triggers.py](../../agency/plugin_infra/triggers.py) define the registered names and trigger semantics. The call sites are in [the LLM handler server](../../agency/engine/host_servers/llm_handler_server.py), [the host interaction server](../../agency/engine/host_servers/host_interaction_server.py) and [the engine](../../agency/engine/engine.py).
+[plugin.py](../../agency/plugin_infra/plugin.py) defines the plugin base class and hook declarations, [references.py](../../agency/plugin_infra/references.py) resolves plugin references, [runtime.py](../../agency/plugin_infra/runtime.py) orders and invokes hooks and changes the plugin set, [state.py](../../agency/plugin_infra/state.py) holds run and agent state, and [events.py](../../agency/plugin_infra/events.py), [counters.py](../../agency/plugin_infra/counters.py) and [triggers.py](../../agency/plugin_infra/triggers.py) define the registered names and trigger semantics. [The controller](../../agency/engine/plugin_server/controller.py) and [the server](../../agency/engine/plugin_server/host_plugin_server.py) are in `agency/engine/plugin_server/`. The call sites are in [the LLM handler server](../../agency/engine/host_servers/llm_handler_server.py), [the host interaction server](../../agency/engine/host_servers/host_interaction_server.py) and [the engine](../../agency/engine/engine.py).

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any, Callable, ClassVar
 
 # ---------------------------------------------------------------------------
@@ -28,6 +28,10 @@ MARKER_MB: int = 128
 MIN_CPUS: float = 1.0
 MIN_MEMORY_MB: int = 1024
 IDLE_CHECK_INTERVAL_S: float = 1.0
+
+
+def _is_dataclass_instance(value: Any) -> bool:
+    return is_dataclass(value) and not isinstance(value, type)
 
 
 def _is_json_safe(value: Any) -> bool:
@@ -457,10 +461,45 @@ class hostserverconfig(confignamespace):
 class pluginconfig(confignamespace):
     """Plugins every skill run of the agent uses (agency/plugin_infra/)."""
 
-    # Each entry is a Plugin instance, a PluginSpec or a dict of PluginSpec's fields (a plugin
-    # type registered by name). Specs and dicts build a fresh plugin for every run; the plugins
-    # of the skill being run (agskill's ``plugins``) follow these.
+    # Each entry is a plugin reference (agency/plugin_infra/references.py): a Plugin instance,
+    # a PluginSpec, a dict of PluginSpec's fields, or a string. Specs, dicts and strings build
+    # a fresh plugin for every run; the plugins of the skill being run (agskill's ``plugins``)
+    # follow these.
     specs: "list" = field(default_factory=list)
+    # Build a plugin runtime for every run, even one with no plugins, so plugins can be added
+    # while the run is in progress. Implied by server_enabled.
+    dynamic_updates: bool = False
+    # Serve the plugin control API (agency/engine/plugin_server/) on a Unix socket for this
+    # agent. Anyone who can use the socket runs Python as this process's user, so the socket
+    # and the token file are owner-only and every request needs the token.
+    server_enabled: bool = False
+    # None picks a fresh socket path, outside the directories mounted into sandboxes.
+    server_uds_path: "str | None" = None
+    # None generates a token each time the server starts and writes it to `<socket>.token`.
+    server_token: "str | None" = None
+    server_startup_timeout_s: float = 10.0
+    server_shutdown_timeout_s: float = 10.0
+
+    _SENSITIVE_FIELDS: ClassVar[frozenset] = frozenset({"server_token"})
+
+    def __deepcopy__(self, memo):
+        """A copy keeps the plugin instances in ``specs`` as the same objects: they are the
+        program's own, may hold locks or files, and an engine cloning the configuration for a
+        run must run the plugin the program added. Strings, dicts and specs are copied."""
+        clone = pluginconfig.__new__(pluginconfig)
+        for configured in fields(self):
+            value = getattr(self, configured.name)
+            if configured.name == "specs":
+                value = [
+                    copy.deepcopy(entry, memo)
+                    if isinstance(entry, (str, dict)) or _is_dataclass_instance(entry)
+                    else entry
+                    for entry in value
+                ]
+            else:
+                value = copy.deepcopy(value, memo)
+            setattr(clone, configured.name, value)
+        return clone
 
 
 @dataclass(slots=True, init=False)

@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from ..agent import agent
     from ..agpolicy import agpolicy
     from ..orchestrator.agresources import agResourcePool
-    from ..plugin_infra import AgentLifetimeState, PluginRuntime
+    from ..plugin_infra import PluginRuntime
     from ..agskill import agskill
     from ..agtool import agtool
     from .clients import HarnessInteractionClient
@@ -33,6 +33,21 @@ if TYPE_CHECKING:
 _HEALTH_CHECK_INTERVAL_S = 30.0
 _HEALTH_CHECK_TIMEOUT_S = 10.0
 _HEALTH_CHECK_FAILURE_LIMIT = 3
+
+_agent_plugin_state_lock = threading.Lock()
+
+
+def _agent_plugin_state(agent):
+    """What plugins keep across the runs of *agent*. Each run has an engine of its own, so it
+    lives on the agent."""
+    from ..plugin_infra import AgentLifetimeState
+
+    with _agent_plugin_state_lock:
+        state = getattr(agent, "_plugin_agent_state", None)
+        if state is None:
+            state = AgentLifetimeState()
+            agent._plugin_agent_state = state
+        return state
 
 
 class AgentEngine:
@@ -56,8 +71,6 @@ class AgentEngine:
         self._agtype_cleanup_paths: set[str] = set()
         # The plugin runtime of the skill run in progress; None when the run has no plugins.
         self._plugin_runtime: "PluginRuntime | None" = None
-        # What plugins keep across the runs of this agent (agent-scope counters and state).
-        self._plugin_agent_state: "AgentLifetimeState | None" = None
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
         self.agconfig = agconfig.clone() if agconfig is not None else agconfig_cls()
@@ -236,15 +249,15 @@ class AgentEngine:
     def _build_plugin_runtime(
         self, skill: "agskill", sandbox: agSandbox, request_id: "str | None"
     ) -> "PluginRuntime | None":
-        """The runtime of this skill run's plugins (the agent's, then the skill's), or None
-        when there are none: a run without plugins publishes no plugin events."""
-        plugins = [*self.agconfig.plugin.specs, *getattr(skill, "plugins", ())]
-        if not plugins:
+        """The runtime of this skill run's plugins (the agent's, then the skill's), or None when
+        there are none and the agent does not take plugins added during a run: a run without
+        a runtime publishes no plugin events."""
+        config = self.agconfig.plugin
+        plugins = [*config.specs, *getattr(skill, "plugins", ())]
+        if not plugins and not (config.dynamic_updates or config.server_enabled):
             return None
-        from ..plugin_infra import AgentLifetimeState, PluginRuntime
+        from ..plugin_infra import PluginRuntime
 
-        if self._plugin_agent_state is None:
-            self._plugin_agent_state = AgentLifetimeState()
         return PluginRuntime(
             plugins,
             agent_name=str(self._agent.agname),
@@ -252,7 +265,7 @@ class AgentEngine:
             harness=str(self._agent.harness),
             model=self.agconfig.llm.model,
             skill_name=skill.name,
-            agent_state=self._plugin_agent_state,
+            agent_state=_agent_plugin_state(self._agent),
             agent=self._agent,
             engine=self,
             sandbox=sandbox,

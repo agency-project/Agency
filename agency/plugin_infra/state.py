@@ -155,6 +155,11 @@ class RunState:
 
     # -- plugin-scoped dictionaries -------------------------------------------------
 
+    def drop_plugin_run_state(self, plugin_name: str) -> None:
+        """Forget the run-scope dictionary of *plugin_name*."""
+        with self._lock:
+            self._plugin_state.pop(plugin_name, None)
+
     def plugin_run_state(self, plugin_name: str) -> dict:
         """A dictionary private to *plugin_name*, living as long as this run."""
         with self._lock:

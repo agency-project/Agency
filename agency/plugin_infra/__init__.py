@@ -18,6 +18,7 @@ from .contexts import (
     ToolOutputContext,
 )
 from .counters import CounterScope, CounterSpec, MetricSpec
+from .errors import PluginNameConflictError, PluginReferenceError, UnknownPluginError
 from .events import EventKind, RunEvent
 from .plugin import (
     ErrorPolicy,
@@ -34,6 +35,12 @@ from .plugin import (
     tool_output,
 )
 from .points import HookPoint
+from .references import (
+    load_plugin_type,
+    normalize_reference,
+    plugin_instance_name,
+    with_instance_name,
+)
 from .registry import PluginRegistry, default_registry
 from .runtime import PluginRuntime
 from .state import AgentLifetimeState, RunState
@@ -65,6 +72,8 @@ __all__ = [
     "MetricSpec",
     "Plugin",
     "PluginContext",
+    "PluginNameConflictError",
+    "PluginReferenceError",
     "PluginRegistry",
     "PluginRuntime",
     "PluginSpec",
@@ -77,6 +86,7 @@ __all__ = [
     "ToolInputRewriteContext",
     "ToolOutputContext",
     "Trigger",
+    "UnknownPluginError",
     "after",
     "always",
     "at",
@@ -85,14 +95,18 @@ __all__ = [
     "every",
     "llm_egress",
     "llm_ingress",
+    "load_plugin_type",
     "metric_at_least",
+    "normalize_reference",
     "observe_event",
     "on_event",
     "once",
+    "plugin_instance_name",
     "sandbox_engine_start",
     "sandbox_exec",
     "tool_input_admission",
     "tool_input_rewrite",
     "tool_output",
     "when",
+    "with_instance_name",
 ]
