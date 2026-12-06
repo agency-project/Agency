@@ -353,18 +353,21 @@ class ChatCompletionsProtocol:
         elif isinstance(content, list):
             text_parts = []
             # A part the flattened text cannot stand for -- not text, or text
-            # with fields beside it -- keeps the whole list as raw_content.
+            # with fields beside it -- keeps the whole list as raw_content. A
+            # cache marker is the exception: it rides on the block itself.
             content_rides_whole = False
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "text":
                     text_parts.append(part.get("text", ""))
-                    content_rides_whole = content_rides_whole or bool(
-                        remainder(part, "type", "text")
-                    )
+                    beside_text = remainder(part, "type", "text", "cache_control")
+                    if "cache_control" in part:
+                        tool_result_block["cache_control"] = part["cache_control"]
+                    content_rides_whole = content_rides_whole or bool(beside_text)
                 else:
                     content_rides_whole = True
             tool_result_block["text"] = "".join(text_parts)
             if content_rides_whole:
+                tool_result_block.pop("cache_control", None)
                 tool_result_block["raw_content"] = content
         return tool_result_block
 
