@@ -548,7 +548,7 @@ AGENCY_PACKAGE_CONTAINER_MOUNT = "/opt/agency_pkg"
 # them) and harness_daemon_launcher.py (which points the in-container
 # daemon at them), so the literal is defined exactly once instead of
 # hardcoded independently in both files.
-AGENCY_LLM_GATEWAY_CONTAINER_MOUNT = "/var/run/agency_llm_gateway"
+AGENCY_LLM_GATEWAY_CONTAINER_MOUNT = "/var/run/agency_host_gateway"
 AGENCY_LOGS_CONTAINER_MOUNT = "/var/run/agency_logs"
 
 

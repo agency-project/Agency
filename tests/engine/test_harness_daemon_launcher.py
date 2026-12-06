@@ -83,12 +83,12 @@ def test_ensure_harness_daemon_launches_module_with_gateway_socket_paths(monkeyp
     )
 
     assert handle.sandbox_uds_path == str(sandbox._gateway_directory / "sandbox-agent.sock")
-    assert handle.container_host_uds_path == "/var/run/agency_llm_gateway/host-agent.sock"
-    assert handle.container_sandbox_uds_path == ("/var/run/agency_llm_gateway/sandbox-agent.sock")
+    assert handle.container_host_uds_path == "/var/run/agency_host_gateway/host-agent.sock"
+    assert handle.container_sandbox_uds_path == "/var/run/agency_host_gateway/sandbox-agent.sock"
     command, workdir = sandbox.detached[0]
     assert "python3 -m agency.harness.daemon" in command
-    assert "--host-uds /var/run/agency_llm_gateway/host-agent.sock" in command
-    assert "--sandbox-uds /var/run/agency_llm_gateway/sandbox-agent.sock" in command
+    assert "--host-uds /var/run/agency_host_gateway/host-agent.sock" in command
+    assert "--sandbox-uds /var/run/agency_host_gateway/sandbox-agent.sock" in command
     assert "--harness claude_code" in command
     assert f'"binary_path":"{FAKE_CLAUDE}"' in command
     assert f"> {launcher.AGENCY_LOGS_CONTAINER_MOUNT}/daemon-agent-1.log" in command
