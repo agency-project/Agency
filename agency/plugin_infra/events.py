@@ -82,6 +82,25 @@ PLUGIN_ERROR = EventKind(
     recorded=True,
 )
 
+PLUGIN_ADDED = EventKind(
+    "plugin_added",
+    "A plugin was added to the run while it was in progress.",
+    ("plugin", "plugin_type", "position"),
+    recorded=True,
+)
+PLUGIN_REMOVED = EventKind(
+    "plugin_removed",
+    "A plugin was removed from the run while it was in progress.",
+    ("plugin", "withdrawn_patches"),
+    recorded=True,
+)
+PLUGIN_REPLACED = EventKind(
+    "plugin_replaced",
+    "A plugin was replaced by another under the same instance name while the run was in progress.",
+    ("plugin", "plugin_type", "withdrawn_patches"),
+    recorded=True,
+)
+
 BUILTIN_EVENT_KINDS: "tuple[EventKind, ...]" = (
     AGENT_START,
     AGENT_END,
@@ -94,6 +113,9 @@ BUILTIN_EVENT_KINDS: "tuple[EventKind, ...]" = (
     METRICS_SAMPLE,
     PLUGIN_APPLIED,
     PLUGIN_ERROR,
+    PLUGIN_ADDED,
+    PLUGIN_REMOVED,
+    PLUGIN_REPLACED,
 )
 
 

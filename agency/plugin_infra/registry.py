@@ -38,33 +38,43 @@ class PluginRegistry:
         return plugin_type
 
     def plugin_type(self, name: str) -> "type[Plugin]":
+        """The plugin class for *name*: a registered type, an import reference
+        (``package.module:ClassName`` or ``/path/file.py:ClassName``), or a type an installed
+        package registered in the ``agency.plugins`` entry-point group."""
+        from .references import entry_point_plugin_type, is_import_reference, load_plugin_type
+
         with self._lock:
-            try:
-                return self._plugin_types[name]
-            except KeyError:
-                raise KeyError(
-                    f"no plugin type {name!r} is registered; "
-                    f"known types: {sorted(self._plugin_types)}"
-                ) from None
+            registered = self._plugin_types.get(name)
+        if registered is not None:
+            return registered
+        if is_import_reference(name):
+            return load_plugin_type(name)
+        from_entry_point = entry_point_plugin_type(name)
+        if from_entry_point is not None:
+            return from_entry_point
+        with self._lock:
+            known = sorted(self._plugin_types)
+        raise KeyError(f"no plugin type {name!r} is registered; known types: {known}")
 
     def plugin_type_names(self) -> "list[str]":
         with self._lock:
             return sorted(self._plugin_types)
 
-    def create(self, spec: "PluginSpec | dict | Plugin") -> "Plugin":
-        """A plugin instance for *spec*: an instance is returned as is, a dict or
-        ``PluginSpec`` is built from its registered type."""
-        from .plugin import Plugin, PluginSpec
+    def create(self, spec: "PluginSpec | dict | str | Plugin") -> "Plugin":
+        """A plugin instance for *spec* (a plugin reference, see references.py): an instance is
+        returned as is, anything else is built from its plugin type."""
+        from .errors import PluginReferenceError
+        from .references import normalize_reference
 
-        if isinstance(spec, Plugin):
-            return spec
-        if isinstance(spec, dict):
-            spec = PluginSpec(**spec)
-        if not isinstance(spec, PluginSpec):
-            raise TypeError(
-                f"a plugin is a Plugin, a PluginSpec or a dict, not {type(spec).__name__}"
-            )
-        return self.plugin_type(spec.name)(spec.options, instance_name=spec.instance_name)
+        try:
+            entry = normalize_reference(spec)
+        except PluginReferenceError as exc:
+            raise TypeError(str(exc)) from exc
+        from .plugin import Plugin
+
+        if isinstance(entry, Plugin):
+            return entry
+        return self.plugin_type(entry.name)(entry.options, instance_name=entry.instance_name)
 
 
 _default_registry: "PluginRegistry | None" = None

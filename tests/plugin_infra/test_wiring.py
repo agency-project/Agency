@@ -543,8 +543,37 @@ def test_agent_scope_counters_carry_over_to_the_next_run_of_the_agent(monkeypatc
     assert runtimes[-1].state.counter("steps") == 1
 
 
+def test_cloning_a_config_keeps_plugin_instances_and_copies_the_rest():
+    config = agconfig()
+    plugin = Recorder([])
+    spec = {"name": "recorder", "options": {"a": 1}}
+    config.plugin.specs.extend([plugin, spec, "recorder"])
+    clone = config.clone()
+    assert clone.plugin.specs[0] is plugin
+    assert clone.plugin.specs[1] == spec and clone.plugin.specs[1] is not spec
+    assert clone.plugin.specs[2] == "recorder"
+    clone.plugin.specs.append("another")
+    assert len(config.plugin.specs) == 3
+
+
+def test_a_plugin_that_cannot_be_deep_copied_survives_a_config_clone():
+    import threading
+
+    class HoldsLock(Recorder):
+        def __init__(self):
+            super().__init__([])
+            self.lock = threading.Lock()
+
+    config = agconfig()
+    plugin = HoldsLock()
+    config.plugin.specs.append(plugin)
+    assert config.clone().plugin.specs == [plugin]
+
+
 def test_the_config_namespace_for_plugins_exists_and_clones():
     config = agconfig()
     config.plugin.specs.append({"name": "recorder"})
     assert config.clone().plugin.specs == [{"name": "recorder"}]
-    assert config.safe_snapshot()["plugin"] == {"specs": [{"name": "recorder"}]}
+    snapshot = config.safe_snapshot()["plugin"]
+    assert snapshot["specs"] == [{"name": "recorder"}]
+    assert "server_token" not in snapshot
