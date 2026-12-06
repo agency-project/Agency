@@ -6,10 +6,14 @@ import threading
 from concurrent.futures import Future
 from unittest.mock import MagicMock
 
+import pytest
+
 from agency import agdata, agent, agskill
 from agency.configs.agconfig import agconfig, agentconfig, llmconfig, orchestratorconfig
 from agency.engine import AgentEngine
 from agency.orchestrator import get_orchestrator
+
+pytestmark = pytest.mark.usefixtures("threaded_engine")
 
 
 def _agent(tmp_path, *, max_engines=None) -> agent:

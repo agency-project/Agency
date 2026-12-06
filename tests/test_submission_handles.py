@@ -4,7 +4,11 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from agency import Agent, agdata, agent
+
+pytestmark = pytest.mark.usefixtures("threaded_engine")
 
 
 def test_public_agent_exports_and_lifecycle_surface():

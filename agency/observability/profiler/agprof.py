@@ -556,6 +556,7 @@ class _TimedSpan:
             if exc_type is not None:
                 metadata.setdefault("error_type", exc_type.__name__)
             measurements = {
+                "agency.reporter_id": os.getpid(),
                 "agency.thread_id": self._tid,
                 "agency.perf_start_ns": self._t0,
                 "agency.wall_ns": t1 - self._t0,
@@ -795,6 +796,62 @@ class _OTelSession:
 def enabled() -> bool:
     """True while a profiling session is active."""
     return _session is not None
+
+
+def engine_relay_settings(parent_context):
+    if not enabled():
+        return None
+    from opentelemetry.propagate import inject
+
+    carrier = {}
+    inject(carrier, context=parent_context)
+    return {
+        "session": _profile_session_id,
+        "trace": carrier,
+        "automatic": copy.deepcopy(_auto_settings),
+        "reporter": -2 - next_index("remote-profile"),
+    }
+
+
+@contextmanager
+def relay_session(settings, logger, report_samples, report_health):
+    """Record worker spans with the parent's trace/session identity and logger."""
+    if settings is None:
+        yield None
+        return
+    from opentelemetry.propagate import extract
+
+    global _session, _profiler, _profile_session_id, _profile_data_logger, _session_started_ns
+    _session = _profiler = _OTelSession()
+    _profile_session_id = settings["session"]
+    _profile_data_logger = logger
+    _session_started_ns = time.perf_counter_ns()
+    if settings["reporter"] != -2:
+        _counters["remote-profile"] = itertools.count(-2 - settings["reporter"])
+    try:
+        if settings["automatic"] is not None:
+            _enable_auto_functions(settings["automatic"])
+        yield extract(settings["trace"])
+    finally:
+        records = _disable_auto_functions() if _auto_tool_in_use else list(_auto_records)
+        for index in range(0, len(records), 256):
+            report_samples(records[index : index + 256])
+        if _health or _auto_dropped:
+            report_health({**_health, "worker_auto_dropped": _auto_dropped})
+        logger.flush()
+        _session.stop()
+        _session = _profiler = _profile_session_id = _profile_data_logger = _session_started_ns = (
+            None
+        )
+
+
+def ingest_engine_samples(session_id, samples):
+    if session_id != _profile_session_id or not enabled() or _auto_settings is None:
+        return
+    remaining = max(0, _auto_settings["max_events"] - len(_auto_records))
+    _auto_records.extend(samples[:remaining])
+    if len(samples) > remaining:
+        telemetry_error("remote_auto_dropped", len(samples) - remaining)
 
 
 def active_output_dir() -> "Path | None":

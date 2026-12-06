@@ -16,6 +16,8 @@ from agency.observability.agwebui import server
 from agency.observability.agwebui.relay import ProfilerRelay
 from agency.observability.agwebui.trajectory import Trajectory
 
+pytestmark = pytest.mark.usefixtures("threaded_engine")
+
 
 class FakeAgent(SimpleNamespace):
     __hash__ = object.__hash__

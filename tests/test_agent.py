@@ -23,7 +23,7 @@ from agency.engine import AgentEngine
 
 
 @pytest.fixture(autouse=True)
-def _route_unit_execution_stubs_through_agent_engine(monkeypatch):
+def _route_unit_execution_stubs_through_agent_engine(monkeypatch, threaded_engine):
     """Keep scheduling tests isolated from container provisioning.
 
     ``agskill.run`` now delegates to ``AgentEngine.execute``.  These tests

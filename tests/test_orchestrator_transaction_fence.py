@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import threading
 
+import pytest
 
 from agency import agdata, agerror, agent, agskill
 from agency.configs.agconfig import agconfig, agentconfig, llmconfig
 from agency.agcontext import agcontext
 from agency.engine import AgentEngine
 from agency.orchestrator import get_orchestrator
+
+pytestmark = pytest.mark.usefixtures("threaded_engine")
 
 
 def _request_for(handle: agdata):

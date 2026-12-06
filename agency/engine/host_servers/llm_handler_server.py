@@ -634,11 +634,11 @@ class LlmHandlerServer:
         metadata_block["usage"] = usage
         metadata_block["stop_reason"] = stop_reason
         metadata_block["ttft_ms"] = ttft_ms
+        metadata_block["request_id"] = self._request_id
+        metadata_block["skill"] = self._skill_name
         metadata_block["new_prompt_tokens"] = self._usage_tracker.resolve_new_prompt_tokens(
             request_messages, message, prompt_tokens, completion_tokens
         )
-        metadata_block["request_id"] = self._request_id
-        metadata_block["skill"] = self._skill_name
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
         self._agconfig = agconfig

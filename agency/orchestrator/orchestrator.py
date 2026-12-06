@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -18,6 +19,7 @@ from ..configs.agconfig import agconfig as agconfig_cls, dataloggerconfig
 from ..agcontext import agcontext
 from ..agdata import agdata, agerror, agcanceled
 from ..engine import AgentEngine
+from ..engine.process_controller import ProcessEngine
 from ..observability.agdatalogger import _ts
 from ..utils.agutil import _DEFAULT_LOG_DIR, format_exception
 from ..observability.profiler import agprof
@@ -85,7 +87,7 @@ class _ExecutionRequest:
     submitted_by_request_id: str | None = None
     submitted_by_agent_id: str | None = None
     launcher_span_id: str | None = None
-    engine: "AgentEngine | None" = None
+    engine: "AgentEngine | ProcessEngine | None" = None
     run_span: object = None
     phase_span: object = None
     terminal_output: "agdata | None" = None
@@ -104,6 +106,15 @@ class _RunCompletion:
     @property
     def failed(self) -> bool:
         return self.outcome == "failed"
+
+
+@contextmanager
+def _engine_callback_context(request):
+    token = _active_execution.set((request.request_id, str(request.agent.agname)))
+    try:
+        yield
+    finally:
+        _active_execution.reset(token)
 
 
 class GlobalAgentOrchestrator:
@@ -329,16 +340,19 @@ class GlobalAgentOrchestrator:
         self._submit_context_op(ag, patch=patch)
         with self._event_cond:
             live = [
-                request.context_dependency
+                (request.context_dependency, request.engine)
                 for request in self._requests.values()
                 if request.agent is ag
                 and request.kind != "context_message"
                 and request.state == "running"
             ]
-        for context in live:
+        for context, engine in live:
             # A running skill run's dependencies have settled, so this returns at once.
             context.resolve_prev_dependencies()
-            self._apply_context_patch(context, patch)
+            if isinstance(engine, ProcessEngine):
+                engine.history_update(context, patch)
+            else:
+                self._apply_context_patch(context, patch)
 
     def _submit_context_op(
         self, ag: "agent", *, message: "str | None" = None, patch: "dict | None" = None
@@ -388,7 +402,7 @@ class GlobalAgentOrchestrator:
         # belongs only to the requested execution, even if it finishes now.
         return engine.redirect(message) if engine is not None else False
 
-    def cancel_request(self, ag: "agent", future: "Future") -> "AgentEngine | None":
+    def cancel_request(self, ag: "agent", future: "Future") -> "AgentEngine | ProcessEngine | None":
         """Cancel an owned request unless its transaction already claimed completion.
 
         Return its exact active engine for a request-scoped kill RPC. Queued
@@ -404,7 +418,7 @@ class GlobalAgentOrchestrator:
             request.cancelled = True
             return request.engine if request.state == "running" else None
 
-    def cancel_agent(self, ag: "agent") -> "list[AgentEngine]":
+    def cancel_agent(self, ag: "agent") -> "list[AgentEngine | ProcessEngine]":
         """Cancel all currently outstanding work using request-owned engines."""
         with self._event_cond:
             engines = []
@@ -695,7 +709,11 @@ class GlobalAgentOrchestrator:
             self._record_request_event("request_started", request, {})
             # An engine belongs to exactly one dispatched request.  The agent
             # retains a compatibility/inspection reference to the latest one.
-            request.engine = AgentEngine(request.agent)
+            mode = request.agent.agconfig.orchestrator.engine_execution
+            if mode not in {"process", "thread"}:
+                raise ValueError(f"Unknown host engine execution mode: {mode!r}")
+            engine_class = ProcessEngine if mode == "process" else AgentEngine
+            request.engine = engine_class(request.agent)
             request.agent.engine = request.engine
             self._submit_engine_worker(request)
         except BaseException as exc:
@@ -828,6 +846,11 @@ class GlobalAgentOrchestrator:
             if engine is None:
                 raise RuntimeError("dispatched request has no AgentEngine")
             execution_started = True
+            options = (
+                {"parent_operation_context": lambda: _engine_callback_context(request)}
+                if isinstance(engine, ProcessEngine)
+                else {}
+            )
             outer_result = engine.execute(
                 context=context,
                 skill=skill,
@@ -838,6 +861,7 @@ class GlobalAgentOrchestrator:
                 is_cancelled=lambda: request.cancelled,
                 claim_completion=lambda: self._claim_completion(request),
                 request_id=request.request_id,
+                **options,
             )
         except Exception as exc:
             outer_result = agerror(format_exception(exc))
@@ -845,7 +869,12 @@ class GlobalAgentOrchestrator:
         if request.cancelled:
             return self._controlled_completion(request, context)
 
-        if execution_started and isinstance(outer_result, agerror):
+        cleanup_error = getattr(ag.sandbox, "_execution_cleanup_error", None)
+        if (
+            execution_started
+            and isinstance(outer_result, agerror)
+            and not isinstance(cleanup_error, str)
+        ):
             # A failed skill run leaves ``message_hash_list``, ``harness_sessions``
             # and ``harness_message_cursors`` as they were: the engine writes
             # them only after the run succeeded. The one change a failure makes

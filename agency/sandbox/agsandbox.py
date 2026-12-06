@@ -76,9 +76,12 @@ class agSandbox:
         # construct multiple sandboxes -- each gets its own auto-suffixed
         # claim instead.
         self._agname = _agname.allocate_agname(name, prefix="sandbox")
-        # AgentEngine holds this for a complete execution so two agents sharing
-        # this facade cannot interleave harness or teardown operations.
         self._lock = threading.RLock()
+        # Reserve the sandbox without blocking its per-operation lock in callbacks.
+        self._execution_lock = threading.RLock()
+        self._execution_cleanup_error = None
+        self._execution_drained = threading.Event()
+        self._execution_drained.set()
         self._destroyed = False
         # Cloned so this sandbox's own agconfig is independent of the
         # caller's -- mutating the caller's original agconfig afterward does
@@ -314,6 +317,8 @@ class agSandbox:
         # nothing meaningful to carry if a caller explicitly serializes a sandbox.
         state = self.__dict__.copy()
         del state["_lock"]
+        state.pop("_execution_lock", None)
+        state.pop("_execution_drained", None)
         # A serialized view reuses the gateway, but does not own its directory.
         state["_gateway_owner_pid"] = None
         return state
@@ -321,6 +326,9 @@ class agSandbox:
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         self._lock = threading.RLock()
+        self._execution_lock = threading.RLock()
+        self._execution_drained = threading.Event()
+        self._execution_drained.set()
 
     # ------------------------------------------------------------------
     # Sandboxing operations -- all forwarded straight to the backend.
@@ -421,8 +429,12 @@ class agSandbox:
             print(f"[agsandbox] WARNING: destroy() failed during __del__ for {self._agname}: {_e}")
 
     def destroy(self) -> None:
-        with self._lock:
+        with self._execution_lock, self._lock:
             if not self._destroyed:
+                if not self._execution_drained.is_set():
+                    raise RuntimeError(
+                        "Cannot destroy a sandbox while an engine callback is running"
+                    )
                 with agprof.span("sandbox:destroy"):
                     self._backend.destroy()
                     if getattr(self, "_gateway_owner_pid", None) == os.getpid():
@@ -435,7 +447,9 @@ class agSandbox:
         sandbox's checkpoint image (fresh if none exists; *new_name*
         auto-deduplicated). Without *agconfig*, inherits this sandbox's
         own config unchanged. Caller must destroy() the result."""
-        with self._lock, agprof.span("sandbox:fork"):
+        with self._execution_lock, self._lock, agprof.span("sandbox:fork"):
+            if self._execution_cleanup_error:
+                raise RuntimeError(f"Cannot fork sandbox: {self._execution_cleanup_error}")
             cfg = agconfig if agconfig is not None else self.agconfig
             fork_sb = agSandbox(new_name, agconfig=cfg)
             checkpoint_image = self._backend._checkpoint_image

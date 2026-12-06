@@ -29,6 +29,8 @@ from agency.llm.message_store import MessageBlock
 from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.agdatalogger import agDataLogger
 
+pytestmark = pytest.mark.usefixtures("threaded_engine")
+
 
 def _agent(tmp_path) -> agent:
     config = agconfig(

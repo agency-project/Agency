@@ -186,8 +186,9 @@ class agDataLogger:
         term_message: "str | None" = None,
         print_to_terminal: bool = True,
         flush: bool = False,
+        timestamp: "float | None" = None,
     ) -> None:
-        timestamp = time.time()
+        timestamp = time.time() if timestamp is None else timestamp
         payload_json = json.dumps(payload)
         name = self._default_name if name is None else name
         object = self._default_object if object is None else object
@@ -225,10 +226,11 @@ class agDataLogger:
         object: "str | None" = None,
         call_label: "str | None" = None,
         flush: bool = False,
+        timestamp: "float | None" = None,
     ) -> None:
         """Append one raw streaming fragment to the transient `stream_deltas`
         table (never `events`, never `latest_values`)"""
-        timestamp = time.time()
+        timestamp = time.time() if timestamp is None else timestamp
         payload_json = json.dumps(payload)
         name = self._default_name if name is None else name
         object = self._default_object if object is None else object
@@ -264,6 +266,7 @@ class agDataLogger:
         object: "str | None" = None,
         term_message: "str | None" = None,
         print_to_terminal: bool = True,
+        timestamp: "float | None" = None,
     ) -> None:
         """Atomically clear every `stream_deltas` row for *call_label* (both
         already-flushed and still-pending), then record the exchange by message
@@ -281,7 +284,7 @@ class agDataLogger:
         `message_patch_lookup`, one row per replacement block (a removed block is one
         row with a NULL `replacement_hash`), with the blocks on both sides in
         `message_block_lookup` and who made the patch in `origin`."""
-        timestamp = time.time()
+        timestamp = time.time() if timestamp is None else timestamp
         name = self._default_name if name is None else name
         object = self._default_object if object is None else object
         if term_message is not None and print_to_terminal:

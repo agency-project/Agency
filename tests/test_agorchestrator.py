@@ -27,6 +27,8 @@ from agency.observability.profiler import agprof
 from agency.agskill import agskill
 from agency.engine import AgentEngine
 
+pytestmark = pytest.mark.usefixtures("threaded_engine")
+
 
 def _agent(tmp_path, *, max_engines=None):
     config = agconfig_cls(

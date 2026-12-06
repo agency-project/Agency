@@ -16,7 +16,7 @@ Pending values inside inputs add dependency edges. Future callbacks post events 
 
 ## Admission and execution
 
-The scheduler admits ready skill requests up to `max_concurrent_engines`, then dispatches an [engine](engine.md) through a reusable thread executor. Dependency-blocked work holds no engine slot. A slot stays occupied through startup, attempts, output repair and teardown until the scheduler handles completion. Pausing a harness does not release that slot.
+The scheduler admits ready skill requests up to `max_concurrent_engines`. A reusable parent thread coordinates each admitted [engine process](engine.md), including parent-side input preparation and checkpoint publication. `orchestratorconfig(engine_execution="thread")` selects the in-process engine. Dependency-blocked work holds no engine slot. A slot stays occupied through startup, attempts, output repair and teardown until the scheduler handles completion. Pausing a harness does not release that slot.
 
 Engine capacity and sandbox resources have different lifetimes. GPU acquisition can wait after engine admission: once a sandbox has reserved GPUs, an `execve` that finds none free waits parked while the daemon freezes the whole harness tree and its clocks, and the lease returns to the pool when the last process exec'd under it exits or the sandbox stops. CPU and memory reservations update limits and accounting rather than acting as the same globally blocking queue.
 
@@ -24,6 +24,6 @@ Engine capacity and sandbox resources have different lifetimes. GPU acquisition 
 
 Workers return execution outcomes to the event loop. The orchestrator resolves context, removes active request ownership and then resolves the public result. Failed execution can preserve predecessor context for the next same-agent request; a failed input dependency can fail its consumer.
 
-Cancellation and the engine's completion claim share a lock. Cancellation wins before the claim; after a successful claim it cannot undo that outcome. Redirect targets a registered request and delegates delivery to its engine. These are process-local coordination rules: the scheduler does not provide distributed execution or recovery from saved log records.
+Cancellation and the completion claim share a parent-side lock. Cancellation wins before the claim; after a successful claim it cannot undo that outcome. Redirect targets a registered request and delegates delivery to its engine. Worker death is handled as a request failure unless the parent already received a complete proposal. The scheduler does not recover from parent process loss using saved log records.
 
 The [submission tests](../../tests/test_submission_orchestrator.py) and [transaction fence tests](../../tests/test_orchestrator_transaction_fence.py) exercise the ordering and settlement boundaries. Public scheduling objects are covered in the [runtime reference](../api/runtime.md).

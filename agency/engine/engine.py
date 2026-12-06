@@ -54,10 +54,29 @@ class AgentEngine:
         self._pending_message_hash_list: "list[str] | None" = None
         self._agtype_cleanup_paths: set[str] = set()
 
+    def _sync_daemon_pause(self, handle: "DaemonHandle") -> None:
+        with self._agent._control_lock:
+            try:
+                with handle.client(timeout_s=10) as client:
+                    if self._agent.is_paused():
+                        client.pause_harness(wait_timeout_s=10)
+                    else:
+                        client.resume_harness()
+            except Exception as exc:
+                print(f"[engine] WARNING: pause state sync failed for {self._agent.agname}: {exc}")
+
+    def control_daemon(self):
+        if self._services_closed or self._agent.sandbox is None:
+            return None
+        return getattr(self._agent.sandbox, "_agency_harness_daemon_handles", {}).get(
+            str(self._agent.agname)
+        )
+
     def change_config(self, agconfig: "agconfig_cls") -> None:
-        self.agconfig = agconfig.clone() if agconfig is not None else agconfig_cls()
-        if self._host_server_manager is not None:
-            self._host_server_manager.change_config(self.agconfig)
+        with self._services_lock:
+            self.agconfig = agconfig.clone() if agconfig is not None else agconfig_cls()
+            if self._host_server_manager is not None:
+                self._host_server_manager.change_config(self.agconfig)
 
     def close(self) -> None:
         """Idempotently stop host services owned by this fresh engine."""
@@ -141,9 +160,12 @@ class AgentEngine:
 
         from ..agdata import agerror
 
-        sandbox_lock = sandbox._lock
+        sandbox_lock = getattr(sandbox, "_execution_lock", sandbox._lock)
         sandbox_lock.acquire()
         try:
+            cleanup_error = getattr(sandbox, "_execution_cleanup_error", None)
+            if isinstance(cleanup_error, str) and cleanup_error:
+                return agerror(f"Sandbox cannot be reused: {cleanup_error}")
             failed = True
             self._pending_session_update = None
             self._pending_message_hash_list = None
@@ -256,16 +278,16 @@ class AgentEngine:
         )
 
         # Start connections
-        manager = HostServerManager(
-            self._agent,
-            sandbox,
-            skill,
-            resource_pool,
-            is_cancelled=is_cancelled,
-            request_id=request_id,
-            context=context,
-        )
         with self._services_lock:
+            manager = HostServerManager(
+                self._agent,
+                sandbox,
+                skill,
+                resource_pool,
+                is_cancelled=is_cancelled,
+                request_id=request_id,
+                context=context,
+            )
             self._host_server_manager = manager
             self._services_closed = False
         try:
@@ -303,19 +325,7 @@ class AgentEngine:
             # is what actually holds it; agent.pause()/resume() reach the
             # SAME daemon directly whenever one already exists). No
             # blocking wait, no Event -- the daemon is what stays paused.
-            with self._agent._control_lock:
-                try:
-                    with handle.client(timeout_s=10) as client:
-                        if self._agent.is_paused():
-                            # No harness process exists yet, so this returns at
-                            # once.
-                            client.pause_harness(wait_timeout_s=10)
-                        else:
-                            client.resume_harness()
-                except Exception as exc:
-                    print(
-                        f"[engine] WARNING: pause state sync failed for {self._agent.agname}: {exc}"
-                    )
+            self._sync_daemon_pause(handle)
 
             # Obtain Host -> Sandbox handle
             with self._services_lock:
@@ -500,7 +510,7 @@ class AgentEngine:
         max_turns: "int | None" = None,
         resume_session_id: "str | None" = None,
         prior_session_blob_b64: "str | None" = None,
-        sandbox_mcp_tools: "list[agtool] | None" = None,
+        sandbox_mcp_tools: "list[agtool] | str | None" = None,
         policy: "agpolicy | None" = None,
     ) -> HarnessAttemptResult:
         client = self._sandbox_interaction_client
@@ -514,7 +524,9 @@ class AgentEngine:
         manager.bind_attempt_token(attempt_token)
         try:
             sandbox_mcp_tools_b64 = None
-            if sandbox_mcp_tools:
+            if isinstance(sandbox_mcp_tools, str):
+                sandbox_mcp_tools_b64 = sandbox_mcp_tools
+            elif sandbox_mcp_tools:
                 try:
                     sandbox_mcp_tools_b64 = base64.b64encode(
                         cloudpickle.dumps(sandbox_mcp_tools)
@@ -588,7 +600,8 @@ class AgentEngine:
                 continue
             try:
                 with handle.client(timeout_s=_HEALTH_CHECK_TIMEOUT_S) as health_client:
-                    health_client.is_ready()
+                    if not health_client.is_ready():
+                        raise RuntimeError("Harness daemon is not ready")
                 consecutive_failures = 0
             except Exception:
                 consecutive_failures += 1

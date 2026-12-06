@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 
 @pytest.fixture
-def runs(monkeypatch, tmp_path):
+def runs(monkeypatch, tmp_path, threaded_engine):
     manager = HarnessManager("/unused/sandbox", "/unused/host", "test", "claude_code")
     manager._harness_api = MagicMock()
     # Exercise HTTP serialization without opening a network socket.

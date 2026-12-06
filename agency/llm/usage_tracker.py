@@ -18,6 +18,7 @@ each other.
 
 from __future__ import annotations
 
+import copy
 import threading
 
 _MAX_TRACKED_BRANCHES = 32
@@ -55,7 +56,13 @@ class LlmUsageTracker:
                 )
             else:
                 new_prompt_tokens = prompt_tokens
-            new_state = messages + [response_message]
+            # The returned assistant block includes this count when the harness resends it.
+            recorded_response = copy.deepcopy(response_message)
+            for block in recorded_response.get("blocks") or ():
+                if block.get("type") == "metadata":
+                    block["new_prompt_tokens"] = new_prompt_tokens
+                    break
+            new_state = messages + [recorded_response]
             self._tips.append(
                 {
                     "state": new_state,

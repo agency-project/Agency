@@ -379,6 +379,31 @@ class TestChrootSnapshots:
         assert (snap / "f.txt").read_text() == "two" and (snap / "new.txt").exists()
         assert [p.name for p in _CHROOT_SNAPSHOTS_DIR.iterdir()] == [snap.name]
 
+    def test_failed_snapshot_rename_restores_the_previous_checkpoint(self, monkeypatch):
+        sandbox = self._started()
+        workspace_file = sandbox._workspace / "state.txt"
+        workspace_file.write_text("committed")
+        tag = "agency/preserve-checkpoint"
+        assert sandbox.commit(tag)
+        snapshot = self._snapshot(tag)
+        workspace_file.write_text("uncommitted")
+        rename = type(snapshot).rename
+
+        def reject_candidate(path, destination):
+            if (
+                destination == snapshot
+                and ".tmp-" in path.name
+                and not path.name.endswith(".previous")
+            ):
+                raise OSError("candidate could not be published")
+            return rename(path, destination)
+
+        monkeypatch.setattr(type(snapshot), "rename", reject_candidate)
+        with pytest.raises(OSError, match="candidate could not be published"):
+            sandbox.commit(tag)
+        assert (snapshot / "state.txt").read_text() == "committed"
+        assert list(snapshot.parent.iterdir()) == [snapshot]
+
     def test_a_new_backend_materializes_its_workspace_from_the_checkpoint(self):
         self._template()
         first = self._started()

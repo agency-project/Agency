@@ -15,6 +15,8 @@ from agency.agcontext import agcontext
 from agency.engine import AgentEngine
 from agency.orchestrator import get_orchestrator
 
+pytestmark = pytest.mark.usefixtures("threaded_engine")
+
 
 def _agent(tmp_path, *, max_engines: int | None = None) -> agent:
     config = agconfig(

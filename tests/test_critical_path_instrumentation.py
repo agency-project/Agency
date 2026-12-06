@@ -24,6 +24,8 @@ from agency.engine import AgentEngine
 from agency.native_harness.profiling import NativeProfiler, run_process, tool_execution
 from agency.observability.profiler import agprof
 
+pytestmark = pytest.mark.usefixtures("threaded_engine")
+
 
 def make_agent(tmp_path):
     sandbox = MagicMock()

@@ -17,6 +17,8 @@ from agency.engine import engine as engine_module
 from agency.harness.protocol import HarnessAttemptResult
 from agency.orchestrator import get_orchestrator
 
+pytestmark = pytest.mark.usefixtures("threaded_engine")
+
 
 def _request_for(handle: agdata):
     """Look up the orchestrator's internal request behind a bare handle."""

@@ -75,6 +75,20 @@ def _test_env(monkeypatch):
     monkeypatch.setattr(_agutil_module, "_BATCH_INTERVAL_S", 0.0)
 
 
+@pytest.fixture
+def threaded_engine(monkeypatch):
+    """Keep tests that patch host-engine methods on the in-process backend."""
+    from agency.configs.agconfig import agconfig
+
+    initialize = agconfig.__init__
+
+    def configure(config, *namespaces):
+        initialize(config, *namespaces)
+        config.orchestrator.engine_execution = "thread"
+
+    monkeypatch.setattr(agconfig, "__init__", configure)
+
+
 @pytest.fixture(autouse=True)
 def reset_agent_state():
     saved = {
