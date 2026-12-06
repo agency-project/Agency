@@ -20,7 +20,7 @@ The host controls the daemon over a sandbox socket. Harness model, tool and poli
 
 The adapters currently include native, Claude Code, Codex, opencode, Grok, Kimi and Antigravity CLI. Each adapter configures its harness to use the gateway and translates its model-facing protocol. Shared configuration-home helpers isolate per-launch settings; CLI command dialects and session formats stay in the concrete adapters. This is what allows harness choice and model-backend choice to vary independently. How each harness is told the model's context limit, and given token usage it can compact on, is in [Context_Window.md](../Context_Window.md).
 
-The ptrace supervisor observes and controls the launched process tree. External adapters use PTY drivers, including Antigravity CLI (`agy`'s interactive UI, turn events from its lifecycle hooks). The native adapter launches the [standalone native loop](native_harness.md) with pipe output and additional semantic activity hooks. The process tracing implementation depends on local Linux x86-64 facilities.
+The ptrace supervisor observes and controls the launched process tree. External adapters use PTY drivers, including Antigravity CLI (`agy`'s interactive UI, submission events from its lifecycle hooks). The native adapter launches the [standalone native loop](native_harness.md) with pipe output and additional semantic activity hooks. The process tracing implementation depends on local Linux x86-64 facilities.
 
 ## Completion and session continuity
 

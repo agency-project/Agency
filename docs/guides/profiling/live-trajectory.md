@@ -459,7 +459,7 @@ bug (23 and 19 model exchanges respectively). Codex's UserPromptSubmit hook
 trims trailing prompt whitespace, while Agency's PTY driver required an exact
 match; it timed out even though Codex had received the task and was working.
 The Codex driver now compares prompts after trimming their trailing whitespace,
-while retaining the unique turn marker. A regression test verifies trimmed
+while retaining the unique submission marker. A regression test verifies trimmed
 acknowledgments and rejects a stale marker. Another setup attempt failed before
 any model call; the final runner pins the daemon's Python environment. All
 attempts remain on the remote host rather than being overwritten. The runner

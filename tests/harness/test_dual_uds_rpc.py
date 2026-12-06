@@ -104,7 +104,7 @@ def test_reverse_host_rpc_completes_while_harness_attempt_rpc_remains_open():
 
         request = HarnessAttemptRequest(
             harness="claude_code",
-            max_steps=20,
+            max_turns=20,
             prompt=PromptPayload(
                 system_instruction="system",
                 user_content="fix the bug",

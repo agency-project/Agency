@@ -35,7 +35,7 @@ pytestmark = pytest.mark.usefixtures("ptrace_required")
 )
 def test_claude_native_input_is_acknowledged_or_execution_is_retired(tmp_path, mode, monkeypatch):
     (tmp_path / "events").mkdir()
-    (tmp_path / "agency-turn.json").write_text(json.dumps({"turn_id": None}))
+    (tmp_path / "agency-submission.json").write_text(json.dumps({"submission_id": None}))
     env = {**os.environ, "AGENCY_CLAUDE_STATE": str(tmp_path), "TEST_PTY_MODE": mode}
     script = Path(__file__).parents[1] / "fixtures" / "claude_pty_cli.py"
     adapter = SimpleNamespace(
@@ -95,7 +95,7 @@ def test_claude_native_input_is_acknowledged_or_execution_is_retired(tmp_path, m
         expected_input = b"\x1b[200~[Agency run]\noriginal prompt\x1b[201~\r"
         finished_modes = {"finished", "finished_empty", "finished_late_transcript"}
         if mode not in finished_modes:
-            expected_input += b"\x1b"  # Escape interrupts Claude's active turn.
+            expected_input += b"\x1b"  # Escape interrupts Claude's active submission.
         if mode == "restored":
             expected_input += b"\x1b\x1b"
         if mode not in finished_modes | {"completion_race", "exit"}:

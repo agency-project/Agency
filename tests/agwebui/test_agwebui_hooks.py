@@ -94,25 +94,25 @@ def test_dispatch_update_config_applies_to_named_agent():
         {
             "type": "update_config",
             "agname": ag.agname,
-            "config": {"skill": {"react_max_steps": 7}},
+            "config": {"skill": {"react_max_turns": 7}},
         }
     )
-    assert ag.agconfig.skill.react_max_steps == 7
+    assert ag.agconfig.skill.react_max_turns == 7
 
 
 def test_dispatch_update_config_ignores_unknown_agname():
     from agency.observability.agwebui import _dispatch_command
 
     ag = _make_agent()
-    before = ag.agconfig.skill.react_max_steps
+    before = ag.agconfig.skill.react_max_turns
     _dispatch_command(
         {
             "type": "update_config",
             "agname": "__no_such_agent__",
-            "config": {"skill": {"react_max_steps": 999}},
+            "config": {"skill": {"react_max_turns": 999}},
         }
     )
-    assert ag.agconfig.skill.react_max_steps == before
+    assert ag.agconfig.skill.react_max_turns == before
 
 
 def test_dispatch_update_config_all_applies_to_every_agent():
@@ -122,11 +122,11 @@ def test_dispatch_update_config_all_applies_to_every_agent():
     _dispatch_command(
         {
             "type": "update_config_all",
-            "config": {"skill": {"react_max_steps": 11}},
+            "config": {"skill": {"react_max_turns": 11}},
         }
     )
-    assert a.agconfig.skill.react_max_steps == 11
-    assert b.agconfig.skill.react_max_steps == 11
+    assert a.agconfig.skill.react_max_turns == 11
+    assert b.agconfig.skill.react_max_turns == 11
 
 
 def test_dispatch_update_config_preserves_sandbox_mounts():
@@ -217,10 +217,10 @@ def test_dispatch_update_config_all_mutates_default_agconfig():
         _dispatch_command(
             {
                 "type": "update_config_all",
-                "config": {"skill": {"react_max_steps": 123}},
+                "config": {"skill": {"react_max_turns": 123}},
             }
         )
-        assert agent.default_agconfig.skill.react_max_steps == 123
+        assert agent.default_agconfig.skill.react_max_turns == 123
     finally:
         agent.default_agconfig = saved
 
@@ -246,14 +246,14 @@ def test_dispatch_update_config_all_mutates_team_class_attr_for_future_construct
     _dispatch_command(
         {
             "type": "update_config_all",
-            "config": {"skill": {"react_max_steps": 77}},
+            "config": {"skill": {"react_max_turns": 77}},
         }
     )
-    assert _CfgAllTeamA.agconfig.skill.react_max_steps == 77
+    assert _CfgAllTeamA.agconfig.skill.react_max_turns == 77
 
     # Constructed AFTER the update -- clones the now-updated class attribute.
     team = _CfgAllTeamA()
-    assert team.agconfig.skill.react_max_steps == 77
+    assert team.agconfig.skill.react_max_turns == 77
 
 
 def test_dispatch_update_config_all_updates_live_team_and_cascades_to_its_agents():
@@ -279,12 +279,12 @@ def test_dispatch_update_config_all_updates_live_team_and_cascades_to_its_agents
     _dispatch_command(
         {
             "type": "update_config_all",
-            "config": {"skill": {"react_max_steps": 55}},
+            "config": {"skill": {"react_max_turns": 55}},
         }
     )
 
-    assert team.agconfig.skill.react_max_steps == 55
-    assert team.ag.agconfig.skill.react_max_steps == 55
+    assert team.agconfig.skill.react_max_turns == 55
+    assert team.ag.agconfig.skill.react_max_turns == 55
 
 
 def test_dispatch_update_config_all_reaches_grandchild_team_class():
@@ -316,12 +316,12 @@ def test_dispatch_update_config_all_reaches_grandchild_team_class():
     _dispatch_command(
         {
             "type": "update_config_all",
-            "config": {"skill": {"react_max_steps": 88}},
+            "config": {"skill": {"react_max_turns": 88}},
         }
     )
 
-    assert _CfgAllTeamMid.agconfig.skill.react_max_steps == 88
-    assert _CfgAllTeamGrandchild.agconfig.skill.react_max_steps == 88
+    assert _CfgAllTeamMid.agconfig.skill.react_max_turns == 88
+    assert _CfgAllTeamGrandchild.agconfig.skill.react_max_turns == 88
 
 
 def test_dispatch_update_config_all_skips_team_class_with_no_agconfig():
@@ -341,7 +341,7 @@ def test_dispatch_update_config_all_skips_team_class_with_no_agconfig():
     _dispatch_command(
         {
             "type": "update_config_all",
-            "config": {"skill": {"react_max_steps": 99}},
+            "config": {"skill": {"react_max_turns": 99}},
         }
     )  # must not raise
 

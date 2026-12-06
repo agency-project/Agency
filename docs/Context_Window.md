@@ -42,7 +42,7 @@ rejects such a request, Agency words the error so harnesses take it for an
 overflow (`streaming.context_overflow_message`: "prompt is too long" and
 code `context_length_exceeded`), which starts Claude Code's reactive
 compaction, and Kimi's and OpenCode's by their source. Codex 0.147.0 and
-Grok 1.0.0 end the turn on that error instead.
+Grok 1.0.0 end the submission on that error instead.
 
 ## Limits
 

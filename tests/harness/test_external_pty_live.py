@@ -336,7 +336,7 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
                 print(
                     "STATE",
                     execution._expected_prompt,
-                    execution._turn_id,
+                    execution._submission_id,
                     execution._stop,
                     execution._failure,
                 )

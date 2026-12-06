@@ -132,7 +132,7 @@ class AgentEngine:
         skill_input: "agdata",
         resource_pool: "agResourcePool",
         sandbox: agSandbox,
-        max_steps: "int | None" = None,
+        max_turns: "int | None" = None,
         is_cancelled: "Callable[[], bool]" = lambda: False,
         request_id: "str | None" = None,
         claim_completion: "Callable[[], bool]" = lambda: True,
@@ -157,7 +157,7 @@ class AgentEngine:
                     skill_input,
                     resource_pool,
                     sandbox,
-                    max_steps=max_steps,
+                    max_turns=max_turns,
                     is_cancelled=is_cancelled,
                     request_id=request_id,
                 )
@@ -235,7 +235,7 @@ class AgentEngine:
         skill_input: "agdata",
         resource_pool: "agResourcePool",
         sandbox: agSandbox,
-        max_steps: "int | None" = None,
+        max_turns: "int | None" = None,
         *,
         is_cancelled: "Callable[[], bool]" = lambda: False,
         request_id: "str | None" = None,
@@ -326,7 +326,7 @@ class AgentEngine:
                 self._sandbox_interaction_client = handle.client(timeout_s=None)
 
             if self.agconfig.agent.cli_mode:
-                return self._run_cli_mode_session(skill, max_steps)
+                return self._run_cli_mode_session(skill, max_turns)
 
             # Prefix retained host-only context that this harness session has
             # not incorporated yet.  Stateless harnesses have no advancing
@@ -346,7 +346,7 @@ class AgentEngine:
                 else self._build_prompt_payload(skill, skill_input)
             )
             # Captured before the loop may reassign `prompt` to a retry prompt --
-            # the needle must stay the original user turn, not a retry prompt.
+            # the needle must stay the original user message, not a retry prompt.
             initial_prompt = prompt
             retries_left = skill.max_output_schema_retries
             attempt: "HarnessAttemptResult | None" = None
@@ -361,7 +361,7 @@ class AgentEngine:
                 # Send the request through sandbox interaction server
                 attempt = self._run_attempt(
                     prompt,
-                    max_steps=max_steps,
+                    max_turns=max_turns,
                     resume_session_id=resume_session_id,
                     prior_session_blob_b64=prior_session_blob_b64,
                     sandbox_mcp_tools=skill.sandbox_mcp_tools,
@@ -422,7 +422,7 @@ class AgentEngine:
     # internal
     # ------------------------------------------------------------------
 
-    def _run_cli_mode_session(self, skill, max_steps) -> "agdata":
+    def _run_cli_mode_session(self, skill, max_turns) -> "agdata":
         """A CLI mode session: one attempt that lasts until the CLI exits.
 
         There is no prompt, output schema or retry, and the CLI's own exit
@@ -432,7 +432,7 @@ class AgentEngine:
 
         attempt = self._run_attempt(
             PromptPayload(system_instruction="", user_content=""),
-            max_steps=max_steps,
+            max_turns=max_turns,
             policy=skill.policy,
         )
         if attempt.exit_code is None:
@@ -497,7 +497,7 @@ class AgentEngine:
         self,
         prompt: PromptPayload,
         *,
-        max_steps: "int | None" = None,
+        max_turns: "int | None" = None,
         resume_session_id: "str | None" = None,
         prior_session_blob_b64: "str | None" = None,
         sandbox_mcp_tools: "list[agtool] | None" = None,
@@ -536,7 +536,7 @@ class AgentEngine:
                 prompt=prompt,
                 harness=self._agent.harness,
                 request_id=self._request_id,
-                max_steps=max_steps,
+                max_turns=max_turns,
                 resume_session_id=resume_session_id,
                 prior_session_blob_b64=prior_session_blob_b64,
                 attempt_token=attempt_token,

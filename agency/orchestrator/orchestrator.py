@@ -62,7 +62,7 @@ class _ExecutionRequest:
     agent: "agent"
     skill: "agskill | None"
     skill_input: "agdata | None"
-    max_steps: "int | None"
+    max_turns: "int | None"
     result_future: "Future[agdata]"
     context_future: "Future[agcontext]"
     context_dependency: agcontext
@@ -204,7 +204,7 @@ class GlobalAgentOrchestrator:
         ag: "agent",
         skill: "agskill",
         skill_input: object,
-        max_steps: "int | None" = None,
+        max_turns: "int | None" = None,
     ) -> agdata:
         """Atomically publish one skill execution and return its bare result agdata.
 
@@ -214,7 +214,7 @@ class GlobalAgentOrchestrator:
         one linearization point and cannot be observed in different orders.
         """
         if not agprof.enabled():
-            return self._submit_skill(ag, skill, skill_input, max_steps)
+            return self._submit_skill(ag, skill, skill_input, max_turns)
         # submit() itself is synchronous: the caller cannot submit its next
         # request until the scheduler acknowledgement has returned. Record
         # that launcher serialization rather than linking workers' completion.
@@ -235,7 +235,7 @@ class GlobalAgentOrchestrator:
             )
             try:
                 result = self._submit_skill(
-                    ag, skill, skill_input, max_steps, launcher_span_id=launcher_span_id
+                    ag, skill, skill_input, max_turns, launcher_span_id=launcher_span_id
                 )
                 agprof.annotate(
                     submitted_request_id=object.__getattribute__(result, "_execution_id")
@@ -250,11 +250,11 @@ class GlobalAgentOrchestrator:
         ag: "agent",
         skill: "agskill",
         skill_input: object,
-        max_steps: "int | None" = None,
+        max_turns: "int | None" = None,
         *,
         launcher_span_id: str | None = None,
     ) -> agdata:
-        self._validate_max_steps(max_steps)
+        self._validate_max_turns(max_turns)
         if not isinstance(skill_input, agdata):
             raise TypeError("skill_input must be an agdata")
 
@@ -274,7 +274,7 @@ class GlobalAgentOrchestrator:
                         kind="skill",
                         skill=skill,
                         skill_input=skill_input,
-                        max_steps=max_steps,
+                        max_turns=max_turns,
                         result_future=result_future,
                         context_future=context_future,
                         context_dependency=predecessor,
@@ -297,11 +297,11 @@ class GlobalAgentOrchestrator:
         return result
 
     @staticmethod
-    def _validate_max_steps(max_steps: "int | None") -> None:
-        if max_steps is not None and (
-            not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps <= 0
+    def _validate_max_turns(max_turns: "int | None") -> None:
+        if max_turns is not None and (
+            not isinstance(max_turns, int) or isinstance(max_turns, bool) or max_turns <= 0
         ):
-            raise ValueError("max_steps must be a positive integer or None")
+            raise ValueError("max_turns must be a positive integer or None")
 
     def submit_context_message(self, ag: "agent", message: str) -> None:
         """Atomically publish one orchestrator-owned host-only context request.
@@ -359,7 +359,7 @@ class GlobalAgentOrchestrator:
                         kind="context_message",
                         skill=None,
                         skill_input=None,
-                        max_steps=None,
+                        max_turns=None,
                         result_future=result_future,
                         context_future=context_future,
                         context_dependency=predecessor,
@@ -605,7 +605,7 @@ class GlobalAgentOrchestrator:
         kind: str,
         skill: "agskill | None",
         skill_input: "agdata | None",
-        max_steps: "int | None",
+        max_turns: "int | None",
         result_future: "Future[agdata]",
         context_future: "Future[agcontext]",
         context_dependency: agcontext,
@@ -630,7 +630,7 @@ class GlobalAgentOrchestrator:
             agent=ag,
             skill=skill,
             skill_input=skill_input,
-            max_steps=max_steps,
+            max_turns=max_turns,
             result_future=result_future,
             context_future=context_future,
             parent_context=parent_context,
@@ -834,7 +834,7 @@ class GlobalAgentOrchestrator:
                 skill_input=local_skill_input,
                 resource_pool=self.agresource_pool,
                 sandbox=sandbox,
-                max_steps=request.max_steps,
+                max_turns=request.max_turns,
                 is_cancelled=lambda: request.cancelled,
                 claim_completion=lambda: self._claim_completion(request),
                 request_id=request.request_id,

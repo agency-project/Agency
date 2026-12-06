@@ -504,7 +504,7 @@ def test_record_event_tracks_bootstrap_progress_pings():
     server = _make_server(data_logger=_FakeDataLogger())
     assert server.last_bootstrap_ping_ts is None
 
-    server.record_event("harness_bootstrap_progress", {"engine": "agent-1", "step": "x"})
+    server.record_event("harness_bootstrap_progress", {"engine": "agent-1", "stage": "x"})
 
     assert server.last_bootstrap_ping_ts is not None
 

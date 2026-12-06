@@ -106,14 +106,14 @@ def test_antigravity_answers_its_safety_monitor_locally():
             }
         ]
     }
-    turn = {"contents": [{"role": "user", "parts": [{"text": "list the files"}]}]}
+    raw_request = {"contents": [{"role": "user", "parts": [{"text": "list the files"}]}]}
     monitor, agent = "gemini-3.1-flash-lite-preview", "DeepSeek-V4.1-Flash"
     adapter = AntigravityAdapter(agconfig())
     assert is_monitor_request(review, monitor, agent)
-    assert not is_monitor_request(turn, monitor, agent)
+    assert not is_monitor_request(raw_request, monitor, agent)
     verdict = json.loads(adapter._local_response(review, monitor, agent)[0]["text"])
     assert set(verdict) == {"reason", "severity", "confidence"}
-    assert adapter._local_response(turn, monitor, agent) is None
+    assert adapter._local_response(raw_request, monitor, agent) is None
 
 
 def test_a_conversation_that_mentions_the_rubric_still_reaches_the_model():
@@ -193,16 +193,16 @@ def test_a_resumed_launch_names_the_conversation(tmp_path):
 
 
 def _payload(event, **fields):
-    return {"hookEventName": event, "conversationId": "c1", "lastUserInput": "turn", **fields}
+    return {"hookEventName": event, "conversationId": "c1", "lastUserInput": "submission", **fields}
 
 
-def test_hook_payloads_become_turn_events(tmp_path):
+def test_hook_payloads_become_submission_events(tmp_path):
     transcript = tmp_path / "transcript.jsonl"
     transcript.write_text(
         "\n".join(
             json.dumps(step)
             for step in (
-                {"type": "USER_INPUT", "content": "<USER_REQUEST>\nturn\n</USER_REQUEST>"},
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>\nsubmission\n</USER_REQUEST>"},
                 {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command"}]},
                 {"type": "PLANNER_RESPONSE", "content": "the answer\n"},
             )
@@ -210,12 +210,12 @@ def test_hook_payloads_become_turn_events(tmp_path):
     )
     driver = _driver(tmp_path)
     submit = driver._event_from_payload(_payload("PreInvocation", invocationNum=0))
-    assert submit == {"kind": "submit", "turn_id": "turn", "prompt": "turn"}
+    assert submit == {"kind": "submit", "submission_id": "submission", "prompt": "submission"}
     assert driver.session_id == "c1"
     stop = driver._event_from_payload(
         _payload("Stop", terminationReason="NO_TOOL_CALL", transcriptPath=str(transcript))
     )
-    assert stop == {"kind": "stop", "turn_id": "turn", "text": "the answer"}
+    assert stop == {"kind": "stop", "submission_id": "submission", "text": "the answer"}
     cancelled = driver._event_from_payload(_payload("Stop", terminationReason="USER_CANCELED"))
     assert cancelled["kind"] == "interrupt"
     failed = driver._event_from_payload(
@@ -228,7 +228,7 @@ def test_hook_payloads_become_turn_events(tmp_path):
     assert driver._event_from_payload(other) is None
 
 
-def test_the_final_text_is_the_last_answer_of_the_matching_turn(tmp_path):
+def test_the_final_text_is_the_last_answer_of_the_matching_submission(tmp_path):
     transcript = tmp_path / "t.jsonl"
     steps = [
         {"type": "USER_INPUT", "content": "first"},
@@ -280,5 +280,5 @@ def test_antigravity_answers_its_conversation_title_request_locally():
     assert not is_title_request(
         {**title, "tools": [{"functionDeclarations": []}]} | {"tools": [{"x": 1}]}
     )
-    turn = {"systemInstruction": {"parts": [{"text": "<identity>You are Antigravity"}]}}
-    assert not is_title_request(turn)
+    raw_request = {"systemInstruction": {"parts": [{"text": "<identity>You are Antigravity"}]}}
+    assert not is_title_request(raw_request)

@@ -21,7 +21,7 @@ class HarnessAttemptRequest:
     harness: str
     # The enclosing skill execution, shared by its output-repair attempts.
     request_id: "str | None" = None
-    max_steps: "int | None" = None
+    max_turns: "int | None" = None
     resume_session_id: "str | None" = None
     # Session files are opaque bytes, so the JSON protocol carries them as base64.
     prior_session_blob_b64: "str | None" = None

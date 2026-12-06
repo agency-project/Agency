@@ -46,7 +46,7 @@ def _final_response(text="done"):
     }
 
 
-def test_native_max_steps_counts_model_turns_not_tool_calls(monkeypatch, tmp_path):
+def test_native_max_turns_counts_model_turns_not_tool_calls(monkeypatch, tmp_path):
     tool_events = []
     monkeypatch.setitem(tools.TOOL_DISPATCH, "bash", lambda args: tool_events.append(args) or "{}")
     llm = _Llm([_tool_response("one", "two"), _tool_response("three"), _final_response()])
@@ -55,12 +55,12 @@ def test_native_max_steps_counts_model_turns_not_tool_calls(monkeypatch, tmp_pat
         [{"role": "user", "content": "start"}],
         "model",
         llm,
-        max_steps=2,
+        max_turns=2,
         offload_dir=str(tmp_path),
     )
 
     assert result.status == "error"
-    assert result.message == "exceeded max_steps=2 without a final answer"
+    assert result.message == "exceeded max_turns=2 without a final answer"
     assert result.turn_count == 2
     assert len(llm.requests) == 2
     assert len(tool_events) == 3

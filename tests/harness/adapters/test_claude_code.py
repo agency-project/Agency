@@ -50,7 +50,7 @@ def test_native_launch_uses_attempt_credential_and_lifecycle_hooks(tmp_path, mon
         shlex.join([sys.executable, f"{config_home}/claude_lifecycle_hook.py"]),
     }
     assert not (config_home / "agency_lifecycle.py").exists()
-    assert (config_home / "agency-turn.json").exists()
+    assert (config_home / "agency-submission.json").exists()
 
 
 def test_native_launch_disallows_subagents_by_default(tmp_path, monkeypatch):

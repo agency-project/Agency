@@ -623,20 +623,20 @@ class agent:
         """Withdraw every patch."""
         self._orchestrator.submit_context_patch(self, {"op": "clear"})
 
-    def run(self, skill, skill_input: agdata, max_steps: "int | None" = None) -> agdata:
+    def run(self, skill, skill_input: agdata, max_turns: "int | None" = None) -> agdata:
         """Submit ready work and immediately return its bare result agdata."""
-        if max_steps is None:
+        if max_turns is None:
             return skill.run(self, skill_input)
-        return skill.run(self, skill_input, max_steps=max_steps)
+        return skill.run(self, skill_input, max_turns=max_turns)
 
     async def asyncio_run(
         self,
         skill,
         skill_input: "agdata",
-        max_steps: "int | None" = None,
+        max_turns: "int | None" = None,
     ) -> "agdata":
         """Async wrapper returning the resolved invocation output."""
-        return await self.run(skill, skill_input, max_steps)
+        return await self.run(skill, skill_input, max_turns)
 
     # ------------------------------------------------------------------
     # Destructor

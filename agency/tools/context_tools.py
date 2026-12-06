@@ -268,7 +268,7 @@ class ContextView:
             return [{**block, "text": REMOVED_TEXT if text is None else text}]
         if text is None:
             # A message left with no blocks would be dropped, which can break the
-            # provider's turn order; leave a marker instead.
+            # provider's role alternation; leave a marker instead.
             if entry.only_block:
                 return [{"type": "text", "text": REMOVED_TEXT}]
             return []

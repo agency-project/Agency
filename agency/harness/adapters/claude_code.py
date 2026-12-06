@@ -277,7 +277,7 @@ def _is_session_title_request(raw_request: dict) -> bool:
 
     Headless harness runs do not display the title, so sending this auxiliary
     request through the invocation's model endpoint only adds latency and can
-    incorrectly compete with the user-visible turn's final-answer checkpoint.
+    incorrectly compete with the user-visible submission's final-answer checkpoint.
     """
     parts = [_anthropic_system_to_text(raw_request.get("system")) or ""]
     parts.extend(
@@ -542,11 +542,11 @@ def _forward_usage_to_anthropic(
 
 
 class ClaudeDriver(PtyDriver):
-    """Claude Code: Agency-assigned turn identity, hook-driven completion.
+    """Claude Code: Agency-assigned submission identity, hook-driven completion.
 
-    Claude does not report a turn identity of its own, so this driver commits
-    one to `agency-turn.json` and the lifecycle hook stamps events with it.
-    Once a Stop event carries that turn_id, the turn is done; the transcript
+    Claude does not report a submission identity of its own, so this driver commits
+    one to `agency-submission.json` and the lifecycle hook stamps events with it.
+    Once a Stop event carries that submission_id, the submission is done; the transcript
     is only consulted afterward, to pull usage totals and a resumable
     session snapshot.
     """
@@ -557,22 +557,22 @@ class ClaudeDriver(PtyDriver):
     ATTEMPT_TIMEOUT = _DEFAULT_TIMEOUT_S
     activity_extends_deadline = True
 
-    def __init__(self, adapter, runtime, root, session_id, blob, max_steps):
+    def __init__(self, adapter, runtime, root, session_id, blob, max_turns):
         self.started = False
         self._prior_blob = blob
         self._expected_prompt = None
-        self._expected_turn_id = None
+        self._expected_submission_id = None
         self._attempt_offset = None
         self._snapshot = None
         self._interrupt_offset = 0
         self._interrupt_generation = None
         self._draft_cleared = False
-        super().__init__(adapter, runtime, root, session_id, blob, max_steps)
+        super().__init__(adapter, runtime, root, session_id, blob, max_turns)
 
     def _restore(self, session_id, blob):
         """prepare_pty owns the isolated config, including any resumed transcript."""
 
-    def _configure(self, adapter, runtime, max_steps):
+    def _configure(self, adapter, runtime, max_turns):
         # Claude's transcript path is derived from the launch cwd, so the
         # isolated config root has to be the working directory too.
         self.cwd = str(self.root)
@@ -582,8 +582,8 @@ class ClaudeDriver(PtyDriver):
             resume_session_id=self.session_id,
             prior_session_blob=self._prior_blob,
         )
-        if max_steps is not None:
-            self.argv += ["--max-turns", str(max_steps)]
+        if max_turns is not None:
+            self.argv += ["--max-turns", str(max_turns)]
         self.cli_log_path = self.root / "claude_debug.log"
         self.argv += ["--debug-file", str(self.cli_log_path)]
         self.context_limit = fetch_context_limit(runtime.harness_base_url, runtime.token)
@@ -643,7 +643,7 @@ class ClaudeDriver(PtyDriver):
         return self.started and (self._editable_input(handle) or (None,))[0] == ""
 
     def submission_marker(self, label):
-        # This driver fences turns by identity, so the marker needs no nonce.
+        # This driver fences submissions by identity, so the marker needs no nonce.
         return f"[Agency {label}]"
 
     def prompt_matches(self, prompt, expected):
@@ -653,17 +653,17 @@ class ClaudeDriver(PtyDriver):
         # reports the accepted prompt. Keep this normalization out of LLM traffic.
         return prompt.replace("\t", "    ") == expected.replace("\t", "    ")
 
-    def begin_turn(self, prompt):
+    def begin_submission(self, prompt):
         self._expected_prompt = prompt
         if self._attempt_offset is None:
             self._attempt_offset = len(self._transcript())
-        turn_id = uuid.uuid4().hex
-        state = self.root / "agency-turn.json"
+        submission_id = uuid.uuid4().hex
+        state = self.root / "agency-submission.json"
         temporary = state.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"turn_id": turn_id}))
+        temporary.write_text(json.dumps({"submission_id": submission_id}))
         temporary.replace(state)
-        self._expected_turn_id = turn_id
-        return turn_id
+        self._expected_submission_id = submission_id
+        return submission_id
 
     def _event_from_payload(self, record):
         payload = record["payload"]
@@ -672,9 +672,12 @@ class ClaudeDriver(PtyDriver):
             self.session_id = payload["session_id"]
             self.started = True
             return None
-        event = {"turn_id": record["turn_id"]}
+        event = {"submission_id": record["submission_id"]}
         if kind == "UserPromptSubmit":
-            if self._expected_turn_id is None or record["turn_id"] != self._expected_turn_id:
+            if (
+                self._expected_submission_id is None
+                or record["submission_id"] != self._expected_submission_id
+            ):
                 return None
             event.update(kind="submit", prompt=payload.get("prompt"))
         elif kind == "Stop":
@@ -721,7 +724,7 @@ class ClaudeDriver(PtyDriver):
         self._record_usage(self._await_reply_in_transcript(event["text"]), event)
         return True
 
-    # Claude's Stop hook can fire before Claude has appended the turn's reply
+    # Claude's Stop hook can fire before Claude has appended the submission's reply
     # to its transcript; snapshotting then saves a session that cannot resume.
     TRANSCRIPT_REPLY_TIMEOUT_S = 30.0
     TRANSCRIPT_REPLY_POLL_S = 0.05
@@ -754,7 +757,7 @@ class ClaudeDriver(PtyDriver):
                 return blob
             if time.monotonic() >= deadline:
                 raise RuntimeError(
-                    f"claude reported its turn complete, but its transcript has no reply "
+                    f"claude reported its submission complete, but its transcript has no reply "
                     f"after {self.TRANSCRIPT_REPLY_TIMEOUT_S:.0f}s; the session cannot be saved"
                 )
             time.sleep(self.TRANSCRIPT_REPLY_POLL_S)
@@ -869,7 +872,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         prompt: str,
         resume_session_id: str | None,
         prior_session_blob: bytes | None,
-        max_steps: int | None,
+        max_turns: int | None,
     ) -> AttemptResult:
         return run_pty_attempt(
             self,
@@ -877,7 +880,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             prompt=prompt,
             resume_session_id=resume_session_id,
             prior_session_blob=prior_session_blob,
-            max_steps=max_steps,
+            max_turns=max_turns,
         )
 
     def prepare_cli_mode(self, runtime: AdapterRuntime):
@@ -1024,7 +1027,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             if "HOME" in os.environ:
                 envp["HOME"] = os.environ["HOME"]
 
-            (config_home / "agency-turn.json").write_text(json.dumps({"turn_id": None}))
+            (config_home / "agency-submission.json").write_text(json.dumps({"submission_id": None}))
             # This is Agency's generated sandbox workspace. Acknowledge startup
             # dialogs here; Agency's hooks and tracer govern unattended tool use.
             (config_home / ".claude.json").write_text(
