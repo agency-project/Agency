@@ -36,17 +36,19 @@ def restore_uvicorn_logger_levels():
 
 def _construction_lock_is_held_by_the_current_thread() -> bool:
     """Probe from another thread, so only the lock's real holder is reported."""
-    acquired: list[bool] = []
-    prober = threading.Thread(
-        target=lambda: acquired.append(
-            construction.SERVER_CONSTRUCTION_LOCK.acquire(blocking=False)
-        )
-    )
+    probe_found_lock_free: list[bool] = []
+
+    def probe() -> None:
+        # Acquire and release on the same thread: a lock owned by an exited thread never frees.
+        lock_free = construction.SERVER_CONSTRUCTION_LOCK.acquire(blocking=False)
+        if lock_free:
+            construction.SERVER_CONSTRUCTION_LOCK.release()
+        probe_found_lock_free.append(lock_free)
+
+    prober = threading.Thread(target=probe)
     prober.start()
     prober.join()
-    if acquired[0]:
-        construction.SERVER_CONSTRUCTION_LOCK.release()
-    return not acquired[0]
+    return not probe_found_lock_free[0]
 
 
 def test_mcp_server_logging_setup_runs_under_the_construction_lock(monkeypatch):
@@ -170,7 +172,10 @@ def test_every_server_construction_goes_through_the_serializing_helpers():
         if path.name.startswith("._"):
             continue
         relative_path = path.relative_to(_REPO_ROOT).as_posix()
-        if relative_path == _HELPER_RELATIVE_PATH or "tests" in path.relative_to(_AGENCY_ROOT).parts:
+        if (
+            relative_path == _HELPER_RELATIVE_PATH
+            or "tests" in path.relative_to(_AGENCY_ROOT).parts
+        ):
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         unserialized_sites.extend(
