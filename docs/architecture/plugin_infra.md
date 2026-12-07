@@ -36,7 +36,7 @@ Event kinds are registered by name with a description; publishing or referring t
 | `turn_start`, `turn_end` | A turn starts (the harness's request arrived) and ends (ok, error or cancelled). |
 | `tool_call_admitted`, `tool_call_completed` | A tool call passed admission, and an admitted call finished. |
 | `metrics_sample` | The metrics were updated from a finished turn. |
-| `plugin_applied` | A handler ran and changed something. Written to the agent's data log. |
+| `plugin_applied` | A handler ran and changed something: it reported or marked a change, or left a patch in the message store. Written to the agent's data log, with the patches it made (see [Records in the data log](#records-in-the-data-log)). |
 | `plugin_error` | A handler raised. Written to the agent's data log. |
 | `plugin_added`, `plugin_removed`, `plugin_replaced` | The plugins of a run in progress changed. Written to the agent's data log. |
 
@@ -72,9 +72,31 @@ Handlers are ordered by priority, then plugin order, then declaration order, and
 
 A harness that retries the same request does not repeat a plugin's egress work: the runtime remembers which requests each handler handled. A plugin can opt out of that.
 
+## Records in the data log
+
+A plugin reaches the agent's data logger through `self.data_logger` (the logger, or `None` when the plugin is not attached or the run has none). `self.record_event(type, payload, call_label=None)` and, in a handler, `context.record_event(...)` write an event to the agent's data log; both do nothing when there is no logger, and both put the plugin's instance name in the payload under `plugin` unless the payload names one. A plugin can call it from `attach` and `detach` too.
+
+Every `plugin_applied` event carries, next to `plugin`, `handler`, `point`, `trigger`, `duration_s` and `details` (the handler's report, with `call_label` and, for a tool result, `tool_call_id`):
+
+| Field | Holds |
+| --- | --- |
+| `patches` | The patches this plugin's origin added or changed in the message store while the handler ran, at most 50, each `{"original_block_hash": ..., "replacement_block_hashes": [...]}`. An empty replacement list removes the block. The hashes are rows of the `message_block_lookup` table. |
+| `patch_count` | How many such patches there were, listed or not. |
+| `identity_patch_count` | How many more patches replaced a block with itself (a plugin marking a block as final). They are counted and not listed. |
+
+The runtime finds the patches by comparing the plugin's patches in the message store before and after the handler, so every plugin gets the record whether or not its handler reports anything. A handler that leaves no patch and reports nothing writes no event.
+
 ## Internal requests
 
 An LLM egress handler can ask the model once more on the request's messages and tools plus extra messages, through the LLM handler server. The request carries an internal kind, so it is not a turn, runs no egress hooks unless a hook asked for internal requests, receives the message store's patches, and has its tool choice relaxed (or kept) as the handler says.
+
+## Host tools
+
+A plugin can give the model tools of its own. A method declared with `host_tool` (a name, a description and a JSON schema of its arguments) is a tool the model calls through the host MCP server, next to the skill's own host tools, so every harness that reaches that server, the native one and the external CLIs, is offered it. The handler receives a context (the run, the plugin, the plugin's run state) and the call's arguments, runs on the host and returns a dict, which is the tool's result. A handler that raises gives an error result and a `plugin_error` event; one that returns an error result keeps it as it is.
+
+The harness learns its tools when it launches, so the tools are collected from the plugins present when the host MCP server is built, which is after the plugins attached and ran their engine-start handlers, and before the harness launches. Two tools of one name, among the plugins or against a tool of the skill, are an error. From then on a plugin that joins the run and would add a tool is refused with `PluginHostToolsLockedError` (a replacement may provide the tools of the plugin it replaces); a plugin without tools may still join. The tool of a plugin that is removed during the run stays listed and answers with an error, and the tool of a replaced plugin is answered by its replacement, or with an error when the replacement no longer provides it.
+
+A tool call is a tool call like the model's others: the permission policy and the admission hooks decide first, and `tool_call_admitted` and `tool_call_completed` are published for it. A tool runs on the thread of the host server that received the call. It must not use the sandbox through the facade the engine holds locked for the whole run; it goes to the sandbox's backend, as the filesystem metadata index plugin does.
 
 ## Errors
 
@@ -150,6 +172,12 @@ A reference in a body is a string, or an object with `name`, `options` and `inst
 
 The settings are in the plugin namespace of the [configuration](../api/configuration.md): `dynamic_updates`, `server_enabled`, `server_uds_path`, `server_token` and the two timeouts. An explicit socket path serves one agent: starting a server on a path that something already listens on is an error, and a forked agent gets a socket and token of its own.
 
+## Finding an agent's control server from another process
+
+The webui is a separate process. When an agent starts its control server it records a `plugin_server_started` event (the socket path and the token file path, never the token) in its own data log, and the webui reads the newest one. It uses the socket only if the token file is the one named after the socket and both belong to the webui's user and are owner-only; the token is read from its file for each request and never appears in a response. A socket that is gone means the server stopped; an agent that never recorded the event has no control server.
+
+[discovery.py](../../agency/plugin_infra/discovery.py) finds the plugins in a directory by reading the source with `ast`, without importing it: a top-level class that subclasses `Plugin` and sets its own `name`, with the file reference that loads it, its import reference when every directory is a package, the first paragraph of its description and the fields of its options dataclass. The webui lists these and adds a plugin only by one of these references, so a request to it never makes an agent load other code.
+
 ## Sandbox environment
 
 Engine-start handlers set environment variables in two ways. A variable set for the harness launch goes into the engine's own copy of the configuration, which the harness daemon and the native harness read; the copy persists in the engine, so a handler that sets it again at the next run changes nothing. A variable set for the whole sandbox is applied to the sandbox's configuration after all engine-start handlers have run, and reaches every command the sandbox runs afterwards. Both are validated against the sandbox's environment rules, which reserve the system's own variables.
@@ -158,4 +186,4 @@ Exec handlers return variables for one process. The host interaction server hand
 
 ## Source
 
-[plugin.py](../../agency/plugin_infra/plugin.py) defines the plugin base class and hook declarations, [references.py](../../agency/plugin_infra/references.py) resolves plugin references, [runtime.py](../../agency/plugin_infra/runtime.py) orders and invokes hooks and changes the plugin set, [state.py](../../agency/plugin_infra/state.py) holds run and agent state, and [events.py](../../agency/plugin_infra/events.py), [counters.py](../../agency/plugin_infra/counters.py) and [triggers.py](../../agency/plugin_infra/triggers.py) define the registered names and trigger semantics. [The controller](../../agency/engine/plugin_server/controller.py) and [the server](../../agency/engine/plugin_server/host_plugin_server.py) are in `agency/engine/plugin_server/`. The call sites are in [the LLM handler server](../../agency/engine/host_servers/llm_handler_server.py), [the host interaction server](../../agency/engine/host_servers/host_interaction_server.py) and [the engine](../../agency/engine/engine.py).
+[plugin.py](../../agency/plugin_infra/plugin.py) defines the plugin base class and hook declarations, [references.py](../../agency/plugin_infra/references.py) resolves plugin references, [runtime.py](../../agency/plugin_infra/runtime.py) orders and invokes hooks and changes the plugin set, [state.py](../../agency/plugin_infra/state.py) holds run and agent state, [tools.py](../../agency/plugin_infra/tools.py) declares host tools, and [events.py](../../agency/plugin_infra/events.py), [counters.py](../../agency/plugin_infra/counters.py) and [triggers.py](../../agency/plugin_infra/triggers.py) define the registered names and trigger semantics. [discovery.py](../../agency/plugin_infra/discovery.py) finds the plugins in a directory, [The controller](../../agency/engine/plugin_server/controller.py) and [the server](../../agency/engine/plugin_server/host_plugin_server.py) are in `agency/engine/plugin_server/`. The call sites are in [the LLM handler server](../../agency/engine/host_servers/llm_handler_server.py), [the host interaction server](../../agency/engine/host_servers/host_interaction_server.py) and [the engine](../../agency/engine/engine.py).

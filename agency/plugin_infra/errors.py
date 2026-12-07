@@ -16,3 +16,8 @@ class UnknownPluginError(KeyError):
 
 class PluginNameConflictError(ValueError):
     """A plugin with that instance name is already attached."""
+
+
+class PluginHostToolsLockedError(PluginReferenceError):
+    """A plugin joining a run in progress would add host tools, which the harness cannot
+    learn of after it has launched."""

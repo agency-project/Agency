@@ -155,6 +155,11 @@ class HostServerManager:
             is_cancelled=is_cancelled if getattr(agent, "harness", None) != "native" else None,
             context_view=self._context_view,
             tool_timeout_s=agent.agconfig.tool.timeout_s,
+            **(
+                {"plugin_tools": plugin_runtime.collect_host_tools}
+                if plugin_runtime is not None
+                else {}
+            ),
         )
         self.change_config(agent.agconfig)
 
