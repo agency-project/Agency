@@ -15,13 +15,14 @@ container-backed executable tests, ptrace/daemon/MCP/time control, and PTY
 fakes and adapters.
 
 Everything outside tests/sandbox and tests/harness runs with pytest-xdist in
-four separate checks named by directory or file in the workflow, so it needs
+five separate checks named by directory or file in the workflow, so it needs
 no shard list: "integration" (tests/integration) and "general_golden"
 (tests/test_golden_execution.py), which both drive real sandboxes and need
-the installed harness CLIs, "plugins_end_to_end" (tests/plugins/end_to_end),
-which drives real sandboxes with the native harness and needs the chroot
+the installed harness CLIs, "plugins_end_to_end" (tests/plugins/end_to_end)
+and "cost_optimization_end_to_end" (plugins/cost_optimization/tests/end_to_end),
+which drive real sandboxes with the native harness and need the chroot
 backend but no harness CLI, and "general_fast" (the remaining unit tests,
-which need no chroot backend setup).
+the cost-optimization plugins' among them, which need no chroot backend setup).
 """
 
 from __future__ import annotations

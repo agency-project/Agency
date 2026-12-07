@@ -21,9 +21,9 @@ from plugins.cost_optimization.mechanical_compaction import (
 from plugins.cost_optimization.subtask_compaction import SubtaskCompaction
 from plugins.cost_optimization._subtask_compaction_labels import SUMMARY_HEADER
 from plugins.cost_optimization.tool_output_compaction import POINTER, ToolOutputCompaction
-from tests.plugins.cost_optimization.test_mechanical_compaction import constant_models
+from plugins.cost_optimization.tests.test_mechanical_compaction import constant_models
 from tests.plugins.end_to_end.real_run import FINAL_ANSWER, logged_events
-from tests.plugins.end_to_end.real_run_cost_optimization import (
+from plugins.cost_optimization.tests.end_to_end.real_run_cost_optimization import (
     INDEXED_FUNCTIONS_PER_MODULE,
     INDEXED_MODULES,
     INDEXED_ROOT,
