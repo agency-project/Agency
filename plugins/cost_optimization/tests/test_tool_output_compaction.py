@@ -36,7 +36,7 @@ from tests.engine.host_servers_tests.test_llm_handler_unusable_responses import 
     server_with,
 )
 from tests.plugin_infra.test_wiring import RecordingBackend
-from tests.plugins.cost_optimization import tool_output_compaction_sample_outputs as samples
+from plugins.cost_optimization.tests import tool_output_compaction_sample_outputs as samples
 
 EXPECTED_RESULTS = json.loads(
     (Path(__file__).parent / "tool_output_compaction_expected_results.json").read_text()

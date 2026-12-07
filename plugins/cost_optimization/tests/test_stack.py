@@ -24,17 +24,17 @@ from tests.engine.host_servers_tests.test_llm_handler_unusable_responses import 
     server_with,
 )
 from tests.plugin_infra.test_wiring import RecordingBackend
-from tests.plugins.cost_optimization.test_mechanical_compaction import (
+from plugins.cost_optimization.tests.test_mechanical_compaction import (
     constant_models,
     position_models,
 )
-from tests.plugins.cost_optimization.tool_output_compaction_sample_outputs import (
+from plugins.cost_optimization.tests.tool_output_compaction_sample_outputs import (
     numbered,
     pytest_run,
     python_module,
     search_hits,
 )
-from tests.plugins.cost_optimization.test_subtask_compaction import (
+from plugins.cost_optimization.tests.test_subtask_compaction import (
     call_turn,
     conversation,
     edit_turn,

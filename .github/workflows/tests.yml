@@ -176,8 +176,8 @@ jobs:
   # (plus the provenance test, which needs the codex CLI) and need no chroot setup.
   # The interactive tests run in the job after this.
   general:
-    # Shown as "integration", "general_golden", "plugins_end_to_end" and "general_fast", one
-    # check per shard.
+    # Shown as "integration", "general_golden", "plugins_end_to_end",
+    # "cost_optimization_end_to_end" and "general_fast", one check per shard.
     name: ${{ matrix.shard }}
     runs-on: ubuntu-latest
     strategy:
@@ -204,11 +204,18 @@ jobs:
             paths: tests/plugins/end_to_end
             needs_harnesses: "false"
             needs_chroot: "true"
+           # The same kind of run for the cost-optimization plugins, whose tests live next
+           # to the plugin code in plugins/cost_optimization/tests.
+          - shard: cost_optimization_end_to_end
+            paths: plugins/cost_optimization/tests/end_to_end
+            needs_harnesses: "false"
+            needs_chroot: "true"
            # The remaining general tests are units over mocks, except the
            # provenance test, which fails (never skips) without the codex CLI
-           # installed -- so harnesses yes, but no chroot steps.
+           # installed -- so harnesses yes, but no chroot steps. The unit tests of the
+           # cost-optimization plugins run here too.
           - shard: general_fast
-            paths: tests --ignore=tests/sandbox --ignore=tests/harness --ignore=tests/integration --ignore=tests/interactive --ignore=tests/test_golden_execution.py --ignore=tests/plugins/end_to_end
+            paths: tests plugins/cost_optimization/tests --ignore=tests/sandbox --ignore=tests/harness --ignore=tests/integration --ignore=tests/interactive --ignore=tests/test_golden_execution.py --ignore=tests/plugins/end_to_end --ignore=plugins/cost_optimization/tests/end_to_end
             needs_harnesses: "true"
             needs_chroot: "false"
     steps:

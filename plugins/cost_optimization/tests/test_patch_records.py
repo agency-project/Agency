@@ -5,8 +5,8 @@ from __future__ import annotations
 
 from plugins.cost_optimization._subtask_compaction_labels import SUMMARY_HEADER
 from plugins.cost_optimization.batched_tool_calls import CALLING_RULES
-from tests.plugins.cost_optimization.test_mechanical_compaction import position_models
-from tests.plugins.cost_optimization.test_stack import (
+from plugins.cost_optimization.tests.test_mechanical_compaction import position_models
+from plugins.cost_optimization.tests.test_stack import (
     history,
     make_stack,
     run_session,

@@ -106,7 +106,7 @@ select = ["F", "S110", "S112", "B012", "PLR0911", "PLR1711", "RET501", "RET502",
 "tests/sandbox/test_all_backends_gpu_mount_scoping.py" = ["F401", "F811"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "plugins/cost_optimization/tests"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 timeout = 120
