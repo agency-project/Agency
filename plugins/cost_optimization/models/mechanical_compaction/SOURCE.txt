@@ -1,0 +1,20 @@
+Trained models and table for the mechanical compaction plugin (plugins/cost_optimization/mechanical_compaction.py).
+
+Origin: /home/cakeng/agency/agency_mlsys/projects/cost_optimization/mechanical_compaction/
+mlsys commit: 23b40f115d6cbccd121552fbc5f1aa71a64edcf5
+
+output.joblib, line.joblib
+  Copied unchanged from unused_drop_models_v4/ (md5 8b152004bfc7b763ea89712cc26cb8be and
+  3f5d00110210b4a484b16790a9dd151c). Each file is a joblib dictionary written by
+  mechanical_window/train_unused_models.py with the keys: model (a scikit-learn
+  HistGradientBoostingClassifier, classes False and True), names (the input names, in order), fixed
+  (inputs set at prediction time), output_calibration (a scikit-learn IsotonicRegression) and
+  returns_per_back. output.joblib scores a whole tool output (42 inputs); line.joblib scores one
+  line of a file view (79 inputs). Both give the probability that the model reads the output or
+  line again after it is hidden.
+  Loads without warnings with scikit-learn 1.9.1, numpy 2.5.4 and joblib 1.6.0.
+
+remaining_calls_estimate.json
+  Copied unchanged from remaining_calls_luna.json (md5 17a49378c608af7bbf04001b7434db80): the
+  estimated number of model calls still to come, indexed by the number of turns so far (301
+  entries). It is the table of the measured configuration.

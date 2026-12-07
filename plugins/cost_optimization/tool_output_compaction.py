@@ -1,0 +1,265 @@
+"""Tool-output compaction: shorten each tool result with rule-based techniques.
+
+A tool result is replaced by a shorter text (long logs trimmed to their failures and totals,
+file reads elided to an outline, repeated lines pointing at the earlier output that holds them,
+search hits grouped, JSON arrays reduced to a schema and samples). The techniques are
+deterministic rules, grouped in the levels light, medium and heavy, each containing the one
+before. A result is compacted once, ``delay_in_turns`` turns after it arrived (0 compacts it
+before the model first sees it), and never again.
+
+The compacted text is a message patch on the result block, so it applies to every later request
+of the run and the prompt prefix before it stays the same. Error results and results without
+text are left alone. The text each technique works on, and the text of the earlier results it
+may point to, is what the model currently sees.
+
+Repeat pointers written into a result are recorded in the plugin's run state (see
+``POINTERS_KEY``) with the lines they stand for, so a later layer that removes or rewrites the
+output a pointer names can put those lines back.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass
+from itertools import groupby
+from typing import NamedTuple
+
+from agency.plugin_infra import HookPoint, Plugin
+
+from plugins.cost_optimization._tool_output_compaction import (
+    LEVELS,
+    TEXT_FIELDS,
+    Ctx,
+    classify,
+    compact_text,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+POINTERS_KEY = "pointers"
+"""Run-state key: ``{result block hash: {pointer marker: [hash of the block the marker names,
+text of that block when the marker was written, the lines the marker stands for]}}``."""
+
+DONE_KEY = "done"
+"""Run-state key: ``{result block hash: True}`` for every result already given its one chance."""
+
+META_KEY = "meta"
+"""Run-state key: ``{result block hash: [command, output kind]}``, fixed when the result is first
+seen."""
+
+POINTER = re.compile(r"\[same (\d+) lines as output #(\d+)(?: \(.*?\))?, lines (\d+)-(\d+)\]")
+
+FALLBACK_COMMAND_FIELDS = ("file_path", "path", "pattern", "url")
+
+
+@dataclass
+class ToolOutputCompactionOptions:
+    level: str = "heavy"
+    """The technique level: ``light``, ``medium`` or ``heavy`` (each includes the one before)."""
+
+    delay_in_turns: int = 0
+    """How many turns a result stays as it arrived before it is compacted. 0 compacts a result
+    before the model first sees it."""
+
+    def __post_init__(self) -> None:
+        if self.level not in LEVELS:
+            raise ValueError(f"level is one of {sorted(LEVELS)}, not {self.level!r}")
+        if isinstance(self.delay_in_turns, bool) or not isinstance(self.delay_in_turns, int):
+            raise ValueError("delay_in_turns must be an integer")
+        if self.delay_in_turns < 0:
+            raise ValueError("delay_in_turns must not be negative")
+
+
+class ResultHistory(NamedTuple):
+    tool_name: str
+    command: str
+    kind: str
+    query: str
+    prior: "list[dict]"
+    prior_keys: "list[str]"
+
+
+def command_of(arguments: dict) -> str:
+    """The command, path or pattern a tool call was given, as one string."""
+    for key in ("command", "cmd"):
+        value = arguments.get(key)
+        if isinstance(value, list):
+            return " ".join(str(part) for part in value)
+        if isinstance(value, str):
+            return value
+    for key in FALLBACK_COMMAND_FIELDS:
+        if isinstance(arguments.get(key), str):
+            return arguments[key]
+    return json.dumps(arguments)[:500]
+
+
+def unwrap(text: str) -> "tuple[str, tuple[str, dict] | None]":
+    """The native harness returns a tool result as a JSON object with the command output in one
+    field; other harnesses return plain text. Returns the text to compact and, for JSON, the
+    field and the whole object to put the compacted text back."""
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return text, None
+        if isinstance(parsed, dict):
+            for field in TEXT_FIELDS:
+                if isinstance(parsed.get(field), str):
+                    return parsed[field], (field, parsed)
+    return text, None
+
+
+def rewrap(text: str, wrapper: "tuple[str, dict] | None") -> str:
+    if wrapper is None:
+        return text
+    field, parsed = wrapper
+    return json.dumps({**parsed, field: text})
+
+
+def arguments_of(tool_use: dict) -> dict:
+    raw = tool_use.get("arguments")
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+    except (ValueError, TypeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+class ToolOutputCompaction(Plugin):
+    name = "tool_output_compaction"
+    options_type = ToolOutputCompactionOptions
+
+    def __init__(self, options=None, *, instance_name=None) -> None:
+        super().__init__(options, instance_name=instance_name)
+        self.bind(
+            HookPoint.TOOL_OUTPUT,
+            self.compact_tool_output,
+            arrival_only=self.options.delay_in_turns == 0,
+        )
+
+    def compact_tool_output(self, context) -> None:
+        state = context.plugin_run_state
+        done = state.setdefault(DONE_KEY, {})
+        block = context.block
+        if (
+            block.block_hash in done
+            or context.is_error
+            or context.age_in_turns < self.options.delay_in_turns
+            or len(block.shown) != 1
+            or not isinstance(block.shown[0].get("text"), str)
+        ):
+            return
+        done[block.block_hash] = True
+        text, wrapper = unwrap(context.text)
+        history = self._history(context, state.setdefault(META_KEY, {}))
+        ctx = Ctx(
+            tool=history.tool_name,
+            command=history.command,
+            kind=history.kind,
+            query=history.query,
+            prior=history.prior,
+        )
+        outcome = compact_text(text, ctx, self.options.level)
+        for technique_id, error in outcome.failures:
+            LOGGER.warning("tool output compaction: %s failed: %s", technique_id, error)
+        if not outcome.applied:
+            return
+        context.replace_text(rewrap(outcome.text, wrapper))
+        self._record_pointers(state, block.block_hash, outcome.text, history)
+        context.report.update(
+            {
+                "tool": history.tool_name,
+                "kind": history.kind,
+                "chars_before": len(text),
+                "chars_after": len(outcome.text),
+                "techniques": outcome.applied,
+            }
+        )
+
+    def _history(self, context, meta: dict) -> ResultHistory:
+        """What the techniques need to know about the result at hand, read from the request's
+        messages up to the result: its tool name and command, its output kind, what the model was
+        saying when it made the call, and the earlier results as the model sees them now."""
+        current = context.block
+        calls: "dict[str, tuple[str, dict]]" = {}
+        query = ""
+        prior: "list[dict]" = []
+        prior_keys: "list[str]" = []
+        for _message_index, grouped in groupby(
+            context.egress.blocks(), key=lambda view: view.message_index
+        ):
+            message_views = list(grouped)
+            if message_views[0].role == "assistant":
+                query = self._remember_calls(message_views, calls)
+                continue
+            for view in message_views:
+                if (view.message_index, view.block_index) == (
+                    current.message_index,
+                    current.block_index,
+                ):
+                    return self._history_of(current, meta, calls, query, prior, prior_keys)
+                if self._is_numbered_result(view.original):
+                    name, arguments = self._call_of(view, calls)
+                    command, kind = self._meta_of(view, meta, name, arguments)
+                    shown = unwrap(view.shown_text)[0] if view.shown_text else ""
+                    prior.append({"tool": name, "command": command, "kind": kind, "text": shown})
+                    prior_keys.append(view.block_hash)
+        return self._history_of(current, meta, calls, query, prior, prior_keys)
+
+    def _history_of(self, view, meta, calls, query, prior, prior_keys) -> ResultHistory:
+        name, arguments = self._call_of(view, calls)
+        command, kind = self._meta_of(view, meta, name, arguments)
+        return ResultHistory(name, command, kind, query, prior, prior_keys)
+
+    @staticmethod
+    def _call_of(view, calls: dict) -> "tuple[str, dict]":
+        return calls.get(view.original.get("tool_call_id"), ("", {}))
+
+    @staticmethod
+    def _meta_of(view, meta: dict, name: str, arguments: dict) -> "tuple[str, str]":
+        """The command and output kind of a result, decided when it was first seen."""
+        if view.block_hash not in meta:
+            command = command_of(arguments)
+            meta[view.block_hash] = [
+                command,
+                classify(name, command, unwrap(view.original["text"])[0]),
+            ]
+        command, kind = meta[view.block_hash]
+        return command, kind
+
+    @staticmethod
+    def _remember_calls(message_views: list, calls: dict) -> str:
+        """Record the tool calls of one assistant message; returns its text and raw call
+        arguments, which is what the model was saying when it made them."""
+        parts = []
+        for view in message_views:
+            block = view.original
+            if block.get("type") == "text":
+                parts.append(str(block.get("text") or ""))
+            elif block.get("type") == "tool_use":
+                calls[block.get("id")] = (str(block.get("name") or ""), arguments_of(block))
+                parts.append(str(block.get("arguments")))
+        return "\n".join(parts)
+
+    @staticmethod
+    def _is_numbered_result(block: dict) -> bool:
+        return (
+            block.get("type") == "tool_result"
+            and isinstance(block.get("text"), str)
+            and not block.get("is_error")
+        )
+
+    @staticmethod
+    def _record_pointers(state: dict, key: str, text: str, history: ResultHistory) -> None:
+        prior = history.prior
+        for match in POINTER.finditer(text):
+            number, first, last = int(match.group(2)), int(match.group(3)), int(match.group(4))
+            if 1 <= number <= len(prior):
+                lines = "\n".join(prior[number - 1]["text"].split("\n")[first - 1 : last])
+                state.setdefault(POINTERS_KEY, {}).setdefault(key, {})[match.group(0)] = [
+                    history.prior_keys[number - 1],
+                    prior[number - 1]["text"],
+                    lines,
+                ]

@@ -46,6 +46,7 @@ from .adapters.base import AdapterRuntime, AttemptResult, HarnessAdapter
 from .clients.host_services_client import HostServicesClient
 from .common import extract_bearer_token
 from .control_observation import ControlObservations
+from .daemon_exec import EXEC_TOKEN_HEADER, ExecService, ProtectedUnixSockets
 from .ptrace.cpu_affinity import cpu_affinity_cap
 from .executable import prepare_harness_executable_local
 from .protocol import HarnessAttemptRequest, HarnessAttemptResult
@@ -131,9 +132,11 @@ class _HostSyscallPolicy:
         *,
         default_to_deny: bool = False,
         hooked_syscalls: "frozenset[str] | None" = None,
+        protected_sockets: "ProtectedUnixSockets | None" = None,
     ) -> None:
         self._host_services = host_services
         self._attempt_token = attempt_token
+        self._protected_sockets = protected_sockets
         self._default_to_deny = default_to_deny
         self._hooked_syscalls = hooked_syscalls or frozenset()
         # call id -> the background admission whose completion the tracer has not reported yet.
@@ -168,6 +171,21 @@ class _HostSyscallPolicy:
             )
 
     def check(self, _agent, syscall):
+        if (
+            self._protected_sockets is not None
+            and syscall.syscall == "connect"
+            and self._protected_sockets.covers(syscall.pid, syscall.path)
+        ):
+            # Decided here, not by the host: a traced process must never run commands outside
+            # the supervisor through the daemon's exec route, whatever the policy says.
+            return (
+                False,
+                "connecting to the sandbox daemon's socket is not allowed",
+                None,
+                None,
+                None,
+                None,
+            )
         if syscall.syscall in self._hooked_syscalls or syscall.syscall in self._ALWAYS_SYNCHRONOUS:
             # One key for every attempt: the host admits the syscall once even
             # when a retry follows a response that was lost in transit.
@@ -358,6 +376,8 @@ class _HarnessApiServer:
         self._thread: "threading.Thread | None" = None
         self._loop: "asyncio.AbstractEventLoop | None" = None
         self._sandbox_mcp_app = None
+        # Set by the manager when the daemon serves exec commands.
+        self.protected_sockets: "ProtectedUnixSockets | None" = None
 
     @property
     def base_url(self) -> str:
@@ -492,6 +512,7 @@ class _HarnessApiServer:
             token,
             default_to_deny=default_to_deny,
             hooked_syscalls=hooked_syscalls,
+            protected_sockets=self.protected_sockets,
         )
 
 
@@ -601,6 +622,7 @@ class HarnessManager:
         attempt_handler: "Callable[[HarnessAttemptRequest], HarnessAttemptResult] | None" = None,
         harness_api_port: "int | None" = None,
         harness_api_ports: "list[int] | None" = None,
+        exec_token: "str | None" = None,
     ) -> None:
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
         self._host_uds_path = host_uds_path
@@ -625,6 +647,14 @@ class HarnessManager:
             harness_backend,
             ports=ports,
         )
+        self._exec_service: "ExecService | None" = None
+        if exec_token:
+            self._exec_service = ExecService(
+                exec_token,
+                lambda record: _report_sandbox_exec(host_uds_path, exec_token, record),
+                maximum_output_bytes=self._agconfig.sandbox.exec_report_output_max_bytes,
+            )
+            self._harness_api.protected_sockets = ProtectedUnixSockets([sandbox_uds_path])
         self._attempt_handler = (
             attempt_handler if attempt_handler is not None else self._run_adapter_request
         )
@@ -660,6 +690,7 @@ class HarnessManager:
             control_handler=self.control,
             observation_handler=self._control_observation,
             redirect_handler=self.redirect,
+            exec_service=self._exec_service,
         )
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
@@ -915,6 +946,8 @@ class HarnessManager:
     def stop(self) -> None:
         self._interaction_server.stop()
         self._harness_api.stop()
+        if self._exec_service is not None:
+            self._exec_service.stop()
 
 
 def _parse_args(argv: "list[str] | None" = None) -> argparse.Namespace:
@@ -925,6 +958,7 @@ def _parse_args(argv: "list[str] | None" = None) -> argparse.Namespace:
     parser.add_argument("--harness", required=True)
     parser.add_argument("--config-json", default="{}")
     parser.add_argument("--harness-api-port", type=int, default=None)
+    parser.add_argument("--exec-token-file", default=None)
     return parser.parse_args(argv)
 
 
@@ -980,6 +1014,32 @@ def _ping_daemon_lifecycle(
         print(f"daemon ping failed: {exc}", file=sys.stderr)
 
 
+def _report_sandbox_exec(host_uds_path: str, token: str, record: dict) -> None:
+    """Send the record of one command to the host, which writes it to the data log. The route
+    takes no attempt token (commands run between attempts); the exec token authenticates it."""
+    with httpx.Client(
+        transport=httpx.HTTPTransport(uds=host_uds_path, verify=False),
+        base_url="http://agency-host",
+        timeout=10,
+    ) as client:
+        response = client.post(
+            "/interaction/record_sandbox_exec", json=record, headers={EXEC_TOKEN_HEADER: token}
+        )
+        response.raise_for_status()
+
+
+def _read_exec_token(path: "str | None") -> "str | None":
+    """The exec token the host left in *path*; None, with a warning, when it cannot be read."""
+    if not path:
+        return None
+    try:
+        token = Path(path).read_text(encoding="utf-8").strip()
+    except OSError as error:
+        print(f"[harness_daemon] WARNING: exec over the daemon is off, token unreadable: {error}")
+        return None
+    return token or None
+
+
 def _redirect_python_output_to_log() -> None:
     """Move this process's own prints off the terminal it shares with the
     CLI of a CLI mode session. File descriptors 1 and 2 stay as inherited for that CLI."""
@@ -1008,6 +1068,7 @@ def main(argv: "list[str] | None" = None) -> None:
             sandboxconfig(**payload.get("sandbox", {})),
         ),
         harness_api_port=args.harness_api_port,
+        exec_token=_read_exec_token(args.exec_token_file),
     )
     stopped = threading.Event()
     received_signal: "list[int]" = []

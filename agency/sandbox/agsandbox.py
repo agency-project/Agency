@@ -330,6 +330,16 @@ class agSandbox:
         with self._lock:
             return self._backend._container_exec(*args, **kwargs)
 
+    @property
+    def exec_transport(self):
+        """How many commands each transport has run (``counts``), and the choice itself."""
+        return self._backend.exec_transport
+
+    def set_exec_recorder(self, recorder: "Callable[[dict], None] | None") -> None:
+        """Receive the record of every command run in the sandbox that the harness daemon did not
+        report itself; None stops it."""
+        self._backend.exec_recorder = recorder
+
     def exec(self, *args, **kwargs):
         with self._lock:
             with agprof.span("sandbox:exec"):

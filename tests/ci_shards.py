@@ -15,11 +15,14 @@ container-backed executable tests, ptrace/daemon/MCP/time control, and PTY
 fakes and adapters.
 
 Everything outside tests/sandbox and tests/harness runs with pytest-xdist in
-three separate checks named by directory or file in the workflow, so it needs
+five separate checks named by directory or file in the workflow, so it needs
 no shard list: "integration" (tests/integration) and "general_golden"
 (tests/test_golden_execution.py), which both drive real sandboxes and need
-the installed harness CLIs, and "general_fast" (the remaining unit tests,
-which need no chroot backend setup).
+the installed harness CLIs, "plugins_end_to_end" (tests/plugins/end_to_end)
+and "cost_optimization_end_to_end" (plugins/cost_optimization/tests/end_to_end),
+which drive real sandboxes with the native harness and need the chroot
+backend but no harness CLI, and "general_fast" (the remaining unit tests,
+the cost-optimization plugins' among them, which need no chroot backend setup).
 """
 
 from __future__ import annotations
@@ -49,6 +52,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
     "sandbox_backends": [
         "tests/sandbox/test_container_backends.py",
         "tests/sandbox/test_cpu_controller_probe.py",
+        "tests/sandbox/test_daemon_exec_transport.py",
         "tests/sandbox/test_gpu_scope.py",
         "tests/sandbox/test_gpu_scope_exec_helper.py",
         "tests/sandbox/test_layer_squash.py",
@@ -83,6 +87,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
     "harness_ptrace_daemon_mcp_time_control": [
         "tests/harness/test_agproxy_ptrace.py",
         "tests/harness/test_daemon.py",
+        "tests/harness/test_daemon_exec.py",
         "tests/harness/test_connection_outcome_linux.py",
         "tests/harness/test_mcp_tool_listing.py",
         "tests/harness/test_executable.py",

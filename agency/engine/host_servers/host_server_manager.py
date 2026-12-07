@@ -26,11 +26,15 @@ if TYPE_CHECKING:
     from ...agent import agent
     from ...orchestrator.agresources import agResourcePool
     from ...agskill import agskill
+    from ...plugin_infra.runtime import PluginRuntime
     from ...sandbox.agsandbox import agSandbox
 
 
 # Pinged by the daemon and its bootstrap before any attempt token exists.
 _DAEMON_PING_PATH = "/interaction/daemon_ping"
+# Reported by the daemon after each command it runs, also between attempts; authenticated by the
+# route itself with the exec token.
+_SANDBOX_EXEC_REPORT_PATH = "/interaction/record_sandbox_exec"
 
 
 class _AttemptFenceMiddleware:
@@ -50,7 +54,7 @@ class _AttemptFenceMiddleware:
             await self._app(scope, receive, send)
             return
 
-        if scope["path"] == _DAEMON_PING_PATH:
+        if scope["path"] in (_DAEMON_PING_PATH, _SANDBOX_EXEC_REPORT_PATH):
             await self._app(scope, receive, send)
             return
 
@@ -87,6 +91,7 @@ class HostServerManager:
         is_cancelled: "Callable[[], bool] | None" = None,
         request_id: "str | None" = None,
         context: "agcontext | None" = None,
+        plugin_runtime: "PluginRuntime | None" = None,
     ) -> None:
         from ...observability.profiler import agprof
 
@@ -114,6 +119,7 @@ class HostServerManager:
             skill_name=skill.name,
             context=context,
             outputs_complete=lambda: self._host_mcp_server.has_complete_output(),
+            plugin_runtime=plugin_runtime,
         )
         self._interaction_server = HostInteractionServer(
             skill,
@@ -129,7 +135,12 @@ class HostServerManager:
                 "agency.agent_id": str(agent.agname),
                 "agency.sandbox_id": agprof.sandbox_identity(sandbox),
             },
+            plugin_runtime=plugin_runtime,
         )
+        if plugin_runtime is not None:
+            # The plugins reach the run's servers through the runtime's handle.
+            plugin_runtime.handle.llm_handler_server = self._llm_handler_server
+            plugin_runtime.handle.interaction_server = self._interaction_server
         self._llm_handler_server._profile_context_provider = (
             self._interaction_server.current_open_context
         )
@@ -145,6 +156,11 @@ class HostServerManager:
             # Native tools have already passed the loop's admission fence.
             is_cancelled=is_cancelled if getattr(agent, "harness", None) != "native" else None,
             context_view=self._context_view,
+            **(
+                {"plugin_tools": plugin_runtime.collect_host_tools}
+                if plugin_runtime is not None
+                else {}
+            ),
         )
         self.change_config(agent.agconfig)
 

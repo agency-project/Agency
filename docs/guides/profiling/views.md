@@ -107,6 +107,23 @@ prompts. Composition uses character counts; measured token totals are separate.
 Model-wait wall time unions overlapping intervals rather than adding nested or
 parallel spans. CPU work is not inferred from uninstrumented wall time.
 
+## Plugins
+
+<http://localhost:7860/plugins> lists the plugins found in the repository's `plugins/`
+directory (set `AGENCY_PLUGINS_DIRECTORY`, or pass `--plugins-dir` to the standalone server, to
+read another directory) and, for the agent chosen at the top, which of them are on. The switch
+of a plugin turns it on (with options typed as a JSON object) or off for the agent; a selector
+chooses whether the change applies to the run in progress and later runs, or to the run in
+progress only. The Logs tab shows one agent's plugin rows newest first, for all plugins or one:
+what each plugin changed (`details` and `patches`), its errors, and when it was added, removed
+or replaced.
+
+Changes go to the agent's [plugin control server](../../architecture/plugin_infra.md#the-plugin-control-server),
+so the agent must run with `agconfig.plugin.server_enabled`; an agent without one shows its logs
+and its plugins read-only, with the reason. Only plugins found in the plugins directory can be
+turned on from the page. The routes are in `plugins_api.py`; the page is `plugins.js` over
+`plugins-model.js`.
+
 ## Coverage limits
 
 1. Full prompt-chain references and content hashes instead of truncated span

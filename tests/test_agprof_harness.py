@@ -34,6 +34,10 @@ _BARE_THREAD_ALLOWLIST = {
         "agency/harness/servers/harness_interaction_server.py",
         "HarnessInteractionServer.start",
     ): (1, "sandbox interaction server"),
+    (
+        "agency/engine/plugin_server/host_plugin_server.py",
+        "HostPluginServer.start",
+    ): (1, "plugin control server"),
     # ptrace supervision and subprocess pipe plumbing.
     (
         "agency/harness/ptrace/_tracer_loop.py",
@@ -67,6 +71,12 @@ _BARE_POPEN_ALLOWLIST = {
         "agency/sandbox/chroot.py",
         "_ChrootBackend._run_unshared._call",
     ): (1, "chroot sandbox exec"),
+    # A host command run in the sandbox by the harness daemon, in place of a
+    # container runtime exec; killed and reaped by the same function.
+    (
+        "agency/harness/daemon_exec.py",
+        "run_command",
+    ): (1, "host command run by the harness daemon"),
     # One short-lived helper process while probing a cgroup mechanism on first
     # use; killed and reaped before returning, not agent work.
     (

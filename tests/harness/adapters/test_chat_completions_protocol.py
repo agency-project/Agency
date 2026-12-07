@@ -513,3 +513,34 @@ def test_stream_upstream_400_before_first_event_surfaces_provider_error(backend)
     assert response.status_code == 400
     assert response.json()["error"]["message"] == "bad param"
     assert response.json()["error"]["transient"] is False
+
+
+def test_a_tool_result_with_a_cache_marker_on_its_text_is_one_text_with_the_marker_on_the_block():
+    marker = {"type": "ephemeral"}
+    body = {
+        "messages": [
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "text", "text": "output", "cache_control": marker}],
+            }
+        ]
+    }
+    agency = NativeAdapter(agconfig())._format_context_harness_to_agency(body)
+    (message,) = _chat_of(agency)
+    (block,) = message["blocks"]
+    assert block["text"] == "output"
+    assert block["cache_control"] == marker
+    assert "raw_content" not in block
+
+
+def test_a_tool_result_with_a_part_beside_its_text_still_keeps_the_whole_content():
+    content = [
+        {"type": "text", "text": "output", "cache_control": {"type": "ephemeral"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+    ]
+    body = {"messages": [{"role": "tool", "tool_call_id": "call_1", "content": content}]}
+    agency = NativeAdapter(agconfig())._format_context_harness_to_agency(body)
+    (block,) = _chat_of(agency)[0]["blocks"]
+    assert block["raw_content"] == content
+    assert "cache_control" not in block

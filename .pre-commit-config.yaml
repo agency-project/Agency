@@ -9,8 +9,10 @@ repos:
         exclude: ^agency/harness/adapters/codex_prompt\.md$
       - id: check-yaml
       - id: check-toml
+      # The trained models the mechanical compaction plugin ships are a few MB each.
       - id: check-added-large-files
         args: ["--maxkb=1024"]
+        exclude: ^plugins/cost_optimization/models/
       - id: check-merge-conflict
       - id: debug-statements
 

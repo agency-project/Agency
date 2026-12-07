@@ -275,6 +275,7 @@ def test_daemon_bootstrap_selects_native_request_path_without_host_credentials(
             engine_name="fixture",
             harness="claude_code",
             harness_api_port=1234,
+            exec_token_file=None,
         ),
     )
     monkeypatch.setattr(daemon, "_ping_daemon_lifecycle", lambda *_args: None)

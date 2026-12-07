@@ -25,6 +25,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# The trained models the mechanical compaction plugin ships (plugins/cost_optimization/models)
+# are pickled with this version of scikit-learn; another version may not load them.
+cost-optimization = [
+    "scikit-learn==1.9.1",
+]
 dev = [
     "pytest",
     "pytest-mock",
@@ -32,6 +37,7 @@ dev = [
     "pytest-xdist",
     "pre-commit",
     "ruff",
+    "scikit-learn==1.9.1",
 ]
 
 [project.scripts]
@@ -100,7 +106,7 @@ select = ["F", "S110", "S112", "B012", "PLR0911", "PLR1711", "RET501", "RET502",
 "tests/sandbox/test_all_backends_gpu_mount_scoping.py" = ["F401", "F811"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "plugins/cost_optimization/tests"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 timeout = 120
