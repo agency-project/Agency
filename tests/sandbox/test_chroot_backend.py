@@ -493,6 +493,59 @@ class TestSanitizeTag:
         assert _sanitize_tag("a/b") != _sanitize_tag("a-b")
 
 
+class TestChrootStateRootEnvOverride:
+    """AGENCY_CHROOT_STATE_ROOT relocates the jail/snapshot state root while
+    the rest of agency's tmp state (gateway sockets, template) stays local."""
+
+    @staticmethod
+    def _state_root(env_value: "str | None") -> "tuple[str, str]":
+        """Resolve _CHROOT_STATE_ROOT in a fresh interpreter (module-level
+        constant: the only honest way to re-read it is a new import)."""
+        import subprocess
+        import sys
+
+        env = {k: v for k, v in os.environ.items() if k != "AGENCY_CHROOT_STATE_ROOT"}
+        if env_value is not None:
+            env["AGENCY_CHROOT_STATE_ROOT"] = env_value
+        code = (
+            "import agency.sandbox.chroot as c; "
+            "print(c._CHROOT_STATE_ROOT); "
+            "print(c._CHROOT_STATE_ROOT.parent.parent)"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120
+        )
+        assert proc.returncode == 0, proc.stderr
+        state_root, base = proc.stdout.strip().splitlines()
+        return state_root, base
+
+    def test_default_lives_under_the_agency_tmp_root(self, monkeypatch):
+        monkeypatch.delenv("AGENCY_CHROOT_STATE_ROOT", raising=False)
+        state_root, base = self._state_root(None)
+        # the run id differs between this interpreter and the subprocess, so
+        # compare against the shape: <tmp root>/<run dir>/sandboxes
+        from agency.utils.agutil import agency_tmp_dir
+
+        assert Path(state_root).parent.parent == Path(agency_tmp_dir())
+        assert Path(state_root).parent.name != ""
+        assert Path(state_root).name == "sandboxes"
+        assert base == str(Path(agency_tmp_dir()))
+
+    def test_override_relocates_jails_and_snapshots_and_stays_run_scoped(self, tmp_path):
+        override = tmp_path / "chroot-state"
+        state_root, base = self._state_root(str(override))
+        # the run id differs between interpreters; the base (the override,
+        # with the per-run directory appended) is what must match exactly
+        assert Path(state_root).parent.parent == Path(base) == override
+        assert Path(state_root).name == "sandboxes"
+        assert (Path(state_root) / "jails").parent == Path(state_root)
+
+    def test_override_creates_its_directory(self, tmp_path):
+        override = tmp_path / "never-yet-created"
+        self._state_root(str(override))
+        assert override.is_dir()
+
+
 @pytest.mark.usefixtures("pgid_fallback")
 class TestChrootDoesNotAdoptUnwatchedLivePids:
     def test_flag_disabled(self):
