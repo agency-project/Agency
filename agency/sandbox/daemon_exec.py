@@ -25,6 +25,7 @@ from ..harness.daemon_exec import (
     EXEC_TOKEN_HEADER,
     TRANSPORT_HARNESS_DAEMON,
     build_exec_record,
+    output_before_marker,
 )
 
 # How long a daemon that could not be used is left alone before the next command tries it again.
@@ -151,15 +152,19 @@ class DaemonExecTransport:
         daemon_command: "str | None" = None,
         daemon_workdir: "str | None" = None,
         record_command: "str | None" = None,
+        record_output_end_marker: "str | None" = None,
         on_process_group: "Callable[[int], None] | None" = None,
+        daemon_allowed: bool = True,
     ) -> "tuple[str, int]":
         """Run *command* through the harness daemon when it can be reached, else through
         *fallback*. *daemon_command* and *daemon_workdir* are what the daemon runs when that
-        differs from what *fallback* runs; *record_command* is what the data log shows."""
+        differs from what *fallback* runs; *record_command* is what the data log shows, and the
+        recorded output ends where *record_output_end_marker* first appears from the end.
+        With *daemon_allowed* false the command always runs through *fallback* and is recorded."""
         exec_id = uuid.uuid4().hex
         started_at = time.time()
         started = time.monotonic()
-        handle = self._usable_handle()
+        handle = self._usable_handle() if daemon_allowed else None
         if handle is not None:
             payload = {
                 "command": daemon_command if daemon_command is not None else command,
@@ -172,6 +177,7 @@ class DaemonExecTransport:
                 "exec_id": exec_id,
                 "report_command": record_command if record_command is not None else command,
                 "report_workdir": workdir,
+                "report_output_end_marker": record_output_end_marker,
             }
             result = self._send(handle, payload, timeout, on_process_group)
             if result is not None:
@@ -188,7 +194,9 @@ class DaemonExecTransport:
             started_at=started_at,
             duration_s=time.monotonic() - started,
             transport=fallback_transport,
-            output=output,
+            output=output_before_marker(
+                output.encode("utf-8", errors="replace"), record_output_end_marker
+            ),
             stdin_bytes=len(stdin) if stdin is not None else 0,
             timeout=timeout,
         )
@@ -198,7 +206,7 @@ class DaemonExecTransport:
         with self._lock:
             self.counts[transport] = self.counts.get(transport, 0) + 1
 
-    def _record_fallback(self, *, output: str, timeout, stdin_bytes: int, **fields) -> None:
+    def _record_fallback(self, *, output: bytes, timeout, stdin_bytes: int, **fields) -> None:
         recorder = getattr(self._backend, "exec_recorder", None)
         if recorder is None:
             return
@@ -206,7 +214,7 @@ class DaemonExecTransport:
             recorder(
                 build_exec_record(
                     **fields,
-                    output=output.encode("utf-8", errors="replace"),
+                    output=output,
                     maximum_output_bytes=(
                         self._backend._agconfig.sandbox.exec_report_output_max_bytes
                     ),

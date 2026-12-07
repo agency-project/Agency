@@ -1526,6 +1526,7 @@ class _ContainerBackendBase(agsandbox_backend):
         shell: str = "bash",
         *,
         record_command: "str | None" = None,
+        record_output_end_marker: "str | None" = None,
     ) -> tuple[str, int]:
         """Run a raw shell command inside the container: through the harness daemon when it can
         be reached (which proves the container is up, so no inspect call is made), else through
@@ -1546,6 +1547,7 @@ class _ContainerBackendBase(agsandbox_backend):
             fallback=through_the_runtime,
             fallback_transport=f"{self._runtime}_exec",
             record_command=record_command,
+            record_output_end_marker=record_output_end_marker,
         )
 
     def _container_exec_started(
