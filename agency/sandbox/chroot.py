@@ -209,7 +209,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..configs.agconfig import agconfig as agconfig_cls
-from ..utils.agutil import agency_run_dir_name, agency_tmp_dir
+from ..utils.agutil import _ensure_owned_by_us, agency_run_dir_name, agency_tmp_dir
 from ._chroot_cgroup import CgroupDriver, select_cgroup_factory
 from ._chroot_cpu_pinning import cpu_pin_planner, parse_cpu_list
 from .base import (
@@ -305,7 +305,26 @@ def _chroot_unshare_prefix() -> "list[str]":
 # hazard agency_tmp_dir() is deliberately hardcoded to avoid (see its
 # docstring) -- a chroot jail is as live as a UDS socket and just as
 # unsafe to have swept out from under a running sandbox.
-_CHROOT_STATE_ROOT = agency_tmp_dir() / agency_run_dir_name() / "sandboxes"
+#
+# AGENCY_CHROOT_STATE_ROOT relocates ONLY this state (jails, snapshots, overlay
+# probes) to another filesystem -- e.g. a large persistent volume -- while the
+# gateway sockets and the filesystem template stay under agency_tmp_dir() on a
+# short local path (a Unix socket path must fit UDS_SUN_PATH_MAX, which a deep
+# persistent-volume path cannot). The override is still run-scoped: the per-run
+# directory name is appended, so concurrent runs never share jail state, and a
+# fleet's cleanup stays one directory removal. The gateway/scratch/config homes
+# keep their sweep-safe local location regardless.
+def _chroot_state_root() -> Path:
+    override = os.environ.get("AGENCY_CHROOT_STATE_ROOT")
+    if not override:
+        return agency_tmp_dir() / agency_run_dir_name() / "sandboxes"
+    root = (Path(override) / agency_run_dir_name() / "sandboxes").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    _ensure_owned_by_us(root)
+    return root
+
+
+_CHROOT_STATE_ROOT = _chroot_state_root()
 _CHROOT_JAILS_DIR = _CHROOT_STATE_ROOT / "jails"
 _CHROOT_SNAPSHOTS_DIR = _CHROOT_STATE_ROOT / "snapshots"
 
