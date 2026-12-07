@@ -323,6 +323,22 @@ def run_through_the_daemon(plugin, context):
     assert counts[TRANSPORT_HARNESS_DAEMON] == before + 1
 
 
+def stop_the_daemon_if_it_is_still_up(sandbox):
+    """Kill the harness daemon unless it is already gone: a container's daemon ends with the run,
+    a chroot jail's lives until the sandbox is destroyed."""
+    (handle,) = sandbox._backend._agency_harness_daemon_handles.values()
+    try:
+        with handle.client(timeout_s=10) as client:
+            identity = client.daemon_identity()
+    except Exception:  # noqa: BLE001 - an unreachable daemon is the case this is not needed for
+        return
+    assert identity is not None
+    pid, _start_ticks = identity
+    with container_exec_only():
+        killed = sandbox.exec(f"kill -9 {pid}; tail --pid={pid} -f /dev/null; echo gone")
+    assert without_trailing_newlines(killed)[0].endswith("gone"), killed
+
+
 @pytest.mark.timeout(600)
 def test_commands_use_the_daemon_during_the_run_and_fall_back_once_it_has_stopped(
     tmp_path, monkeypatch, daemon_serving_sandbox, golden_image
@@ -343,6 +359,7 @@ def test_commands_use_the_daemon_during_the_run_and_fall_back_once_it_has_stoppe
             0,
         )
 
+        stop_the_daemon_if_it_is_still_up(sandbox)
         daemon_before, fallback_before = counts[TRANSPORT_HARNESS_DAEMON], counts[fallback]
         assert without_trailing_newlines(sandbox.exec("echo after_the_daemon_stopped")) == (
             "after_the_daemon_stopped",
@@ -352,13 +369,13 @@ def test_commands_use_the_daemon_during_the_run_and_fall_back_once_it_has_stoppe
         assert counts[TRANSPORT_HARNESS_DAEMON] == daemon_before
 
 
-HOST_PROCESS_CHAIN_VARIABLES = ("SHLVL=", "INVOCATION_ID=")
+HOST_PROCESS_CHAIN_VARIABLES = ("SHLVL=", "INVOCATION_ID=", "LC_CTYPE=")
 
 
 def without_host_process_chain(environment: str) -> "list[str]":
     """The lines of an ``env`` listing, less the variables that describe the process chain that
-    started the command: a chroot jail shares them with the host, and they differ between the
-    daemon's and the host's chains."""
+    started the command, which differ between the daemon's and the host's chains, and the locale
+    variable Python adds to a process that starts in the C locale (the daemon is one)."""
     return [
         line
         for line in environment.splitlines()
