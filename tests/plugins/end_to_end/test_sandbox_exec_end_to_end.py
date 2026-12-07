@@ -275,7 +275,10 @@ def test_a_lost_response_is_an_error_and_the_daemons_report_is_the_only_record(
         assert row["returncode"] == 0 and row["output"] == "visible_in_the_report\n"
 
         # The command was run once: the host did not run it again after the response was lost.
-        assert plugin.results[COMMAND_TO_READ_LOST_RESPONSE_LOG] == ("ran", 0)
+        assert without_trailing_newlines(plugin.results[COMMAND_TO_READ_LOST_RESPONSE_LOG]) == (
+            "ran",
+            0,
+        )
 
 
 def break_the_reports(refused_report_tokens):
@@ -303,7 +306,10 @@ def test_a_report_the_host_refuses_does_not_change_the_result_of_the_command(
     with real_agent(tmp_path, monkeypatch, daemon_serving_sandbox, golden_image, model) as agent:
         run_to_completion(agent, make_skill(plugins=[plugin]))
         assert plugin.failures == []
-        assert plugin.results[COMMAND_WITH_FAILING_REPORT] == ("report_will_fail", 6)
+        assert without_trailing_newlines(plugin.results[COMMAND_WITH_FAILING_REPORT]) == (
+            "report_will_fail",
+            6,
+        )
         assert rows_of(agent, COMMAND_WITH_FAILING_REPORT) == []
 
 
@@ -332,12 +338,32 @@ def test_commands_use_the_daemon_during_the_run_and_fall_back_once_it_has_stoppe
         counts = sandbox.exec_transport.counts
         fallback = fallback_transport_of(daemon_serving_sandbox)
         assert counts.get(fallback, 0) >= 1, "the commands before the daemon started fell back"
-        assert plugin.results[COMMAND_THROUGH_DAEMON] == ("through_the_daemon", 0)
+        assert without_trailing_newlines(plugin.results[COMMAND_THROUGH_DAEMON]) == (
+            "through_the_daemon",
+            0,
+        )
 
         daemon_before, fallback_before = counts[TRANSPORT_HARNESS_DAEMON], counts[fallback]
-        assert sandbox.exec("echo after_the_daemon_stopped") == ("after_the_daemon_stopped", 0)
+        assert without_trailing_newlines(sandbox.exec("echo after_the_daemon_stopped")) == (
+            "after_the_daemon_stopped",
+            0,
+        )
         assert counts[fallback] == fallback_before + 1
         assert counts[TRANSPORT_HARNESS_DAEMON] == daemon_before
+
+
+HOST_PROCESS_CHAIN_VARIABLES = ("SHLVL=", "INVOCATION_ID=")
+
+
+def without_host_process_chain(environment: str) -> "list[str]":
+    """The lines of an ``env`` listing, less the variables that describe the process chain that
+    started the command: a chroot jail shares them with the host, and they differ between the
+    daemon's and the host's chains."""
+    return [
+        line
+        for line in environment.splitlines()
+        if not line.startswith(HOST_PROCESS_CHAIN_VARIABLES)
+    ]
 
 
 def compare_environments(plugin, context):
@@ -363,7 +389,9 @@ def test_a_command_sees_the_same_environment_through_the_daemon_as_through_the_r
         through_the_daemon, daemon_returncode = plugin.results["through the daemon"]
         through_the_runtime, runtime_returncode = plugin.results["through the runtime"]
         assert daemon_returncode == runtime_returncode == 0
-        assert through_the_daemon.splitlines() == through_the_runtime.splitlines()
+        assert without_host_process_chain(through_the_daemon) == without_host_process_chain(
+            through_the_runtime
+        )
         counts = agent.sandbox.exec_transport.counts
         assert (
             counts[TRANSPORT_HARNESS_DAEMON] >= 1
