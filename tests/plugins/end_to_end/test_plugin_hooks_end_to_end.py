@@ -5,6 +5,7 @@ Only the model is scripted."""
 from __future__ import annotations
 
 import json
+import sqlite3
 
 import pytest
 
@@ -63,6 +64,17 @@ def tool_output_of(request, call_id: str) -> dict:
     return result_json(tool_result_for(request, call_id))
 
 
+def logged_block_text(agent, block_hash: str) -> str:
+    """The text of a block as the agent's data log holds it, by the block's hash."""
+    agent.data_logger.flush()
+    with sqlite3.connect(agent.data_logger.db_path) as connection:
+        row = connection.execute(
+            "SELECT payload FROM message_block_lookup WHERE hash = ?", (block_hash,)
+        ).fetchone()
+    assert row is not None, f"the data log has no block {block_hash}"
+    return json.loads(row[0])["text"]
+
+
 # -- tool output ----------------------------------------------------------------------------
 
 
@@ -102,6 +114,20 @@ def test_the_model_sees_the_patched_tool_result_and_the_transcript_keeps_the_ori
         events = applied(agent, "patch_tool_output")
         assert {e["details"]["tool_call_id"] for e in events} == {"call_first", "call_second"}
         assert {e["point"] for e in events} == {"tool_output"}
+
+        recorded = {}
+        for event in events:
+            assert event["patch_count"] == 1 and event["identity_patch_count"] == 0
+            (patch,) = event["patches"]
+            (replacement,) = patch["replacement_block_hashes"]
+            recorded[event["details"]["tool_call_id"]] = (
+                logged_block_text(agent, patch["original_block_hash"]),
+                logged_block_text(agent, replacement),
+            )
+        assert recorded == {
+            "call_first": (original_first, expected_first),
+            "call_second": (original_second, f"PATCHED: {original_second[:30]}"),
+        }
 
 
 def test_an_arrival_only_tool_output_hook_is_offered_each_result_once(

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark">
+<title>Agency · Plugins</title>
+<link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/investigator.css"><link rel="stylesheet" href="/static/plugins.css">
+</head>
+<body class="profiler-workspace plugins-workspace">
+<div id="workspace">
+<aside class="sidebar"><a class="brand" href="/profiler"><span class="brand-mark">a</span><span>agency<span class="brand-caption">Execution profiler</span></span></a><div class="side-caption">Views</div><nav id="views" aria-label="Execution views"><a href="/profiler?view=trajectory" class="compare-nav-link"><span class="view-number">1</span>Execution Trajectory</a><a href="/profiler?view=profiler" class="compare-nav-link"><span class="view-number">2</span>Profiler</a><a href="/critical-path" class="compare-nav-link"><span class="view-number">3</span>Critical Path Profiler</a><a href="/compare" class="compare-nav-link"><span class="view-number">4</span>Compare Runs</a><a href="/plugins" class="compare-nav-link" aria-current="page"><span class="view-number">5</span>Plugins</a></nav><div class="side-bottom"><span>Plugins of running agents</span></div></aside>
+<div class="workspace-main"><header class="topbar"><h1>Plugins</h1><div class="top-actions"><button id="refresh">↻ Refresh</button></div></header>
+<section class="plugins-selection" aria-label="Choose an agent and how changes apply">
+<div><label for="plugins-agent">Agent</label><select id="plugins-agent"><option value="">Select an agent</option></select></div>
+<div><label for="plugins-scope">A change applies to</label><select id="plugins-scope"></select></div>
+<div><label class="plugins-check"><input id="plugins-withdraw" type="checkbox"> When turning a plugin off, also withdraw the changes it made to the prompt now</label></div>
+</section>
+<div id="plugins-notice" class="plugins-notice" role="status" aria-live="polite" hidden></div>
+<nav id="plugins-views" class="plugins-tabs" aria-label="Plugin views"></nav>
+<main id="plugins-content" tabindex="-1"><p class="loading-state">Reading agents…</p></main>
+<footer class="statusbar"><span id="plugins-status" role="status" aria-live="polite">Loading…</span><span>Changes go through each agent's plugin control server</span></footer>
+</div></div><script type="module" src="/static/plugins.js"></script>
+</body></html>

@@ -53,6 +53,8 @@ _run_dir: Path = Path(".")
 _command_dir: Path = Path(".")
 _command_lock = threading.RLock()
 _command_ids: dict[tuple[str, str], str] = {}
+# Where the plugins view looks for the available plugins; None is the default directory.
+_plugins_directory: Path | None = None
 
 # Highest event id seen so far -- ids are zero-padded-sequence + uuid4 hex
 # strings (agDataLogger._next_id_locked), sortable as TEXT; "" sorts before
@@ -1013,6 +1015,10 @@ from .critical_path_api import router as _critical_path_router
 
 app.include_router(_critical_path_router(_profiler_dir))
 
+from .plugins_api import create_router as _plugins_router
+
+app.include_router(_plugins_router(lambda: _known_agents(_db_path()), lambda: _plugins_directory))
+
 
 @app.middleware("http")
 async def _no_cache_static(request, call_next):
@@ -1021,9 +1027,12 @@ async def _no_cache_static(request, call_next):
     file, since a plain refresh can silently keep serving stale JS/CSS with
     no visible sign anything is wrong."""
     response = await call_next(request)
-    if request.url.path in ("/", "/profiler", "/critical-path") or request.url.path.startswith(
-        "/static/"
-    ):
+    if request.url.path in (
+        "/",
+        "/profiler",
+        "/critical-path",
+        "/plugins",
+    ) or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -1045,6 +1054,11 @@ async def investigator_page():
 @app.get("/critical-path")
 async def critical_path_page():
     return FileResponse(_STATIC / "critical-path.html")
+
+
+@app.get("/plugins")
+async def plugins_page():
+    return FileResponse(_STATIC / "plugins.html")
 
 
 @app.get("/api/investigator/runs")
@@ -1798,8 +1812,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--host", default="0.0.0.0", help="Bind address; use 127.0.0.1 for a local viewer"
     )
+    parser.add_argument(
+        "--plugins-dir", default=None, help="Directory the available plugins are found in"
+    )
     parsed = parser.parse_args()
 
+    if parsed.plugins_dir:
+        _plugins_directory = Path(parsed.plugins_dir)
     _run_dir = Path(parsed.run_dir)
     _command_dir = _run_dir / "ui_commands"
     _command_dir.mkdir(parents=True, exist_ok=True)

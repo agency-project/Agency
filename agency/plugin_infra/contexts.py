@@ -101,6 +101,16 @@ class PluginContext:
     def mark_modified(self) -> None:
         self.modified = True
 
+    @property
+    def data_logger(self) -> Any:
+        """The agent's data logger, or ``None`` when the run has none."""
+        return self.run.data_logger
+
+    def record_event(self, type: str, payload: dict, call_label: "str | None" = None) -> None:
+        """Write an event of this plugin to the agent's data log, if there is one. The payload
+        carries the plugin's instance name under ``plugin`` unless it names one."""
+        self.run.record_event(type, {"plugin": self.plugin.instance_name, **payload}, call_label)
+
 
 # -- LLM egress and tool output --------------------------------------------------------
 

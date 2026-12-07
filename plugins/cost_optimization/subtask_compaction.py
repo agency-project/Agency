@@ -8,8 +8,7 @@ the turn class changes. When ``interval_segments`` segments have closed, the las
 kept as it is and every other turn is removed; one summary takes the place of the first removed
 turn. The summary lists the commands that were run, the edits, the last test result, optionally the
 commands that bring back a removed read or search, and optionally an index of the names in the
-removed outputs. No model call is made. At the first compaction the system prompt can also lose
-the lines a line model scores as unlikely to be needed (see ``_subtask_compaction_system_prompt``).
+removed outputs. No model call is made. The system prompt is never changed.
 Processed turns are final: a later compaction sees only newer turns.
 
 The patches are written against the message store, so the originals stay recorded and every later
@@ -45,7 +44,6 @@ import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 from agency.llm.message_store import REQUEST_ENVELOPE_ROLE, MessageBlock
 from agency.plugin_infra import EventKind, Plugin, llm_egress
@@ -72,7 +70,6 @@ def _sibling(name: str):
 
 
 labels = _sibling("_subtask_compaction_labels")
-system_prompt = _sibling("_subtask_compaction_system_prompt")
 
 SUBTASK_COMPACTION_EVENT = EventKind(
     "subtask_compaction",
@@ -86,7 +83,6 @@ BOUNDARY_KEYS = (
     "segments_closed",
 )
 EXPLORATION_MODES = ("dropped", "kept", "latest_read_per_file")
-SYSTEM_PROMPT_MODES = ("untouched", "line_score_at_first_compaction")
 CHARS_PER_TOKEN = 4
 
 
@@ -107,20 +103,6 @@ class SubtaskCompactionOptions:
     ``latest_read_per_file`` keeps only the latest read of each file."""
     re_fetch_commands: bool = True
     name_index: bool = True
-    system_prompt: str = "line_score_at_first_compaction"
-    """``line_score_at_first_compaction`` compacts the system prompt at the first compaction when a
-    ``system_prompt_line_scorer`` is given; ``untouched`` never does."""
-    system_prompt_line_scorer: "Callable | None" = None
-    """``scorer(lines, SystemPromptScoringContext) -> LineScores`` (see
-    ``_subtask_compaction_system_prompt``). None leaves the system prompt unchanged."""
-    remaining_calls: "tuple[float, ...]" = ()
-    """Estimated calls still to come, by turn count (the last value serves later turns). Needed by
-    the system prompt compaction."""
-    model_price_table: "tuple[float, ...]" = ()
-    """Price per token of new input, cache read, cache write and output. Needed by the system
-    prompt compaction."""
-    markers: bool = True
-    """Mark each run of removed system prompt lines."""
 
     def __post_init__(self) -> None:
         if self.interval_segments < 0 or self.interval_tokens < 0 or self.interval_steps < 0:
@@ -134,17 +116,6 @@ class SubtaskCompactionOptions:
         if self.exploration not in EXPLORATION_MODES:
             raise ValueError(
                 f"exploration is one of {list(EXPLORATION_MODES)}, not {self.exploration!r}"
-            )
-        if self.system_prompt not in SYSTEM_PROMPT_MODES:
-            raise ValueError(
-                f"system_prompt is one of {list(SYSTEM_PROMPT_MODES)}, not {self.system_prompt!r}"
-            )
-        if self.system_prompt_line_scorer is not None and (
-            not self.remaining_calls or len(self.model_price_table) != 4
-        ):
-            raise ValueError(
-                "system prompt compaction by line score needs remaining_calls and "
-                "model_price_table (new input, cache read, cache write, output per token)"
             )
 
 
@@ -172,7 +143,6 @@ class _Plan:
     outputs stay whole, the removed calls (by position) and turns, the summary and its host block."""
 
     calls: list
-    task_text: str
     open_turns: set
     exploration_turns: list
     whole: set
@@ -210,9 +180,8 @@ class SubtaskCompaction(Plugin):
         )
 
     @staticmethod
-    def _calls(store, chat, blocks, turn_ranges) -> "tuple[list, str]":
-        """The calls with their original outputs and the visible text of their turn, and the text
-        of the messages before the first reply."""
+    def _calls(store, chat, blocks, turn_ranges) -> list:
+        """The calls with their original outputs and the visible text of their turn."""
         payload = store.message_block_lookup
         results = {
             str(payload[h].get("tool_call_id")): str(payload[h].get("text") or "")
@@ -251,14 +220,7 @@ class SubtaskCompaction(Plugin):
                             "text": said,
                         }
                     )
-        first = turn_ranges[0][0] if turn_ranges else len(chat)
-        task_text = "\n".join(
-            str(payload[h].get("text") or "")
-            for i in range(first)
-            for h in blocks[i]
-            if chat[i].get("role") in ("user", "system")
-        )
-        return calls, task_text
+        return calls
 
     # -- the compaction ----------------------------------------------------------------
 
@@ -295,55 +257,6 @@ class SubtaskCompaction(Plugin):
         if self.options.name_index:
             parts.append("Names in the removed outputs: " + labels.name_index(texts))
         return "\n\n".join(parts)
-
-    def _compact_system_prompt(self, context, chat, blocks, turn_ranges, task_text) -> dict:
-        """The first compaction's system prompt compaction. Each system text block is decided once;
-        what it was decided to be is remembered, so it is never scored again."""
-        options = self.options
-        scorer = options.system_prompt_line_scorer
-        if options.system_prompt != "line_score_at_first_compaction" or scorer is None:
-            return {}
-        store, payload = context.store, context.store.message_block_lookup
-        decided = context.plugin_run_state.setdefault("system_prompt_decided", set())
-        turn_count = len(turn_ranges)
-        remaining = options.remaining_calls[min(turn_count, len(options.remaining_calls) - 1)]
-        shown_tokens = sum(self._view_chars(store, hashes) for hashes in blocks) / CHARS_PER_TOKEN
-        removed = {"lines_removed": 0, "chars_before": 0, "chars_after": 0, "tau": []}
-        with store:
-            for i, message in enumerate(chat):
-                if message.get("role") != "system":
-                    continue
-                for h in blocks[i]:
-                    block = payload[h]
-                    if (
-                        h in decided
-                        or h in store.message_patch_lookup
-                        or block.get("type") != "text"
-                    ):
-                        continue
-                    decided.add(h)
-                    outcome = system_prompt.compact_system_prompt_text(
-                        str(block.get("text") or ""),
-                        scorer,
-                        task_text=task_text,
-                        turns=turn_count,
-                        remaining_calls=remaining,
-                        price_table=tuple(options.model_price_table),
-                        shown_tokens=shown_tokens,
-                        markers=options.markers,
-                    )
-                    if outcome is None:
-                        continue
-                    text, info = outcome
-                    fields = {k: v for k, v in block.items() if k != "role"}
-                    fields["text"] = text
-                    replacement = store.add_block(MessageBlock(block.get("role", "system"), fields))
-                    store.add_patch(h, [replacement], origin=context.origin)
-                    removed["lines_removed"] += info["lines_removed"]
-                    removed["chars_before"] += info["chars_before"]
-                    removed["chars_after"] += info["chars_after"]
-                    removed["tau"].append(info["tau"])
-        return removed if removed["lines_removed"] else {}
 
     def _stretch(self, context) -> "_Stretch | None":
         """The turns of the request that no compaction has made final yet, or None if there are
@@ -438,7 +351,7 @@ class SubtaskCompaction(Plugin):
         """What this compaction removes; None if too few segments have closed or no block can
         carry the summary."""
         state, store = context.plugin_run_state, context.store
-        calls, task_text = self._calls(store, stretch.chat, stretch.blocks, stretch.turn_ranges)
+        calls = self._calls(store, stretch.chat, stretch.blocks, stretch.turn_ranges)
         by_turn: dict = {}
         for n, call in enumerate(calls):
             by_turn.setdefault(call["turn"], []).append(n)
@@ -467,7 +380,6 @@ class SubtaskCompaction(Plugin):
                 return None
         return _Plan(
             calls,
-            task_text,
             open_turns,
             exploration_turns,
             whole,
@@ -500,11 +412,6 @@ class SubtaskCompaction(Plugin):
 
     def _apply(self, context, stretch: _Stretch, plan: _Plan) -> None:
         state, store = context.plugin_run_state, context.store
-        system_report = {}
-        if not stretch.final:
-            system_report = self._compact_system_prompt(
-                context, stretch.chat, stretch.blocks, stretch.turn_ranges, plan.task_text
-            )
         removed = self._removable_blocks(store, stretch, plan)
         removed_chars = sum(self._view_chars(store, [h]) for h in removed)
         if plan.host is not None:
@@ -534,8 +441,6 @@ class SubtaskCompaction(Plugin):
             "summary_chars": len(plan.text),
             "turns_total": len(stretch.turn_ranges),
         }
-        if system_report:
-            report["system_prompt"] = system_report
         state["compactions"].append(
             {
                 **report,

@@ -11,6 +11,7 @@
 | [profiler/agprof_trace.py](../../agency/observability/profiler/agprof_trace.py) | Trace export and summary generation. |
 | [agwebui/](../../agency/observability/agwebui/__init__.py) | Web UI lifecycle, workload wrapping and live control relay. |
 | [agwebui/server.py](../../agency/observability/agwebui/server.py) and [trajectory.py](../../agency/observability/agwebui/trajectory.py) | Read saved records and assemble dashboard/trajectory views. |
+| [agwebui/plugins_api.py](../../agency/observability/agwebui/plugins_api.py) | The plugins view: available plugins, an agent's plugins through its control server, per-plugin logs. |
 
 ## Collection to presentation
 

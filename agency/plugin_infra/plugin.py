@@ -20,6 +20,7 @@ from .triggers import Trigger
 
 if TYPE_CHECKING:
     from .contexts import RunHandle
+    from .tools import PluginTool
 
 
 class ErrorPolicy(Enum):
@@ -194,6 +195,24 @@ class Plugin:
         """The tag this plugin's message patches carry in the message store."""
         return f"plugin:{self.instance_name}"
 
+    # Set by the runtime for as long as the plugin is attached to a run.
+    _run_handle: "RunHandle | None" = None
+
+    @property
+    def data_logger(self) -> Any:
+        """The data logger of the agent whose run this plugin is attached to, or ``None`` when
+        the plugin is not attached or the run has none."""
+        handle = self._run_handle
+        return handle.data_logger if handle is not None else None
+
+    def record_event(self, type: str, payload: dict, call_label: "str | None" = None) -> None:
+        """Write an event of this plugin to the agent's data log. It does nothing when the plugin
+        is not attached or the run has no data logger. The payload carries the plugin's instance
+        name under ``plugin`` unless it names one."""
+        handle = self._run_handle
+        if handle is not None:
+            handle.record_event(type, {"plugin": self.instance_name, **payload}, call_label)
+
     def _coerce_options(self, options: Any) -> Any:
         options_type = type(self).options_type
         if options_type is None:
@@ -271,3 +290,10 @@ class Plugin:
                     )
                 )
         return hooks + list(self._bound)
+
+    def host_tools(self) -> "list[PluginTool]":
+        """The host tools this plugin contributes to the run: its methods declared with
+        ``host_tool`` (see tools.py)."""
+        from .tools import collect_host_tools
+
+        return collect_host_tools(self)

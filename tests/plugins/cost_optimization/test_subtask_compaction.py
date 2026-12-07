@@ -11,10 +11,6 @@ import pytest
 from agency.llm.message_store import split_request_envelope
 from agency.plugin_infra import Plugin, PluginRegistry, PluginRuntime, load_plugin_type, tool_output
 from plugins.cost_optimization._subtask_compaction_labels import SUMMARY_HEADER
-from plugins.cost_optimization._subtask_compaction_system_prompt import (
-    LineScores,
-    SystemPromptScoringContext,
-)
 from plugins.cost_optimization.subtask_compaction import (
     BOUNDARY_KEYS,
     SUBTASK_COMPACTION_EVENT,
@@ -31,7 +27,6 @@ from tests.plugin_infra.test_wiring import Recorder, RecordingBackend
 SYSTEM_PROMPT = "You are a coding agent."
 TASK = "Fix the failing test in the repository."
 PLUGIN_NAME = "subtask_compaction"
-PRICE_TABLE = (1.0, 0.1, 1.25, 5.0)
 
 
 class ShortenChecks(Plugin):
@@ -178,8 +173,6 @@ def test_the_default_options_are_the_measured_settings():
     assert options.cooldown_turns == 4
     assert options.exploration == "dropped"
     assert options.re_fetch_commands is True and options.name_index is True
-    assert options.system_prompt == "line_score_at_first_compaction"
-    assert options.system_prompt_line_scorer is None
 
 
 # -- what it does -----------------------------------------------------------------------------
@@ -467,88 +460,14 @@ def test_the_token_trigger_acts_when_the_turns_hold_enough_text():
 
 # -- the system prompt ------------------------------------------------------------------------
 
-KEPT_LINES = [f"Rule {n}: always follow the rule number {n} of the guide." for n in range(10)]
-SKIPPABLE_LINES = [
-    f"Background detail {n}: the history of the project, line {n}." for n in range(20)
-]
-LONG_SYSTEM_PROMPT = "\n".join([*KEPT_LINES, *SKIPPABLE_LINES])
+LONG_SYSTEM_PROMPT = "\n".join(f"Rule {n}: always follow the rule number {n}." for n in range(60))
 
 
-class RecordingScorer:
-    def __init__(self):
-        self.calls = []
-
-    def __call__(self, lines, context):
-        self.calls.append((list(lines), context))
-        probabilities = [0.9] * len(KEPT_LINES) + [0.01] * len(SKIPPABLE_LINES)
-        return LineScores(probabilities, lambda probability: probability)
-
-
-def scoring_options(scorer, **more):
-    return {
-        "system_prompt_line_scorer": scorer,
-        "remaining_calls": (20.0,),
-        "model_price_table": PRICE_TABLE,
-        **more,
-    }
-
-
-def test_the_system_prompt_is_left_alone_with_no_line_scorer():
-    server, backend, _runtime = make_server()
+def test_the_system_prompt_is_never_changed_by_a_compaction():
+    server, backend, runtime = make_server()
     server.dispatch({"messages": conversation(*work_session(2), system=LONG_SYSTEM_PROMPT)})
+    assert run_state(runtime)["compactions"]
     assert shown(backend)[0] == ("system", [LONG_SYSTEM_PROMPT])
-
-
-def test_the_first_compaction_removes_the_lines_the_scorer_finds_unlikely_to_be_needed():
-    scorer = RecordingScorer()
-    server, backend, runtime = make_server(scoring_options(scorer))
-    server.dispatch({"messages": conversation(*work_session(2), system=LONG_SYSTEM_PROMPT)})
-    role, texts = shown(backend)[0]
-    assert role == "system"
-    assert texts == ["\n".join([*KEPT_LINES, "[lines 11-30 omitted]"])]
-    lines, context = scorer.calls[0]
-    assert lines == LONG_SYSTEM_PROMPT.splitlines()
-    assert context == SystemPromptScoringContext("system_prompt.md", context.task_text, 5, 20.0)
-    assert TASK in context.task_text
-    report = run_state(runtime)["compactions"][0]["system_prompt"]
-    assert report["lines_removed"] == 20 and report["chars_after"] < report["chars_before"]
-
-
-def test_the_system_prompt_is_scored_once_and_never_again_after_the_first_compaction():
-    scorer = RecordingScorer()
-    server, backend, _runtime = make_server(scoring_options(scorer))
-    server.dispatch({"messages": conversation(*work_session(2), system=LONG_SYSTEM_PROMPT)})
-    later = [*work_session(2), check_turn(2), edit_turn(3), check_turn(3), edit_turn(4)]
-    later += [check_turn(4), edit_turn(5)]
-    server.dispatch({"messages": conversation(*later, system=LONG_SYSTEM_PROMPT)})
-    assert len(scorer.calls) == 1
-    assert shown(backend)[0][1] == ["\n".join([*KEPT_LINES, "[lines 11-30 omitted]"])]
-
-
-def test_the_removed_system_prompt_lines_can_leave_no_marker():
-    server, backend, _runtime = make_server(scoring_options(RecordingScorer(), markers=False))
-    server.dispatch({"messages": conversation(*work_session(2), system=LONG_SYSTEM_PROMPT)})
-    assert shown(backend)[0][1] == ["\n".join(KEPT_LINES)]
-
-
-def test_the_system_prompt_mode_untouched_ignores_a_given_scorer():
-    scorer = RecordingScorer()
-    options = scoring_options(scorer, system_prompt="untouched")
-    server, backend, _runtime = make_server(options)
-    server.dispatch({"messages": conversation(*work_session(2), system=LONG_SYSTEM_PROMPT)})
-    assert shown(backend)[0] == ("system", [LONG_SYSTEM_PROMPT])
-    assert scorer.calls == []
-
-
-def test_a_system_prompt_whose_removal_does_not_pay_is_kept_whole():
-    class Unsure(RecordingScorer):
-        def __call__(self, lines, context):
-            return LineScores([0.9] * len(lines), lambda probability: probability)
-
-    server, backend, _runtime = make_server(scoring_options(Unsure()))
-    server.dispatch({"messages": conversation(*work_session(2), system=LONG_SYSTEM_PROMPT)})
-    assert shown(backend)[0] == ("system", [LONG_SYSTEM_PROMPT])
-    assert "system_prompt" not in run_state(server._plugin_runtime)["compactions"][0]
 
 
 # -- options and loading ----------------------------------------------------------------------
@@ -561,16 +480,6 @@ def test_a_system_prompt_whose_removal_does_not_pay_is_kept_whole():
         ({"interval_segments": 0}, "interval_segments > 0"),
         ({"interval_segments": 0, "interval_tokens": 5}, "interval_segments > 0"),
         ({"exploration": "all"}, "exploration"),
-        ({"system_prompt": "everything"}, "system_prompt"),
-        ({"system_prompt_line_scorer": lambda lines, context: None}, "remaining_calls"),
-        (
-            {
-                "system_prompt_line_scorer": lambda lines, context: None,
-                "remaining_calls": (1.0,),
-                "model_price_table": (1.0, 2.0),
-            },
-            "model_price_table",
-        ),
     ],
 )
 def test_options_are_checked_when_the_plugin_is_built(options, message):
