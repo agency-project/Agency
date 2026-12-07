@@ -14,6 +14,7 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from ...utils.serialized_server_construction import build_uvicorn_config
 from ..protocol import HarnessAttemptRequest, HarnessAttemptResult, PromptPayload
 
 
@@ -178,7 +179,7 @@ class HarnessInteractionServer:
         socket_path.parent.mkdir(parents=True, exist_ok=True)
         _unlink_socket(socket_path)
         server = uvicorn.Server(
-            uvicorn.Config(self.build_app(), uds=self.uds_path, log_level="warning")
+            build_uvicorn_config(self.build_app(), uds=self.uds_path, log_level="warning")
         )
         self._server = server
         self._server_thread = threading.Thread(
