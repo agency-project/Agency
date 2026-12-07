@@ -24,6 +24,7 @@ from agency.harness.daemon_exec import (
     bounded_output,
     build_exec_record,
     exec_environment,
+    output_before_marker,
     run_command,
 )
 from agency.harness._syscall_event import agsyscallevent
@@ -257,6 +258,28 @@ def test_every_command_is_reported_once_with_what_the_host_asked_to_show():
     assert report["duration_s"] >= 0 and abs(report["started_at"] - time.time()) < 60
 
 
+def test_the_report_ends_where_the_hosts_end_marker_starts_and_the_response_keeps_it():
+    reports = Arrivals()
+    service = make_service(reports)
+    body = service.run(
+        request("echo own_output; printf '\\n__END__:1 2'", report_output_end_marker="\n__END__")
+    )
+    assert base64.b64decode(body["output_b64"]) == b"own_output\n\n__END__:1 2"
+    assert reports.wait_for_count(1)
+    assert reports[0]["output"] == "own_output\n"
+    assert reports[0]["output_total_bytes"] == len(b"own_output\n")
+
+
+def test_an_end_marker_the_output_does_not_contain_leaves_the_report_whole():
+    assert output_before_marker(b"abc\n", "\n__END__") == b"abc\n"
+    assert output_before_marker(b"abc\n", None) == b"abc\n"
+    assert output_before_marker(b"abc\n", "") == b"abc\n"
+
+
+def test_the_last_end_marker_is_the_one_that_counts():
+    assert output_before_marker(b"a\n__END__b\n__END__:7", "\n__END__") == b"a\n__END__b"
+
+
 def test_a_long_output_is_cut_in_the_report_but_not_in_the_response():
     reports = Arrivals()
     service = make_service(reports, maximum_output_bytes=20)
@@ -393,6 +416,7 @@ def test_a_daemon_with_no_exec_service_answers_unavailable(socket_path):
         ("timeout_s", "10"),
         ("timeout_s", True),
         ("stdin_b64", 5),
+        ("report_output_end_marker", 5),
     ],
 )
 def test_the_route_rejects_a_malformed_request_with_a_400(socket_path, field, value):
