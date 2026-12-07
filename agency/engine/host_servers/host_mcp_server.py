@@ -11,6 +11,7 @@ from mcp.server.mcpserver.utilities.func_metadata import WithJsonSchema
 from ...harness.mcp_transport import build_http_app
 
 from ...agdata import agdata
+from ...utils.serialized_server_construction import build_mcp_server
 
 if TYPE_CHECKING:
     from starlette.applications import Starlette
@@ -151,7 +152,7 @@ class HostMcpServer:
         return bool(required) and required.issubset(self.collected_output())
 
     def build_app(self) -> "Starlette":
-        server = MCPServer(name="agency-host-mcp-server")
+        server = build_mcp_server("agency-host-mcp-server")
 
         for tool in self._skill.host_mcp_tools:
             self._register_tool(server, tool)

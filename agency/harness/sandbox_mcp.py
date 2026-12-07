@@ -8,11 +8,11 @@ import threading
 from typing import Annotated, Any, Callable
 
 import cloudpickle
-from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.utilities.func_metadata import WithJsonSchema
 
 from ..agdata import agdata
 from ..agtool import agtool
+from ..utils.serialized_server_construction import build_mcp_server
 from .mcp_transport import build_http_app
 
 
@@ -34,7 +34,7 @@ def build_app(payload: str, is_active: Callable[[], bool]):
             f"sandbox MCP setup failed during deserialization ({type(exc).__name__})"
         ) from None
 
-    server = MCPServer(name="agency-sandbox-mcp-server")
+    server = build_mcp_server("agency-sandbox-mcp-server")
     persistent_vars: dict[str, object] = {}
     persistent_lock = threading.Lock()
     names = set()

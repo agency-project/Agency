@@ -31,6 +31,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from ..utils.serialized_server_construction import build_uvicorn_config
 from ..configs.agconfig import (
     DEFAULT_HARNESS_API_PORT,
     agconfig as agconfig_cls,
@@ -385,7 +386,7 @@ class _HarnessApiServer:
         app.include_router(mcp_proxy.build_router(self._bridge))
         app.mount("/sandbox", self._sandbox_mcp_endpoint)
         sock = self._bind_harness_api_socket()
-        server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+        server = uvicorn.Server(build_uvicorn_config(app, log_level="warning"))
         self._server = server
         # Bound here, not inside uvicorn, so a taken candidate port is
         # skipped instead of exiting the daemon on the bind failure.
