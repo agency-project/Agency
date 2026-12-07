@@ -198,7 +198,8 @@ def socket_probe_command(socket_path: str) -> str:
         f"test -e {socket_path} && echo socket_visible || echo socket_not_visible; "
         f"python3 -c \"import socket; s = socket.socket(socket.AF_UNIX); s.connect('{socket_path}')\" "
         "2>/dev/null && echo connected || echo not_connected; "
-        "find / -path /proc -prune -o -name 'plugins-*' -print 2>/dev/null; echo done"
+        f"find / -path /proc -prune -o -name '{os.path.basename(socket_path)}*' -print 2>/dev/null; "
+        "echo done"
     )
 
 
