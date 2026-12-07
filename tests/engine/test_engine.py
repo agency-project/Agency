@@ -1259,6 +1259,38 @@ def test_watchdog_gives_up_after_consecutive_health_check_failures(monkeypatch):
     assert "health check" in result.error_message
 
 
+def test_watchdog_retries_cancellation_sent_before_the_daemon_registered_the_request(monkeypatch):
+    from contextlib import nullcontext
+    from threading import Event
+
+    monkeypatch.setattr(mod, "_HEALTH_CHECK_INTERVAL_S", 0.01)
+    engine = AgentEngine(_FakeAgent())
+    engine._services_closed = False
+    engine._request_id = "request"
+    released = Event()
+    cancellations = []
+    cancelled_attempt = HarnessAttemptResult(ok=False, error_message="stopped")
+
+    def cancel_harness(request_id, *, force):
+        cancellations.append((request_id, force))
+        if len(cancellations) == 2:
+            released.set()
+
+    def run_harness_attempt(request):
+        assert released.wait(2), "the daemon never received the cancellation retry"
+        return cancelled_attempt
+
+    client = SimpleNamespace(cancel_harness=cancel_harness, run_harness_attempt=run_harness_attempt)
+    engine._sandbox_interaction_client = client
+    engine._daemon_handle = SimpleNamespace(
+        client=lambda **kwargs: nullcontext(SimpleNamespace(is_ready=lambda: True))
+    )
+
+    engine.cancel(force=True)
+    assert engine._run_attempt_with_watchdog(client, SimpleNamespace()) is cancelled_attempt
+    assert cancellations[:2] == [("request", True), ("request", True)]
+
+
 def test_watchdog_never_health_checks_without_a_daemon_handle(monkeypatch):
     monkeypatch.setattr(mod, "_HEALTH_CHECK_INTERVAL_S", 0.01)
     engine = AgentEngine(_FakeAgent())

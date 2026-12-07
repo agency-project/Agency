@@ -1,3 +1,5 @@
+import signal
+import subprocess
 import time
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -290,7 +292,6 @@ def test_webui_records_the_boundary_at_callback_return_before_finalization(
     monkeypatch.setattr(ui.subprocess, "Popen", lambda *args, **kwargs: process)
     monkeypatch.setattr(ui.urllib.request, "urlopen", lambda *args, **kwargs: None)
     monkeypatch.setattr("socket.socket", lambda *args, **kwargs: Socket())
-    monkeypatch.setattr(ui.atexit, "register", lambda fn: None)
     returned = []
 
     def fn():
@@ -329,6 +330,41 @@ def test_webui_records_the_boundary_at_callback_return_before_finalization(
         wall = trajectory.run["execution_wall_time"]
         assert wall == pytest.approx(0.05, abs=0.04)
         assert wall < finalization
+
+
+def test_sigterm_during_dashboard_startup_stops_unresponsive_server(monkeypatch, tmp_path):
+    import agency.observability.agwebui as ui
+
+    events = []
+
+    def wait_for_exit(timeout=None):
+        events.append(("wait", timeout))
+        if timeout is not None:
+            raise subprocess.TimeoutExpired("dashboard", timeout)
+
+    process = SimpleNamespace(
+        terminate=lambda: events.append("terminate"),
+        kill=lambda: events.append("kill"),
+        wait=wait_for_exit,
+    )
+
+    def interrupt_startup(*args, **kwargs):
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+    socket_probe = SimpleNamespace(setsockopt=lambda *args: None, connect_ex=lambda address: 1)
+
+    @contextmanager
+    def socket_factory(*args, **kwargs):
+        yield socket_probe
+
+    monkeypatch.setattr(ui.subprocess, "Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr(ui.urllib.request, "urlopen", interrupt_startup)
+    monkeypatch.setattr("socket.socket", socket_factory)
+
+    with pytest.raises(SystemExit):
+        ui.agwebui.run(lambda: pytest.fail("work started"), run_dir=tmp_path, linger=False)
+
+    assert events == ["terminate", ("wait", 5), "kill", ("wait", None)]
 
 
 def test_counters_keep_additive_totals_per_agent_and_follow_call_updates():
