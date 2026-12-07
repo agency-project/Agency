@@ -51,7 +51,7 @@ _BARE_THREAD_ALLOWLIST = {
     ("agency/utils/agutil.py", "_iter_batched"): (1, "stream iterator drainer"),
     (
         "agency/observability/agwebui/__init__.py",
-        "agwebui.run",
+        "agwebui._run",
     ): (2, "UI command relay + periodic disk-flush loop"),
     ("agency/observability/profiler/agprof.py", "spawn_traced"): (2, "spawn_traced implementation"),
 }
@@ -81,7 +81,7 @@ _BARE_POPEN_ALLOWLIST = {
     # The webui's own HTTP server; UI plumbing, not agent work.
     (
         "agency/observability/agwebui/__init__.py",
-        "agwebui.run",
+        "agwebui._run",
     ): (1, "webui server process"),
     # `agency claude` / `agency codex` on the host sandbox: the harness daemon
     # starts as a child that keeps the caller's terminal and job.
