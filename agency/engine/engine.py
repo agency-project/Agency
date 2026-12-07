@@ -48,6 +48,8 @@ class AgentEngine:
         self._redirects_in_flight = 0
         self._services_closed = True
         self._request_id: "str | None" = None
+        self._cancel_force: bool | None = None
+        self._last_control_receipt = None
         self._pending_session_update: "tuple[agcontext, str, str, str, int | None] | None" = None
         # The skill run's main message chain, as hashes in the agcontext's
         # message_store; becomes ``message_hash_list`` once the run has committed.
@@ -113,6 +115,8 @@ class AgentEngine:
 
     def cancel(self, *, force: bool = True) -> None:
         with self._services_lock:
+            force = force or self._cancel_force is True
+            self._cancel_force = force
             self._last_control_receipt = None
             client = self._sandbox_interaction_client
             if not self._services_closed and client is not None:
@@ -510,6 +514,10 @@ class AgentEngine:
         if manager is None:
             raise RuntimeError("Host Server Manager is not configured")
 
+        with self._services_lock:
+            if self._cancel_force is not None:
+                return HarnessAttemptResult(ok=False, error_message="agent invocation cancelled")
+
         attempt_token = uuid.uuid4().hex
         manager.bind_attempt_token(attempt_token)
         try:
@@ -601,6 +609,17 @@ class AgentEngine:
                             "attempt abandoned"
                         ),
                     )
+            else:
+                # The first cancellation can arrive before the daemon registers this request.
+                with self._services_lock:
+                    cancel_force = (
+                        self._cancel_force if self._last_control_receipt is None else None
+                    )
+                if cancel_force is not None and not done.is_set():
+                    try:
+                        self.cancel(force=cancel_force)
+                    except Exception as exc:
+                        print(f"[engine] WARNING: harness cancellation retry failed: {exc}")
 
         result = outcome[0]
         if isinstance(result, BaseException):

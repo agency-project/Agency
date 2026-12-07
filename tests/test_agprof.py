@@ -1653,7 +1653,6 @@ def test_webui_marks_only_supplied_function_as_workload(monkeypatch, tmp_path, d
     monkeypatch.setattr(agwebui_module.subprocess, "Popen", start_server)
     monkeypatch.setattr(agwebui_module.urllib.request, "urlopen", lambda *args, **kwargs: None)
     monkeypatch.setattr("socket.socket", lambda *args, **kwargs: FakeSocket())
-    monkeypatch.setattr(agwebui_module.atexit, "register", lambda fn: None)
 
     def fn():
         events.append("workload")

@@ -168,6 +168,7 @@ def test_engine_cancellation_captures_exact_request_observation_and_clears_stale
     engine._services_closed = False
     engine._sandbox_interaction_client = client
     engine._request_id = "A"
+    engine._cancel_force = None
     assert engine.cancel(force=force) is None
     assert called == [("A", {"force": force})]
     assert engine._last_control_receipt == observation

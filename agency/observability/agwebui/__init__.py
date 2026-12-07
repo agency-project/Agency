@@ -19,7 +19,6 @@ Usage::
 
 from __future__ import annotations
 
-import atexit
 import json
 import os
 import subprocess
@@ -27,6 +26,7 @@ import sys
 import threading
 import time
 import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -224,7 +224,16 @@ class agwebui:
         self._run_dir = run_dir
         self._port = port
         self._server_proc: subprocess.Popen | None = None
-        self._server_log = None
+
+    def _stop_server(self) -> None:
+        proc = self._server_proc
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
     @classmethod
     def run(
@@ -245,15 +254,18 @@ class agwebui:
         (if *linger=True*) until the user presses Ctrl+C. *host* is the
         server's bind address; pass ``"127.0.0.1"`` for a local-only viewer.
 
-        Wraps the call in ``agutil.sigterm_as_exit()`` -- see its docstring
-        for why a plain `kill <pid>` needs that at all (short version: with
-        no handler, SIGTERM skips every `atexit` cleanup hook the framework
-        relies on, exactly like SIGKILL). A script that builds/runs agents
-        directly without going through ``agwebui.run()``/``graphui.run()``
-        should wrap itself in ``agutil.sigterm_as_exit()`` (or the
-        ``agency.sigterm_as_exit`` re-export) the same way, since that
-        protection doesn't otherwise exist anywhere more central.
+        Handles SIGTERM during startup and execution so the dashboard
+        subprocess is stopped before returning control to the caller.
         """
+        with sigterm_as_exit("agwebui") as sigterm_received, ExitStack() as cleanup:
+            cls._run(
+                fn, args, kwargs, run_dir, port, linger, ui_tasks, host, cleanup, sigterm_received
+            )
+
+    @classmethod
+    def _run(
+        cls, fn, args, kwargs, run_dir, port, linger, ui_tasks, host, cleanup, sigterm_received
+    ) -> None:
         global _active
 
         # Fail fast if the port is already occupied (before creating any dirs).
@@ -289,8 +301,8 @@ class agwebui:
 
         relay = ProfilerRelay(run_dir / "ui_commands", ui_tasks)
 
-        server_log = open(run_dir / "server.log", "w")
-        ui._server_log = server_log
+        server_log = cleanup.enter_context(open(run_dir / "server.log", "w"))
+        cleanup.callback(ui._stop_server)
         ui._server_proc = subprocess.Popen(
             [
                 sys.executable,
@@ -321,7 +333,6 @@ class agwebui:
                 f"[agwebui] Warning: server may not be ready at http://localhost:{port}", flush=True
             )
 
-        _active = ui
         print(f"[agwebui] Web UI: http://localhost:{port}", flush=True)
 
         # Emit initial resource pool state so the dashboard shows GPU/CPU
@@ -344,22 +355,12 @@ class agwebui:
         except Exception as _e:
             print(f"[agwebui] WARNING: failed to emit initial resource pool state: {_e}")
 
-        def _kill_server() -> None:
-            proc = ui._server_proc
-            if proc is not None and proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    proc.kill()
-
-        atexit.register(_kill_server)
-
         # Background thread applying pause/resume (and future) commands the
         # webui server process writes to run_dir/ui_commands -- the server
         # process itself has no agency imports and can't call agent.pause()
         # directly, so this is the execution-process side of that relay.
         command_stop = threading.Event()
+        cleanup.callback(command_stop.set)
         threading.Thread(
             target=_poll_commands,
             args=(run_dir / "ui_commands", command_stop, relay),
@@ -376,98 +377,76 @@ class agwebui:
             name="agwebui-flush",
         ).start()
 
-        with sigterm_as_exit("agwebui") as sigterm_received:
-            execution_status = "completed"
-            workload_completed_at = None
+        execution_status = "completed"
+        workload_completed_at = None
+        try:
+            _active = ui
+            get_orchestrator().data_logger.record_event(
+                "workload_started",
+                {"task": getattr(fn, "__name__", "workload")},
+                name="webui",
+                object="agwebui",
+                flush=True,
+            )
+            with agprof.workload(out_dir=profile_dir):
+                try:
+                    fn(*args, **kwargs)
+                except Exception:
+                    execution_status = "failed"
+                    raise
+                except BaseException:
+                    execution_status = "cancelled"
+                    raise
+                finally:
+                    # Record the workload boundary before profiler finalization starts.
+                    workload_completed_at = time.time()
+                    try:
+                        get_orchestrator().data_logger.record_event(
+                            "workload_completed",
+                            {
+                                "status": "cancelled"
+                                if sigterm_received.is_set()
+                                else execution_status
+                            },
+                            name="webui",
+                            object="agwebui",
+                            flush=True,
+                        )
+                    except Exception as _e:
+                        print(f"[agwebui] WARNING: failed to emit workload_completed: {_e}")
+        except Exception:
+            execution_status = "failed"
+            import traceback
+
+            traceback.print_exc()
+        except BaseException:
+            execution_status = "cancelled"
+            raise
+        finally:
+            command_stop.set()
             try:
+                done = {"status": "cancelled" if sigterm_received.is_set() else execution_status}
+                if workload_completed_at is not None:
+                    # Preserve the boundary if the completion event could not be recorded.
+                    done["finalization_seconds"] = max(0.0, time.time() - workload_completed_at)
                 get_orchestrator().data_logger.record_event(
-                    "workload_started",
-                    {"task": getattr(fn, "__name__", "workload")},
+                    "done",
+                    done,
                     name="webui",
                     object="agwebui",
+                    update_latest_snapshot=True,
                     flush=True,
                 )
-                with agprof.workload(out_dir=profile_dir):
-                    try:
-                        fn(*args, **kwargs)
-                    except Exception:
-                        execution_status = "failed"
-                        raise
-                    except BaseException:
-                        execution_status = "cancelled"
-                        raise
-                    finally:
-                        # Callback return is the automatic wall-clock boundary.
-                        # Record it before the profiler context exits: trace
-                        # export, summaries and telemetry flushing that follow
-                        # are not workload time. It reports that the callback
-                        # ended and how, never whether the task succeeded.
-                        workload_completed_at = time.time()
-                        try:
-                            get_orchestrator().data_logger.record_event(
-                                "workload_completed",
-                                {
-                                    "status": "cancelled"
-                                    if sigterm_received.is_set()
-                                    else execution_status
-                                },
-                                name="webui",
-                                object="agwebui",
-                                flush=True,
-                            )
-                        except Exception as _e:
-                            print(f"[agwebui] WARNING: failed to emit workload_completed: {_e}")
-            except Exception:
-                execution_status = "failed"
-                import traceback
+            except Exception as _e:
+                print(f"[agwebui] WARNING: failed to emit done event: {_e}")
+            _active = None
 
-                traceback.print_exc()
-            except BaseException:
-                execution_status = "cancelled"
-                raise
-            finally:
-                command_stop.set()
+            if linger and not sigterm_received.is_set():
+                print(
+                    f"[agwebui] Done — dashboard still at http://localhost:{port}  (Ctrl+C to exit)",
+                    flush=True,
+                )
                 try:
-                    from ...orchestrator import get_orchestrator
-
-                    done = {
-                        "status": "cancelled" if sigterm_received.is_set() else execution_status
-                    }
-                    if workload_completed_at is not None:
-                        # Keeps the boundary recoverable if the event above was
-                        # lost or profiler cleanup failed.
-                        done["finalization_seconds"] = max(0.0, time.time() - workload_completed_at)
-                    get_orchestrator().data_logger.record_event(
-                        "done",
-                        done,
-                        name="webui",
-                        object="agwebui",
-                        update_latest_snapshot=True,
-                        flush=True,
-                    )
-                except Exception as _e:
-                    print(f"[agwebui] WARNING: failed to emit done event: {_e}")
-                _active = None
-
-                # Skip lingering if we're already unwinding from a SIGTERM --
-                # the caller asked this process to exit, not to keep serving
-                # the dashboard until a *second* signal (Ctrl+C) arrives.
-                if linger and not sigterm_received.is_set():
-                    print(
-                        f"[agwebui] Done — dashboard still at http://localhost:{port}  (Ctrl+C to exit)",
-                        flush=True,
-                    )
-                    try:
-                        while True:
-                            time.sleep(1)
-                    except KeyboardInterrupt:
-                        pass
-
-                if ui._server_proc is not None:
-                    ui._server_proc.terminate()
-                    try:
-                        ui._server_proc.wait(timeout=5)
-                    except Exception as _e:
-                        print(f"[agwebui] WARNING: server process did not exit cleanly: {_e}")
-                    if ui._server_log is not None:
-                        ui._server_log.close()
+                    threading.Event().wait()
+                except KeyboardInterrupt:
+                    pass
