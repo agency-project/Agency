@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable
 
 import cloudpickle
 
+from ..harness.daemon_exec import SANDBOX_EXEC_EVENT_TYPE
 from ..harness.protocol import (
     HarnessAttemptRequest,
     HarnessAttemptResult,
@@ -294,6 +295,9 @@ class AgentEngine:
         runtime = self._build_plugin_runtime(skill, sandbox, request_id)
         self._plugin_runtime = runtime
         outcome = "error"
+        set_recorder = getattr(sandbox, "set_exec_recorder", None)
+        if set_recorder is not None:
+            set_recorder(self._record_sandbox_exec)
         try:
             result = self._execute_harness_with_services(
                 context,
@@ -313,11 +317,22 @@ class AgentEngine:
             return result
         finally:
             self._plugin_runtime = None
+            if set_recorder is not None:
+                set_recorder(None)
             if runtime is not None:
                 try:
                     runtime.detach()
                 finally:
                     runtime.agent_end(outcome)
+
+    def _record_sandbox_exec(self, record: dict) -> None:
+        """Write the record of a command run in the sandbox that the harness daemon did not
+        report itself (the commands before the daemon exists and the ones that fell back)."""
+        self._agent.data_logger.record_event(
+            type=SANDBOX_EXEC_EVENT_TYPE,
+            payload={**record, **({"request_id": self._request_id} if self._request_id else {})},
+            print_to_terminal=False,
+        )
 
     def _execute_harness_with_services(
         self,

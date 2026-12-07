@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, ClassVar
 
 from . import _gpu_scope_exec, pid_diagnostics
+from .daemon_exec import DaemonExecTransport, container_exec_only
 from .gpu_scope import hidden_gpu_device_paths
 
 from ..configs.agconfig import agconfig as agconfig_cls
@@ -179,6 +180,18 @@ class agsandbox_backend(AgSandboxBackendFields):
     # for the day a backend-specific field with no safe default is added.
     _REQUIRED_FIELDS_BY_BACKEND: "ClassVar[dict[str, tuple[str, ...]]]" = {}
 
+    # Receives the record of every command run in the sandbox that the harness daemon did not
+    # report itself; set by the engine for the length of a run.
+    exec_recorder: "Callable[[dict], None] | None" = None
+
+    @property
+    def exec_transport(self) -> DaemonExecTransport:
+        """Chooses between the harness daemon and the backend's own exec for each command."""
+        transport = self.__dict__.get("_exec_transport")
+        if transport is None:
+            transport = self.__dict__.setdefault("_exec_transport", DaemonExecTransport(self))
+        return transport
+
     def __getstate__(self) -> dict:
         # A backend may be serialized and re-created in a worker process (the
         # workspace lives on disk / in the runtime, so the copy re-attaches to
@@ -186,6 +199,8 @@ class agsandbox_backend(AgSandboxBackendFields):
         # unpicklable; the copy starts with fresh ones.
         state = self.__dict__.copy()
         state.pop("_real_gpu_lock", None)
+        state.pop("_exec_transport", None)
+        state.pop("exec_recorder", None)
         state["_real_gpu_idle_thread"] = None
         return state
 
@@ -336,8 +351,10 @@ class agsandbox_backend(AgSandboxBackendFields):
 
     def _read_proc_table(self, script: str, timeout: int) -> "tuple[str, int]":
         """Run a pure /proc-reading script and return (output, rc);
-        overridden by `_ChrootBackend` for the host /proc."""
-        return self._container_exec(script, timeout=timeout, shell="sh")
+        overridden by `_ChrootBackend` for the host /proc. Liveness checks must work when the
+        harness daemon does not, so this never goes through it."""
+        with container_exec_only():
+            return self._container_exec(script, timeout=timeout, shell="sh")
 
     def _exec_with_pid_tracking(
         self, env_export: str, cmd: str, workdir: str, timeout: int
@@ -386,7 +403,7 @@ class agsandbox_backend(AgSandboxBackendFields):
             f"printf '\\n{_BGPIDS_MARKER}%s' \"$__AGENCY_BGPIDS\"\n"
             f"exit $__AGENCY_RC"
         )
-        return self._container_exec(wrapped, workdir=workdir, timeout=timeout)
+        return self._container_exec(wrapped, workdir=workdir, timeout=timeout, record_command=cmd)
 
     def exec(
         self,

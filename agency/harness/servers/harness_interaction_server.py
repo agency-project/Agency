@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import os
 import time
@@ -11,10 +12,14 @@ from pathlib import Path
 from typing import Callable
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from ..daemon_exec import EXEC_TOKEN_HEADER, ExecService
 from ..protocol import HarnessAttemptRequest, HarnessAttemptResult, PromptPayload
+
+# Longer than the host's idle connection expiry, so the host always drops an idle connection first.
+_KEEP_ALIVE_TIMEOUT_S = 60
 
 
 def _unlink_socket(path: Path) -> None:
@@ -27,6 +32,20 @@ def _unlink_socket(path: Path) -> None:
     path.unlink()
 
 
+def _exec_request_problem(payload: dict) -> "str | None":
+    """What is wrong with an exec request body, or None."""
+    for key in ("command", "workdir", "shell"):
+        if not isinstance(payload.get(key), str) or not payload[key]:
+            return f"{key} must be a non-empty string"
+    timeout_s = payload.get("timeout_s")
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
+        return "timeout_s must be a positive number"
+    stdin = payload.get("stdin_b64")
+    if stdin is not None and not isinstance(stdin, str):
+        return "stdin_b64 must be a string or null"
+    return None
+
+
 class HarnessInteractionServer:
     def __init__(
         self,
@@ -36,6 +55,7 @@ class HarnessInteractionServer:
         control_handler: "Callable[..., dict | None] | None" = None,
         observation_handler: "Callable[[str], dict] | None" = None,
         redirect_handler: "Callable[[str, str], bool] | None" = None,
+        exec_service: "ExecService | None" = None,
         startup_timeout_s: float = 10.0,
         shutdown_timeout_s: float = 10.0,
     ) -> None:
@@ -44,6 +64,7 @@ class HarnessInteractionServer:
         self._control_handler = control_handler
         self._observation_handler = observation_handler
         self._redirect_handler = redirect_handler
+        self._exec_service = exec_service
         self._startup_timeout_s = startup_timeout_s
         self._shutdown_timeout_s = shutdown_timeout_s
         self._server: "uvicorn.Server | None" = None
@@ -80,6 +101,19 @@ class HarnessInteractionServer:
                 syscall_hooked_names=payload.get("syscall_hooked_names"),
             )
             return JSONResponse(asdict(self._attempt_handler(request)))
+
+        @app.post("/exec")
+        async def _exec(payload: dict, request: Request) -> JSONResponse:
+            service = self._exec_service
+            if service is None:
+                return JSONResponse({"error": "exec unavailable"}, status_code=503)
+            if not service.token_matches(request.headers.get(EXEC_TOKEN_HEADER)):
+                return JSONResponse({"error": "invalid exec token"}, status_code=401)
+            problem = _exec_request_problem(payload)
+            if problem is not None:
+                return JSONResponse({"error": problem}, status_code=400)
+            loop = asyncio.get_running_loop()
+            return JSONResponse(await loop.run_in_executor(service.workers, service.run, payload))
 
         @app.post("/redirect")
         def _redirect(payload: dict) -> JSONResponse:
@@ -178,7 +212,12 @@ class HarnessInteractionServer:
         socket_path.parent.mkdir(parents=True, exist_ok=True)
         _unlink_socket(socket_path)
         server = uvicorn.Server(
-            uvicorn.Config(self.build_app(), uds=self.uds_path, log_level="warning")
+            uvicorn.Config(
+                self.build_app(),
+                uds=self.uds_path,
+                log_level="warning",
+                timeout_keep_alive=_KEEP_ALIVE_TIMEOUT_S,
+            )
         )
         self._server = server
         self._server_thread = threading.Thread(

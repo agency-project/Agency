@@ -28,9 +28,11 @@ dependency-free (no `agency` import) check-and-pip-install script ahead of
 from __future__ import annotations
 
 import json
+import os
+import secrets
 import shlex
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -41,7 +43,9 @@ from ..utils.agutil import (
     validate_uds_path,
 )
 from ..harness.daemon import _REQUIRED_HARNESS_PACKAGES
+from ..harness.daemon_exec import ORIGINAL_PATH_VARIABLE, ORIGINAL_PYTHONPATH_VARIABLE
 from ..harness.executable import HARNESS_PATH, resolve_harness_binary
+from ..sandbox.daemon_exec import container_exec_only
 from .clients import HarnessInteractionClient
 
 if TYPE_CHECKING:
@@ -70,6 +74,8 @@ class DaemonHandle:
     container_host_uds_path: str
     container_sandbox_uds_path: str
     engine_name: str
+    # Authorizes exec commands sent to the daemon; empty when the daemon serves none.
+    exec_token: str = field(default="", repr=False)
 
     def client(self, timeout_s: "float | None" = 300.0) -> HarnessInteractionClient:
         return HarnessInteractionClient(self.sandbox_uds_path, timeout_s=timeout_s)
@@ -98,6 +104,9 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
     # inside the detached daemon where the error would only reach its log.
     agconfig.sandbox.validate_env_vars()
     agconfig.sandbox.validate_harness_api_ports()
+    limit = agconfig.sandbox.exec_report_output_max_bytes
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("sandbox.exec_report_output_max_bytes must be an integer, 0 or more")
     # The daemon needs harness/ptrace knobs, not host credentials or live
     # Python objects. Keeping this allow-list narrow also keeps secrets out
     # of the detached process command line.
@@ -120,6 +129,7 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
             "harness_python_path": agconfig.sandbox.harness_python_path,
             "env_vars": dict(agconfig.sandbox.env_vars),
             "harness_api_ports": list(agconfig.sandbox.harness_api_ports),
+            "exec_report_output_max_bytes": agconfig.sandbox.exec_report_output_max_bytes,
         },
     }
     if (
@@ -291,6 +301,27 @@ def _register_cpu_pinning(sandbox, handle) -> None:
     register(deliver)
 
 
+def _exec_token_file(sandbox_socket: Path) -> Path:
+    return sandbox_socket.with_name(f"{sandbox_socket.name}.exec-token")
+
+
+def _write_exec_token_file(path: Path, token: str) -> None:
+    """Leave *token* where the daemon reads it at start, readable by its owner only. The host
+    removes the file once the daemon is ready (or has failed to start)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(token)
+
+
+def _register_exec_token(progress_source, handle: DaemonHandle) -> None:
+    """Tell this run's host interaction server which token the daemon reports commands with."""
+    register = getattr(progress_source, "register_exec_token", None)
+    if register is not None and handle.exec_token:
+        register(handle.exec_token)
+
+
 def _register_daemon(sandbox, handle):
     _register_cpu_pinning(sandbox, handle)
     # The daemon is infrastructure, not a user background job. Explicitly
@@ -423,9 +454,11 @@ def ensure_harness_daemon(
             raise ValueError(
                 "Cannot change the host socket path while the harness daemon is running"
             )
+        _register_exec_token(progress_source, existing)
         _register_daemon(sandbox, existing)
         return existing
 
+    serves_exec = bool(config.sandbox.daemon_exec_enabled) and not on_host
     handle = DaemonHandle(
         host_uds_path=str(host_path),
         sandbox_uds_path=str(sandbox_path),
@@ -438,6 +471,7 @@ def ensure_harness_daemon(
             else validate_uds_path(_container_socket_path(sandbox_path))
         ),
         engine_name=engine_name,
+        exec_token=secrets.token_hex(32) if serves_exec else "",
     )
     daemon_config = _daemon_config(config)
     pins_cpus = getattr(sandbox._backend, "cpu_pinning_is_fallback", None)
@@ -484,9 +518,16 @@ def ensure_harness_daemon(
         if shares_host_network and not config.sandbox.harness_api_ports
         else ""
     )
+    token_file = _exec_token_file(sandbox_path)
+    token_argument = (
+        f"--exec-token-file {shlex.quote(_container_socket_path(token_file))} "
+        if handle.exec_token
+        else ""
+    )
     daemon_cmd = (
         f"exec {shlex.quote(harness_python)} -m agency.harness.daemon "
         f"{port_argument}"
+        f"{token_argument}"
         f"--sandbox-uds {shlex.quote(handle.container_sandbox_uds_path)} "
         f"--host-uds {shlex.quote(handle.container_host_uds_path)} "
         f"--engine-name {shlex.quote(engine_name)} "
@@ -503,6 +544,9 @@ def ensure_harness_daemon(
     # redirect-only `exec` persists it only as a shell variable, per POSIX,
     # not into the process environment new child processes read from.
     command = (
+        f'export {ORIGINAL_PATH_VARIABLE}="$PATH"; '
+        f'if [ -n "${{PYTHONPATH+x}}" ]; then '
+        f'export {ORIGINAL_PYTHONPATH_VARIABLE}="$PYTHONPATH"; fi; '
         f"export PATH={HARNESS_PATH} "
         f"PYTHONPATH={shlex.quote(AGENCY_PACKAGE_CONTAINER_MOUNT)}; "
         f"exec > {shlex.quote(log_path)} 2>&1; "
@@ -513,7 +557,14 @@ def ensure_harness_daemon(
         progress_source.bootstrap_failure = (
             None  # a failure from an earlier launch must not abort this one
         )
-    sandbox.exec_detached(command, workdir="/workspace")
+    if handle.exec_token:
+        _write_exec_token_file(token_file, handle.exec_token)
+        _register_exec_token(progress_source, handle)
+    try:
+        sandbox.exec_detached(command, workdir="/workspace")
+    except BaseException:
+        token_file.unlink(missing_ok=True)
+        raise
 
     deadline = time.monotonic() + timeout_s
     last_seen_ping_ts = None
@@ -524,6 +575,7 @@ def ensure_harness_daemon(
     try:
         while time.monotonic() < deadline:
             if _is_ready(handle, client=poll_client):
+                token_file.unlink(missing_ok=True)
                 _register_daemon(sandbox, handle)
                 handles[engine_name] = handle
                 return handle
@@ -538,12 +590,15 @@ def ensure_harness_daemon(
             time.sleep(_READY_POLL_INTERVAL_S)
     finally:
         poll_client.close()
+        token_file.unlink(missing_ok=True)
 
     try:
-        log_tail, _ = sandbox.exec(
-            f"tail -c 4000 {shlex.quote(log_path)} 2>/dev/null",
-            timeout=10,
-        )
+        # Not through the daemon, which is the thing that failed to start.
+        with container_exec_only():
+            log_tail, _ = sandbox.exec(
+                f"tail -c 4000 {shlex.quote(log_path)} 2>/dev/null",
+                timeout=10,
+            )
     except Exception as exc:
         log_tail = f"could not read daemon log: {exc}"
     raise RuntimeError(

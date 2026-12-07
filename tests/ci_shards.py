@@ -51,6 +51,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
     "sandbox_backends": [
         "tests/sandbox/test_container_backends.py",
         "tests/sandbox/test_cpu_controller_probe.py",
+        "tests/sandbox/test_daemon_exec_transport.py",
         "tests/sandbox/test_gpu_scope.py",
         "tests/sandbox/test_gpu_scope_exec_helper.py",
         "tests/sandbox/test_layer_squash.py",
@@ -85,6 +86,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
     "harness_ptrace_daemon_mcp_time_control": [
         "tests/harness/test_agproxy_ptrace.py",
         "tests/harness/test_daemon.py",
+        "tests/harness/test_daemon_exec.py",
         "tests/harness/test_connection_outcome_linux.py",
         "tests/harness/test_mcp_tool_listing.py",
         "tests/harness/test_executable.py",

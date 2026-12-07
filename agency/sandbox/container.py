@@ -50,6 +50,7 @@ from ..utils.agutil import (
     detect_gpus,
 )
 from .base import AgSandboxBackendFields, agsandbox_backend, run_with_unkillable_child_grace
+from .daemon_exec import container_exec_only
 from .gpu_scope import gpu_scoping_applies
 from ._layer_squash import (
     merge_layer_tars,
@@ -1522,11 +1523,28 @@ class _ContainerBackendBase(agsandbox_backend):
         timeout: int = AgSandboxBackendFields.DEFAULT_EXEC_TIMEOUT_S,
         stdin: bytes | None = None,
         shell: str = "bash",
+        *,
+        record_command: "str | None" = None,
     ) -> tuple[str, int]:
-        """Run a raw shell command inside the container."""
-        self._ensure_started()
-        return self._container_exec_started(
-            sh_cmd, workdir=workdir, timeout=timeout, stdin=stdin, shell=shell
+        """Run a raw shell command inside the container: through the harness daemon when it can
+        be reached (which proves the container is up, so no inspect call is made), else through
+        the container runtime."""
+
+        def through_the_runtime() -> tuple[str, int]:
+            self._ensure_started()
+            return self._container_exec_started(
+                sh_cmd, workdir=workdir, timeout=timeout, stdin=stdin, shell=shell
+            )
+
+        return self.exec_transport.run(
+            sh_cmd,
+            workdir,
+            timeout,
+            stdin,
+            shell,
+            fallback=through_the_runtime,
+            fallback_transport=f"{self._runtime}_exec",
+            record_command=record_command,
         )
 
     def _container_exec_started(
@@ -2382,11 +2400,12 @@ class _ContainerBackendBase(agsandbox_backend):
             if self._watched_pids:
                 pids = " ".join(str(p) for p in self._watched_pids)
                 try:
-                    self._container_exec(
-                        f"kill {pids} 2>/dev/null; true",
-                        timeout=self._agconfig.sandbox.exec_quick_timeout_s,
-                        shell="sh",
-                    )
+                    with container_exec_only():
+                        self._container_exec(
+                            f"kill {pids} 2>/dev/null; true",
+                            timeout=self._agconfig.sandbox.exec_quick_timeout_s,
+                            shell="sh",
+                        )
                 except Exception as _e:
                     # DATACOLLECTOR: append, agname=self._name -- best-effort courtesy signal, low priority.
                     print(
@@ -2413,11 +2432,12 @@ class _ContainerBackendBase(agsandbox_backend):
             if self._watched_pids:
                 pids = " ".join(str(p) for p in self._watched_pids)
                 try:
-                    self._container_exec(
-                        f"kill {pids} 2>/dev/null; true",
-                        timeout=self._agconfig.sandbox.exec_quick_timeout_s,
-                        shell="sh",
-                    )
+                    with container_exec_only():
+                        self._container_exec(
+                            f"kill {pids} 2>/dev/null; true",
+                            timeout=self._agconfig.sandbox.exec_quick_timeout_s,
+                            shell="sh",
+                        )
                 except Exception as _e:
                     # DATACOLLECTOR: append, agname via container_name -- best-effort courtesy signal, low priority.
                     print(
