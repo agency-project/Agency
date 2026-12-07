@@ -33,6 +33,9 @@ if TYPE_CHECKING:
 
 # Pinged by the daemon and its bootstrap before any attempt token exists.
 _DAEMON_PING_PATH = "/interaction/daemon_ping"
+# Reported by the daemon after each command it runs, also between attempts; authenticated by the
+# route itself with the exec token.
+_SANDBOX_EXEC_REPORT_PATH = "/interaction/record_sandbox_exec"
 
 
 class _AttemptFenceMiddleware:
@@ -52,7 +55,7 @@ class _AttemptFenceMiddleware:
             await self._app(scope, receive, send)
             return
 
-        if scope["path"] == _DAEMON_PING_PATH:
+        if scope["path"] in (_DAEMON_PING_PATH, _SANDBOX_EXEC_REPORT_PATH):
             await self._app(scope, receive, send)
             return
 

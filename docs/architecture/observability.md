@@ -28,6 +28,12 @@ flowchart LR
     finalize --> artifacts[Summary and trace files]
 ```
 
+## Commands run in the sandbox
+
+Each command the host runs in a sandbox is one `sandbox_exec` event of the agent's logger, written once, whichever transport ran it. The harness daemon reports the commands it ran; the host records the commands that went through the container runtime or a new jail (before the daemon starts, or while it is unreachable). Fields: `exec_id` (unique per command), `command`, `workdir`, `shell`, `returncode`, `started_at`, `duration_s`, `transport` (`harness_daemon`, `docker_exec`, `podman_exec` or `chroot_jail`), `stdin_bytes` (input is counted, not kept), `timeout_s`, `output`, and the sizes `command_total_bytes`, `output_total_bytes` and `output_truncated_bytes`. `command` and `output` are cut at `sandboxconfig.exec_report_output_max_bytes`; a cut output ends with a line naming the bytes not recorded and the full size. The event is not printed to the terminal, and the environment variables a command was given are not recorded. A daemon that cannot reach the host drops its report after three tries, so the log can lack the commands run while the host was unreachable.
+
+The trajectory view reads only the event types it knows and ignores this one; the events API returns it with the other events.
+
 ## Session ownership
 
 `agprof` maintains one active profiling session. Explicit session boundaries or workload/process wrappers own start and stop. Stopping sampling and closing open intervals allows summary and trace generation. Background work must be joined inside a workload boundary if its execution should be included. Host spans, sandbox reports and process/cgroup counters provide different views of the same run.

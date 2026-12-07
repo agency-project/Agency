@@ -149,6 +149,8 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 | `flags` | `list[str]` | `fresh list()` |
 | `gpu_passthrough` | `bool` | `True` |
 | `harness_python_path` | `str &#124; None` | `None` |
+| `daemon_exec_enabled` | `bool` | `True` |
+| `exec_report_output_max_bytes` | `int` | `8192` |
 | `backend` | `str` | `'auto'` |
 | `chroot_copy_filesystem_template` | `bool` | `False` |
 | `chroot_pin_cpus_without_cgroup` | `bool` | `True` |
