@@ -43,6 +43,9 @@ def _exec_request_problem(payload: dict) -> "str | None":
     stdin = payload.get("stdin_b64")
     if stdin is not None and not isinstance(stdin, str):
         return "stdin_b64 must be a string or null"
+    marker = payload.get("report_output_end_marker")
+    if marker is not None and not isinstance(marker, str):
+        return "report_output_end_marker must be a string or null"
     return None
 
 

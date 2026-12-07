@@ -384,6 +384,41 @@ def test_a_recorder_that_fails_does_not_change_the_result():
     assert run(transport, "echo x", Fallback("kept", 7)) == ("kept", 7)
 
 
+def test_the_end_marker_a_wrapper_appends_is_left_out_of_the_record_but_not_of_the_result():
+    backend = backend_with()
+    recorded = []
+    backend.exec_recorder = recorded.append
+    transport = DaemonExecTransport(backend)
+    wrapped = "own output\n\n__END__:1 2"
+    result = run(transport, "echo x", Fallback(wrapped, 0), record_output_end_marker="\n__END__")
+    assert result == (wrapped, 0)
+    assert recorded[0]["output"] == "own output\n"
+
+
+def test_the_end_marker_is_sent_to_the_daemon_which_reports_without_it(daemon):
+    transport = DaemonExecTransport(backend_with(daemon.handle()))
+    output, _ = run(
+        transport,
+        "echo own; printf '\\n__END__:9'",
+        record_output_end_marker="\n__END__",
+    )
+    assert output == "own\n\n__END__:9"
+    assert daemon.reports.wait_for_count(1)
+    assert daemon.reports[0]["output"] == "own\n"
+
+
+def test_a_command_the_daemon_may_not_run_goes_to_the_runtime_and_is_recorded(daemon):
+    backend = backend_with(daemon.handle())
+    recorded = []
+    backend.exec_recorder = recorded.append
+    transport = DaemonExecTransport(backend)
+    fallback = Fallback("from the runtime\n", 0)
+    assert run(transport, "echo x", fallback, daemon_allowed=False)[0] == "from the runtime\n"
+    assert fallback.calls == 1 and daemon.reports == []
+    assert transport.counts == {"docker_exec": 1}
+    assert recorded[0]["command"] == "echo x" and recorded[0]["transport"] == "docker_exec"
+
+
 def test_a_long_output_is_cut_in_the_record_of_a_fallback_command_and_says_so():
     backend = backend_with(exec_report_output_max_bytes=16)
     recorded = []

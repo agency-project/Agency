@@ -1153,6 +1153,7 @@ class _ChrootBackend(agsandbox_backend):
         shell: str = "bash",
         *,
         record_command: "str | None" = None,
+        record_output_end_marker: "str | None" = None,
     ) -> tuple[str, int]:
         """Run a raw shell command inside the chroot jail: through the harness daemon, which
         already runs in the jail, when it can be reached, else in a jail of its own."""
@@ -1175,6 +1176,7 @@ class _ChrootBackend(agsandbox_backend):
             daemon_command=f"cd {shlex.quote(workdir)} 2>/dev/null; {sh_cmd}",
             daemon_workdir="/",
             record_command=record_command,
+            record_output_end_marker=record_output_end_marker,
         )
 
     def _container_exec_detached(
@@ -1242,9 +1244,12 @@ class _ChrootBackend(agsandbox_backend):
         self, env_export: str, cmd: str, workdir: str, timeout: int, *, every_gpu: bool = False
     ) -> "tuple[str, int]":
         """Run *cmd* in a jail, or, when no GPU device node exists to scope and the command is
-        not one that starts a daemon, through the harness daemon that already runs in one."""
-        if every_gpu or every_gpu_device_path():
-            return self._exec_in_new_jail(env_export, cmd, workdir, timeout, every_gpu=every_gpu)
+        not one that starts a daemon, through the harness daemon that already runs in one.
+        Where GPU nodes exist the command still gets a jail of its own, scoped to its GPUs, and
+        is recorded like any other."""
+        if every_gpu:
+            return self._exec_in_new_jail(env_export, cmd, workdir, timeout, every_gpu=True)
+        daemon_allowed = not every_gpu_device_path()
         inner_cmd = f"cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
         # The output goes to a file, as in a new jail, so a backgrounded descendant that keeps
         # the pipe open does not hold the call.
@@ -1268,6 +1273,7 @@ class _ChrootBackend(agsandbox_backend):
             daemon_workdir="/",
             record_command=cmd,
             on_process_group=self._invocation_pgids.add,
+            daemon_allowed=daemon_allowed,
         )
 
     def _exec_in_new_jail(

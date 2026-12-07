@@ -403,7 +403,13 @@ class agsandbox_backend(AgSandboxBackendFields):
             f"printf '\\n{_BGPIDS_MARKER}%s' \"$__AGENCY_BGPIDS\"\n"
             f"exit $__AGENCY_RC"
         )
-        return self._container_exec(wrapped, workdir=workdir, timeout=timeout, record_command=cmd)
+        return self._container_exec(
+            wrapped,
+            workdir=workdir,
+            timeout=timeout,
+            record_command=cmd,
+            record_output_end_marker=f"\n{_BGPIDS_MARKER}",
+        )
 
     def exec(
         self,

@@ -90,6 +90,15 @@ def build_exec_record(
     }
 
 
+def output_before_marker(output: bytes, marker: "str | None") -> bytes:
+    """*output* up to the last *marker*, which the caller's wrapper script appends after the
+    command's own output; all of it when there is no marker or none is found."""
+    if not marker:
+        return output
+    position = output.rfind(marker.encode("utf-8", errors="replace"))
+    return output if position < 0 else output[:position]
+
+
 def exec_environment(base: Mapping[str, str]) -> "dict[str, str]":
     """*base* (the daemon's environment) with PATH and PYTHONPATH as they were before the daemon's
     launch changed them, and the launch's own bookkeeping variables removed."""
@@ -205,6 +214,9 @@ class ExecService:
             command, workdir, shell, timeout_s, stdin, exec_environment(self._environment())
         )
         duration_s = time.monotonic() - started
+        reported_output = output_before_marker(
+            outcome.output, request.get("report_output_end_marker")
+        )
         self._submit_report(
             build_exec_record(
                 exec_id=request.get("exec_id") or uuid.uuid4().hex,
@@ -215,7 +227,7 @@ class ExecService:
                 started_at=started_at,
                 duration_s=duration_s,
                 transport=TRANSPORT_HARNESS_DAEMON,
-                output=outcome.output,
+                output=reported_output,
                 maximum_output_bytes=self._maximum_output_bytes,
                 stdin_bytes=len(stdin) if stdin is not None else 0,
                 timeout_s=timeout_s,
@@ -295,5 +307,6 @@ __all__ = [
     "bounded_output",
     "build_exec_record",
     "exec_environment",
+    "output_before_marker",
     "run_command",
 ]

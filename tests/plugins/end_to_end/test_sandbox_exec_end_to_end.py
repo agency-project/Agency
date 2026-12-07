@@ -4,6 +4,7 @@ loses a response, and that a process the daemon traces cannot reach the daemon's
 
 from __future__ import annotations
 
+import json
 import textwrap
 
 import pytest
@@ -12,6 +13,7 @@ from agency.engine.host_servers.host_interaction_server import HostInteractionSe
 from agency.harness.daemon_exec import SANDBOX_EXEC_EVENT_TYPE, TRANSPORT_HARNESS_DAEMON
 from agency.plugin_infra import Plugin, observe_event, sandbox_engine_start
 from agency.sandbox.daemon_exec import container_exec_only
+from agency.sandbox.gpu_scope import every_gpu_device_path
 from tests.arrival_waits import Arrivals
 from tests.plugins.end_to_end.real_run import (
     FINAL_ANSWER,
@@ -33,12 +35,36 @@ COMMAND_AFTER_DAEMON = "echo after_the_daemon_started; exit 3"
 COMMAND_WITH_LONG_OUTPUT = "head -c 20000 /dev/zero | tr '\\0' x"
 LOST_RESPONSE_LOG = "/tmp/sandbox_exec_lost_response.log"
 COMMAND_WITH_LOST_RESPONSE = f"echo ran >> {LOST_RESPONSE_LOG}; echo visible_in_the_report"
+COMMAND_TO_READ_LOST_RESPONSE_LOG = f"cat {LOST_RESPONSE_LOG}"
 COMMAND_WITH_FAILING_REPORT = "echo report_will_fail; exit 6"
+COMMAND_THROUGH_DAEMON = "echo through_the_daemon"
+COMMAND_PRINTING_ENVIRONMENT = "env | sort"
 DAEMON_OUTPUT_CAP_BYTES = 8192
 
 
 def fallback_transport_of(sandbox: str) -> str:
     return f"{sandbox}_exec" if sandbox in CONTAINER_SANDBOXES else "chroot_jail"
+
+
+def daemon_serves_host_commands(sandbox: str) -> bool:
+    """A chroot jail on a host with GPU device nodes gives each host command a jail of its own,
+    scoped to its GPUs, so the harness daemon does not run them."""
+    return not (sandbox == "chroot" and every_gpu_device_path())
+
+
+def transport_once_the_daemon_is_up(sandbox: str) -> str:
+    return (
+        TRANSPORT_HARNESS_DAEMON
+        if daemon_serves_host_commands(sandbox)
+        else fallback_transport_of(sandbox)
+    )
+
+
+@pytest.fixture
+def daemon_serving_sandbox(product_sandbox):
+    if not daemon_serves_host_commands(product_sandbox):
+        pytest.skip("host commands do not go through the harness daemon on a chroot with GPU nodes")
+    return product_sandbox
 
 
 def one_turn_then_answer(index, request):
@@ -107,17 +133,35 @@ class HostCommands(Plugin):
             self.failures.append(error)
 
 
+def without_trailing_newlines(result):
+    """A returned ``(output, status)`` with the output's trailing newlines removed: the container
+    sandboxes strip them from what they return, a chroot jail returns the output as it was."""
+    output, returncode = result
+    return output.rstrip("\n"), returncode
+
+
+def exec_during_the_run(sandbox, command, **keywords):
+    """Run a host command from a thread other than the engine's: the engine holds the sandbox
+    object's lock for the whole run, so the call goes to its backend."""
+    return sandbox._backend.exec(command, **keywords)
+
+
 def run_plain(command):
     def step(plugin, context):
-        plugin.results[command] = context.run.sandbox.exec(command, workdir="/", timeout=60)
+        plugin.results[command] = exec_during_the_run(
+            context.run.sandbox, command, workdir="/", timeout=60
+        )
 
     return step
 
 
-def run_plain_and_wait_for_the_report(command, host_reports):
+def run_plain_and_wait_for_the_report(command, host_reports, sandbox):
     def step(plugin, context):
         run_plain(command)(plugin, context)
-        assert host_reports.wait_for_match(lambda reported: reported == command, REPORT_DEADLINE_S)
+        if daemon_serves_host_commands(sandbox):
+            assert host_reports.wait_for_match(
+                lambda reported: reported == command, REPORT_DEADLINE_S
+            )
 
     return step
 
@@ -138,8 +182,10 @@ def test_every_host_command_is_recorded_once_with_the_transport_that_ran_it(
     plugin = HostCommands(
         before=[COMMAND_BEFORE_DAEMON],
         at_first_turn=[
-            run_plain_and_wait_for_the_report(COMMAND_AFTER_DAEMON, host_reports),
-            run_plain_and_wait_for_the_report(COMMAND_WITH_LONG_OUTPUT, host_reports),
+            run_plain_and_wait_for_the_report(COMMAND_AFTER_DAEMON, host_reports, product_sandbox),
+            run_plain_and_wait_for_the_report(
+                COMMAND_WITH_LONG_OUTPUT, host_reports, product_sandbox
+            ),
         ],
     )
     with real_agent(tmp_path, monkeypatch, product_sandbox, golden_image, model) as agent:
@@ -147,21 +193,29 @@ def test_every_host_command_is_recorded_once_with_the_transport_that_ran_it(
         assert result.to_dict() == {"answer": FINAL_ANSWER}
         assert plugin.failures == []
         fallback = fallback_transport_of(product_sandbox)
+        serving = transport_once_the_daemon_is_up(product_sandbox)
 
-        assert plugin.results[COMMAND_BEFORE_DAEMON] == ("before_the_daemon_exists\n", 4)
+        # The returned output has its trailing newlines stripped; the recorded one is the raw output.
+        assert without_trailing_newlines(plugin.results[COMMAND_BEFORE_DAEMON]) == (
+            "before_the_daemon_exists",
+            4,
+        )
         (before,) = rows_of(agent, COMMAND_BEFORE_DAEMON)
         assert before["transport"] == fallback
         assert before["returncode"] == 4 and before["output"] == "before_the_daemon_exists\n"
         assert before["workdir"] == "/" and before["duration_s"] >= 0
 
-        assert plugin.results[COMMAND_AFTER_DAEMON] == ("after_the_daemon_started\n", 3)
+        assert without_trailing_newlines(plugin.results[COMMAND_AFTER_DAEMON]) == (
+            "after_the_daemon_started",
+            3,
+        )
         (after,) = rows_of(agent, COMMAND_AFTER_DAEMON)
-        assert after["transport"] == TRANSPORT_HARNESS_DAEMON
+        assert after["transport"] == serving
         assert after["returncode"] == 3 and after["output"] == "after_the_daemon_started\n"
 
         assert len(plugin.results[COMMAND_WITH_LONG_OUTPUT][0]) == 20000
         (long_output,) = rows_of(agent, COMMAND_WITH_LONG_OUTPUT)
-        assert long_output["transport"] == TRANSPORT_HARNESS_DAEMON
+        assert long_output["transport"] == serving
         assert long_output["output_total_bytes"] == 20000
         assert long_output["output_truncated_bytes"] == 20000 - DAEMON_OUTPUT_CAP_BYTES
         assert CUT_MARKER in long_output["output"]
@@ -170,13 +224,16 @@ def test_every_host_command_is_recorded_once_with_the_transport_that_ran_it(
         rows = exec_rows(agent)
         assert len({row["exec_id"] for row in rows}) == len(rows)
         counts = agent.sandbox.exec_transport.counts
-        assert counts.get(fallback, 0) >= 1 and counts.get(TRANSPORT_HARNESS_DAEMON, 0) >= 2
+        assert counts.get(fallback, 0) >= 1
+        if serving == TRANSPORT_HARNESS_DAEMON:
+            assert counts.get(TRANSPORT_HARNESS_DAEMON, 0) >= 2
         assert {row["transport"] for row in rows} <= {fallback, TRANSPORT_HARNESS_DAEMON}
 
 
 def lose_the_next_response(host_reports):
     def step(plugin, context):
-        transport = context.run.sandbox.exec_transport
+        sandbox = context.run.sandbox
+        transport = sandbox.exec_transport
         client = transport._client(transport._usable_handle())
         post = client.post
 
@@ -186,13 +243,16 @@ def lose_the_next_response(host_reports):
 
         client.post = lossy
         try:
-            plugin.results[COMMAND_WITH_LOST_RESPONSE] = context.run.sandbox.exec(
-                COMMAND_WITH_LOST_RESPONSE, workdir="/", timeout=60
+            plugin.results[COMMAND_WITH_LOST_RESPONSE] = exec_during_the_run(
+                sandbox, COMMAND_WITH_LOST_RESPONSE, workdir="/", timeout=60
             )
         finally:
             client.post = post
         assert host_reports.wait_for_match(
             lambda reported: reported == COMMAND_WITH_LOST_RESPONSE, REPORT_DEADLINE_S
+        )
+        plugin.results[COMMAND_TO_READ_LOST_RESPONSE_LOG] = exec_during_the_run(
+            sandbox, COMMAND_TO_READ_LOST_RESPONSE_LOG, workdir="/", timeout=60
         )
 
     return step
@@ -200,11 +260,11 @@ def lose_the_next_response(host_reports):
 
 @pytest.mark.timeout(600)
 def test_a_lost_response_is_an_error_and_the_daemons_report_is_the_only_record(
-    tmp_path, monkeypatch, product_sandbox, golden_image, host_reports
+    tmp_path, monkeypatch, daemon_serving_sandbox, golden_image, host_reports
 ):
     model = ScriptedModel(one_turn_then_answer)
     plugin = HostCommands(at_first_turn=[lose_the_next_response(host_reports)])
-    with real_agent(tmp_path, monkeypatch, product_sandbox, golden_image, model) as agent:
+    with real_agent(tmp_path, monkeypatch, daemon_serving_sandbox, golden_image, model) as agent:
         run_to_completion(agent, make_skill(plugins=[plugin]))
         assert plugin.failures == []
         output, returncode = plugin.results[COMMAND_WITH_LOST_RESPONSE]
@@ -215,7 +275,7 @@ def test_a_lost_response_is_an_error_and_the_daemons_report_is_the_only_record(
         assert row["returncode"] == 0 and row["output"] == "visible_in_the_report\n"
 
         # The command was run once: the host did not run it again after the response was lost.
-        assert agent.sandbox.exec(f"cat {LOST_RESPONSE_LOG}")[0] == "ran\n"
+        assert plugin.results[COMMAND_TO_READ_LOST_RESPONSE_LOG] == ("ran", 0)
 
 
 def break_the_reports(refused_report_tokens):
@@ -236,69 +296,79 @@ def break_the_reports(refused_report_tokens):
 
 @pytest.mark.timeout(600)
 def test_a_report_the_host_refuses_does_not_change_the_result_of_the_command(
-    tmp_path, monkeypatch, product_sandbox, golden_image, refused_report_tokens
+    tmp_path, monkeypatch, daemon_serving_sandbox, golden_image, refused_report_tokens
 ):
     model = ScriptedModel(one_turn_then_answer)
     plugin = HostCommands(at_first_turn=[break_the_reports(refused_report_tokens)])
-    with real_agent(tmp_path, monkeypatch, product_sandbox, golden_image, model) as agent:
+    with real_agent(tmp_path, monkeypatch, daemon_serving_sandbox, golden_image, model) as agent:
         run_to_completion(agent, make_skill(plugins=[plugin]))
         assert plugin.failures == []
-        assert plugin.results[COMMAND_WITH_FAILING_REPORT] == ("report_will_fail\n", 6)
+        assert plugin.results[COMMAND_WITH_FAILING_REPORT] == ("report_will_fail", 6)
         assert rows_of(agent, COMMAND_WITH_FAILING_REPORT) == []
 
 
-def daemon_identity(sandbox):
-    (handle,) = sandbox._backend._agency_harness_daemon_handles.values()
-    with handle.client(timeout_s=10) as client:
-        return client.daemon_identity()
+def run_through_the_daemon(plugin, context):
+    sandbox = context.run.sandbox
+    counts = sandbox.exec_transport.counts
+    before = counts.get(TRANSPORT_HARNESS_DAEMON, 0)
+    plugin.results[COMMAND_THROUGH_DAEMON] = exec_during_the_run(
+        sandbox, COMMAND_THROUGH_DAEMON, timeout=60
+    )
+    assert counts[TRANSPORT_HARNESS_DAEMON] == before + 1
 
 
 @pytest.mark.timeout(600)
-def test_commands_use_the_daemon_once_it_is_up_and_fall_back_when_it_is_killed(
-    tmp_path, monkeypatch, product_sandbox, golden_image
+def test_commands_use_the_daemon_during_the_run_and_fall_back_once_it_has_stopped(
+    tmp_path, monkeypatch, daemon_serving_sandbox, golden_image
 ):
     model = ScriptedModel(one_turn_then_answer)
-    plugin = HostCommands(before=["echo before_the_daemon_exists"])
-    with real_agent(tmp_path, monkeypatch, product_sandbox, golden_image, model) as agent:
+    plugin = HostCommands(
+        before=["echo before_the_daemon_exists"], at_first_turn=[run_through_the_daemon]
+    )
+    with real_agent(tmp_path, monkeypatch, daemon_serving_sandbox, golden_image, model) as agent:
         run_to_completion(agent, make_skill(plugins=[plugin]))
+        assert plugin.failures == []
         sandbox = agent.sandbox
         counts = sandbox.exec_transport.counts
-        fallback = fallback_transport_of(product_sandbox)
+        fallback = fallback_transport_of(daemon_serving_sandbox)
         assert counts.get(fallback, 0) >= 1, "the commands before the daemon started fell back"
+        assert plugin.results[COMMAND_THROUGH_DAEMON] == ("through_the_daemon", 0)
 
-        daemon_before, fallback_before = counts.get(TRANSPORT_HARNESS_DAEMON, 0), counts[fallback]
-        assert sandbox.exec("echo through_the_daemon")[0] == "through_the_daemon\n"
-        assert counts[TRANSPORT_HARNESS_DAEMON] == daemon_before + 1
-        assert counts[fallback] == fallback_before
-
-        pid, _start_ticks = daemon_identity(sandbox)
-        with container_exec_only():
-            killed = sandbox.exec(f"kill -9 {pid}; tail --pid={pid} -f /dev/null; echo gone")
-        assert killed[0].endswith("gone\n"), killed
-
-        assert sandbox.exec("echo after_the_daemon_was_killed") == (
-            "after_the_daemon_was_killed\n",
-            0,
-        )
+        daemon_before, fallback_before = counts[TRANSPORT_HARNESS_DAEMON], counts[fallback]
+        assert sandbox.exec("echo after_the_daemon_stopped") == ("after_the_daemon_stopped", 0)
         assert counts[fallback] == fallback_before + 1
-        assert counts[TRANSPORT_HARNESS_DAEMON] == daemon_before + 1
+        assert counts[TRANSPORT_HARNESS_DAEMON] == daemon_before
+
+
+def compare_environments(plugin, context):
+    sandbox = context.run.sandbox
+    plugin.results["through the daemon"] = exec_during_the_run(
+        sandbox, COMMAND_PRINTING_ENVIRONMENT, timeout=60
+    )
+    with container_exec_only():
+        plugin.results["through the runtime"] = exec_during_the_run(
+            sandbox, COMMAND_PRINTING_ENVIRONMENT, timeout=60
+        )
 
 
 @pytest.mark.timeout(600)
 def test_a_command_sees_the_same_environment_through_the_daemon_as_through_the_runtime(
-    tmp_path, monkeypatch, product_sandbox, golden_image
+    tmp_path, monkeypatch, daemon_serving_sandbox, golden_image
 ):
     model = ScriptedModel(one_turn_then_answer)
-    with real_agent(tmp_path, monkeypatch, product_sandbox, golden_image, model) as agent:
-        run_to_completion(agent, make_skill())
-        sandbox = agent.sandbox
-        command = "env | sort"
-        before = sandbox.exec_transport.counts.get(TRANSPORT_HARNESS_DAEMON, 0)
-        through_the_daemon, _ = sandbox.exec(command)
-        assert sandbox.exec_transport.counts[TRANSPORT_HARNESS_DAEMON] == before + 1
-        with container_exec_only():
-            through_the_runtime, _ = sandbox.exec(command)
+    plugin = HostCommands(at_first_turn=[compare_environments])
+    with real_agent(tmp_path, monkeypatch, daemon_serving_sandbox, golden_image, model) as agent:
+        run_to_completion(agent, make_skill(plugins=[plugin]))
+        assert plugin.failures == []
+        through_the_daemon, daemon_returncode = plugin.results["through the daemon"]
+        through_the_runtime, runtime_returncode = plugin.results["through the runtime"]
+        assert daemon_returncode == runtime_returncode == 0
         assert through_the_daemon.splitlines() == through_the_runtime.splitlines()
+        counts = agent.sandbox.exec_transport.counts
+        assert (
+            counts[TRANSPORT_HARNESS_DAEMON] >= 1
+            and counts[fallback_transport_of(daemon_serving_sandbox)] >= 1
+        )
 
 
 SOCKET_PROBE = textwrap.dedent(
@@ -336,6 +406,11 @@ SOCKET_PROBE = textwrap.dedent(
 )
 
 
+def printed_by_the_bash_tool(result_text: str) -> str:
+    """The text the bash tool's command printed, from the JSON result the tool returns."""
+    return json.loads(result_text)["output"]
+
+
 @pytest.mark.timeout(600)
 def test_a_traced_process_cannot_reach_the_exec_socket_while_host_commands_still_work(
     tmp_path, monkeypatch, product_sandbox, golden_image
@@ -351,7 +426,7 @@ def test_a_traced_process_cannot_reach_the_exec_socket_while_host_commands_still
             observed["socket_path"] = path
             probe = f"python3 - {path} <<'PROBE_END'\n{SOCKET_PROBE}\nPROBE_END"
             return run_tool("bash", {"command": probe}, "call_1")
-        observed["host_command"] = sandbox.exec("echo host_side_still_works")
+        observed["host_command"] = exec_during_the_run(sandbox, "echo host_side_still_works")
         return say(FINAL_ANSWER)
 
     model = ScriptedModel(script)
@@ -359,9 +434,9 @@ def test_a_traced_process_cannot_reach_the_exec_socket_while_host_commands_still
         holder["agent"] = agent
         result = run_to_completion(agent, make_skill())
         assert result.to_dict() == {"answer": FINAL_ANSWER}
-        report = tool_result_for(model.requests[1], "call_1")
+        report = printed_by_the_bash_tool(tool_result_for(model.requests[1], "call_1"))
         lines = dict(line.split(": ", 1) for line in report.splitlines() if ": " in line)
         assert lines.get("control") == "connected", report
         for name in ("exec socket", "symbolic link", "relative path"):
             assert lines.get(name, "").startswith("refused"), report
-        assert observed["host_command"] == ("host_side_still_works\n", 0)
+        assert without_trailing_newlines(observed["host_command"]) == ("host_side_still_works", 0)
