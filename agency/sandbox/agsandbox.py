@@ -155,6 +155,32 @@ class agSandbox:
             (str(agency_package_dir()), AGENCY_PACKAGE_CONTAINER_MOUNT, "ro"),
         )
 
+        # AGENCY_SANDBOX_WORKSPACE_ROOT, parsed at this one location for every
+        # backend: the sandbox's workspace becomes a host directory under the
+        # root (named by this sandbox's unique agname) instead of living in
+        # the jail dir (chroot) or the container's writable layer
+        # (docker/podman). Container backends receive it as an ordinary mount
+        # (their -v flag machinery binds it onto /workspace; the directory is
+        # created for them -- podman refuses a missing bind source). The
+        # chroot backend recognizes the reserved name and uses the directory
+        # as its workspace bind source itself, CREATED BY MATERIALIZATION:
+        # pre-creating it here would break chroot's "workspace exists ==
+        # already started" ground truth (test_an_existing_workspace_is_never_
+        # overwritten_by_ensure_started).
+        from ..utils.agutil import sandbox_workspace_root
+
+        self._workspace_directory: "Path | None" = None
+        workspace_root = sandbox_workspace_root()
+        if workspace_root is not None:
+            self._workspace_directory = workspace_root / f"{self._agname}-workspace"
+            mounts["_agency_workspace"] = (
+                str(self._workspace_directory),
+                "/workspace",
+                "rw",
+            )
+            if self.agconfig.sandbox.backend != "chroot":
+                self._workspace_directory.mkdir(parents=True, exist_ok=True)
+
         # Keep the mount source for the sandbox's lifetime, including daemon reuse.
         self._gateway_directory = Path(
             tempfile.mkdtemp(prefix="agent-", dir=agharness_llm_gateway_dir().resolve())

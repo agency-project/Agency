@@ -504,7 +504,11 @@ class TestChrootStateRootEnvOverride:
         import subprocess
         import sys
 
-        env = {k: v for k, v in os.environ.items() if k != "AGENCY_CHROOT_STATE_ROOT"}
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("AGENCY_CHROOT_STATE_ROOT", "AGENCY_SANDBOX_JAIL_ROOT")
+        }
         if env_value is not None:
             env["AGENCY_CHROOT_STATE_ROOT"] = env_value
         code = (
@@ -521,6 +525,7 @@ class TestChrootStateRootEnvOverride:
 
     def test_default_lives_under_the_agency_tmp_root(self, monkeypatch):
         monkeypatch.delenv("AGENCY_CHROOT_STATE_ROOT", raising=False)
+        monkeypatch.delenv("AGENCY_SANDBOX_JAIL_ROOT", raising=False)
         state_root, base = self._state_root(None)
         # the run id differs between this interpreter and the subprocess, so
         # compare against the shape: <tmp root>/<run dir>/sandboxes
@@ -538,6 +543,35 @@ class TestChrootStateRootEnvOverride:
         # with the per-run directory appended) is what must match exactly
         assert Path(state_root).parent.parent == Path(base) == override
         assert Path(state_root).name == "sandboxes"
+
+    @staticmethod
+    def _jail_root_new_name(env_value):
+        """Resolve _CHROOT_STATE_ROOT with AGENCY_SANDBOX_JAIL_ROOT (the new
+        name) in a fresh interpreter."""
+        import subprocess
+        import sys
+
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("AGENCY_CHROOT_STATE_ROOT", "AGENCY_SANDBOX_JAIL_ROOT")
+        }
+        env["AGENCY_SANDBOX_JAIL_ROOT"] = env_value
+        code = "import agency.sandbox.chroot as c; print(c._CHROOT_STATE_ROOT)"
+        proc = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120
+        )
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout.strip()
+
+    def test_new_name_relocates_and_old_name_still_honored(self, tmp_path):
+        override = tmp_path / "jail-root"
+        state_root = Path(self._jail_root_new_name(str(override)))
+        assert state_root.parent.parent == override
+        assert state_root.name == "sandboxes"
+        # the deprecated alias must keep working (it is on main via PR #119)
+        alias_root, base = self._state_root(str(tmp_path / "alias-root"))
+        assert Path(alias_root).parent.parent == Path(tmp_path / "alias-root") == Path(base)
         assert (Path(state_root) / "jails").parent == Path(state_root)
 
     def test_override_creates_its_directory(self, tmp_path):

@@ -60,6 +60,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/sandbox/test_chroot_backend.py",
         "tests/sandbox/test_chroot_cgroup.py",
         "tests/sandbox/test_chroot_mode_matrix.py",
+        "tests/sandbox/test_workspace_root_env_var.py",
         "tests/sandbox/test_docker_backend.py",
         "tests/sandbox/test_podman_backend.py",
         "tests/sandbox/test_base.py",

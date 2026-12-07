@@ -391,6 +391,29 @@ def agency_run_scratch_dir():
     return d
 
 
+def sandbox_workspace_root() -> "Path | None":
+    """AGENCY_SANDBOX_WORKSPACE_ROOT: the shared parent of every sandbox's
+    workspace directory, parsed at this ONE location and applied by all three
+    backends (chroot: the jail's /workspace bind source; docker/podman: a -v
+    bind mount onto /workspace). Unset -> None, and each backend keeps its
+    default workspace placement (chroot: inside the jail dir; containers:
+    inside the container's writable layer).
+
+    Run-scoped like the other per-run roots: the per-run directory name is
+    appended, so concurrent runs never share workspace state, and a fleet's
+    workspaces are one directory removal. The per-sandbox subdirectory is
+    named by the sandbox (each backend derives it from its own sandbox name,
+    which is unique per agent).
+    """
+    override = os.environ.get("AGENCY_SANDBOX_WORKSPACE_ROOT")
+    if not override:
+        return None
+    root = (Path(override) / agency_run_dir_name()).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    _ensure_owned_by_us(root)
+    return root
+
+
 def agency_config_homes_dir():
     """`config_homes/` under this run's directory -- parent for each
     harness launch's isolated config-home dir."""

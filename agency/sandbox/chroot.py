@@ -306,7 +306,7 @@ def _chroot_unshare_prefix() -> "list[str]":
 # docstring) -- a chroot jail is as live as a UDS socket and just as
 # unsafe to have swept out from under a running sandbox.
 #
-# AGENCY_CHROOT_STATE_ROOT relocates ONLY this state (jails, snapshots, overlay
+# AGENCY_SANDBOX_JAIL_ROOT relocates ONLY this state (jails, snapshots, overlay
 # probes) to another filesystem -- e.g. a large persistent volume -- while the
 # gateway sockets and the filesystem template stay under agency_tmp_dir() on a
 # short local path (a Unix socket path must fit UDS_SUN_PATH_MAX, which a deep
@@ -314,8 +314,11 @@ def _chroot_unshare_prefix() -> "list[str]":
 # directory name is appended, so concurrent runs never share jail state, and a
 # fleet's cleanup stays one directory removal. The gateway/scratch/config homes
 # keep their sweep-safe local location regardless.
+# AGENCY_CHROOT_STATE_ROOT is the former name, still honored (deprecated).
 def _chroot_state_root() -> Path:
-    override = os.environ.get("AGENCY_CHROOT_STATE_ROOT")
+    override = os.environ.get("AGENCY_SANDBOX_JAIL_ROOT") or os.environ.get(
+        "AGENCY_CHROOT_STATE_ROOT"
+    )
     if not override:
         return agency_tmp_dir() / agency_run_dir_name() / "sandboxes"
     root = (Path(override) / agency_run_dir_name() / "sandboxes").resolve()
@@ -561,7 +564,14 @@ class _ChrootBackend(agsandbox_backend):
         # The chroot's root: a full copy, or an empty mount point the overlay is
         # mounted onto inside each exec's namespace.
         self._root = self._jail_dir / "root"
-        self._workspace = self._jail_dir / "workspace"
+        # The workspace is a PLAIN HOST DIRECTORY bind-mounted onto the jail's
+        # /workspace (see _setup_lines) — it does not need to sit inside the jail
+        # dir. AGENCY_SANDBOX_WORKSPACE_ROOT relocates it to another filesystem
+        # (e.g. a large persistent volume), so everything a jailed process writes
+        # under /workspace consumes that filesystem instead of the small local
+        # one holding the jails; the jail root/overlay stay local (fast template
+        # mounts). Overrides are run-scoped: the per-run directory is appended.
+        self._workspace = self._workspace_path()
         self._overlay_upper = self._jail_dir / "upper"
         self._overlay_work = self._jail_dir / "work"
         # Present exactly when the jail's root is an overlay; holds its mount options.
@@ -886,6 +896,19 @@ class _ChrootBackend(agsandbox_backend):
             if option.startswith("lowerdir=")
         ]
         return (self._overlay_upper, lower)
+
+    def _workspace_path(self) -> Path:
+        """This jail's workspace directory. The facade injects a reserved
+        _agency_workspace mount when AGENCY_SANDBOX_WORKSPACE_ROOT is set (the
+        same mechanism docker/podman use); the chroot backend takes that host
+        directory as its workspace bind source instead of mounting it over
+        itself, and pops it from the mount table so it is not applied twice.
+        Otherwise the workspace lives in the jail dir as before."""
+        for name, (host, container, _mode) in list(self._mounts.items()):
+            if name == "_agency_workspace" and container == "/workspace":
+                self._mounts.pop(name)
+                return Path(host)
+        return self._jail_dir / "workspace"
 
     def _materialize_workspace(self, tag: "str | None") -> None:
         """Build the jail's filesystem: an overlay over the shared template (a
