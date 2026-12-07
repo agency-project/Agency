@@ -259,6 +259,13 @@ class sandboxconfig(confignamespace):
     # ports (RESERVED_PORTS) are rejected, and a port the caller passes
     # explicitly takes precedence over this list.
     harness_api_ports: "list[int]" = field(default_factory=list)
+    # Run the host's commands in the sandbox through the harness daemon once it is up, and
+    # through the container runtime (or the chroot jail) only while the daemon cannot be
+    # reached. Off runs every command through the container runtime.
+    daemon_exec_enabled: bool = True
+    # How many bytes of a command, and of its output, the data log keeps for each command
+    # run in the sandbox; the rest is cut and the record says how much.
+    exec_report_output_max_bytes: int = 8192
 
     backend: str = "auto"  # podman | docker | chroot | host | auto
     # Chroot only: give each jail a full copy of the filesystem template instead

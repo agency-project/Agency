@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import re
 import threading
 import time
@@ -13,6 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from ...harness._syscall_event import agsyscallevent
+from ...harness.daemon_exec import EXEC_TOKEN_HEADER, SANDBOX_EXEC_EVENT_TYPE
 from ...observability.profiler import agprof
 from ...orchestrator.agresources import GpuWaitCancelled
 from ...sandbox.gpu_scope import hidden_gpu_device_paths
@@ -41,6 +43,37 @@ _ADMISSION_CACHE_LIMIT = 4096
 
 # A call id the daemon chose for a syscall it admits in the background; anything else is ignored.
 _CALLER_CHOSEN_CALL_ID = re.compile(r"[0-9a-f]{32}")
+
+# Recent exec ids kept, so a report the daemon sent twice is recorded once.
+_EXEC_REPORT_CACHE_LIMIT = 4096
+# The fields of an exec report that reach the data log, with the type each must have.
+_EXEC_REPORT_FIELDS = {
+    "exec_id": str,
+    "command": str,
+    "command_total_bytes": int,
+    "workdir": str,
+    "shell": str,
+    "returncode": int,
+    "started_at": (int, float),
+    "duration_s": (int, float),
+    "transport": str,
+    "stdin_bytes": int,
+    "timeout_s": (int, float, type(None)),
+    "output": str,
+    "output_total_bytes": int,
+    "output_truncated_bytes": int,
+}
+_EXEC_REPORT_TEXT_LIMIT = 4 * 1024 * 1024
+
+
+def _exec_report_problem(report: dict) -> "str | None":
+    for key, expected in _EXEC_REPORT_FIELDS.items():
+        value = report.get(key)
+        if isinstance(value, bool) or not isinstance(value, expected):
+            return f"{key} is missing or has the wrong type"
+        if isinstance(value, str) and len(value) > _EXEC_REPORT_TEXT_LIMIT:
+            return f"{key} is too long"
+    return None
 
 
 class _SyscallAdmission:
@@ -96,6 +129,11 @@ class HostInteractionServer:
         self.last_bootstrap_ping_ts: "float | None" = None
         # The stage text of a bootstrap ping reporting ok=False; the launcher's wait raises on it at once.
         self.bootstrap_failure: "str | None" = None
+        # The tokens the harness daemon authenticates its exec reports with, and the exec ids
+        # already recorded.
+        self._exec_tokens: "set[str]" = set()
+        self._recorded_exec_ids: "OrderedDict[str, None]" = OrderedDict()
+        self._exec_reports_lock = threading.Lock()
         # Spans a caller opened via record_span(span_id=..., end_ts=None) and
         # has not yet closed. Generic -- any reporter (this class's own
         # admission/completion boundaries, or a harness reporting its own
@@ -556,6 +594,37 @@ class HostInteractionServer:
     ) -> None:
         self._record_completion("syscall", call_id, {"return_value": return_value, "error": error})
 
+    def register_exec_token(self, token: str) -> None:
+        """Accept exec reports carrying *token* (the harness daemon's)."""
+        with self._exec_reports_lock:
+            self._exec_tokens.add(token)
+
+    def exec_token_matches(self, candidate: "str | None") -> bool:
+        if not isinstance(candidate, str) or not candidate:
+            return False
+        try:
+            encoded = candidate.encode()
+        except UnicodeEncodeError:
+            return False
+        with self._exec_reports_lock:
+            return any(hmac.compare_digest(token.encode(), encoded) for token in self._exec_tokens)
+
+    def record_sandbox_exec(self, report: dict) -> bool:
+        """Write the harness daemon's report of one command to the data log; False when that
+        command was recorded already."""
+        with self._exec_reports_lock:
+            if report["exec_id"] in self._recorded_exec_ids:
+                return False
+            self._recorded_exec_ids[report["exec_id"]] = None
+            while len(self._recorded_exec_ids) > _EXEC_REPORT_CACHE_LIMIT:
+                self._recorded_exec_ids.popitem(last=False)
+        self.record_event(
+            SANDBOX_EXEC_EVENT_TYPE,
+            {key: report[key] for key in _EXEC_REPORT_FIELDS},
+            print_to_terminal=False,
+        )
+        return True
+
     def record_event(
         self,
         type: str,
@@ -720,6 +789,18 @@ class HostInteractionServer:
                 flush=request.get("flush", False),
             )
             return JSONResponse({"ok": True})
+
+        @app.post("/record_sandbox_exec")
+        def _record_sandbox_exec(request: dict, http_request: Request) -> JSONResponse:
+            # Tokenless like /daemon_ping (commands run between attempts); the exec token the
+            # host gave the daemon authenticates it instead.
+            server = http_request.app.state.interaction_server
+            if not server.exec_token_matches(http_request.headers.get(EXEC_TOKEN_HEADER)):
+                return JSONResponse({"error": "invalid exec token"}, status_code=401)
+            problem = _exec_report_problem(request)
+            if problem is not None:
+                return JSONResponse({"error": problem}, status_code=400)
+            return JSONResponse({"ok": True, "recorded": server.record_sandbox_exec(request)})
 
         @app.post("/daemon_ping")
         def _daemon_ping(request: dict, http_request: Request) -> JSONResponse:
