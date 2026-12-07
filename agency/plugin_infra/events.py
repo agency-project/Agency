@@ -72,7 +72,17 @@ METRICS_SAMPLE = EventKind(
 PLUGIN_APPLIED = EventKind(
     "plugin_applied",
     "A plugin hook ran and changed something.",
-    ("plugin", "point", "trigger", "duration_s", "details"),
+    (
+        "plugin",
+        "handler",
+        "point",
+        "trigger",
+        "duration_s",
+        "details",
+        "patches",
+        "patch_count",
+        "identity_patch_count",
+    ),
     recorded=True,
 )
 PLUGIN_ERROR = EventKind(

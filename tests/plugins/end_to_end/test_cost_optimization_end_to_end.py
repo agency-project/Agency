@@ -10,6 +10,7 @@ import sys
 
 import pytest
 
+from agency.llm.message_store import split_request_envelope
 from plugins.cost_optimization._filesystem_metadata_index_builder import describe_index
 from plugins.cost_optimization.batched_tool_calls import CALLING_RULES, BatchedToolCalls
 from plugins.cost_optimization.filesystem_metadata_index import FilesystemMetadataIndex
@@ -21,7 +22,7 @@ from plugins.cost_optimization.subtask_compaction import SubtaskCompaction
 from plugins.cost_optimization._subtask_compaction_labels import SUMMARY_HEADER
 from plugins.cost_optimization.tool_output_compaction import POINTER, ToolOutputCompaction
 from tests.plugins.cost_optimization.test_mechanical_compaction import constant_models
-from tests.plugins.end_to_end.real_run import FINAL_ANSWER
+from tests.plugins.end_to_end.real_run import FINAL_ANSWER, logged_events
 from tests.plugins.end_to_end.real_run_cost_optimization import (
     INDEXED_FUNCTIONS_PER_MODULE,
     INDEXED_MODULES,
@@ -51,7 +52,6 @@ from tests.plugins.end_to_end.real_run_cost_optimization import (
 )
 
 MEASURED_REMAINING_CALLS = (30.0,) * 100
-MODEL_PRICE_TABLE = (1.0, 0.1, 1.25, 5.0)
 
 
 def mechanical_with_stand_in_models(**options) -> MechanicalCompaction:
@@ -412,33 +412,9 @@ def test_subtask_compaction_replaces_closed_turns_with_a_summary_and_keeps_the_o
 
 # -- filesystem metadata index ------------------------------------------------------------------
 
-INDEX_QUERY_SCRIPT = f'''
-import json
-import os
-import sqlite3
-
-database = sqlite3.connect("file:/index/code.db?mode=ro", uri=True)
-found = {{}}
-found["tables"] = sorted(
-    row[0] for row in database.execute("select name from sqlite_master where type = 'table'")
-)
-found["file_mode"] = oct(os.stat("/index/code.db").st_mode & 0o777)
-found["files"] = database.execute("select count(*) from files").fetchone()[0]
-found["definitions"] = database.execute("select count(*) from definitions").fetchone()[0]
-found["function_rows"] = database.execute(
-    "select path, kind, line_start, line_end from definitions where name = 'handle_3_step_7'"
-).fetchall()
-path, kind, start, end = found["function_rows"][0]
-with open("{INDEXED_ROOT}/" + path) as source:
-    source_lines = source.read().splitlines()
-found["function_line_text"] = source_lines[start - 1]
-found["span_ends_on_return"] = source_lines[end - 1].strip().startswith("return")
-raw = open("/index/code.db", "rb").read()
-long_lines = [line.strip() for line in source_lines if len(line.strip()) > 40]
-found["source_lines_checked"] = len(long_lines)
-found["source_lines_stored"] = sum(line.encode() in raw for line in long_lines)
-print(json.dumps(found))
-'''
+QUERY_TOOL = "query_code_index"
+RENAMED_FUNCTION = "handle_3_step_7_renamed"
+ADDED_FILE = f"{INDEXED_ROOT}/added_module.py"
 
 
 def index_plugin(tmp_path, **options) -> FilesystemMetadataIndex:
@@ -452,20 +428,47 @@ def index_plugin(tmp_path, **options) -> FilesystemMetadataIndex:
     )
 
 
-def sandbox_has_index(agent) -> bool:
-    output, return_code = agent.sandbox.exec("test -e /index", workdir="/", timeout=30)
-    return return_code == 0
+def query_step(sql: str):
+    return QUERY_TOOL, {"sql": sql}
+
+
+def answer_to(session, call_id: str) -> dict:
+    """The index's answer to the query tool call *call_id*, as the model received it."""
+    return json.loads(shown_result_text(session.requests[-1], call_id))
+
+
+def refresh_events(agent) -> "list[dict]":
+    return logged_events(agent, "filesystem_metadata_index_refresh")
+
+
+def offered_tool_names(request: dict) -> "list[str]":
+    tools = split_request_envelope(request["messages"])[1]["tools"] or []
+    return [(tool.get("function") or tool).get("name") for tool in tools]
 
 
 @pytest.mark.timeout(420)
-def test_filesystem_metadata_index_is_in_the_sandbox_during_the_run_and_gone_after_it(
+def test_the_model_queries_the_code_index_through_its_tool_and_sees_its_own_edits(
     tmp_path, monkeypatch, product_sandbox, golden_image
 ):
-    query_path = "/tmp/index_query.py"
+    module_3 = f"{INDEXED_ROOT}/module_3.py"
     steps = [
-        write_step(query_path, INDEX_QUERY_SCRIPT),
-        bash_step(f"python3 {query_path}"),
-        bash_step("ls -la /index"),
+        query_step("SELECT path, kind, line_start FROM definitions WHERE name = 'handle_3_step_7'"),
+        (
+            "edit",
+            {
+                "file_path": module_3,
+                "old_string": "def handle_3_step_7(",
+                "new_string": f"def {RENAMED_FUNCTION}(",
+            },
+        ),
+        query_step(f"SELECT path FROM definitions WHERE name = '{RENAMED_FUNCTION}'"),
+        query_step("SELECT COUNT(*) FROM definitions WHERE name = 'handle_3_step_7'"),
+        write_step(ADDED_FILE, "def brand_new_function():\n    return 1\n"),
+        bash_step(f"rm {INDEXED_ROOT}/module_5.py"),
+        query_step("SELECT path FROM definitions WHERE name = 'brand_new_function'"),
+        query_step("SELECT COUNT(*) FROM files WHERE path = 'module_5.py'"),
+        query_step("SELECT COUNT(*) FROM files"),
+        bash_step("test ! -e /index && echo no_index_directory_in_the_sandbox"),
     ]
     prompt = "Find where handle_3_step_7 is defined."
     session = run_session(
@@ -476,39 +479,55 @@ def test_filesystem_metadata_index_is_in_the_sandbox_during_the_run_and_gone_aft
         steps,
         [CodeTreeAtEngineStart(), index_plugin(tmp_path)],
         prompt=prompt,
-        after_run=sandbox_has_index,
+        after_run=refresh_events,
     )
     assert session.answer == {"answer": FINAL_ANSWER}
     assert session.errors == []
-    found = json.loads(result_output(shown_result_text(session.requests[-1], "call_1")))
-    assert found["tables"] == ["definitions", "files"]
-    assert found["file_mode"] == "0o444"
-    assert found["files"] == INDEXED_MODULES
-    assert found["definitions"] == INDEXED_MODULES * INDEXED_FUNCTIONS_PER_MODULE
-    assert found["function_rows"][0][:2] == ["module_3.py", "function"]
-    assert found["function_line_text"].startswith("def handle_3_step_7(")
-    assert found["span_ends_on_return"]
-    assert found["source_lines_checked"] > 100
-    assert found["source_lines_stored"] == 0, "the index holds the text of source files"
-    listing = result_output(shown_result_text(session.requests[-1], "call_2"))
-    assert "code.db" in listing
 
-    description = describe_index("/index", INDEXED_ROOT)
+    assert QUERY_TOOL in offered_tool_names(session.requests[0])
+    description = describe_index(QUERY_TOOL, INDEXED_ROOT, 200)
     for index, request in enumerate(session.requests):
         assert any(f"{prompt}\n\n{description}" in text for text in user_texts(request)), (
             f"request {index} does not carry the description after the skill prompt"
         )
+
+    first = answer_to(session, "call_0")
+    assert first["columns"] == ["path", "kind", "line_start"]
+    assert first["rows"] == [["module_3.py", "function", first["rows"][0][2]]]
+    assert answer_to(session, "call_2")["rows"] == [["module_3.py"]]
+    assert answer_to(session, "call_3")["rows"] == [[0]]
+    assert answer_to(session, "call_6")["rows"] == [["added_module.py"]]
+    assert answer_to(session, "call_7")["rows"] == [[0]]
+    assert answer_to(session, "call_8")["rows"] == [[INDEXED_MODULES]]  # one added, one removed
+    assert "no_index_directory_in_the_sandbox" in result_output(
+        shown_result_text(session.requests[-1], "call_9")
+    )
+
+    refreshes = session.after_run
+    assert [event["tool_name"].rsplit("__", 1)[-1] for event in refreshes] == [
+        "edit",
+        "write",
+        "bash",
+    ]
+    assert [(e["files_indexed"], e["files_removed"]) for e in refreshes] == [
+        (1, 0),
+        (1, 0),
+        (0, 1),
+    ]
     mount = session.applied_by("filesystem_metadata_index")[0]["details"]
     assert mount["indexed_files"] == INDEXED_MODULES and mount["cache_hit"] is False
-    assert session.after_run is False, "the index is still in the sandbox after the run"
+    assert mount["n_definitions"] == INDEXED_MODULES * INDEXED_FUNCTIONS_PER_MODULE
 
 
 @pytest.mark.timeout(420)
-def test_a_second_run_over_the_same_files_reuses_the_cached_index(
+def test_a_second_run_over_the_same_files_loads_the_cached_index(
     tmp_path, monkeypatch, product_sandbox, golden_image
 ):
-    steps = [bash_step("ls /index")]
-    mounts = []
+    steps = [
+        query_step("SELECT COUNT(*) FROM files"),
+        query_step("SELECT COUNT(*) FROM definitions"),
+    ]
+    mounts, answers = [], []
     for run in range(2):
         session = run_session(
             tmp_path / f"run_{run}",
@@ -526,9 +545,17 @@ def test_a_second_run_over_the_same_files_reuses_the_cached_index(
                 if "indexed_files" in e["details"]
             ]
         )
-        assert "code.db" in result_output(shown_result_text(session.requests[-1], "call_0"))
+        answers.append([answer_to(session, "call_0")["rows"], answer_to(session, "call_1")["rows"]])
     assert [m[0]["cache_hit"] for m in mounts] == [False, True]
     assert mounts[0][0]["db_bytes"] == mounts[1][0]["db_bytes"]
+    assert (
+        answers[0]
+        == answers[1]
+        == [
+            [[INDEXED_MODULES]],
+            [[INDEXED_MODULES * INDEXED_FUNCTIONS_PER_MODULE]],
+        ]
+    )
 
 
 # -- the five plugins together ------------------------------------------------------------------
@@ -536,14 +563,7 @@ def test_a_second_run_over_the_same_files_reuses_the_cached_index(
 
 def stack_plugins(tmp_path):
     mechanical = mechanical_with_stand_in_models(compact_system_prompt=True)
-    subtask = SubtaskCompaction(
-        {
-            "interval_segments": 3,
-            "system_prompt_line_scorer": mechanical.line_scorer(),
-            "remaining_calls": MEASURED_REMAINING_CALLS,
-            "model_price_table": MODEL_PRICE_TABLE,
-        }
-    )
+    subtask = SubtaskCompaction({"interval_segments": 3})
     return [
         CodeTreeAtEngineStart(),
         BatchedToolCalls(),

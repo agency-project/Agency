@@ -173,8 +173,7 @@ def _coerce_reuse_models(value) -> ReuseModels:
 def build_reuse_line_scorer(
     models: "ReuseModels | None" = None, models_directory: "str | None" = None
 ) -> Callable:
-    """A line scorer in the form the subtask compaction of the system prompt takes:
-    ``scorer(lines, context) -> LineScores``. It reads *lines* as the numbered output of a read of
+    """A line scorer over the reuse models: ``scorer(lines, context) -> LineScores``. It reads *lines* as the numbered output of a read of
     ``context.file_name``, as the first call of a run, against ``context.task_text``, at
     ``context.turns`` turns with ``context.remaining_calls`` calls still to come, and returns the
     line model's probability for each line, its calibration and its returns per back. The context
@@ -409,9 +408,7 @@ class MechanicalCompaction(Plugin):
                 "cutoff": cutoffs,
             }
             context.report["system_prompt"] = details
-            context.run.record_event(
-                "mechanical_compaction_system_prompt", details, context.call_label
-            )
+            context.record_event("mechanical_compaction_system_prompt", details, context.call_label)
 
     # -- the window ----------------------------------------------------------------------
 
@@ -522,7 +519,7 @@ class MechanicalCompaction(Plugin):
                 "remaining_calls_estimate",
             )
         }
-        context.run.record_event(
+        context.record_event(
             "mechanical_compaction_window",
             {**boundary, "dropped": plan.dropped},
             context.call_label,
@@ -599,6 +596,6 @@ class MechanicalCompaction(Plugin):
             context.mark_modified()
             details = {"outputs": expanded, "chars_added": added}
             context.report["pointers_expanded"] = details
-            context.run.record_event(
+            context.record_event(
                 "mechanical_compaction_pointers_expanded", details, context.call_label
             )

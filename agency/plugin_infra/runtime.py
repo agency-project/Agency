@@ -28,7 +28,12 @@ from .contexts import (
     ToolInputRewriteContext,
     ToolOutputContext,
 )
-from .errors import PluginNameConflictError, PluginReferenceError, UnknownPluginError
+from .errors import (
+    PluginHostToolsLockedError,
+    PluginNameConflictError,
+    PluginReferenceError,
+    UnknownPluginError,
+)
 from .events import (
     AGENT_END,
     AGENT_START,
@@ -51,11 +56,14 @@ from .points import HookPoint
 from .references import normalize_reference, with_instance_name
 from .registry import PluginRegistry, default_registry
 from .state import AgentLifetimeState, RunState
+from .tools import tool_as_agtool
 
 if TYPE_CHECKING:
+    from ..agtool import agtool
     from ..llm.message_store import MessageStore
 
 _MAX_OBSERVER_DEPTH = 8
+_MAX_PATCHES_PER_EVENT = 50
 _EXEC_SYSCALLS = frozenset({"execve", "execveat"})
 
 
@@ -106,6 +114,8 @@ class PluginRuntime:
             interaction_server=interaction_server,
             data_logger=data_logger,
         )
+        for plugin in self.plugins:
+            plugin._run_handle = self.handle
         self._sequence = 0
         self._sequence_lock = threading.Lock()
         self._observer_depth = threading.local()
@@ -116,6 +126,8 @@ class PluginRuntime:
         self._turns_in_flight: "dict[str, tuple[float, int]]" = {}
         self._turns_lock = threading.Lock()
         self._attached = False
+        # Set once the host MCP server has taken the plugins' host tools: later plugins cannot add any.
+        self._host_tools_frozen = False
         # How many hooks each plugin had bound before attach(); detach() drops the ones attach()
         # bound, so a plugin object reused by a later run does not bind them twice.
         self._bound_before_attach: "dict[int, int]" = {}
@@ -163,6 +175,39 @@ class PluginRuntime:
     def has_hooks(self, point: HookPoint) -> bool:
         return bool(self._hooks[point])
 
+    # -- host tools -----------------------------------------------------------------
+
+    def collect_host_tools(self) -> "list[agtool]":
+        """The host tools of the attached plugins, as the ``agtool`` list the host MCP server
+        registers. Called when that server is built; from then on a plugin that would add a
+        tool cannot join the run. Two tools of one name are an error."""
+        tools: "list[agtool]" = []
+        owners: "dict[str, str]" = {}
+        for plugin in self.plugins:
+            for tool in plugin.host_tools():
+                if tool.name in owners:
+                    raise PluginNameConflictError(
+                        f"the plugins {owners[tool.name]!r} and {plugin.instance_name!r} both "
+                        f"provide a host tool named {tool.name!r}"
+                    )
+                owners[tool.name] = plugin.instance_name
+                tools.append(tool_as_agtool(self, tool))
+        self._host_tools_frozen = True
+        return tools
+
+    def _check_host_tools_allowed(self, plugin: Plugin, replacing: "Plugin | None" = None) -> None:
+        """Refuse a plugin joining a run whose harness has launched when it brings a host tool
+        the harness was not told of. A replacement may bring the tools of the plugin it replaces."""
+        if not self._host_tools_frozen:
+            return
+        known = {tool.name for tool in replacing.host_tools()} if replacing is not None else set()
+        new = sorted({tool.name for tool in plugin.host_tools()} - known)
+        if new:
+            raise PluginHostToolsLockedError(
+                f"the plugin {plugin.instance_name!r} provides the host tool(s) {new}, which can "
+                "only be added when a run starts: the harness has already launched"
+            )
+
     # -- lifecycle ------------------------------------------------------------------
 
     def attach(self) -> None:
@@ -193,6 +238,7 @@ class PluginRuntime:
         except Exception as exc:  # noqa: BLE001 - one plugin must not keep the rest attached
             self._record_error(plugin.instance_name, "detach", exc)
         del plugin._bound[self._bound_before_attach.get(id(plugin), len(plugin._bound)) :]
+        plugin._run_handle = None
 
     def withdraw_patches(self, origins: "set[str] | None" = None) -> int:
         """Remove the patches in the message store tagged with *origins*: by default the origins
@@ -241,6 +287,7 @@ class PluginRuntime:
 
     def _attach_new(self, plugin: Plugin) -> bool:
         """Attach a plugin joining a run already attached. Returns whether it did."""
+        plugin._run_handle = self.handle
         if not self._attached:
             return False
         self._bound_before_attach[id(plugin)] = len(plugin._bound)
@@ -279,6 +326,7 @@ class PluginRuntime:
                 raise PluginNameConflictError(
                     f"a plugin named {plugin.instance_name!r} is already attached"
                 )
+            self._check_host_tools_allowed(plugin)
             index = self._position_for(after, position)
             candidate = [*self.plugins[:index], plugin, *self.plugins[index:]]
             attached = self._attach_new(plugin)
@@ -311,6 +359,7 @@ class PluginRuntime:
             if self._attached:
                 self._detach_one(plugin)
             self.plugins, self._hooks = candidate, hooks
+            plugin._run_handle = None
             self._forget_handled(instance_name, keep_state=False)
             self._orphan_origins.add(plugin.origin)
             withdrawn = self.withdraw_patches({plugin.origin}) if withdraw_patches else 0
@@ -332,6 +381,7 @@ class PluginRuntime:
                 raise PluginReferenceError(
                     f"the replacement is named {new.instance_name!r}, not {instance_name!r}"
                 )
+            self._check_host_tools_allowed(new, replacing=old)
             index = self.plugins.index(old)
             candidate = [*self.plugins[:index], new, *self.plugins[index + 1 :]]
             attached = self._attach_new(new)
@@ -344,6 +394,7 @@ class PluginRuntime:
             if self._attached:
                 self._detach_one(old)
             self.plugins, self._hooks = candidate, hooks
+            old._run_handle = None
             self._forget_handled(instance_name, keep_state=True)
             self._orphan_origins.add(old.origin)
             withdrawn = self.withdraw_patches({old.origin}) if withdraw_patches else 0
@@ -414,7 +465,20 @@ class PluginRuntime:
             return False
         return True
 
-    def _record_applied(self, hook: Hook, context, started: float, **details: Any) -> None:
+    def _record_applied(
+        self,
+        hook: Hook,
+        context,
+        started: float,
+        patches: "list[tuple[str, tuple[str, ...]]] | None" = None,
+        **details: Any,
+    ) -> None:
+        listed = [
+            {"original_block_hash": original, "replacement_block_hashes": list(replacements)}
+            for original, replacements in (patches or ())
+            if replacements != (original,)
+        ][:_MAX_PATCHES_PER_EVENT]
+        total = sum(1 for original, replacements in patches or () if replacements != (original,))
         self.publish(
             PLUGIN_APPLIED.name,
             {
@@ -424,8 +488,32 @@ class PluginRuntime:
                 "trigger": hook.when.describe() if hook.when is not None else "always",
                 "duration_s": round(time.monotonic() - started, 6),
                 "details": {**context.report, **details},
+                "patches": listed,
+                "patch_count": total,
+                "identity_patch_count": len(patches or ()) - total,
             },
         )
+
+    def _patch_snapshot(self, hook: Hook) -> "tuple[MessageStore, dict] | None":
+        """The message store and the patches the hook's plugin has in it now, or None when the
+        run has no message store."""
+        store = getattr(self.handle.llm_handler_server, "message_store", None)
+        if store is None:
+            return None
+        return store, _patches_of(store, hook.plugin.origin)
+
+    @staticmethod
+    def _patches_made(snapshot: "tuple[MessageStore, dict] | None", hook: Hook) -> list:
+        """The patches of the hook's plugin that are new or different since *snapshot*, as
+        ``(original block hash, replacement block hashes)`` pairs."""
+        if snapshot is None:
+            return []
+        store, before = snapshot
+        return [
+            (key, replacements)
+            for key, replacements in _patches_of(store, hook.plugin.origin).items()
+            if before.get(key) != replacements
+        ]
 
     def _record_error(self, who: str, point: str, exc: BaseException) -> None:
         text = f"{type(exc).__name__}: {exc}"
@@ -434,11 +522,14 @@ class PluginRuntime:
             self.publish(PLUGIN_ERROR.name, {"plugin": who, "point": point, "error": text})
 
     def _run(self, hook: Hook, context, *, event: "RunEvent | None" = None, **details) -> bool:
-        """``_invoke`` plus the ``plugin_applied`` event when the handler changed something."""
+        """``_invoke`` plus the ``plugin_applied`` event when the handler changed something: it
+        reported or marked a change, or left a patch in the message store."""
         started = time.monotonic()
+        snapshot = self._patch_snapshot(hook)
         ran = self._invoke(hook, context, event=event)
-        if ran and (context.modified or context.report):
-            self._record_applied(hook, context, started, **details)
+        patches = self._patches_made(snapshot, hook) if ran else []
+        if ran and (context.modified or context.report or patches):
+            self._record_applied(hook, context, started, patches, **details)
         return ran
 
     # -- agent and step -------------------------------------------------------------
@@ -754,6 +845,16 @@ def _ordered(hooks: "list[Hook]", position: "dict[str, int]") -> "list[Hook]":
                 + ", ".join(h.label for h in remaining)
             )
     return ordered
+
+
+def _patches_of(store: "MessageStore", origin: str) -> "dict[str, tuple[str, ...]]":
+    """Original block hash to replacement block hashes, for the patches tagged with *origin*."""
+    with store:
+        return {
+            key: tuple(store.message_patch_lookup[key])
+            for key, who in store.message_patch_origin.items()
+            if who == origin and key in store.message_patch_lookup
+        }
 
 
 def _usage_of(response_message: "dict | None") -> "dict | None":

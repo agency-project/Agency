@@ -1,4 +1,4 @@
-"""A read-only SQLite index of a task's code: metadata about the files under its work directory,
+"""An in-memory SQLite index of a task's code: metadata about the files under its work directory,
 never their text. It is built without an LLM and without seeing the task.
 
 Tables:
@@ -10,20 +10,25 @@ Python definitions come from the standard library's ast (exact line ranges, deco
 Go ones come from gofmt's layout: a top-level ``func`` or ``type`` line, ending at the next line
 that is a lone closing brace (or on the same line). Other languages get files only. Paths are
 relative to the root; line numbers are 1-based and inclusive.
+
+The index lives in one SQLite connection in the host process, shared by the threads that update it
+and the threads that query it, which take turns under a lock. A query runs read-only, with limits
+on the work it may do and on the size of its answer.
 """
 
 from __future__ import annotations
 
 import ast
 import hashlib
+import io
+import json
 import os
 import re
 import sqlite3
 import tarfile
-import tempfile
-from pathlib import Path
+import threading
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DATABASE_NAME = "code.db"
 SKIP_DIRECTORIES = frozenset(
     {
@@ -110,6 +115,19 @@ NAMED_FILES = {
 }
 MAX_FILE_BYTES = 2_000_000
 
+MAXIMUM_QUERY_CHARACTERS = 10_000
+MAXIMUM_QUERY_STEPS = 5_000_000
+_PROGRESS_STEP_INTERVAL = 1_000
+_VALUE_LENGTH_LIMIT = 1_000_000
+
+_SCHEMA = (
+    "CREATE TABLE files (path TEXT PRIMARY KEY, language TEXT, n_lines INTEGER);"
+    "CREATE TABLE definitions (path TEXT, name TEXT, kind TEXT, parent TEXT, "
+    "line_start INTEGER, line_end INTEGER);"
+    "CREATE INDEX definitions_name ON definitions(name);"
+    "CREATE INDEX definitions_path ON definitions(path);"
+)
+
 _GO_FUNCTION = re.compile(
     r"^func\s+(?:\(\s*(?:\w+\s+)?\*?\s*([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*\)\s*)?([A-Za-z_]\w*)"
 )
@@ -117,11 +135,10 @@ _GO_TYPE = re.compile(r"^type\s+([A-Za-z_]\w*)\b")
 _GO_TYPE_IN_GROUP = re.compile(r"^\t([A-Za-z_]\w*)\s+\S")
 
 DESCRIPTION_TEMPLATE = (
-    "A read-only SQLite index of the code is at {mount}/{database} (open it with `sqlite3 "
-    "-readonly {mount}/{database}`, or from Python with "
-    "`sqlite3.connect('file:{mount}/{database}?mode=ro', uri=True)`). It holds metadata about "
-    "the files under {root}, not their text, as they were at the start of the task: files you "
-    "change are not updated in it, so read those directly. Paths are relative to {root}; line "
+    "A code index is available through the `{tool}` tool: it runs one read-only SQLite SELECT "
+    "and returns the rows (at most {max_rows}), so one query can tell you where a definition is "
+    "instead of several searches. It holds metadata about the files under {root}, not their text, "
+    "and it is brought up to date after every tool call. Paths are relative to {root}; line "
     "numbers are 1-based and inclusive. Tables:\n"
     "- files(path, language, n_lines): one row per source or text file\n"
     "- definitions(path, name, kind, parent, line_start, line_end): one row per class, function "
@@ -130,37 +147,15 @@ DESCRIPTION_TEMPLATE = (
 )
 
 
-def describe_index(mount: str, root: str) -> str:
-    return DESCRIPTION_TEMPLATE.format(mount=mount, database=DATABASE_NAME, root=root)
+def describe_index(tool: str, root: str, max_rows: int) -> str:
+    return DESCRIPTION_TEMPLATE.format(tool=tool, root=root, max_rows=max_rows)
 
 
 def language_of(file_name: str) -> "str | None":
     return NAMED_FILES.get(file_name) or LANGUAGES.get(os.path.splitext(file_name)[1].lower())
 
 
-def is_skipped_directory(directory_name: str) -> bool:
-    return directory_name in SKIP_DIRECTORIES or directory_name.endswith(SKIP_DIRECTORY_SUFFIXES)
-
-
-def indexed_files(root: Path) -> "list[Path]":
-    """The regular files under *root* that are indexed, sorted by relative path: a known
-    language, no symlink, at most ``MAX_FILE_BYTES``, outside the skipped directories."""
-    found = []
-    for directory, subdirectories, file_names in os.walk(root):
-        subdirectories[:] = sorted(d for d in subdirectories if not is_skipped_directory(d))
-        for file_name in file_names:
-            path = Path(directory) / file_name
-            if (
-                language_of(file_name)
-                and path.is_file()
-                and not path.is_symlink()
-                and path.stat().st_size <= MAX_FILE_BYTES
-            ):
-                found.append(path)
-    return sorted(found, key=lambda path: path.relative_to(root).as_posix())
-
-
-def listing_digest(entries: "list[tuple[str, int, int]]") -> str:
+def listing_digest(entries: "list[tuple[str, int, str]]") -> str:
     """A key for an index: the schema version and the (relative path, size, modification time)
     of every indexed file, in path order."""
     hasher = hashlib.sha256(f"schema={SCHEMA_VERSION}\n".encode())
@@ -239,70 +234,151 @@ def go_definitions(lines: "list[str]") -> "list[tuple]":
     return definitions
 
 
-def build_index(root: Path, database: Path) -> dict:
-    """Write the index of the files under *root* to *database*, replacing it atomically and
-    leaving it read-only. Returns the counts."""
-    files = indexed_files(root)
-    database.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(dir=database.parent, suffix=".tmp")
-    os.close(descriptor)
-    temporary = Path(temporary_name)
-    connection = sqlite3.connect(temporary)
-    try:
-        connection.executescript(
-            "CREATE TABLE files (path TEXT PRIMARY KEY, language TEXT, n_lines INTEGER);"
-            "CREATE TABLE definitions (path TEXT, name TEXT, kind TEXT, parent TEXT, "
-            "line_start INTEGER, line_end INTEGER);"
-        )
-        definition_count = 0
-        for path in files:
-            relative_path = path.relative_to(root).as_posix()
-            text = path.read_text(errors="replace")
-            lines = text.splitlines()
-            language = language_of(path.name)
-            connection.execute(
+def texts_of_archive(archive: bytes) -> "dict[str, str]":
+    """The regular files of a tar archive held in memory, by relative path. Members that are not
+    regular files, or whose names leave the tree, are skipped; nothing is written to disk."""
+    texts: "dict[str, str]" = {}
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        for member in tar:
+            name = member.name.removeprefix("./")
+            if not member.isfile() or name.startswith("/") or ".." in name.split("/"):
+                continue
+            handle = tar.extractfile(member)
+            if handle is not None:
+                texts[name] = handle.read().decode("utf-8", errors="replace")
+    return texts
+
+
+class CodeIndexQueryError(ValueError):
+    """A query the index refused or could not finish; the message says why."""
+
+
+def _read_only_authorizer(action, *_unused) -> int:
+    allowed = (
+        sqlite3.SQLITE_SELECT,
+        sqlite3.SQLITE_READ,
+        sqlite3.SQLITE_FUNCTION,
+        sqlite3.SQLITE_RECURSIVE,
+    )
+    return sqlite3.SQLITE_OK if action in allowed else sqlite3.SQLITE_DENY
+
+
+def _jsonable(value):
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    return value
+
+
+class CodeIndex:
+    """One index, in memory. Every method takes the index's lock, so updates and queries from
+    different threads never see each other half done."""
+
+    def __init__(self, serialized: "bytes | None" = None) -> None:
+        self._lock = threading.RLock()
+        self._connection = sqlite3.connect(":memory:", check_same_thread=False)
+        self._connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _VALUE_LENGTH_LIMIT)
+        if serialized is None:
+            self._connection.executescript(_SCHEMA)
+        else:
+            self._connection.deserialize(serialized)
+
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
+
+    def replace_file(self, relative_path: str, text: str) -> int:
+        """Index *text* as the content of *relative_path*, replacing what was indexed for it.
+        Returns the number of definitions found."""
+        lines = text.splitlines()
+        language = language_of(os.path.basename(relative_path))
+        if language == "python":
+            definitions = python_definitions(text)
+        elif language == "go":
+            definitions = go_definitions(lines)
+        else:
+            definitions = []
+        with self._lock:
+            self._delete(relative_path)
+            self._connection.execute(
                 "INSERT INTO files VALUES (?, ?, ?)", (relative_path, language, len(lines))
             )
-            if language == "python":
-                definitions = python_definitions(text)
-            elif language == "go":
-                definitions = go_definitions(lines)
-            else:
-                definitions = []
-            connection.executemany(
+            self._connection.executemany(
                 "INSERT INTO definitions VALUES (?, ?, ?, ?, ?, ?)",
                 [(relative_path, *definition) for definition in definitions],
             )
-            definition_count += len(definitions)
-        connection.executescript(
-            "CREATE INDEX definitions_name ON definitions(name);"
-            "CREATE INDEX definitions_path ON definitions(path);"
-        )
-        connection.commit()
-        connection.execute("VACUUM")
-    except BaseException:
-        connection.close()
-        temporary.unlink(missing_ok=True)
-        raise
-    connection.close()
-    os.chmod(temporary, 0o444)
-    temporary.replace(database)
-    return {
-        "n_files": len(files),
-        "n_definitions": definition_count,
-        "db_bytes": database.stat().st_size,
-    }
+            self._connection.commit()
+        return len(definitions)
 
+    def remove_file(self, relative_path: str) -> None:
+        with self._lock:
+            self._delete(relative_path)
+            self._connection.commit()
 
-def extract_tar_safely(archive: Path, destination: Path) -> None:
-    """Unpack *archive* into *destination*, skipping members the extraction filter refuses
-    (links out of the tree, device files)."""
+    def _delete(self, relative_path: str) -> None:
+        self._connection.execute("DELETE FROM definitions WHERE path = ?", (relative_path,))
+        self._connection.execute("DELETE FROM files WHERE path = ?", (relative_path,))
 
-    def refuse_unsafe(member, path):
-        try:
-            return tarfile.data_filter(member, path)
-        except tarfile.FilterError:
-            return None
+    def counts(self) -> dict:
+        with self._lock:
+            (files,) = self._connection.execute("SELECT COUNT(*) FROM files").fetchone()
+            (definitions,) = self._connection.execute("SELECT COUNT(*) FROM definitions").fetchone()
+        return {"n_files": files, "n_definitions": definitions}
 
-    with tarfile.open(archive) as tar:
-        tar.extractall(destination, filter=refuse_unsafe)
+    def serialize(self) -> bytes:
+        with self._lock:
+            return self._connection.serialize()
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
+
+    def query(self, sql: str, *, max_rows: int, max_characters: int) -> dict:
+        """Run one SELECT and return ``columns``, ``rows``, ``row_count`` and ``truncated``.
+        Anything that is not a single read-only statement, or that works for too long, raises
+        ``CodeIndexQueryError``. The answer stops at *max_rows* rows or *max_characters*
+        characters of JSON, whichever comes first."""
+        if not isinstance(sql, str) or not sql.strip():
+            raise CodeIndexQueryError("give the SELECT statement to run in `sql`")
+        if len(sql) > MAXIMUM_QUERY_CHARACTERS:
+            raise CodeIndexQueryError(
+                f"the statement is longer than {MAXIMUM_QUERY_CHARACTERS} characters"
+            )
+        steps = 0
+
+        def stop_when_too_long() -> int:
+            nonlocal steps
+            steps += _PROGRESS_STEP_INTERVAL
+            return 1 if steps > MAXIMUM_QUERY_STEPS else 0
+
+        with self._lock:
+            connection = self._connection
+            connection.execute("PRAGMA query_only = ON")
+            connection.set_authorizer(_read_only_authorizer)
+            connection.set_progress_handler(stop_when_too_long, _PROGRESS_STEP_INTERVAL)
+            try:
+                cursor = connection.execute(sql)
+                columns = [description[0] for description in cursor.description or ()]
+                fetched = cursor.fetchmany(max_rows + 1)
+            except sqlite3.Error as error:
+                if "interrupted" in str(error):
+                    raise CodeIndexQueryError(
+                        "the query needed too much work and was stopped; make it more specific"
+                    ) from error
+                raise CodeIndexQueryError(f"{type(error).__name__}: {error}") from error
+            except ValueError as error:
+                raise CodeIndexQueryError(str(error)) from error
+            finally:
+                connection.set_progress_handler(None, 0)
+                connection.set_authorizer(None)
+                connection.execute("PRAGMA query_only = OFF")
+        truncated = len(fetched) > max_rows
+        rows: "list[list]" = []
+        used = 0
+        for row in fetched[:max_rows]:
+            converted = [_jsonable(value) for value in row]
+            used += len(json.dumps(converted, default=str))
+            if used > max_characters:
+                truncated = True
+                break
+            rows.append(converted)
+        return {"columns": columns, "rows": rows, "row_count": len(rows), "truncated": truncated}

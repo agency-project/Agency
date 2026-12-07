@@ -18,7 +18,12 @@ from .contexts import (
     ToolOutputContext,
 )
 from .counters import CounterScope, CounterSpec, MetricSpec
-from .errors import PluginNameConflictError, PluginReferenceError, UnknownPluginError
+from .errors import (
+    PluginHostToolsLockedError,
+    PluginNameConflictError,
+    PluginReferenceError,
+    UnknownPluginError,
+)
 from .events import EventKind, RunEvent
 from .plugin import (
     ErrorPolicy,
@@ -44,6 +49,7 @@ from .references import (
 from .registry import PluginRegistry, default_registry
 from .runtime import PluginRuntime
 from .state import AgentLifetimeState, RunState
+from .tools import HostToolContext, PluginTool, host_tool
 from .triggers import (
     Trigger,
     after,
@@ -67,16 +73,19 @@ __all__ = [
     "EventObserverContext",
     "Hook",
     "HookPoint",
+    "HostToolContext",
     "LlmEgressContext",
     "LlmIngressContext",
     "MetricSpec",
     "Plugin",
     "PluginContext",
+    "PluginHostToolsLockedError",
     "PluginNameConflictError",
     "PluginReferenceError",
     "PluginRegistry",
     "PluginRuntime",
     "PluginSpec",
+    "PluginTool",
     "RunEvent",
     "RunHandle",
     "RunState",
@@ -93,6 +102,7 @@ __all__ = [
     "cooldown",
     "default_registry",
     "every",
+    "host_tool",
     "llm_egress",
     "llm_ingress",
     "load_plugin_type",

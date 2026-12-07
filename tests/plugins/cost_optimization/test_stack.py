@@ -88,16 +88,7 @@ def make_stack(*, system_prompt_compaction=True, models=None):
             compact_system_prompt=system_prompt_compaction,
         )
     )
-    subtask = SubtaskCompaction(
-        {
-            "interval_segments": 3,
-            "system_prompt_line_scorer": mechanical.line_scorer()
-            if system_prompt_compaction
-            else None,
-            "remaining_calls": (30.0,) * 100,
-            "model_price_table": (1.0, 0.1, 1.25, 5.0),
-        }
-    )
+    subtask = SubtaskCompaction({"interval_segments": 3})
     plugins = [BatchedToolCalls(), ToolOutputCompaction(), mechanical, subtask]
     server, _ = server_with([[]])
     backend = RecordingBackend([GOOD_TOOL])

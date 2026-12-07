@@ -336,6 +336,7 @@ class agent:
         self.data_logger.record_event(
             type="plugin_server_started",
             payload={"uds_path": uds_path, "token_file": f"{uds_path}.token"},
+            flush=True,
         )
 
     def record_state(
