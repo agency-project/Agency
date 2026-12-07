@@ -71,6 +71,12 @@ _BARE_POPEN_ALLOWLIST = {
         "agency/sandbox/chroot.py",
         "_ChrootBackend._run_unshared._call",
     ): (1, "chroot sandbox exec"),
+    # A host command run in the sandbox by the harness daemon, in place of a
+    # container runtime exec; killed and reaped by the same function.
+    (
+        "agency/harness/daemon_exec.py",
+        "run_command",
+    ): (1, "host command run by the harness daemon"),
     # One short-lived helper process while probing a cgroup mechanism on first
     # use; killed and reaped before returning, not agent work.
     (
