@@ -5,8 +5,13 @@ attempt fail to parse."""
 
 from __future__ import annotations
 
+import ast
 import json
+import pathlib
 
+import pytest
+
+from agency.harness.adapters.native import _parse_cli_result
 from agency.native_harness import bridge_client, cli, mcp_client, tools
 from agency.native_harness.react_loop import ReactLoopResult
 
@@ -99,9 +104,6 @@ def test_stdout_of_a_run_with_every_warning_is_one_json_object(capsys, monkeypat
 
 
 def test_no_print_in_the_native_harness_package_writes_to_stdout():
-    import ast
-    import pathlib
-
     package_dir = pathlib.Path(cli.__file__).parent
     offenders = []
     result_prints = 0
@@ -128,3 +130,89 @@ def test_no_print_in_the_native_harness_package_writes_to_stdout():
                 offenders.append(f"{source_file.name}:{node.lineno}")
     assert offenders == []
     assert result_prints == 1
+
+
+RESULT = {"result": "the summary", "usage": {"input_tokens": 3, "output_tokens": 5}}
+
+
+class TestAdapterParsesTheResult:
+    def test_clean_stdout(self, capsys):
+        assert _parse_cli_result(json.dumps(RESULT) + "\n") == RESULT
+        assert capsys.readouterr().err == ""
+
+    @pytest.mark.parametrize(
+        "stdout",
+        [
+            "stray warning\n" + json.dumps(RESULT) + "\n",
+            json.dumps(RESULT) + "\nstray warning\n",
+            "before\n" + json.dumps(RESULT) + "\nafter\n",
+            '{"unrelated": 1}\n' + json.dumps(RESULT) + "\n",
+        ],
+        ids=["text_before", "text_after", "text_around", "other_json_before"],
+    )
+    def test_text_around_the_result_is_skipped_with_a_warning(self, stdout, capsys):
+        assert _parse_cli_result(stdout) == RESULT
+        assert "ignored text around the harness result" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("stdout", ["", "only text\n", '{"unrelated": 1}\nstray\n'])
+    def test_stdout_without_a_result_object_still_fails(self, stdout):
+        with pytest.raises(ValueError):
+            _parse_cli_result(stdout)
+
+    def test_a_json_value_that_is_not_an_object_still_fails(self):
+        with pytest.raises(ValueError):
+            _parse_cli_result("[1, 2]\n")
+
+
+HOOK_SCRIPTS = (
+    "harness/_harness_permission_hook.py",
+    "harness/_native_hooks.py",
+    "harness/adapters/pty/_lifecycle_hook.py",
+    "harness/adapters/pty/_claude_pty_hook.py",
+)
+
+
+def _is_hook_response(call: ast.Call) -> bool:
+    """A print whose one argument is a JSON document: json.dumps(...) or "{}"."""
+    if len(call.args) != 1:
+        return False
+    argument = call.args[0]
+    if isinstance(argument, ast.Constant):
+        return argument.value == "{}"
+    return (
+        isinstance(argument, ast.Call)
+        and isinstance(argument.func, ast.Attribute)
+        and argument.func.attr == "dumps"
+        and isinstance(argument.func.value, ast.Name)
+        and argument.func.value.id == "json"
+    )
+
+
+@pytest.mark.parametrize("relative_path", HOOK_SCRIPTS)
+def test_hook_scripts_write_only_their_json_response_to_stdout(relative_path):
+    # The harness binary parses a hook's stdout as its decision.
+    package_dir = pathlib.Path(cli.__file__).parent.parent
+    tree = ast.parse((package_dir / relative_path).read_text(encoding="utf-8"))
+    offenders = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        is_print = isinstance(node.func, ast.Name) and node.func.id == "print"
+        writes_stdout_directly = (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "stdout"
+        )
+        if writes_stdout_directly:
+            offenders.append(node.lineno)
+        if is_print:
+            target = {keyword.arg: keyword.value for keyword in node.keywords}.get("file")
+            to_stderr = (
+                isinstance(target, ast.Attribute)
+                and target.attr == "stderr"
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "sys"
+            )
+            if not to_stderr and not _is_hook_response(node):
+                offenders.append(node.lineno)
+    assert offenders == []

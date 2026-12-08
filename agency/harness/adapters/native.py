@@ -95,6 +95,33 @@ def _forward_usage(usage: "dict | None") -> dict:
     return usage
 
 
+def _parse_cli_result(stdout: str) -> dict:
+    """The CLI's result object. It is printed as one line; text a library writes
+    around it is skipped so that a finished attempt is not discarded."""
+    try:
+        whole = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        failure: "json.JSONDecodeError | None" = exc
+    else:
+        failure = None
+        if isinstance(whole, dict):
+            return whole
+    for line in reversed(stdout.splitlines()):
+        try:
+            candidate = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(candidate, dict) and "result" in candidate:
+            print(
+                "[native_adapter] WARNING: ignored text around the harness result on its stdout",
+                file=sys.stderr,
+            )
+            return candidate
+    if failure is not None:
+        raise failure
+    raise ValueError("native_harness stdout is not a JSON object")
+
+
 def _session_file_path(session_dir: str, session_id: str) -> str:
     """Must match `native_harness/session.py`'s own `session_path()`."""
     return f"{session_dir}/{session_id}.json"
@@ -255,7 +282,7 @@ class NativeAdapter(HarnessAdapter):
                     error_message=f"native_harness exited with code {rc}: {stderr or stdout}",
                 )
 
-            payload = json.loads(stdout)
+            payload = _parse_cli_result(stdout)
             # session_id is ours from the start now (see above) -- no need
             # to trust payload's own echo of it back.
             try:
