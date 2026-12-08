@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 
 from .guarded_call import any_failure, guarded_call
 
@@ -136,7 +137,10 @@ class McpToolset:
                     retry_if=any_failure,
                 )
             except Exception as e:
-                print(f"[native_harness] WARNING: MCP server {url!r} unreachable: {e}")
+                print(
+                    f"[native_harness] WARNING: MCP server {url!r} unreachable: {e}",
+                    file=sys.stderr,
+                )
                 continue
             for schema in tools:
                 tool_name = schema["function"]["name"]

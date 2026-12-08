@@ -176,7 +176,9 @@ def test_a_tool_completion_is_not_repeated_after_a_timeout(waits, capsys):
     handler, calls = _sequence(httpx.ReadTimeout("slow"))
     _bridge(handler).complete_tool_policy("call-1", "result")
     assert len(calls) == 1
-    assert "complete_tool_policy request failed" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert "complete_tool_policy request failed" in captured.err
+    assert captured.out == ""
 
 
 def test_profiler_settings_are_retried_after_a_5xx_answer(waits):
