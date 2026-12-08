@@ -21,6 +21,7 @@ import re
 import shlex
 import subprocess
 import shutil
+import sys
 import time
 import uuid
 from typing import Generator
@@ -871,7 +872,8 @@ def offload_if_oversized(fn_name: str, tc_id: str, result_content: str, offload_
         )
     except Exception as e:
         print(
-            f"[native_harness] WARNING: failed to offload large tool output to {offload_path}: {e}"
+            f"[native_harness] WARNING: failed to offload large tool output to {offload_path}: {e}",
+            file=sys.stderr,
         )
         return result_content
 
