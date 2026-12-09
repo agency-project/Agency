@@ -27,7 +27,7 @@ class ExecutionScheduler:
 
         No per-request cancelled scan here: cancellation is observed entirely
         by the engine's own pre/post checkpoints once a request launches (see
-        ``AgentEngine.execute``'s ``is_cancelled`` parameter and
+        The process controller's ``is_cancelled`` parameter and
         ``orchestrator._perform_execution``) -- a request that's still
         blocked will naturally reach that point once its own predecessor
         resolves via the normal flow, with no separate settlement path

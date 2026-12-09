@@ -56,7 +56,7 @@ from .observability.profiler import agprof
 _queue_receipt_capture = contextvars.ContextVar("agency_queue_receipt_capture", default=None)
 
 if TYPE_CHECKING:
-    from .engine import AgentEngine
+    from .engine.process_controller import ProcessEngine
     from .llm.message_store import MessageBlock
 
 
@@ -158,7 +158,7 @@ class agent:
             # Sandbox is created lazily on first skill run; container provisioning
             # is expensive and agents may be constructed without ever running a skill.
             self.sandbox: "agSandbox | None" = sandbox
-            self.engine: "AgentEngine | None" = None
+            self.engine: "ProcessEngine | None" = None
 
             from .agteam import _active_team
 
@@ -365,11 +365,9 @@ class agent:
     def _daemon_handle(self):
         """This agent's already-persistent daemon handle, if one exists"""
         engine = self.engine
-        if engine is None or getattr(engine, "_services_closed", True):
+        if engine is None:
             return None
-        if self.sandbox is None:
-            return None
-        handle = getattr(self.sandbox, "_agency_harness_daemon_handles", {}).get(str(self.agname))
+        handle = engine.control_daemon()
         if handle is None:
             return None
 
@@ -675,7 +673,14 @@ class agent:
                 context = self.context
             context.resolve_prev_dependencies()
             sandbox = self.sandbox
-            with sandbox._lock if sandbox is not None else nullcontext():
+            reservation = getattr(sandbox, "_execution_lock", None)
+            with (
+                reservation or nullcontext(),
+                sandbox._lock if sandbox is not None else nullcontext(),
+            ):
+                cleanup_error = getattr(sandbox, "_execution_cleanup_error", None)
+                if isinstance(cleanup_error, str) and cleanup_error:
+                    raise RuntimeError(f"Cannot snapshot sandbox: {cleanup_error}")
                 with self._orchestrator._event_cond:
                     with self._submission_lock:
                         if self.context is not context or self.sandbox is not sandbox:

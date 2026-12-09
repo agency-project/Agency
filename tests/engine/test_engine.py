@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import socket
+import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -18,116 +19,266 @@ from agency.agtool import agtool
 from agency.configs.agconfig import agconfig as agconfig_cls
 from agency.engine import engine as mod
 from agency.engine.engine import AgentEngine
+from agency.engine.process_controller import ProcessEngine
 from agency.harness.protocol import HarnessAttemptResult, PromptPayload
+from agency.sandbox.agsandbox import agSandbox
 
 
-def test_execute_transports_only_explicit_sandbox_tools(monkeypatch):
+@pytest.fixture
+def process_transaction(process_agent, monkeypatch):
+    sandbox = process_agent.sandbox
+    events = []
+    reservation = sandbox._execution_lock
+
+    class RecordedReservation:
+        def __enter__(self):
+            reservation.acquire()
+            events.append("acquire")
+
+        def __exit__(self, *_exc):
+            events.append("release")
+            reservation.release()
+
+    def record(operation):
+        assert reservation._is_owned()
+        events.append(operation)
+
+    monkeypatch.setattr(sandbox, "_execution_lock", RecordedReservation())
+    monkeypatch.setattr(sandbox, "commit", lambda: record("commit"))
+    monkeypatch.setattr(sandbox, "rm_container", lambda: record("discard"))
+    monkeypatch.setattr(sandbox, "stop", lambda: record("stop"))
+
+    def pending():
+        record("check_background_work")
+        return False
+
+    monkeypatch.setattr(sandbox, "_has_pending_background_work", pending)
+    process_agent._test_attempt = lambda request: HarnessAttemptResult(ok=True, final_text="done")
+    yield process_agent, sandbox, events
+
+
+def _assert_gateway_closed(owner):
+    handle = owner.sandbox._agency_harness_daemon_handles[str(owner.agname)]
+    with socket.socket(socket.AF_UNIX) as connection, pytest.raises(OSError):
+        connection.connect(handle.host_uds_path)
+    assert owner.engine._child.returncode == 0
+
+
+def test_execute_transports_only_explicit_sandbox_tools(process_agent):
     import base64
     import cloudpickle
-    import threading
 
-    holder = _install_fake_host_server_manager(
-        monkeypatch, results=[HarnessAttemptResult(ok=True, final_text="done")]
-    )
-    host_lock = threading.Lock()
+    lock = threading.Lock()
 
-    def host_only(arg):
-        with host_lock:
-            return arg
+    def host_only(args):
+        with lock:
+            return args
 
+    def attempt(request):
+        tools = cloudpickle.loads(base64.b64decode(request.sandbox_mcp_tools_b64))
+        assert [tool.name for tool in tools] == ["sandbox"]
+        assert tools[0](agdata(answer=42)).answer == 42
+        return HarnessAttemptResult(ok=True, final_text="done")
+
+    process_agent._test_attempt = attempt
     skill = agskill(
-        name="transport",
-        prompt="test",
+        "transport",
+        "",
         add_host_mcp_tools=[agtool("host", "", host_only)],
-        add_sandbox_mcp_tools=[agtool("sandbox", "local", lambda arg: arg)],
+        add_sandbox_mcp_tools=[agtool("sandbox", "", lambda args: args)],
     )
-    engine = AgentEngine(_FakeAgent())
-    result = engine.execute(agcontext(), skill, agdata(), None, engine._agent.sandbox)
-
-    assert not isinstance(result, agerror)
-    request = holder["requests"][0]
-    restored = cloudpickle.loads(base64.b64decode(request.sandbox_mcp_tools_b64))
-    assert [tool.name for tool in restored] == ["sandbox"]
-    assert restored[0](agdata(answer=42)).answer == 42
+    assert process_agent.run(skill, agdata()).wait(timeout=15).to_dict() == {"result": "done"}
 
 
-def test_sandbox_tool_serialization_failure_returns_error_and_retires_token(monkeypatch):
-    holder = _install_fake_host_server_manager(monkeypatch, results=[])
+def test_sandbox_tool_serialization_failure_returns_error_and_retires_token(process_transaction):
+    owner, _, events = process_transaction
 
     class Unserializable:
         def __reduce__(self):
             raise ValueError("private callable contents")
 
-    skill = agskill(
-        name="broken",
-        prompt="test",
-        add_sandbox_mcp_tools=[agtool("broken", "", Unserializable())],
-    )
-    engine = AgentEngine(_FakeAgent())
-    result = engine.execute(agcontext(), skill, agdata(), None, engine._agent.sandbox)
+    skill = agskill("broken", "", add_sandbox_mcp_tools=[agtool("broken", "", Unserializable())])
+    result = owner.run(skill, agdata()).wait(timeout=10)
+    assert "Sandbox MCP setup failed during serialization (ValueError)" in result.error
+    assert "private callable contents" not in result.error
+    assert owner.engine.host_engine_pid is None
+    assert not hasattr(owner, "_test_daemon")
+    assert events == ["acquire", "discard", "release"]
 
-    assert isinstance(result, agerror)
-    assert result.error == "sandbox MCP setup failed during serialization (ValueError)"
-    assert holder["requests"] == []
-    manager = holder["manager"]
-    assert manager.bound_attempt_tokens == manager.cleared_attempt_tokens
-    assert manager.active_attempt_token is None
-    assert engine._agent.sandbox.events == ["acquire", "discard", "release"]
+
+def test_execute_uses_only_the_explicit_sandbox(process_transaction, monkeypatch):
+    owner, supplied, events = process_transaction
+    original = agSandbox("unused-by-controller", agconfig=owner.agconfig)
+    owner._register_test_cleanup(original.destroy)
+    monkeypatch.setattr(
+        original, "exec_detached", lambda *_args, **_kwargs: pytest.fail("wrong sandbox")
+    )
+    monkeypatch.setattr(owner, "sandbox", original)
+    controller = ProcessEngine(owner)
+    result = controller.execute(agcontext(), agskill("explicit", ""), agdata(), None, supplied)
+    assert result.to_dict() == {"result": "done"}
+    assert controller.host_engine_pid is not None
+    assert owner.sandbox is original
+    assert not hasattr(original, "_agency_harness_daemon_handles")
+    assert str(owner.agname) in supplied._agency_harness_daemon_handles
+    assert events == ["acquire", "commit", "check_background_work", "stop", "release"]
+
+
+def test_execute_holds_lock_through_successful_commit_and_stop(process_transaction):
+    owner, _, events = process_transaction
+    assert owner.run(agskill("commit", ""), agdata()).wait(timeout=15).result == "done"
+    assert events == ["acquire", "commit", "check_background_work", "stop", "release"]
+
+
+def test_execute_discards_failed_result_before_releasing_lock(process_transaction):
+    owner, _, events = process_transaction
+    owner._test_attempt = lambda request: HarnessAttemptResult(ok=False, error_message="boom")
+    assert owner.run(agskill("fail", ""), agdata()).wait(timeout=15).error == "boom"
+    assert events == ["acquire", "discard", "release"]
+
+
+def test_execute_discards_raised_exception_and_releases_lock(process_transaction, monkeypatch):
+    owner, sandbox, events = process_transaction
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("harness launch failed")
+
+    monkeypatch.setattr(sandbox, "exec_detached", fail)
+    result = owner.run(agskill("launch", ""), agdata()).wait(timeout=15)
+    assert "harness launch failed" in result.error
+    assert owner.engine.host_engine_pid is not None
+    assert events == ["acquire", "discard", "release"]
+
+
+def test_execute_discards_commit_failure_and_releases_lock(process_transaction, monkeypatch):
+    owner, sandbox, events = process_transaction
+    commit = sandbox.commit
+
+    def fail():
+        commit()
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(sandbox, "commit", fail)
+    assert "commit failed" in owner.run(agskill("commit", ""), agdata()).wait(timeout=15).error
+    assert events == ["acquire", "commit", "discard", "release"]
+
+
+def test_execute_releases_lock_when_discard_fails(process_transaction, monkeypatch):
+    owner, sandbox, events = process_transaction
+    discard = sandbox.rm_container
+
+    def fail():
+        discard()
+        raise RuntimeError("discard failed")
+
+    owner._test_attempt = lambda request: HarnessAttemptResult(ok=False, error_message="boom")
+    monkeypatch.setattr(sandbox, "rm_container", fail)
+    assert "discard failed" in owner.run(agskill("discard", ""), agdata()).wait(timeout=15).error
+    assert sandbox._execution_cleanup_error == "discard failed"
+    assert events == ["acquire", "discard", "release"]
+
+
+def test_execute_defers_stop_while_background_work_is_pending(process_transaction, monkeypatch):
+    owner, sandbox, events = process_transaction
+    pending = sandbox._has_pending_background_work
+
+    def background_work():
+        pending()
+        return True
+
+    monkeypatch.setattr(sandbox, "_has_pending_background_work", background_work)
+    assert owner.run(agskill("background", ""), agdata()).wait(timeout=15).result == "done"
+    assert events == ["acquire", "commit", "check_background_work", "release"]
+
+
+def _cancel_after_worker_proposes_result(owner, monkeypatch, *, session=False):
+    proposal_ready = threading.Event()
+    let_parent_finish = threading.Event()
+    run_worker = ProcessEngine._run_worker
+
+    def wait_after_proposal(controller, *args):
+        proposal = run_worker(controller, *args)
+        proposal_ready.set()
+        assert let_parent_finish.wait(10)
+        return proposal
+
+    owner._test_attempt = lambda request: HarnessAttemptResult(
+        ok=True,
+        final_text="done",
+        session_id="staged-session" if session else None,
+        session_blob_b64="YQ==" if session else None,
+    )
+    monkeypatch.setattr(ProcessEngine, "_run_worker", wait_after_proposal)
+    handle = owner.run(agskill("cancel", ""), agdata())
+    try:
+        assert proposal_ready.wait(15)
+        owner.cancel(handle)
+    finally:
+        let_parent_finish.set()
+    assert handle.wait(timeout=15).error == "agent invocation cancelled"
+    _assert_gateway_closed(owner)
+
+
+def test_execute_control_wins_after_harness_and_before_commit(process_transaction, monkeypatch):
+    owner, _, events = process_transaction
+    _cancel_after_worker_proposes_result(owner, monkeypatch)
+    assert events == ["acquire", "discard", "release"]
+
+
+def test_execute_observes_cancel_before_harness_without_starting_it(
+    process_transaction, monkeypatch
+):
+    owner, sandbox, events = process_transaction
+    controller = ProcessEngine(owner)
+    monkeypatch.setattr(controller, "_start", lambda *_args: pytest.fail("worker launched"))
+    result = controller.execute(
+        agcontext(), agskill("cancel", ""), agdata(), None, sandbox, is_cancelled=lambda: True
+    )
+    assert result.error == "agent invocation cancelled"
+    assert controller.host_engine_pid is None
+    assert events == ["acquire", "release"]
+
+
+def test_commit_failure_discards_staged_session_and_still_tears_down_services(
+    process_transaction, monkeypatch
+):
+    owner, sandbox, events = process_transaction
+    owner.context.harness_sessions = {"native": {"session_id": "committed"}}
+    owner.queue_message("Retained context")
+    owner._test_attempt = lambda request: HarnessAttemptResult(
+        ok=True, final_text="done", session_id="staged-session", session_blob_b64="YQ=="
+    )
+    commit = sandbox.commit
+
+    def fail():
+        _assert_gateway_closed(owner)
+        commit()
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(sandbox, "commit", fail)
+    assert "commit failed" in owner.run(agskill("commit", ""), agdata()).wait(timeout=15).error
+    context = owner.context.copy()
+    assert context.harness_sessions == {"native": {"session_id": "committed"}}
+    assert context.harness_message_cursors == {}
+    assert events == ["acquire", "commit", "discard", "release"]
+
+
+def test_cancelled_transaction_never_publishes_its_staged_session_or_cursor(
+    process_transaction, monkeypatch
+):
+    owner, _, events = process_transaction
+    owner.context.harness_sessions = {"native": {"session_id": "committed"}}
+    owner.queue_message("Retained context")
+    _cancel_after_worker_proposes_result(owner, monkeypatch, session=True)
+    context = owner.context.copy()
+    assert context.harness_sessions == {"native": {"session_id": "committed"}}
+    assert context.harness_message_cursors == {}
+    assert events == ["acquire", "discard", "release"]
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-class _TrackingLock:
-    def __init__(self, events):
-        self.events = events
-        self.held = False
-
-    def acquire(self):
-        assert not self.held
-        self.held = True
-        self.events.append("acquire")
-
-    def release(self):
-        assert self.held
-        self.events.append("release")
-        self.held = False
-
-
-class _FakeSandbox:
-    def __init__(self, marker="sandbox"):
-        self.marker = marker
-        self.events = []
-        self._lock = _TrackingLock(self.events)
-        self.background_work_pending = False
-        self.commit_error = None
-        self.discard_error = None
-        self.commit_callback = None
-
-    def commit(self):
-        assert self._lock.held
-        self.events.append("commit")
-        if self.commit_callback is not None:
-            self.commit_callback()
-        if self.commit_error is not None:
-            raise self.commit_error
-
-    def rm_container(self):
-        assert self._lock.held
-        self.events.append("discard")
-        if self.discard_error is not None:
-            raise self.discard_error
-
-    def _has_pending_background_work(self):
-        assert self._lock.held
-        self.events.append("check_background_work")
-        return self.background_work_pending
-
-    def stop(self):
-        assert self._lock.held
-        self.events.append("stop")
 
 
 class _FakeDataLogger:
@@ -146,7 +297,7 @@ class _FakeAgent:
         import threading
 
         self._control_lock = threading.RLock()
-        self.sandbox = _FakeSandbox()
+        self.sandbox = SimpleNamespace()
         self.harness = "claude_code"
         self.agname = "test-agent"
         self.change_config_calls = []
@@ -405,232 +556,6 @@ def test_missing_output_fields_diffs_against_collected_output():
 # ---------------------------------------------------------------------------
 
 
-def test_execute_uses_only_the_explicit_sandbox(monkeypatch):
-    agent = _FakeAgent()
-    agent_sandbox = agent.sandbox
-    explicit_sandbox = _FakeSandbox(marker="explicit")
-    engine = AgentEngine(agent)
-    execution = agdata(result="done")
-
-    def fake_execute_harness(*args, **_kwargs):
-        assert args[4] is explicit_sandbox
-        explicit_sandbox.events.append("execute")
-        return execution
-
-    monkeypatch.setattr(engine, "_execute_harness", fake_execute_harness)
-
-    result = engine.execute(
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-        explicit_sandbox,
-    )
-
-    assert result is execution
-    assert agent.sandbox is agent_sandbox
-    assert agent_sandbox.events == []
-    assert explicit_sandbox.events == [
-        "acquire",
-        "execute",
-        "commit",
-        "check_background_work",
-        "stop",
-        "release",
-    ]
-
-
-def test_execute_holds_lock_through_successful_commit_and_stop(monkeypatch):
-    agent = _FakeAgent()
-    engine = AgentEngine(agent)
-    execution = agdata(done=True)
-
-    def fake_execute_harness(*_args, **_kwargs):
-        assert agent.sandbox._lock.held
-        agent.sandbox.events.append("execute")
-        return execution
-
-    monkeypatch.setattr(engine, "_execute_harness", fake_execute_harness)
-
-    result = engine.execute(
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-        agent.sandbox,
-    )
-
-    assert result is execution
-    assert agent.sandbox.events == [
-        "acquire",
-        "execute",
-        "commit",
-        "check_background_work",
-        "stop",
-        "release",
-    ]
-
-
-def test_execute_discards_failed_result_before_releasing_lock(monkeypatch):
-    agent = _FakeAgent()
-    engine = AgentEngine(agent)
-    execution = agerror("boom")
-    monkeypatch.setattr(
-        engine,
-        "_execute_harness",
-        lambda *_args, **_kwargs: agent.sandbox.events.append("execute") or execution,
-    )
-
-    result = engine.execute(
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-        agent.sandbox,
-    )
-
-    assert result is execution
-    assert agent.sandbox.events == ["acquire", "execute", "discard", "release"]
-
-
-def test_execute_discards_raised_exception_and_releases_lock(monkeypatch):
-    agent = _FakeAgent()
-    engine = AgentEngine(agent)
-
-    def fail(*_args, **_kwargs):
-        agent.sandbox.events.append("execute")
-        raise RuntimeError("harness failed")
-
-    monkeypatch.setattr(engine, "_execute_harness", fail)
-
-    with pytest.raises(RuntimeError, match="harness failed"):
-        engine.execute(
-            SimpleNamespace(),
-            SimpleNamespace(),
-            SimpleNamespace(),
-            SimpleNamespace(),
-            agent.sandbox,
-        )
-
-    assert agent.sandbox.events == ["acquire", "execute", "discard", "release"]
-    assert agent.sandbox._lock.held is False
-
-
-def test_execute_discards_commit_failure_and_releases_lock(monkeypatch):
-    agent = _FakeAgent()
-    agent.sandbox.commit_error = RuntimeError("commit failed")
-    engine = AgentEngine(agent)
-    execution = agdata(done=True)
-    monkeypatch.setattr(engine, "_execute_harness", lambda *_args, **_kwargs: execution)
-
-    with pytest.raises(RuntimeError, match="commit failed"):
-        engine.execute(
-            SimpleNamespace(),
-            SimpleNamespace(),
-            SimpleNamespace(),
-            SimpleNamespace(),
-            agent.sandbox,
-        )
-
-    assert agent.sandbox.events == [
-        "acquire",
-        "commit",
-        "check_background_work",
-        "stop",
-        "discard",
-        "release",
-    ]
-    assert agent.sandbox._lock.held is False
-
-
-def test_execute_releases_lock_when_discard_fails(monkeypatch):
-    agent = _FakeAgent()
-    agent.sandbox.discard_error = RuntimeError("discard failed")
-    engine = AgentEngine(agent)
-    execution = agerror("boom")
-    monkeypatch.setattr(engine, "_execute_harness", lambda *_args, **_kwargs: execution)
-
-    with pytest.raises(RuntimeError, match="discard failed"):
-        engine.execute(
-            SimpleNamespace(),
-            SimpleNamespace(),
-            SimpleNamespace(),
-            SimpleNamespace(),
-            agent.sandbox,
-        )
-
-    assert agent.sandbox.events == ["acquire", "discard", "release"]
-    assert agent.sandbox._lock.held is False
-
-
-def test_execute_defers_stop_while_background_work_is_pending(monkeypatch):
-    agent = _FakeAgent()
-    agent.sandbox.background_work_pending = True
-    engine = AgentEngine(agent)
-    execution = agdata(done=True)
-    monkeypatch.setattr(engine, "_execute_harness", lambda *_args, **_kwargs: execution)
-
-    engine.execute(
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-        agent.sandbox,
-    )
-
-    assert agent.sandbox.events == [
-        "acquire",
-        "commit",
-        "check_background_work",
-        "release",
-    ]
-
-
-def test_execute_control_wins_after_harness_and_before_commit(monkeypatch):
-    agent = _FakeAgent()
-    engine = AgentEngine(agent)
-    cancelled = {"flag": False}
-
-    def execute_harness(*_args, **_kwargs):
-        agent.sandbox.events.append("execute")
-        cancelled["flag"] = True
-        return agdata(done=True)
-
-    monkeypatch.setattr(engine, "_execute_harness", execute_harness)
-
-    result = engine.execute(
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-        agent.sandbox,
-        is_cancelled=lambda: cancelled["flag"],
-    )
-
-    assert result.error == "agent invocation cancelled"
-    assert agent.sandbox.events == ["acquire", "execute", "discard", "release"]
-
-
-def test_execute_observes_cancel_before_harness_without_starting_it(monkeypatch):
-    agent = _FakeAgent()
-    engine = AgentEngine(agent)
-    execute_harness = MagicMock()
-    monkeypatch.setattr(engine, "_execute_harness", execute_harness)
-
-    result = engine.execute(
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-        agent.sandbox,
-        is_cancelled=lambda: True,
-    )
-
-    assert result.error == "agent invocation cancelled"
-    execute_harness.assert_not_called()
-    assert agent.sandbox.events == ["acquire", "discard", "release"]
-
-
 def test_close_always_stops_manager_and_is_idempotent_when_client_close_fails():
     engine = AgentEngine(_FakeAgent())
     events = []
@@ -699,7 +624,7 @@ def test_execute_stops_the_host_server_manager_when_daemon_launch_fails(monkeypa
         sandbox_mcp_tools=[], policy=agpolicy(), output_schema=None, max_output_schema_retries=3
     )
     with pytest.raises(RuntimeError, match="launch failed"):
-        engine.execute(
+        engine._execute_harness(
             SimpleNamespace(),
             skill,
             SimpleNamespace(),
@@ -723,7 +648,7 @@ def test_execute_calls_run_prompt_once_and_returns_execution_result_on_first_suc
     )
     is_cancelled = lambda: False  # noqa: E731
 
-    result = engine.execute(
+    result = engine._execute_harness(
         agcontext(),
         skill,
         SimpleNamespace(),
@@ -779,7 +704,7 @@ def test_execute_selects_only_retained_messages_after_the_harness_cursor(monkeyp
         sandbox_mcp_tools=[], policy=agpolicy(), output_schema=None, max_output_schema_retries=0
     )
 
-    result = engine.execute(
+    result = engine._execute_harness(
         context,
         skill,
         SimpleNamespace(),
@@ -815,7 +740,7 @@ def test_execute_stops_immediately_on_a_failed_attempt_without_retrying(monkeypa
         max_output_schema_retries=3,
     )
 
-    result = engine.execute(
+    result = engine._execute_harness(
         agcontext(), skill, SimpleNamespace(), SimpleNamespace(), engine._agent.sandbox
     )
 
@@ -851,7 +776,7 @@ def test_execute_retries_on_missing_output_fields_then_succeeds(monkeypatch):
         max_output_schema_retries=3,
     )
 
-    result = engine.execute(
+    result = engine._execute_harness(
         agcontext(), skill, SimpleNamespace(), SimpleNamespace(), engine._agent.sandbox
     )
 
@@ -900,16 +825,9 @@ def test_execute_transports_and_captures_session_blobs(monkeypatch):
         max_output_schema_retries=1,
     )
 
-    def observe_commit_boundary():
-        assert context.harness_sessions["claude_code"] == {
-            "session_id": "session-1",
-            "blob_b64": "cHJpb3I=",
-        }
-        assert context.harness_message_cursors == {"claude_code": 1}
-
-    agent.sandbox.commit_callback = observe_commit_boundary
-
-    result = engine.execute(context, skill, SimpleNamespace(), SimpleNamespace(), agent.sandbox)
+    result = engine._execute_harness(
+        context, skill, SimpleNamespace(), SimpleNamespace(), agent.sandbox
+    )
 
     first, second = holder["requests"]
     assert (first.resume_session_id, first.prior_session_blob_b64) == (
@@ -920,115 +838,9 @@ def test_execute_transports_and_captures_session_blobs(monkeypatch):
         "session-2",
         "dXBkYXRlZA==",
     )
-    assert context.harness_sessions["claude_code"] == {
-        "session_id": "session-2",
-        "blob_b64": "ZmluYWw=",
-    }
-    assert context.harness_message_cursors == {"claude_code": 3}
+    assert engine._pending_session_update == (context, "claude_code", "session-2", "ZmluYWw=", 3)
+    assert context.harness_message_cursors == {"claude_code": 1}
     assert result is execution
-
-
-def test_commit_failure_discards_staged_session_and_still_tears_down_services(monkeypatch):
-    holder = _install_fake_host_server_manager(
-        monkeypatch,
-        results=[
-            HarnessAttemptResult(
-                ok=True,
-                final_text="done",
-                session_id="session-2",
-                session_blob_b64="bmV3",
-            )
-        ],
-    )
-    agent = _FakeAgent()
-    agent.sandbox.commit_error = RuntimeError("commit failed")
-    context = agcontext(
-        harness_sessions={"claude_code": {"session_id": "session-1", "blob_b64": "b2xk"}},
-        retained_messages=[{"sequence": 4, "type": "message", "role": "user", "content": "retain"}],
-    )
-    engine = AgentEngine(agent)
-    monkeypatch.setattr(
-        engine,
-        "_build_prompt_payload",
-        lambda *_args, **_kwargs: PromptPayload("system", "prompt"),
-    )
-    monkeypatch.setattr(engine, "_build_execution_result", lambda *_args: agdata(done=True))
-    skill = SimpleNamespace(
-        sandbox_mcp_tools=[], policy=agpolicy(), output_schema=None, max_output_schema_retries=0
-    )
-
-    with pytest.raises(RuntimeError, match="commit failed"):
-        engine.execute(context, skill, SimpleNamespace(), SimpleNamespace(), agent.sandbox)
-
-    assert context.harness_sessions == {
-        "claude_code": {"session_id": "session-1", "blob_b64": "b2xk"}
-    }
-    assert context.harness_message_cursors == {}
-    assert engine._pending_session_update is None
-    assert holder["client"].closed is True
-    assert holder["manager"].stopped is True
-    assert agent.sandbox.events == [
-        "acquire",
-        "commit",
-        "check_background_work",
-        "stop",
-        "discard",
-        "release",
-    ]
-
-
-def test_cancelled_transaction_never_publishes_its_staged_session_or_cursor(monkeypatch):
-    holder = _install_fake_host_server_manager(
-        monkeypatch,
-        results=[
-            HarnessAttemptResult(
-                ok=True,
-                final_text="done",
-                session_id="session-2",
-                session_blob_b64="bmV3",
-            )
-        ],
-    )
-    agent = _FakeAgent()
-    context = agcontext(
-        harness_sessions={"claude_code": {"session_id": "session-1", "blob_b64": "b2xk"}},
-        retained_messages=[{"sequence": 2, "type": "message", "role": "user", "content": "retain"}],
-    )
-    cancelled = {"flag": False}
-    engine = AgentEngine(agent)
-    monkeypatch.setattr(
-        engine,
-        "_build_prompt_payload",
-        lambda *_args, **_kwargs: PromptPayload("system", "prompt"),
-    )
-
-    def cancel_with_result(*_args):
-        cancelled["flag"] = True
-        return agdata(done=True)
-
-    monkeypatch.setattr(engine, "_build_execution_result", cancel_with_result)
-    skill = SimpleNamespace(
-        sandbox_mcp_tools=[], policy=agpolicy(), output_schema=None, max_output_schema_retries=0
-    )
-
-    result = engine.execute(
-        context,
-        skill,
-        SimpleNamespace(),
-        SimpleNamespace(),
-        agent.sandbox,
-        is_cancelled=lambda: cancelled["flag"],
-    )
-
-    assert result.error == "agent invocation cancelled"
-    assert context.harness_sessions == {
-        "claude_code": {"session_id": "session-1", "blob_b64": "b2xk"}
-    }
-    assert context.harness_message_cursors == {}
-    assert engine._pending_session_update is None
-    assert holder["client"].closed is True
-    assert holder["manager"].stopped is True
-    assert agent.sandbox.events == ["acquire", "discard", "release"]
 
 
 def test_execute_stops_retrying_once_retries_are_exhausted(monkeypatch):
@@ -1055,7 +867,7 @@ def test_execute_stops_retrying_once_retries_are_exhausted(monkeypatch):
         max_output_schema_retries=2,
     )
 
-    result = engine.execute(
+    result = engine._execute_harness(
         agcontext(), skill, SimpleNamespace(), SimpleNamespace(), engine._agent.sandbox
     )
 
@@ -1086,7 +898,7 @@ def test_execute_builds_execution_result_from_final_attempt(monkeypatch):
     )
     context = SimpleNamespace(marker="ctx", harness_sessions={})
 
-    result = engine.execute(
+    result = engine._execute_harness(
         context, skill, SimpleNamespace(), SimpleNamespace(), engine._agent.sandbox
     )
 
@@ -1480,7 +1292,7 @@ def test_stop_during_daemon_startup_does_not_launch_an_attempt(monkeypatch):
     skill = SimpleNamespace(
         sandbox_mcp_tools=[], policy=agpolicy(), output_schema=None, max_output_schema_retries=0
     )
-    result = engine.execute(
+    result = engine._execute_harness(
         agcontext(),
         skill,
         SimpleNamespace(),

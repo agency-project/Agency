@@ -12,7 +12,7 @@ import httpx2
 import pytest
 
 from agency import agent
-from agency.agdata import agdata, agerror
+from agency.agdata import agdata
 from agency.agpolicy import agpolicy
 from agency.agskill import agskill
 from agency.configs.agconfig import (
@@ -22,7 +22,6 @@ from agency.configs.agconfig import (
     hostserverconfig,
     llmconfig,
 )
-from agency.engine import AgentEngine
 from agency.engine.host_servers.host_server_manager import HostServerManager
 from agency.harness.protocol import ATTEMPT_TOKEN_HEADER
 from agency.llm.message_store import MessageBlock
@@ -137,55 +136,68 @@ def test_an_unreachable_daemon_is_a_warning_not_a_failure(tmp_path, monkeypatch,
 # -- a patch made while a skill run is active -------------------------------------------
 
 
-def _blocking_execute(monkeypatch, *, fail=False):
-    """Replace AgentEngine.execute with one that hashes a message into the agcontext
-    it is given, then waits until the test releases it."""
-    started, release, seen = threading.Event(), threading.Event(), {}
+def _patch_attempt(ag, replay_model, *, count=1, fail=False):
+    from agency.harness.clients.host_services_client import HostServicesClient
+    from agency.harness.protocol import HarnessAttemptResult
 
-    def execute(self, *, context, **_kwargs):
-        context.set_transcript([_text("user", "task"), _text("user", "secret")])
-        seen["context"] = context
-        started.set()
-        assert release.wait(10)
-        seen["patched_when_released"] = dict(context.message_store.message_patch_lookup)
-        seen["messages"] = [m["blocks"][0]["text"] for m in context.get_resolved_transcript()]
-        return agerror("boom") if fail else agdata(ok=True)
+    ready = [threading.Event() for _ in range(count)]
+    advance = [threading.Event() for _ in range(count)]
+    prompts = []
+    replay_model(
+        ag,
+        ["ok"] * count,
+        dispatch_hook=lambda request: prompts.append(
+            [message["blocks"][0]["text"] for message in request["messages"]]
+        ),
+    )
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
-    return started, release, seen
+    def attempt(request):
+        daemon = ag.sandbox._agency_harness_daemon_handles[str(ag.agname)]
+        host = HostServicesClient(daemon.host_uds_path, timeout_s=5)
+        host.register_attempt_token(request.attempt_token)
+        try:
+            for entered, proceed in zip(ready, advance):
+                entered.set()
+                assert proceed.wait(15)
+                host.dispatch(
+                    request.attempt_token,
+                    {
+                        "messages": [
+                            _text("user", "task"),
+                            _text("user", "secret"),
+                        ]
+                    },
+                )
+        finally:
+            host.client.close()
+        return HarnessAttemptResult(
+            ok=not fail, final_text="ok", error_message="boom" if fail else ""
+        )
 
-
-def test_a_patch_made_during_a_skill_run_lands_in_its_agcontext(monkeypatch, tmp_path):
-    started, release, seen = _blocking_execute(monkeypatch)
-    ag = _agent(tmp_path)
+    ag._test_attempt = attempt
     handle = ag.run(agskill("s", ""), agdata())
-    assert started.wait(10)
-
-    key = patch_history(ag, "user", _block("secret"), [_block("[redacted]")])
-    release.set()
-    assert handle.ok
-
-    # The running skill run saw it in its own agcontext, at once ...
-    assert key in seen["patched_when_released"]
-    assert seen["messages"] == ["task", "[redacted]"]
-    # ... and the agcontext it published has it too.
-    ag.context.resolve_prev_dependencies()
-    assert key in ag.context.message_store.message_patch_lookup
+    return ag, handle, ready, advance, prompts
 
 
-def test_a_patch_made_during_a_failed_skill_run_is_kept(monkeypatch, tmp_path):
-    started, release, seen = _blocking_execute(monkeypatch, fail=True)
-    ag = _agent(tmp_path)
-    handle = ag.run(agskill("s", ""), agdata())
-    assert started.wait(10)
+def _assert_active_history_patch_reaches_worker(process_agent, replay_model, *, fail):
+    ag, handle, ready, advance, prompts = _patch_attempt(process_agent, replay_model, fail=fail)
+    try:
+        assert ready[0].wait(15)
+        key = patch_history(ag, "user", _block("secret"), [_block("[redacted]")])
+    finally:
+        advance[0].set()
+    handle.wait(timeout=15)
+    assert handle.to_dict() == ({"error": "boom"} if fail else {"result": "ok"})
+    assert prompts == [["task", "[redacted]"]]
+    assert key in ag.context.copy().message_store.message_patch_lookup
 
-    key = patch_history(ag, "user", _block("secret"), [_block("[redacted]")])
-    release.set()
-    assert "boom" in handle.error
 
-    assert key in seen["patched_when_released"]  # the failed skill run did see it
-    ag.context.resolve_prev_dependencies()
-    assert key in ag.context.message_store.message_patch_lookup  # and it is not lost
+def test_a_patch_made_during_a_skill_run_lands_in_its_agcontext(process_agent, replay_model):
+    _assert_active_history_patch_reaches_worker(process_agent, replay_model, fail=False)
+
+
+def test_a_patch_made_during_a_failed_skill_run_is_kept(process_agent, replay_model):
+    _assert_active_history_patch_reaches_worker(process_agent, replay_model, fail=True)
 
 
 def test_a_patch_made_with_no_skill_run_is_only_queued(monkeypatch, tmp_path):
@@ -197,22 +209,24 @@ def test_a_patch_made_with_no_skill_run_is_only_queued(monkeypatch, tmp_path):
     ]
 
 
-def test_remove_and_clear_also_reach_the_active_skill_run(monkeypatch, tmp_path):
-    started, release, seen = _blocking_execute(monkeypatch)
-    ag = _agent(tmp_path)
-    handle = ag.run(agskill("s", ""), agdata())
-    assert started.wait(10)
-
-    key = patch_history(ag, "user", _block("secret"), [_block("[redacted]")])
-    running = seen["context"]
-    assert key in running.message_store.message_patch_lookup
-    ag.remove_history_patch(key)
-    assert running.message_store.message_patch_lookup == {}
-    patch_history(ag, "user", _block("task"), [_block("job")])
-    ag.clear_history_patches()
-    assert running.message_store.message_patch_lookup == {}
-    release.set()
-    assert handle.ok
+def test_remove_and_clear_also_reach_the_active_skill_run(process_agent, replay_model):
+    ag, handle, ready, advance, prompts = _patch_attempt(process_agent, replay_model, count=3)
+    try:
+        assert ready[0].wait(15)
+        key = patch_history(ag, "user", _block("secret"), [_block("[redacted]")])
+        advance[0].set()
+        assert ready[1].wait(10)
+        ag.remove_history_patch(key)
+        advance[1].set()
+        assert ready[2].wait(10)
+        patch_history(ag, "user", _block("task"), [_block("job")])
+        ag.clear_history_patches()
+    finally:
+        for event in advance:
+            event.set()
+    assert handle.wait(timeout=15).result == "ok"
+    assert prompts == [["task", "[redacted]"], ["task", "secret"], ["task", "secret"]]
+    assert not ag.context.copy().message_store.message_patch_lookup
 
 
 # -- the whole host path ---------------------------------------------------------------

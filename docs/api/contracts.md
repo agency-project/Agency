@@ -16,7 +16,6 @@ This is an evidence record, not an alternate intended API. The reference documen
 
 | Priority | Current behavior | Evidence / decision |
 | --- | --- | --- |
-| 1 | False filesystem commit return is ignored by AgentEngine.execute | [Engine](../../agency/engine/engine.py) tests commit exceptions but does not check commit's bool. Decide whether false must fail before publishing session/output. Current docs promise ordering of invocation, not durable capture for every success. |
 | 2 | Native and PTY inactivity can return ok=True with partial/empty output | [Native adapter](../../agency/harness/adapters/native.py), [PTY execution](../../agency/harness/adapters/pty/execution.py), and [timeout-as-completion tests](../../tests/harness/test_external_pty.py). Decide whether inactivity needs a distinct terminal status; raw outputs can otherwise appear successful. |
 | 2 | Native pause is not excluded from its separate progress deadline | Native's 300-second polling deadline does not extend for pause; PTY does. Source-only finding: add/choose the supported long-pause semantics rather than promising an unbounded pause. |
 | 3 | Failed-daemon attempt reader and callback drain have different limits | [Engine watchdog](../../agency/engine/engine.py) can abandon a blocked reader thread; [token retirement](../../agency/engine/host_servers/host_server_manager.py) waits for admitted callbacks. Decide acceptable leak/drain deadlines without violating attempt fencing. |

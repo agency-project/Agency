@@ -11,7 +11,7 @@ import pytest
 
 from agency import agent, agdata, agskill
 from agency.configs.agconfig import agconfig, agentconfig, llmconfig
-from agency.engine import AgentEngine
+from agency.engine.process_controller import ProcessEngine
 from agency.observability.agwebui import server
 from agency.observability.agwebui.relay import ProfilerRelay
 from agency.observability.agwebui.trajectory import Trajectory
@@ -299,7 +299,7 @@ def test_queue_receipt_reports_context_commit_without_model_delivery(
         )
         return agdata(label=skill_input.label)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     target = agent(
         sandbox=MagicMock(),
         agconfig=agconfig(

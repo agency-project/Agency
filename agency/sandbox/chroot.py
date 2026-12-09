@@ -1344,13 +1344,23 @@ class _ChrootBackend(agsandbox_backend):
         snapshot_dir = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag)
         snapshot_dir.parent.mkdir(parents=True, exist_ok=True)
         tmp_dir = snapshot_dir.with_name(snapshot_dir.name + f".tmp-{_uuid.uuid4().hex[:8]}")
-        subprocess.run(
-            ["cp", "-a", "--reflink=auto", str(self._workspace), str(tmp_dir)],
-            check=True,
-        )
-        if snapshot_dir.exists():
-            shutil.rmtree(snapshot_dir, ignore_errors=True)
-        tmp_dir.rename(snapshot_dir)
+        backup = tmp_dir.with_name(tmp_dir.name + ".previous")
+        try:
+            subprocess.run(
+                ["cp", "-a", "--reflink=auto", str(self._workspace), str(tmp_dir)],
+                check=True,
+            )
+            if snapshot_dir.exists():
+                snapshot_dir.rename(backup)
+            try:
+                tmp_dir.rename(snapshot_dir)
+            except OSError:
+                if backup.exists():
+                    backup.rename(snapshot_dir)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
         self._checkpoint_image = tag
         return True
 
@@ -1395,7 +1405,7 @@ class _ChrootBackend(agsandbox_backend):
         self._watched_pids = {}
         self._invocation_pgids = set()
         if self._workspace.exists():
-            shutil.rmtree(self._workspace, ignore_errors=True)
+            shutil.rmtree(self._workspace)
 
     def restore(self, tag: str) -> None:
         """Restore the jail's workspace from a previously committed snapshot."""

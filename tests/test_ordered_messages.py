@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import Future
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,8 +11,7 @@ import pytest
 from agency import agdata, agent, agskill
 from agency.configs.agconfig import agconfig, agentconfig, llmconfig, orchestratorconfig
 from agency.agname import agname as _agname
-from agency.engine import AgentEngine
-from agency.engine import engine as engine_module
+from agency.engine.process_controller import ProcessEngine
 from agency.harness.protocol import HarnessAttemptResult
 from agency.orchestrator import get_orchestrator
 
@@ -72,9 +70,9 @@ def test_queue_message_rejects_empty_strings(tmp_path, invalid):
 
 
 def test_message_uses_exact_context_position_and_no_engine_infrastructure(monkeypatch, tmp_path):
-    constructed: list[AgentEngine] = []
+    constructed: list[ProcessEngine] = []
     observed_contexts: list[tuple[str, list[dict]]] = []
-    original_init = AgentEngine.__init__
+    original_init = ProcessEngine.__init__
 
     def tracked_init(self, owner):
         constructed.append(self)
@@ -84,8 +82,8 @@ def test_message_uses_exact_context_position_and_no_engine_infrastructure(monkey
         observed_contexts.append((skill_input.label, list(context.retained_messages)))
         return agdata(label=skill_input.label)
 
-    monkeypatch.setattr(AgentEngine, "__init__", tracked_init)
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "__init__", tracked_init)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     ag = _agent(tmp_path)
     skill = agskill("ordered", "")
     gate_dependency: Future[agdata] = Future()
@@ -140,94 +138,30 @@ def test_message_uses_exact_context_position_and_no_engine_infrastructure(monkey
     assert len(constructed) == 2
 
 
-def test_real_engine_replays_queued_message_into_a_stateless_run(monkeypatch, tmp_path):
+def test_real_engine_replays_queued_message_into_a_stateless_run(process_agent):
     requests = []
-    managers = []
 
-    class FakeHostServerManager:
-        def __init__(
-            self,
-            agent,
-            sandbox,
-            skill,
-            resource_pool,
-            *,
-            is_cancelled=None,
-            request_id=None,
-            context=None,
-        ):
-            self.agent = agent
-            self.sandbox = sandbox
-            self.skill = skill
-            self.resource_pool = resource_pool
-            self.is_cancelled = is_cancelled
-            self.request_id = request_id
-            self.bound_tokens: list[str] = []
-            self.cleared_tokens: list[str] = []
-            self.active_token = None
-            self.host_mcp_server = SimpleNamespace(collected_output=lambda: {})
-            self.llm_handler_server = SimpleNamespace(get_main_history=lambda _needle: [])
-            self.interaction_server = SimpleNamespace(last_bootstrap_ping_ts=None)
-            managers.append(self)
+    def attempt(request):
+        requests.append(request)
+        return HarnessAttemptResult(ok=True, final_text="retained context observed")
 
-        def start(self) -> str:
-            return "/tmp/stateless-retained-host.sock"
-
-        def stop(self) -> None:
-            return None
-
-        def bind_attempt_token(self, token: str) -> None:
-            assert self.active_token is None
-            self.active_token = token
-            self.bound_tokens.append(token)
-
-        def clear_attempt_token(self, token: str) -> bool:
-            assert token == self.active_token
-            self.active_token = None
-            self.cleared_tokens.append(token)
-            return True
-
-    class FakeSandboxClient:
-        def run_harness_attempt(self, request):
-            requests.append(request)
-            return HarnessAttemptResult(ok=True, final_text="retained context observed")
-
-        def close(self) -> None:
-            return None
-
-    client = FakeSandboxClient()
-
-    def ensure_daemon(
-        _sandbox, _host_path, _engine_name, _harness, *, agconfig, progress_source=None
-    ):
-        del agconfig, progress_source
-        return SimpleNamespace(client=lambda timeout_s=None: client)
-
-    monkeypatch.setattr(engine_module, "HostServerManager", FakeHostServerManager)
-    monkeypatch.setattr(engine_module, "ensure_harness_daemon", ensure_daemon)
-    ag = _agent(tmp_path)
-    ag.sandbox._has_pending_background_work.return_value = False
-
-    ag.queue_message("Remember this stateless fact")
-    invocation = ag.run(
+    process_agent._test_attempt = attempt
+    process_agent.queue_message("Remember this stateless fact")
+    invocation = process_agent.run(
         agskill("read-retained", "Use the retained message."),
         agdata(question="What should be remembered?"),
     )
 
-    invocation.wait(timeout=2)
-    assert invocation.result == "retained context observed"
-    assert len(requests) == 1
-    prompt = requests[0].prompt
-    assert "[AGENCY RETAINED CONTEXT]" in prompt.user_content
-    assert "[USER]\nRemember this stateless fact" in prompt.user_content
-    assert requests[0].resume_session_id is None
-    assert requests[0].prior_session_blob_b64 is None
-    assert len(managers) == 1
-    assert managers[0].bound_tokens == managers[0].cleared_tokens
-    assert len(managers[0].bound_tokens) == 1
-    assert managers[0].active_token is None
-    assert ag.context.copy().harness_message_cursors == {}
-    assert [entry["content"] for entry in ag.context.retained_messages] == [
+    assert invocation.wait(timeout=15).result == "retained context observed"
+    (request,) = requests
+    assert "[AGENCY RETAINED CONTEXT]" in request.prompt.user_content
+    assert "[USER]\nRemember this stateless fact" in request.prompt.user_content
+    assert request.resume_session_id is None
+    assert request.prior_session_blob_b64 is None
+    assert request.attempt_token
+    context = process_agent.context.copy()
+    assert context.harness_message_cursors == {}
+    assert [entry["content"] for entry in context.retained_messages] == [
         "Remember this stateless fact"
     ]
 
@@ -236,7 +170,7 @@ def test_full_capacity_does_not_block_host_only_messages(monkeypatch, tmp_path):
     holder_started = threading.Event()
     release_holder = threading.Event()
     constructed_for: list[agent] = []
-    original_init = AgentEngine.__init__
+    original_init = ProcessEngine.__init__
 
     def tracked_init(self, owner):
         constructed_for.append(owner)
@@ -248,8 +182,8 @@ def test_full_capacity_does_not_block_host_only_messages(monkeypatch, tmp_path):
             assert release_holder.wait(timeout=2)
         return agdata(label=skill_input.label)
 
-    monkeypatch.setattr(AgentEngine, "__init__", tracked_init)
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "__init__", tracked_init)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     holder_agent = _agent(tmp_path, max_engines=1)
     message_agent = _agent(tmp_path, max_engines=1)
 
@@ -275,15 +209,15 @@ def test_full_capacity_does_not_block_host_only_messages(monkeypatch, tmp_path):
 
 
 def test_concurrent_messages_follow_atomic_publication_order(monkeypatch, tmp_path):
-    constructed: list[AgentEngine] = []
-    original_init = AgentEngine.__init__
+    constructed: list[ProcessEngine] = []
+    original_init = ProcessEngine.__init__
 
     def tracked_init(self, owner):
         constructed.append(self)
         original_init(self, owner)
 
-    monkeypatch.setattr(AgentEngine, "__init__", tracked_init)
-    monkeypatch.setattr(AgentEngine, "execute", lambda self, **_kwargs: agdata(done=True))
+    monkeypatch.setattr(ProcessEngine, "__init__", tracked_init)
+    monkeypatch.setattr(ProcessEngine, "execute", lambda self, **_kwargs: agdata(done=True))
     ag = _agent(tmp_path)
     gate_dependency: Future[agdata] = Future()
     gate = ag.run(

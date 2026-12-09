@@ -419,7 +419,7 @@ def context_tools(
         )
 
     block_id = {"type": "string", "description": "the block's id, as list_context shows it"}
-    return [
+    tools = [
         agtool(
             name=LIST_CONTEXT,
             description=(
@@ -469,6 +469,13 @@ def context_tools(
             params={"type": "object", "properties": {"id": block_id}, "required": ["id"]},
         ),
     ]
+    for tool in tools:
+        tool._context_tool_settings = {
+            "max_edits": max_edits,
+            "allow_self_edit": allow_self_edit,
+            "persist": persist,
+        }
+    return tools
 
 
 __all__ = ["ContextView", "context_tools", "CONTEXT_TOOL_NAMES"]

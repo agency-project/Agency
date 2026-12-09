@@ -20,7 +20,7 @@ from agency.agent import agent
 from agency.agdata import agdata
 from agency.agskill import agskill
 from agency.configs.agconfig import agconfig, agentconfig, llmconfig
-from agency.engine import AgentEngine
+from agency.engine.process_controller import ProcessEngine
 from agency.native_harness.profiling import NativeProfiler, run_process, tool_execution
 from agency.observability.profiler import agprof
 
@@ -46,7 +46,7 @@ def dependency_events(orchestrator):
 
 
 def test_completed_input_and_context_keep_explicit_dependencies(monkeypatch, tmp_path):
-    monkeypatch.setattr(AgentEngine, "execute", lambda self, **kwargs: agdata(ok=True))
+    monkeypatch.setattr(ProcessEngine, "execute", lambda self, **kwargs: agdata(ok=True))
     producer, consumer = make_agent(tmp_path), make_agent(tmp_path)
     skill = agskill("task", "")
     with agprof.session(tmp_path / "profile", sample_hz=0, auto_functions=False):
@@ -97,7 +97,7 @@ def test_parallel_workers_have_no_edges_but_join_records_each_source(monkeypatch
             join_started.set()
         return agdata(ok=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     workers = [make_agent(tmp_path) for _ in range(3)]
     consumer = make_agent(tmp_path)
     skill = agskill("task", "")
@@ -165,7 +165,7 @@ def test_delegation_records_runtime_caller_without_a_completion_dependency(monke
             child_results.append(child.run(skill, agdata()))
         return agdata(ok=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     with agprof.session(tmp_path / "profile", sample_hz=0, auto_functions=False):
         parent_result = parent.run(skill, agdata()).wait()
         child_results[0].wait()
@@ -393,7 +393,7 @@ def test_saved_real_profiler_session_preserves_fan_in_and_model_tool_evidence(
             )
         return agdata(ok=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     workers = [make_agent(tmp_path / "logs") for _ in range(3)]
     join = make_agent(tmp_path / "logs")
     launch = workers[0]._orchestrator._launch_request_locked
@@ -469,7 +469,7 @@ def test_submission_predecessors_do_not_cross_profile_sessions_or_caller_request
             child_results.append(child.run(skill, agdata()))
         return agdata(ok=True)
 
-    monkeypatch.setattr(AgentEngine, "execute", execute)
+    monkeypatch.setattr(ProcessEngine, "execute", execute)
     for recording in ("one", "two"):
         with agprof.session(tmp_path / recording, sample_hz=0, auto_functions=False):
             parent.run(skill, agdata()).wait(2)
@@ -496,7 +496,7 @@ def test_reused_host_service_thread_scopes_launcher_identity_to_recorded_request
     monkeypatch, tmp_path
 ):
     worker = make_agent(tmp_path / "logs")
-    monkeypatch.setattr(AgentEngine, "execute", lambda self, **kwargs: agdata(ok=True))
+    monkeypatch.setattr(ProcessEngine, "execute", lambda self, **kwargs: agdata(ok=True))
     skill = agskill("task", "")
     with agprof.session(tmp_path / "profile", sample_hz=0, auto_functions=False):
         with agprof.execution_context({"agency.run_id": "service-a", "agency.agent_id": "a"}):

@@ -1,6 +1,8 @@
 """Reset mutable agent class-level and module-level state between tests."""
 
 import os
+import shlex
+from contextlib import ExitStack
 
 import pytest
 import agency.utils.agutil as _agutil_module
@@ -73,6 +75,90 @@ def ptrace_required():
 def _test_env(monkeypatch):
     """Set stream-batch delay to zero so tests don't sleep 100 ms per LLM call."""
     monkeypatch.setattr(_agutil_module, "_BATCH_INTERVAL_S", 0.0)
+
+
+@pytest.fixture
+def process_agent(tmp_path):
+    from agency.configs.agconfig import agconfig, agentconfig, llmconfig, sandboxconfig
+    from agency.harness.daemon import HarnessManager
+    from agency.sandbox.agsandbox import agSandbox
+
+    config = agconfig(
+        agentconfig(log_dir=str(tmp_path)),
+        llmconfig(
+            model="test", provider="openai", api_key="test", base_url="http://127.0.0.1:1/v1"
+        ),
+        sandboxconfig(backend="host"),
+    )
+    sandbox = agSandbox("process-test", agconfig=config)
+    owner = agent(sandbox=sandbox, agconfig=config)
+    with ExitStack() as cleanup:
+        cleanup.callback(sandbox.destroy)
+        cleanup.callback(owner.data_logger.stop)
+
+        def start_daemon(command, *, workdir):
+            arguments = shlex.split(command)
+            daemon = HarnessManager(
+                arguments[arguments.index("--sandbox-uds") + 1],
+                arguments[arguments.index("--host-uds") + 1],
+                arguments[arguments.index("--engine-name") + 1],
+                owner.harness,
+                attempt_handler=owner._test_attempt,
+                harness_api_port=0,
+            )
+            daemon.start()
+            owner._test_daemon = daemon
+            cleanup.callback(daemon.stop)
+
+        sandbox.exec_detached = start_daemon
+        sandbox._has_pending_background_work = lambda: True
+        owner._register_test_cleanup = cleanup.callback
+        yield owner
+
+
+@pytest.fixture
+def replay_model(tmp_path):
+    from agency.configs.agconfig import agconfig, dataloggerconfig
+    from agency.llm.message_store import MessageStore
+    from agency.observability.agdatalogger import agDataLogger
+
+    def configure(owner, responses, *, dispatch_hook=None):
+        path = str(tmp_path / "replay-model.db")
+        logger = agDataLogger(agconfig(dataloggerconfig(db_path=path)))
+        logger.start()
+        try:
+            store = MessageStore()
+            for index, text in enumerate(responses):
+                reply = {
+                    "role": "assistant",
+                    "blocks": [
+                        {"type": "text", "text": text},
+                        {
+                            "type": "metadata",
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 2},
+                            "stop_reason": "stop",
+                        },
+                    ],
+                }
+                logger.record_llm_exchange(
+                    f"replay-{index}",
+                    exchange_type="llm_block",
+                    message_store=store,
+                    harness_message_hashes=[],
+                    patched_message_hashes=[],
+                    response_message_hashes=store.add_messages([reply]),
+                )
+        finally:
+            logger.stop()
+
+        configuration = owner.get_config_copy()
+        configuration.llm.provider = "mock"
+        configuration.llm.replay_db_path = path
+        configuration.llm.timing_mode = "instant"
+        configuration.llm.replay_dispatch_hook = dispatch_hook
+        owner.change_config(configuration)
+
+    return configure
 
 
 @pytest.fixture(autouse=True)

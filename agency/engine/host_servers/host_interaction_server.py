@@ -91,6 +91,7 @@ class HostInteractionServer:
         self.last_bootstrap_ping_ts: "float | None" = None
         # The stage text of a bootstrap ping reporting ok=False; the launcher's wait raises on it at once.
         self.bootstrap_failure: "str | None" = None
+        self.on_attempt_dispatch = None
         # Spans a caller opened via record_span(span_id=..., end_ts=None) and
         # has not yet closed. Generic -- any reporter (this class's own
         # admission/completion boundaries, or a harness reporting its own
@@ -546,6 +547,8 @@ class HostInteractionServer:
         print_to_terminal: bool = True,
         flush: bool = False,
     ) -> None:
+        if type == "harness_daemon_dispatching_attempt" and self.on_attempt_dispatch is not None:
+            self.on_attempt_dispatch(payload.get("request_id"))
         if type == "harness_bootstrap_progress":
             self.last_bootstrap_ping_ts = time.monotonic()
             if payload.get("ok") is False:
