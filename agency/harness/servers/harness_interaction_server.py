@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import os
+import signal
 import time
 import stat
 from dataclasses import asdict
@@ -161,6 +162,15 @@ class HarnessInteractionServer:
                 }
             )
 
+        @app.post("/shutdown")
+        def _shutdown() -> JSONResponse:
+            # Ask the daemon process to exit: SIGTERM to itself, so the daemon's
+            # existing signal path (graceful stop, lifecycle pings) runs. The
+            # engine cannot signal a daemon running under a per-agent uid
+            # (agconfig.sandbox.daemon_uid) — this route is its stop button.
+            os.kill(os.getpid(), signal.SIGTERM)
+            return JSONResponse({"ok": True})
+
         @app.get("/control_observation/{identifier}")
         def _observation(identifier: str) -> JSONResponse:
             if self._observation_handler is None:
@@ -192,6 +202,14 @@ class HarnessInteractionServer:
         deadline = time.monotonic() + self._startup_timeout_s
         while time.monotonic() < deadline and not server.started:
             time.sleep(0.01)
+        # A daemon running under a per-agent uid (agconfig.sandbox.daemon_uid) binds
+        # this socket as that uid; the ENGINE (a different uid) must be able to
+        # connect to it, so open it up to everyone. Unix connect permission is
+        # write permission on the socket inode.
+        try:
+            socket_path.chmod(0o666)
+        except OSError:
+            pass
         if not server.started:
             self.stop()
             raise RuntimeError("HarnessInteractionServer did not start within timeout")

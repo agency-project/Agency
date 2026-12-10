@@ -831,9 +831,33 @@ class _ChrootBackend(agsandbox_backend):
         Best-effort; called from `stop()`/`destroy()`/`restore()` before
         tearing down or overwriting the workspace. Reaches processes
         directly via `os.killpg()`, since chroot has no cgroup/namespace
-        boundary to guarantee termination otherwise."""
+        boundary to guarantee termination otherwise.
+
+        With a per-agent daemon uid (agconfig.sandbox.daemon_uid) the engine
+        has no signal permission over the jail's processes: the graceful path
+        is the daemon's /shutdown socket RPC, and the root fallback is
+        `sudo pkill -UID`. Both run here before killpg, which still works
+        whenever the daemon runs at the engine uid."""
         import signal
 
+        daemon_uid = getattr(self._agconfig.sandbox, "daemon_uid", None)
+        if daemon_uid is not None:
+            # 1. graceful: the daemon's own socket, then its SIGTERM path.
+            handles = getattr(self, "_agency_harness_daemon_handles", {}) or {}
+            for handle in handles.values():
+                try:
+                    handle.client(timeout_s=5.0).shutdown_daemon()
+                except Exception as exc:
+                    print(
+                        f"[agsandbox_backend] WARNING: shutdown RPC to {self._name} daemon failed: {exc}"
+                    )
+            # 2. root fallback: SIGKILL everything of that uid (no-op when the
+            # daemon already exited).
+            subprocess.run(
+                ["sudo", "-n", "pkill", "-KILL", "-u", str(daemon_uid)],
+                capture_output=True,
+                timeout=30,
+            )
         for pgid in list(self._invocation_pgids):
             try:
                 os.killpg(pgid, signal.SIGKILL)
@@ -942,6 +966,24 @@ class _ChrootBackend(agsandbox_backend):
             )
             _copy_filesystem_template(template, self._root)
         self._workspace.mkdir(parents=True, exist_ok=True)
+        # A per-agent daemon uid writes the workspace contents (the daemon and
+        # its whole tree run under agconfig.sandbox.daemon_uid); the directory
+        # itself is engine-owned, so hand it to the uid. Non-fatal when unset,
+        # and a failed chown fails the start loudly (the daemon would die on
+        # EPERM at its first write).
+        daemon_uid = getattr(self._agconfig.sandbox, "daemon_uid", None)
+        if daemon_uid is not None:
+            result = subprocess.run(
+                ["sudo", "-n", "chown", f"{daemon_uid}:{daemon_uid}", str(self._workspace)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"could not chown the jail workspace to uid {daemon_uid}: "
+                    f"{result.stderr.strip()[:200]}"
+                )
         snapshot_dir = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag) if tag else None
         if snapshot_dir is not None and snapshot_dir.is_dir():
             for entry in snapshot_dir.iterdir():
@@ -1126,6 +1168,29 @@ class _ChrootBackend(agsandbox_backend):
             "-c",
             script,
         ]
+        # Per-agent sandbox uid: run this jail's processes under their own host
+        # uid (agconfig.sandbox.daemon_uid) instead of the engine user's. The
+        # exec-side wrapper (outside the jail, where root's setpriv works) is
+        # what makes `unshare --user --map-root-user` map inside-root to that
+        # uid: sudo is not in the filesystem template, and a uid beyond the
+        # single-pair map cannot be reached from inside the user namespace.
+        # Cross-agent signaling dies here (signal permission requires the same
+        # uid); ptrace (ancestor rule), killpg (one uid per jail) and every
+        # other exec-path mechanic are unchanged.
+        daemon_uid = getattr(self._agconfig.sandbox, "daemon_uid", None)
+        if daemon_uid is not None:
+            args = [
+                "sudo",
+                "-n",
+                "setpriv",
+                "--reuid",
+                str(daemon_uid),
+                "--regid",
+                str(daemon_uid),
+                "--clear-groups",
+                "--",
+                *args,
+            ]
         pgid_holder: "list[int]" = []
 
         def _call() -> "subprocess.CompletedProcess[bytes]":

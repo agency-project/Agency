@@ -263,6 +263,11 @@ class sandboxconfig(confignamespace):
     # Chroot only: where no cgroup CPU controller is usable, cap a sandbox's CPU limit by
     # pinning its traced processes to that many CPUs (a count cap, not a time quota).
     chroot_pin_cpus_without_cgroup: bool = True
+    # Chroot only: run this agent's harness daemon (and therefore the whole jail
+    # process tree beneath it) under this host uid instead of the engine user's.
+    # The launcher assigns one distinct subuid per live agent (see
+    # agency/utils/subuid.py); unset (None) keeps the engine user's uid.
+    daemon_uid: "int | None" = None
     # Container creation constraints, retained across hibernation and rollback.
     # Changing these on an existing container requires recreating that container.
     cpuset_cpus: "str | None" = None
