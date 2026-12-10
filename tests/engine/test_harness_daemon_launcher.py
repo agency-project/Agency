@@ -675,3 +675,75 @@ def test_no_cpu_sink_is_registered_where_the_backend_does_not_pin(tmp_path, fall
 def test_a_backend_without_cpu_pinning_is_left_alone(tmp_path):
     sandbox = _fake_sandbox(tmp_path)
     launcher._register_cpu_pinning(sandbox, SimpleNamespace())
+
+
+def test_daemon_uid_chowns_the_log_and_gateway_before_the_daemon_starts(monkeypatch, tmp_path):
+    """With sandbox.daemon_uid set, the launch chowns the pre-created host-side
+    log file (derived through the _agency_logs mount) and the gateway directory
+    to the daemon's uid, before exec_detached runs."""
+    import agency.engine.harness_daemon_launcher as launcher_mod
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    sandbox = _fake_sandbox(tmp_path, harnessadapterconfig(binary_path=str(FAKE_CLAUDE)))
+    sandbox.agconfig.sandbox.daemon_uid = 165599
+    # the _agency_logs mount agSandbox always injects: its source dir is where
+    # the daemon's host-side log file lives
+    sandbox.agconfig.sandbox.mounts["_agency_logs"] = (
+        str(log_dir),
+        launcher_mod.AGENCY_LOGS_CONTAINER_MOUNT,
+        "rw",
+    )
+    gateway = tmp_path / "gateway"
+    gateway.mkdir()
+    sandbox._gateway_directory = gateway
+    # the _agency_logs mount: the fake sandbox's data_logger db_path parent
+    readiness = iter([False, True])
+    monkeypatch.setattr(launcher_mod, "_is_ready", lambda _h, timeout_s=0.5, **_kw: next(readiness))
+    chowns = []
+    monkeypatch.setattr(
+        launcher_mod.subprocess,
+        "run",
+        lambda cmd, **kw: chowns.append(tuple(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+
+    launcher.ensure_harness_daemon(
+        sandbox,
+        str(gateway / "host-agent.sock"),
+        "agent-1",
+        "claude_code",
+        agconfig=sandbox.agconfig,
+        timeout_s=1.0,
+    )
+
+    assert chowns, "the launch must chown the daemon's files to its uid"
+    chown_cmds = [c for c in chowns if c[0:3] == ("sudo", "-n", "chown")]
+    assert chown_cmds, chowns
+    # every chown targets the daemon uid
+    assert all("165599:165599" in " ".join(c) for c in chown_cmds)
+    # one chown command covers all targets: the pre-created log file (its host
+    # path derived through the _agency_logs mount) and the gateway directory
+    targets = {t for c in chown_cmds for t in c[4:]}
+    assert any(str(gateway) in t for t in targets)
+    log_files = [t for t in targets if "daemon-agent-1.log" in t]
+    assert log_files and Path(log_files.pop()).exists()
+    # the daemon command itself is unwrapped (the backend applies the uid)
+    command, _workdir = sandbox.detached[0]
+    assert "setpriv" not in command
+
+
+def test_daemon_uid_is_absent_from_the_command_when_unset(monkeypatch, tmp_path):
+    sandbox = _fake_sandbox(tmp_path, harnessadapterconfig(binary_path=str(FAKE_CLAUDE)))
+    sandbox._gateway_directory = tmp_path / "gateway"
+    readiness = iter([False, True])
+    monkeypatch.setattr(launcher, "_is_ready", lambda _h, timeout_s=0.5, **_kw: next(readiness))
+    launcher.ensure_harness_daemon(
+        sandbox,
+        str(sandbox._gateway_directory / "host-agent.sock"),
+        "agent-1",
+        "claude_code",
+        agconfig=sandbox.agconfig,
+        timeout_s=1.0,
+    )
+    command, _workdir = sandbox.detached[0]
+    assert "setpriv" not in command and "chown" not in command

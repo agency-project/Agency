@@ -118,6 +118,193 @@ class TestOwnHostPids:
 
 
 # ---------------------------------------------------------------------------
+# per-agent sandbox uid (agconfig.sandbox.daemon_uid): the exec wrapper, the
+# teardown path, and the workspace ownership. The uid itself is only applied
+# when set; every default-path behaviour must stay byte-identical.
+# ---------------------------------------------------------------------------
+
+
+class TestDaemonUidExecWrapper:
+    """_run_unshared wraps the argv in `sudo -n setpriv` when daemon_uid is set,
+    and leaves it untouched when it is not."""
+
+    @staticmethod
+    def _backend(daemon_uid):
+        from agency.configs.agconfig import agconfig, llmconfig, sandboxconfig
+
+        agconfig_obj = agconfig(
+            llmconfig(provider="echo"),
+            sandboxconfig(daemon_uid=daemon_uid),
+        )
+        return make_backend("chroot", agconfig=agconfig_obj)
+
+    @staticmethod
+    def _run_argv(sb):
+        seen = {}
+
+        def popen(args, **kw):
+            seen["args"] = args
+            return _FakeProc(out=b"o", err=b"e")
+
+        def run_inline(call, **kw):
+            # the unkillable-grace wrapper runs *call* on a background thread
+            # with a wall-clock ceiling; under a loaded machine that ceiling can
+            # fire before the thread runs, so these argv tests execute it
+            # inline instead (no subprocess is ever spawned)
+            return call()
+
+        with (
+            patch.object(sb, "_cgroup_driver", return_value=None),
+            patch.object(_chroot_mod, "_chroot_unshare_prefix", return_value=["unshare"]),
+            patch.object(_chroot_mod.subprocess, "Popen", popen),
+            patch.object(_chroot_mod, "run_with_unkillable_child_grace", run_inline),
+        ):
+            sb._run_unshared("echo hi", timeout=5)
+        return seen["args"]
+
+    def test_no_wrap_without_daemon_uid(self):
+        args = self._run_argv(self._backend(None))
+        assert args[:4] == ["unshare", "--user", "--map-root-user", "--mount"]
+        assert not any("setpriv" in str(part) for part in args)
+
+    def test_wrap_inserts_sudo_setpriv_before_unshare(self):
+        args = self._run_argv(self._backend(165599))
+        assert args[:8] == [
+            "sudo",
+            "-n",
+            "setpriv",
+            "--reuid",
+            "165599",
+            "--regid",
+            "165599",
+            "--clear-groups",
+        ]
+        assert args[8:12] == ["--", "unshare", "--user", "--map-root-user"]
+        assert args[-2:] == ["-c", "echo hi"]
+
+    def test_workspace_is_chowned_to_the_daemon_uid(self, tmp_path, monkeypatch):
+        from agency.configs.agconfig import agconfig, llmconfig, sandboxconfig
+
+        agconfig_obj = agconfig(
+            llmconfig(provider="echo"),
+            sandboxconfig(daemon_uid=165599),
+        )
+        sb = make_backend("chroot", agconfig=agconfig_obj)
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        monkeypatch.setattr(sb, "_workspace", workspace)
+        # the template part of materialization is the chroot integration suite's
+        # business; these tests pin the ownership step that follows it
+        template = tmp_path / "template"
+        template.mkdir()
+        monkeypatch.setattr("agency.sandbox.chroot_template.chroot_template_dir", lambda: template)
+        chowns = []
+
+        def fake_run(cmd, **kw):
+            chowns.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(_chroot_mod.subprocess, "run", fake_run)
+        sb._materialize_workspace(None)
+        assert ["sudo", "-n", "chown", "165599:165599", str(workspace)] in chowns
+
+    def test_workspace_chown_failure_fails_the_start_loudly(self, tmp_path, monkeypatch):
+        from agency.configs.agconfig import agconfig, llmconfig, sandboxconfig
+
+        agconfig_obj = agconfig(
+            llmconfig(provider="echo"),
+            sandboxconfig(daemon_uid=165599),
+        )
+        sb = make_backend("chroot", agconfig=agconfig_obj)
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        monkeypatch.setattr(sb, "_workspace", workspace)
+        template = tmp_path / "template"
+        template.mkdir()
+        monkeypatch.setattr("agency.sandbox.chroot_template.chroot_template_dir", lambda: template)
+
+        def fake_run(cmd, **kw):
+            # only the chown is faked (the failure under test); anything else
+            # materialization runs (the cp -a snapshot restore) passes through
+            # with a bytes-stderr CompletedProcess, as subprocess.run would
+            if "chown" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"chown: not permitted")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        monkeypatch.setattr(_chroot_mod.subprocess, "run", fake_run)
+        with pytest.raises(RuntimeError, match="could not chown the jail workspace"):
+            sb._materialize_workspace(None)
+
+    def test_no_chown_without_daemon_uid(self, tmp_path, monkeypatch):
+        sb = _make_backend()
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        monkeypatch.setattr(sb, "_workspace", workspace)
+        template = tmp_path / "template"
+        template.mkdir()
+        monkeypatch.setattr("agency.sandbox.chroot_template.chroot_template_dir", lambda: template)
+        calls = []
+        monkeypatch.setattr(
+            _chroot_mod.subprocess,
+            "run",
+            lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
+        )
+        sb._materialize_workspace(None)
+        assert not any("chown" in c[0] for c in calls if c)
+
+
+class TestDaemonUidTeardown:
+    """_kill_all_sandbox_processes: the graceful /shutdown RPC then the root
+    pkill fallback run before the usual killpg when a daemon uid is set."""
+
+    @staticmethod
+    def _backend(daemon_uid):
+        from agency.configs.agconfig import agconfig, llmconfig, sandboxconfig
+
+        return make_backend(
+            "chroot",
+            agconfig=agconfig(llmconfig(provider="echo"), sandboxconfig(daemon_uid=daemon_uid)),
+        )
+
+    def test_shutdown_rpc_and_pkill_fallback_run_with_a_daemon_uid(self, monkeypatch):
+        sb = self._backend(165599)
+        killed = []
+
+        class FakeHandle:
+            def client(self, timeout_s=None):
+                killed.append("rpc")
+                raise RuntimeError("socket gone")  # even a dead daemon must not stop teardown
+
+        sb._agency_harness_daemon_handles = {"engine": FakeHandle()}
+        monkeypatch.setattr(
+            _chroot_mod.subprocess,
+            "run",
+            lambda cmd, **kw: (
+                killed.append(tuple(cmd)) or subprocess.CompletedProcess(cmd, 0, "", "")
+            ),
+        )
+        sb._kill_all_sandbox_processes()
+        assert "rpc" in killed
+        assert ("sudo", "-n", "pkill", "-KILL", "-u", "165599") in [
+            k for k in killed if isinstance(k, tuple)
+        ]
+
+    def test_no_pkill_without_daemon_uid(self, monkeypatch):
+        sb = self._backend(None)
+        calls = []
+        monkeypatch.setattr(
+            _chroot_mod.subprocess,
+            "run",
+            lambda cmd, **kw: (
+                calls.append(tuple(cmd)) or subprocess.CompletedProcess(cmd, 0, "", "")
+            ),
+        )
+        sb._invocation_pgids = set()
+        sb._kill_all_sandbox_processes()
+        assert not any("pkill" in c for c in calls)
+
+
+# ---------------------------------------------------------------------------
 # /dev -- individual per-file bind mounts (not a whole-directory bind, which
 # silently fails identically to /proc -- see module docstring), verified
 # against a real jail rather than just checking the setup script's text.
