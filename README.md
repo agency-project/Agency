@@ -34,9 +34,9 @@ DIAGRAM GOES HERE
 
 How did we do this? Think **LLVM optimization passes, but for AI agents**. Agency compiles agent data into a common intermediate representation, and comes with a policy API for implementing passes at runtime. This allows us to optimize agentic workflows **independently of the underlying harness and model**.
 
-We have used our API to implement a few passes:
+To illustrate, we have used our API to implement a few workflow optimization passes:
 
-| Optimization pass | What it does |
+| Pass | What it does |
 | --- | --- |
 | Tool output compaction | Removes redundant content from tool responses. |
 | Context garbage collection | Prunes context predicted to be no longer useful, while accounting for cache costs. |
