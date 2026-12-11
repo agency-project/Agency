@@ -12,9 +12,26 @@
 | [openai_responses.py](../../agency/llm/openai_responses.py) | OpenAI Responses API. |
 | [anthropic.py](../../agency/llm/anthropic.py) | Anthropic API. |
 | [bedrock.py](../../agency/llm/bedrock.py) | AWS model routes selected according to provider and model. |
-| [mock.py](../../agency/llm/mock.py) | Replay recorded successful model exchanges with configurable timing. |
+| [mock.py](../../agency/llm/mock.py) | Replay recorded successful model exchanges with configurable timing, optionally handing off to another backend after the first turns. |
 
 The common representation carries text, tool calls/results, reasoning and metadata blocks. Provider-specific conversion remains in the backend because APIs differ in supported parameters and message semantics. A common interface does not make every model accept every option. Which information families may be lost in each direction — the per-dialect preservation policy, shared with the harness adapters — is stated executably in [tests/preservation_policy.py](../../tests/preservation_policy.py) and enforced by the shared contract tests (`tests/llm/test_all_backends_contract.py`, `tests/harness/adapters/test_translation_contract.py`).
+
+## Replay handoff
+
+With `replay_handoff` set, the mock backend replays the first `replay_turns` recorded turns (the whole recording when it is `None`) and then sends every later call to the backend built from `replay_handoff`, an `llmconfig` of its own:
+
+```python
+llmconfig(
+    provider="mock",
+    replay_db_path="logs/agent_alex_0000_data.sqlite3",
+    replay_turns=12,
+    replay_handoff=llmconfig(provider="anthropic", model="claude-sonnet-5"),
+)
+```
+
+The run starts from the recorded run's first turns without calling a model for them, so two configurations can be compared from the same prefix, or a run continued with a different model. The handoff can itself be `mock`, which splices two recordings. Each recorded response's metadata block carries one `data` fragment naming its source: `{"replay": {"source": "recording", "turn": i}}` or `{"replay": {"source": "handoff", "model": ...}}`.
+
+Replay stays positional: the Nth call gets the Nth recorded turn whatever was asked, and a re-asked call takes the next one. A replayed turn whose tool results differ from the recorded run's still answers the recorded conversation. With concurrent calls (subagents), exactly `replay_turns` turns are replayed between them, but which call gets which recorded turn depends on arrival order. The response policy (retries, truncation) is the replay config's. Without `context_limit` on it, the harness is told the handoff backend's window. `safe_snapshot()` omits `replay_handoff`, so it and its credentials are not in snapshots or checkpoints.
 
 ## Connection to execution
 
