@@ -8,7 +8,7 @@
 
 <h3>The Agentic Computational System</h3>
 
-<p><strong>Everything agents need beyond the model.</strong></p>
+<p><strong>Everything agents need beyond the model</strong></p>
 
 [Getting Started](#getting-started) · [Documentation](docs/api/index.md) · [Paper](https://arxiv.org/abs/2611.12122) · [Examples](examples/README.md)
 
@@ -16,7 +16,7 @@
 
 Agency introduces the **Agentic Computational System (ACS)** — a unified systems layer for running, optimizing, profiling, and controlling AI agents. **Make the agents you already use cheaper, faster, more transparent, and more secure — without changing a single line of agent code.** 
 
-Agency achieves this by interposing on agent execution, decoupling system-level optimizations, instrumentation, and policies from the underlying harness and model.
+Agency achieves this by interposing on agent execution, and by decoupling system-level optimizations, instrumentation, and policies from the underlying harness and model.
 
 Developed at [UC Berkeley Sky Computing Lab](https://sky.cs.berkeley.edu/). [Architecture →](docs/architecture/index.md) | [Paper →](https://arxiv.org/abs/2611.12122)
 
@@ -32,7 +32,9 @@ Right: compacted context, deduplicated outputs, fewer model calls.
 Include callouts: "Up to 35% lower token cost" and "97% relative task accuracy". -->
 DIAGRAM GOES HERE
 
-Think **LLVM optimization passes, but for AI agents**. Agency compiles agent data into a common intermediate representation of agent execution and applies enabled optimization passes at runtime, independently of the underlying harness and model.
+How did we do this? Think **LLVM optimization passes, but for AI agents**. Agency compiles agent data into a common intermediate representation, and comes with a policy API for implementing passes at runtime. This allows us to optimize agentic workflows **independently of the underlying harness and model**.
+
+We have used our API to implement a few passes:
 
 | Optimization pass | What it does |
 | --- | --- |
@@ -42,13 +44,13 @@ Think **LLVM optimization passes, but for AI agents**. Agency compiles agent dat
 | Metadata-assisted search | Uses filesystem metadata to reduce exploratory model calls. |
 | Tool call batching | Groups independent tool calls into fewer turns. |
 
-Enable a supported pass and let Agency handle the transformation during execution. **No model fine-tuning. No harness rewrites.**
+You can just turn on one of these passes and Agency will optimize your workflow as it executes. **No model fine-tuning. No harness rewrites.**
 
 > [!TIP]
 > **Build your own optimization passes.**
-> Agency exposes extensible hooks over context, tool calls, and execution events through a shared abstraction, so you can implement an optimization once and reuse it across supported agents.
+> Agency exposes extensible hooks over context, tool calls, and execution events through a shared abstraction, so you can implement an optimization once and reuse it across supported agents. We will discuss this in a future blog post. Stay tuned!
 
-### Bring your own agent
+### Using Agency: Bring your own agent
 
 Already using Claude Code or Codex? Just add `agency` to your existing command. Optimizations are provided automatically
 
@@ -69,6 +71,7 @@ agency codex
 
 **Don't trust benchmarks? Benchmark your own workload.**
 
+Agency's common representation for data and its interposition API can do more than workflow optimization. We have used it to build a profiler.
 Think **top + gdb for AI agents**. Agency brings model calls, tool activity, and operating-system telemetry together in a unified execution trace, connecting what your agent is doing at the model level with what it is doing on the machine.
 
 - **Live execution:** Inspect model requests, tool calls, outputs, failures, and waits as they happen. Pause, resume, or stop supported executions.
@@ -83,15 +86,16 @@ Think **top + gdb for AI agents**. Agency brings model calls, tool activity, and
 Stop guessing where your tokens, time, and compute are going. Find the bottlenecks, optimize them, and measure the difference.
 ## Your agents. Your infrastructure. Your rules.
 
+<!--
 Agents should not need to implement their own infrastructure or enforce every organizational policy themselves. Agency provides a common execution boundary for isolation, monitoring, and control.
 
 - **Sandboxing:** Run agents in isolated Linux containers with configurable resources and filesystem mounts.
 - **Execution control:** Pause, resume, or terminate supported executions and manage their lifecycle independently of the harness.
 - **Auditing:** Inspect recorded model requests, tool calls, and system events to understand what happened during a run.
 - **Policy and governance:** Agency's interception and routing interfaces provide a foundation for policies such as model-provider allowlists, tool restrictions, and resource limits.
+-->
 
-
-## Underneath your agent stack
+## Agency's architecture
 
 Agency separates how you interact with an agent, which harness runs it, and which model powers it. Its execution layer exposes shared interfaces for observing and modifying supported interactions.
 
