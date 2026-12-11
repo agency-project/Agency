@@ -84,9 +84,10 @@ Think **top + gdb for AI agents**. Agency brings model calls, tool activity, and
 ![Agency Critical Path Profiler](docs/assets/agency-critical.png)
 
 Stop guessing where your tokens, time, and compute are going. Find the bottlenecks, optimize them, and measure the difference.
-## Your agents. Your infrastructure. Your rules.
 
 <!--
+## Your agents. Your infrastructure. Your rules.
+
 Agents should not need to implement their own infrastructure or enforce every organizational policy themselves. Agency provides a common execution boundary for isolation, monitoring, and control.
 
 - **Sandboxing:** Run agents in isolated Linux containers with configurable resources and filesystem mounts.
