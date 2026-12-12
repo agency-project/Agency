@@ -8,15 +8,15 @@
 
 Transparent monitoring and execution controls for agents
 
-[Getting Started](#getting-started) · [Documentation](docs/api/index.md) · [Paper](https://arxiv.org/abs/2611.12122) · [Examples](examples/README.md)
+[Documentation](docs/api/index.md) · [Paper](https://arxiv.org/abs/2611.12122) · [Examples](examples/README.md)
 
 </div>
 
 ## Agency Overview
 
 Agency provides an interposition layer between the LLM backend, agent harness, and the execution environment. With a common abstracted representation of agent data and actions, Agency enables full visibility and control of agent system states and actions across a wide variety of popular agent harnesses and models.
-![Agency Overview](docs/assets/Agency_Interposition_Platform_arch.svg)
 
+![Agency Overview](docs/assets/Agency_Interposition_Platform_arch.svg)
 
 Agency is fully transparent, and can execute in the background of an interactive agent session (e.g., Claude Code or Codex), or in embedded in an agentic workflow using a Python API.
 
@@ -24,19 +24,18 @@ Once Agency is running in the background, you can use its Web UI to access the d
 
 ## Agency can save you 35% of your token bill!
 
-Using the monitoring and control capability of Agency, we implement 5 agent cost-optimization techniques with Agency. Long-running agents repeatedly process growing contexts, accumulate redundant tool outputs, and spend model calls on work that could be handled by the system. 
+Using the monitoring and control capabilities of Agency, we implement 5 agent cost-optimization techniques. Long-running agents repeatedly process growing contexts, accumulate redundant tool outputs, and spend model calls on work that could be handled by the system.
 
 Agency can reduce end-to-end LLM costs by **up to 35%** on your existing coding agent setup, without changing the harness or the model you use. Simply launch your favorite harness wrapped in Agency and enable the cost optimization plugins in the Agency Web UI.
 
-**Currently the techniques are staged in PR #114. Please checkout the PR to use them, and feel free to leav feedbacks!**
+**Currently the techniques are staged in PR #114. Please switch to the PR branch to use them, and feel free to leav feedbacks!**
 
-
-Below are the available cost optimization techniques in PR #114. 
+Below are the available cost optimization techniques in PR #114.
 
 | Pass | What it does |
 | --- | --- |
-| Cross-tool Pointers | Replace any duplicate lines in tool outputs to references to older otputs in context. Also run basic tool content cleanup. |
-| Context garbage collection | Predict future usage of existing context and prune useless contents line-by-line. |
+| Cross-tool Pointers | Replace any duplicate lines in tool outputs with references to older otputs in context. Also run basic tool content cleanup. |
+| Context garbage collection | Predict future usage of existing context and prune useless content line-by-line. |
 | Subtask stack machine | Automatically detect subtasks during agent excution and compact when finished. |
 | Metadata-assisted search | Automatically create filesystem metadata databases to reduce exploratory model calls. |
 | Tool call batching | Groups independent tool calls into fewer turns. |
@@ -53,21 +52,24 @@ Below are the available cost optimization techniques in PR #114.
 ### Installation
 
 ```bash
-git clone https://github.com/agency-project/agency.git
+git clone https://github.com/agency-project/Agency.git
 cd agency
 uv sync --locked --python 3.12
 agency install-harnesses
 ```
-### Interactive Mode (Native Harness TUI)
+### Interactive Mode (Coding Agent Harness)
 
 ```bash
-agency <harness>
+export AGENCY_API_KEY_INPUT="<YOUR_API_KEY>"
 
-# Claude Code
-agency claude
+uv run agency --llmconfig.model=<YOUR_MODEL_NAME> --llmconfig.base_url=<YOUR_MODEL_URL> \
+  <harness>
 
-# Codex
-agency codex
+# e.g., Claude Code
+uv run agency --llmconfig.model=<YOUR_MODEL_NAME> --llmconfig.base_url=<YOUR_MODEL_URL> claude
+
+# e.g., Codex
+uv run agency --llmconfig.model=<YOUR_MODEL_NAME> --llmconfig.base_url=<YOUR_MODEL_URL> codex
 ```
 
 ### Agent Workflow Mode (Python API)
@@ -79,9 +81,9 @@ export OPENAI_MODEL="your-model-name"
 uv run python examples/quickstart.py
 ```
 
-### Using the WebUI
+### Using the Web UI
 
-Default Agency Web UI is on port 7860. Open [localhost:7860](http://localhost:7860/) after launching. Agent overview, traces, system metrics, and plugin menu are provided to monitor and control your agent excution.
+The default Agency Web UI is on port 7860. Open [localhost:7860](http://localhost:7860/) after launching. Agent overview, traces, system metrics, and plugin menu are provided to monitor and control your agent excution.
 
 ![Agency Live Execution](docs/assets/agency-demo.webp)
 
