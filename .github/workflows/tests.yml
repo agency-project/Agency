@@ -155,6 +155,8 @@ jobs:
         run: |
           mkdir -p failed-test-files
           find /tmp/pytest-of-* -type f \( -name '*.sqlite3*' -o -name '*.log' -o -name '*.json' -o -name '*.jsonl' -o -name '*.txt' \) -size -20M -print0 2>/dev/null | xargs -0 -r cp --parents -t failed-test-files
+          # Tests that write their results into the checkout's artifacts directory.
+          find artifacts -type f -size -20M -print0 2>/dev/null | xargs -0 -r cp --parents -t failed-test-files
           du -sh failed-test-files
 
       - name: Upload the retained files of failed tests
@@ -269,6 +271,8 @@ jobs:
         run: |
           mkdir -p failed-test-files
           find /tmp/pytest-of-* -type f \( -name '*.sqlite3*' -o -name '*.log' -o -name '*.json' -o -name '*.jsonl' -o -name '*.txt' \) -size -20M -print0 2>/dev/null | xargs -0 -r cp --parents -t failed-test-files
+          # Tests that write their results into the checkout's artifacts directory.
+          find artifacts -type f -size -20M -print0 2>/dev/null | xargs -0 -r cp --parents -t failed-test-files
           du -sh failed-test-files
 
       - name: Upload the retained files of failed tests
