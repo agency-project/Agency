@@ -178,6 +178,12 @@ class llmconfig(confignamespace):
     # Test synchronization/inspection before either replay dispatch path emits
     # a response. Use a function closure so config clones share its gate.
     replay_dispatch_hook: "Callable[[dict], None] | None" = None
+    # Replay handoff: replay the first replay_turns recorded turns (None: the
+    # whole recording), then answer every later call with the backend built
+    # from replay_handoff, a complete llmconfig of its own. An llmconfig is
+    # not JSON-safe, so safe_snapshot() omits it and its api_key with it.
+    replay_turns: "int | None" = None
+    replay_handoff: "llmconfig | None" = None
 
     _SENSITIVE_FIELDS: ClassVar[frozenset] = frozenset(
         {"api_key", "aws_access_key", "aws_secret_key", "aws_session_token"}
