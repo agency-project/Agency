@@ -23,11 +23,11 @@ Agency provides an interposition layer between the LLM backend, agent harness, a
 
 Agency is fully transparent, and can execute in the background of an interactive agent session (e.g., Claude Code or Codex), or in embedded in an agentic workflow using a Python API.
 
-Once Agency is running in the background, you can use its Web UI to access the detailed Follow the [Get started](#getting-started) section for more execution details.
+Once Agency is running in the background, you can use its Web UI to access the profiler, system metrics, and execution modifer plugin features of Agency. Follow the [Get started](#getting-started) section for more details.
 
 ## Agency can save you 35% of your token bill
 
-Using the monitoring and control capabilities of Agency, we implement 5 agent cost-optimization techniques. Long-running agents repeatedly process growing contexts, accumulate redundant tool outputs, and spend model calls on work that could be handled by the system.
+Using the monitoring and control capabilities of Agency, we implement 5 agent cost-optimization techniques. We find many agent executions hold onto uneeded context, accumulate redundant tool outputs, and spend model calls on work that could be more efficiently handled by the system.
 
 Agency can reduce end-to-end LLM costs by **up to 35%** on your existing coding agent setup, without changing the harness or the model you use. Simply launch your favorite harness wrapped in Agency and enable the cost optimization plugins in the Agency Web UI.
 
