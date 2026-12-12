@@ -89,6 +89,13 @@ _BARE_POPEN_ALLOWLIST = {
         1,
         "harness daemon child of a CLI mode session",
     ),
+    # The chroot uid-map supervisor: a short-lived `unshare` helper whose only
+    # purpose is to hold a fresh user namespace while root writes the full
+    # uid/gid maps into it, then it is killed and reaped. Not agent work.
+    ("agency/sandbox/_chroot_uid_supervisor.py", "main"): (
+        1,
+        "unshare helper holding the namespace for the uid/gid map write",
+    ),
 }
 
 

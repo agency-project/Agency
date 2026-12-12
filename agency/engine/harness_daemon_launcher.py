@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -277,6 +278,27 @@ def _preclaim_host_daemon_log(sandbox: "agSandbox", engine_name: str) -> None:
     path.chmod(0o666)
 
 
+def _chown_for_daemon_uid(daemon_uid: int, paths: "list[Path]") -> None:
+    """Hand files/directories the daemon must write to its uid. Requires
+    passwordless sudo (the same privilege the one-time chroot template build
+    uses); a failure here fails the launch loudly rather than letting the
+    daemon die on an EPERM halfway through boot."""
+    targets = [str(p) for p in paths if p is not None and Path(p).exists()]
+    if not targets:
+        return
+    result = subprocess.run(
+        ["sudo", "-n", "chown", f"{daemon_uid}:{daemon_uid}", *targets],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"could not chown the daemon's files to uid {daemon_uid} "
+            f"(sudo -n chown failed: {result.stderr.strip()[:200]})"
+        )
+
+
 def _register_cpu_pinning(sandbox, handle) -> None:
     """Send the daemon the CPUs its processes are pinned to, now and after each change of
     the sandbox's CPU limit, when the backend applies that limit by pinning."""
@@ -508,6 +530,49 @@ def ensure_harness_daemon(
         f"exec > {shlex.quote(log_path)} 2>&1; "
         f"{bootstrap} && {daemon_cmd}"
     )
+
+    # A per-agent daemon uid (agconfig.sandbox.daemon_uid) runs the daemon --
+    # and the whole process tree beneath it -- as that uid instead of the
+    # engine user's: cross-agent signaling becomes impossible because signal
+    # permission requires the same uid, while ptrace (ancestor rule), killpg
+    # (the daemon's own group, same uid) and every exec-path mechanic are
+    # unchanged. The uid is applied by the chroot backend: every engine-side
+    # jail exec of this sandbox (the detached daemon start included) runs
+    # under `sudo -n setpriv --reuid …` (see chroot.py _run_unshared), so the
+    # jail's `unshare --user --map-root-user` maps inside-root to that uid
+    # with no in-jail privilege step (sudo is not in the filesystem template,
+    # and a subuid is not reachable from inside a single-pair userns map).
+    # The uid's files must exist and be writable BEFORE the daemon starts:
+    # its log file and the LLM gateway directory (mode 0700, engine-owned) are
+    # chowned here; the workspace directory was chowned by the backend at
+    # materialization.
+    daemon_uid = getattr(config.sandbox, "daemon_uid", None)
+    if daemon_uid is not None:
+        # The log file is named by its CONTAINER path (AGENCY_LOGS_CONTAINER_MOUNT/…);
+        # the chown runs engine-side, so map it through the _agency_logs mount to the
+        # host directory the mount sources from, and pre-create it (the daemon's
+        # `exec > log` redirect opens, not creates-with-permissions: a file that
+        # exists engine-owned 0644 would be unwritable to the daemon's uid).
+        host_log = None
+        for _name, (host, container, _mode) in sandbox.agconfig.sandbox.mounts.items():
+            if container == AGENCY_LOGS_CONTAINER_MOUNT:
+                host_log = Path(host) / Path(log_path).name
+                break
+        if host_log is not None:
+            host_log.parent.mkdir(parents=True, exist_ok=True)
+            host_log.touch(exist_ok=True)
+        _chown_for_daemon_uid(daemon_uid, [host_log, sandbox._gateway_directory])
+        # The gateway directory arrives mode 0700 from mkdtemp: once it belongs
+        # to the daemon uid the ENGINE can no longer traverse it to reach the
+        # daemon's sandbox socket for its readiness poll and every later
+        # client connection. Open the traverse bits (0755); the sockets inside
+        # carry their own rw-rw-rw- permissions, so nothing else changes.
+        subprocess.run(
+            ["sudo", "-n", "chmod", "0755", str(sandbox._gateway_directory)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
 
     if progress_source is not None:
         progress_source.bootstrap_failure = (

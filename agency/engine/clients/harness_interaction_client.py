@@ -96,6 +96,19 @@ class HarnessInteractionClient:
         response.raise_for_status()
         return response.json() == {"ready": True}
 
+    def shutdown_daemon(self) -> bool:
+        """Ask the daemon process to exit (SIGTERM via its own signal path).
+
+        The engine may have no signal permission over a daemon running under a
+        per-agent uid (agconfig.sandbox.daemon_uid) — this socket route is its
+        stop button. Returns False when the daemon is already gone."""
+        try:
+            response = self._client.post("/shutdown", timeout=15.0)
+            response.raise_for_status()
+            return True
+        except (httpx.HTTPError, OSError):
+            return False
+
     def daemon_identity(self) -> "tuple[int, int] | None":
         response = self._client.get("/health")
         response.raise_for_status()

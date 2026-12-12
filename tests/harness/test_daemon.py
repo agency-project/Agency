@@ -1475,3 +1475,62 @@ def test_host_syscall_policy_passes_the_hidden_device_nodes_through_from_the_hos
         ["/dev/nvidia1"],
     )
     assert policy.wait_for_gpus(5) == ["/dev/nvidia0"]
+
+
+def test_shutdown_route_signals_the_daemon_process(monkeypatch):
+    """/shutdown SIGTERMs the daemon's own process (its existing signal path
+    runs the graceful stop) — the engine's stop button when the daemon runs
+    under a per-agent uid the engine has no signal permission over."""
+    import os
+    import signal as signal_mod
+
+    from fastapi.testclient import TestClient
+    from agency.harness.servers.harness_interaction_server import HarnessInteractionServer
+
+    sent = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    server = HarnessInteractionServer("/tmp/unused-shutdown-test.sock", lambda request: None)
+    with TestClient(server.build_app()) as client:
+        response = client.post("/shutdown")
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert sent == [(os.getpid(), signal_mod.SIGTERM)]
+
+
+def test_shutdown_daemon_client_method_returns_false_when_the_daemon_is_gone(tmp_path):
+    from agency.engine.clients.harness_interaction_client import HarnessInteractionClient
+
+    client = HarnessInteractionClient(str(tmp_path / "no-such-socket.sock"), timeout_s=2)
+    assert client.shutdown_daemon() is False
+
+
+def test_interaction_server_socket_is_group_and_world_writable_after_start(tmp_path):
+    """The chmod after start is what lets the ENGINE connect to a daemon-bound
+    socket when the daemon runs under a per-agent uid (connect permission on a
+    Unix socket is write permission on the inode). Uses a real uvicorn bind:
+    the mode is a property of the bind, not of the app."""
+    import stat
+    import threading
+    import time
+
+    import uvicorn
+
+    from agency.harness.servers.harness_interaction_server import HarnessInteractionServer
+    from agency.utils.serialized_server_construction import build_uvicorn_config
+
+    uds = tmp_path / "daemon.sock"
+    server = HarnessInteractionServer(str(uds), lambda request: None)
+    uv = uvicorn.Server(build_uvicorn_config(server.build_app(), uds=str(uds), log_level="error"))
+    thread = threading.Thread(target=uv.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not uv.started and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert uv.started
+
+        assert stat.S_IMODE(uds.stat().st_mode) & 0o666 == 0o666
+    finally:
+        server.stop()
+        thread.join(timeout=5)
+    assert not uds.exists()  # stop() unlinks it
