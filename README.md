@@ -16,7 +16,10 @@ Transparent monitoring and execution controls for agents
 
 Agency provides an interposition layer between the LLM backend, agent harness, and the execution environment. With a common abstracted representation of agent data and actions, Agency enables full visibility and control of agent system states and actions across a wide variety of popular agent harnesses and models.
 
-![Agency Overview](docs/assets/Agency_Interposition_Platform_arch.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/Agency_Interposition_Platform_soft_white.svg">
+  <img alt="Agency Interposition Platform" src="docs/Agency_Interposition_Platform_outlined.svg">
+</picture>
 
 Agency is fully transparent, and can execute in the background of an interactive agent session (e.g., Claude Code or Codex), or in embedded in an agentic workflow using a Python API.
 
