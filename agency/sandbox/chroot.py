@@ -404,13 +404,71 @@ def _overlay_path_is_mountable(path: "Path | str") -> bool:
     return not any(char in str(path) for char in ",:\\")
 
 
+def _engine_sudo(*command: str, timeout: int = 120) -> "subprocess.CompletedProcess[str]":
+    """Run one filesystem command as root through passwordless sudo. Used by
+    the engine-side jail operations that must operate on trees owned by a
+    per-agent daemon uid (the whole jail directory is agent-owned when
+    agconfig.sandbox.daemon_uid is set): removals of agent-owned files,
+    ownership-preserving copies, and the ownership handover itself."""
+    return subprocess.run(["sudo", "-n", *command], capture_output=True, text=True, timeout=timeout)
+
+
 def _remove_jail_directory(jail_dir: Path) -> None:
     """Delete a jail's directory, including an overlay work directory, whose own
-    inner directory is created with mode 0 and cannot be listed."""
+    inner directory is created with mode 0 and cannot be listed. With a
+    per-agent daemon uid the tree is agent-owned, so the engine-side removal
+    falls back to sudo when the plain rmtree cannot."""
     overlay_work = jail_dir / "work" / "work"
     if overlay_work.is_dir():
-        overlay_work.chmod(0o700)
+        try:
+            overlay_work.chmod(0o700)
+        except OSError:
+            _engine_sudo("chmod", "0700", str(overlay_work))
     shutil.rmtree(jail_dir, ignore_errors=True)
+    if jail_dir.exists():
+        # agent-owned files: the engine could not remove them as itself
+        result = _engine_sudo("rm", "-rf", "--", str(jail_dir))
+        if result.returncode != 0 and jail_dir.exists():
+            print(
+                f"[agsandbox_backend] WARNING: sudo removal of {jail_dir} failed: "
+                f"{result.stderr.strip()[:200]}",
+                file=__import__("sys").stderr,
+            )
+
+
+def _remove_directory_agent_owned(path: Path) -> None:
+    """Delete a directory that a per-agent daemon uid may own (the live
+    workspace under the engine uid, or an agent-owned workspace relocated by
+    AGENCY_SANDBOX_WORKSPACE_ROOT): plain rmtree first, sudo fallback."""
+    shutil.rmtree(path, ignore_errors=True)
+    if path.exists():
+        result = _engine_sudo("rm", "-rf", "--", str(path))
+        if result.returncode != 0 and path.exists():
+            print(
+                f"[agsandbox_backend] WARNING: sudo removal of {path} failed: "
+                f"{result.stderr.strip()[:200]}",
+                file=__import__("sys").stderr,
+            )
+
+
+def _copy_tree_preserving_owner(source: Path, destination: Path) -> None:
+    """cp -a one directory tree (ownership and modes preserved), falling back
+    to sudo when the source is agent-owned and the engine cannot read every
+    file as itself. Used by the checkpoint commit and image tag paths."""
+    result = subprocess.run(
+        ["cp", "-a", "--reflink=auto", str(source), str(destination)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode == 0:
+        return
+    sudo_result = _engine_sudo(
+        "cp", "-a", "--reflink=auto", str(source), str(destination), timeout=600
+    )
+    if sudo_result.returncode != 0:
+        raise RuntimeError(
+            f"could not copy {source} to {destination}: {sudo_result.stderr.strip()[:200]}"
+        )
 
 
 def _copy_filesystem_template(template: Path, root: Path) -> None:
@@ -966,37 +1024,52 @@ class _ChrootBackend(agsandbox_backend):
             )
             _copy_filesystem_template(template, self._root)
         self._workspace.mkdir(parents=True, exist_ok=True)
-        # A per-agent daemon uid writes the workspace contents (the daemon and
-        # its whole tree run under agconfig.sandbox.daemon_uid); the directory
-        # itself is engine-owned, so hand it to the uid. Non-fatal when unset,
-        # and a failed chown fails the start loudly (the daemon would die on
-        # EPERM at its first write).
+        # A per-agent daemon uid owns the jail: the daemon and its whole tree
+        # run under agconfig.sandbox.daemon_uid, and the jail setup script
+        # (which runs as that uid through the setpriv wrapper) must create
+        # mount points and overlay layers inside the jail directory, so the
+        # ENTIRE jail tree -- the root copy or the overlay upper/work pair,
+        # the options file, and the workspace -- is handed to the uid. The
+        # engine accesses the tree as root (sudo) for teardown, checkpoints
+        # and copies; a failed chown fails the start loudly (the daemon
+        # would die on EPERM at its first write).
         daemon_uid = getattr(self._agconfig.sandbox, "daemon_uid", None)
         if daemon_uid is not None:
+            # the workspace may live outside the jail dir (the
+            # AGENCY_SANDBOX_WORKSPACE_ROOT relocation to a persistent volume):
+            # chown it separately, then the whole jail tree
+            chown_targets = [str(self._workspace), str(self._jail_dir)]
             result = subprocess.run(
-                ["sudo", "-n", "chown", f"{daemon_uid}:{daemon_uid}", str(self._workspace)],
+                ["sudo", "-n", "chown", "-R", f"{daemon_uid}:{daemon_uid}", *chown_targets],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=600,
             )
             if result.returncode != 0:
                 raise RuntimeError(
-                    f"could not chown the jail workspace to uid {daemon_uid}: "
+                    f"could not chown the jail directory and workspace to uid {daemon_uid}: "
                     f"{result.stderr.strip()[:200]}"
                 )
         snapshot_dir = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag) if tag else None
         if snapshot_dir is not None and snapshot_dir.is_dir():
             for entry in snapshot_dir.iterdir():
-                subprocess.run(
-                    [
-                        "cp",
-                        "-a",
-                        "--reflink=auto",
-                        str(entry),
-                        str(self._workspace / entry.name),
-                    ],
-                    check=True,
+                # the workspace may already be agent-owned (the chown above
+                # ran first): the snapshot restore copies as root so it can
+                # write into the agent's tree, preserving the snapshot's own
+                # recorded ownership
+                result = _engine_sudo(
+                    "cp",
+                    "-a",
+                    "--reflink=auto",
+                    str(entry),
+                    str(self._workspace / entry.name),
+                    timeout=600,
                 )
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        f"could not restore the workspace snapshot {entry}: "
+                        f"{result.stderr.strip()[:200]}"
+                    )
 
     def _setup_lines(self, *, every_gpu: bool = False) -> "list[str]":
         """Shell lines that bind the outside world into the jail, run
@@ -1170,24 +1243,22 @@ class _ChrootBackend(agsandbox_backend):
         ]
         # Per-agent sandbox uid: run this jail's processes under their own host
         # uid (agconfig.sandbox.daemon_uid) instead of the engine user's. The
-        # exec-side wrapper (outside the jail, where root's setpriv works) is
-        # what makes `unshare --user --map-root-user` map inside-root to that
-        # uid: sudo is not in the filesystem template, and a uid beyond the
-        # single-pair map cannot be reached from inside the user namespace.
-        # Cross-agent signaling dies here (signal permission requires the same
-        # uid); ptrace (ancestor rule), killpg (one uid per jail) and every
-        # other exec-path mechanic are unchanged.
+        # whole namespace assembly -- unshare, the jail setup mounts, the
+        # chroot -- runs as root through sudo, and the jailed command drops to
+        # the daemon uid with setpriv INSIDE the namespace (injected into the
+        # script by _exec_in_jail as a command wrapper). Root is required for
+        # the drop because the daemon uid is beyond the single-pair user
+        # namespace map, and root is required for the mounts because a
+        # non-root namespace creator cannot traverse every bind source (a
+        # workspace under a 0700/0750 home directory is unreachable for the
+        # daemon uid). Cross-agent signaling dies here (signal permission
+        # requires the same uid); ptrace (ancestor rule), killpg (one uid per
+        # jail) and every other exec-path mechanic are unchanged.
         daemon_uid = getattr(self._agconfig.sandbox, "daemon_uid", None)
         if daemon_uid is not None:
             args = [
                 "sudo",
                 "-n",
-                "setpriv",
-                "--reuid",
-                str(daemon_uid),
-                "--regid",
-                str(daemon_uid),
-                "--clear-groups",
                 "--",
                 *args,
             ]
@@ -1314,6 +1385,15 @@ class _ChrootBackend(agsandbox_backend):
         root = str(self._root)
         setup = self._setup_script(every_gpu=every_gpu)
         inner_cmd = f"cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
+        # With a per-agent daemon uid the namespace is assembled as root
+        # (see _run_unshared); the jailed command itself drops to the daemon
+        # uid here, INSIDE the namespace, after the mounts are in place.
+        daemon_uid = getattr(self._agconfig.sandbox, "daemon_uid", None)
+        if daemon_uid is not None:
+            inner_cmd = (
+                f"setpriv --reuid {daemon_uid} --regid {daemon_uid} --clear-groups "
+                f"-- bash -c {shlex.quote(inner_cmd)}"
+            )
         script = (
             f"{setup}\n"
             f"__AGENCY_OUT_FILE=$(mktemp)\n"
@@ -1409,12 +1489,11 @@ class _ChrootBackend(agsandbox_backend):
         snapshot_dir = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag)
         snapshot_dir.parent.mkdir(parents=True, exist_ok=True)
         tmp_dir = snapshot_dir.with_name(snapshot_dir.name + f".tmp-{_uuid.uuid4().hex[:8]}")
-        subprocess.run(
-            ["cp", "-a", "--reflink=auto", str(self._workspace), str(tmp_dir)],
-            check=True,
-        )
+        # the workspace may be owned by the per-agent daemon uid: the copy
+        # preserves its ownership and falls back to sudo when needed
+        _copy_tree_preserving_owner(self._workspace, tmp_dir)
         if snapshot_dir.exists():
-            shutil.rmtree(snapshot_dir, ignore_errors=True)
+            _remove_directory_agent_owned(snapshot_dir)
         tmp_dir.rename(snapshot_dir)
         self._checkpoint_image = tag
         return True
@@ -1460,7 +1539,9 @@ class _ChrootBackend(agsandbox_backend):
         self._watched_pids = {}
         self._invocation_pgids = set()
         if self._workspace.exists():
-            shutil.rmtree(self._workspace, ignore_errors=True)
+            # the workspace may be owned by the per-agent daemon uid: the
+            # engine-side removal falls back to sudo
+            _remove_directory_agent_owned(self._workspace)
 
     def restore(self, tag: str) -> None:
         """Restore the jail's workspace from a previously committed snapshot."""
@@ -1511,13 +1592,13 @@ class _ChrootBackend(agsandbox_backend):
             return
         dest_dir.parent.mkdir(parents=True, exist_ok=True)
         if dest_dir.exists():
-            shutil.rmtree(dest_dir, ignore_errors=True)
-        subprocess.run(["cp", "-a", "--reflink=auto", str(src_dir), str(dest_dir)], check=True)
+            _remove_directory_agent_owned(dest_dir)
+        _copy_tree_preserving_owner(src_dir, dest_dir)
 
     @staticmethod
     def delete_image(tag: str, *, force: bool = False) -> None:
         snapshot_dir = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag)
-        shutil.rmtree(snapshot_dir, ignore_errors=True)
+        _remove_directory_agent_owned(snapshot_dir)
 
     @staticmethod
     def export_image(tag: str, timeout: int) -> bytes:
