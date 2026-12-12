@@ -21,7 +21,7 @@ Agency provides an interposition layer between the LLM backend, agent harness, a
   <img alt="Agency Interposition Platform" src="docs/assets/Agency_Interposition_Platform_arch.svg">
 </picture>
 
-Agency is fully transparent, and can execute in the background of an interactive agent session (e.g., Claude Code or Codex), or in embedded in an agentic workflow using a Python API.
+Agency is fully transparent, and can execute in the background of an interactive agent session (e.g., Claude Code or Codex), or embedded in an agentic workflow using a Python API.
 
 Once Agency is running in the background, you can use its Web UI to access the profiler, system metrics, and execution modifer plugin features of Agency. Follow the [Get started](#getting-started) section for more details.
 
