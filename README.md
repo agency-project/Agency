@@ -89,6 +89,14 @@ The default Agency Web UI is on port 7860. Open [localhost:7860](http://localhos
 
 ![Agency Live Execution](docs/assets/agency-demo.webp)
 
+## Support List
+
+| Component | Supported |
+| --- | --- |
+| Harnesses | Claude Code, Codex, OpenCode, Grok, Kimi, Antigravity CLI, Native (Lightweight ReAct for workflows) |
+| LLM Backends | OpenAI-compatible Chat Completions (including OpenAI, vLLM, LiteLLM, and OpenRouter), OpenAI Responses, Anthropic, AWS Bedrock, Google Gemini, Z.ai |
+| Sandboxes | Docker, Podman, chroot (No containers, requires root), Host (For interactive) |
+
 ## Citation
 
 If you use Agency in your research, please cite [System Optimizations for Cost-Efficient Agent Harnesses](https://arxiv.org/abs/2611.12122):
