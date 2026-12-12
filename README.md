@@ -17,8 +17,8 @@ Transparent monitoring and execution controls for agents
 Agency provides an interposition layer between the LLM backend, agent harness, and the execution environment. With a common abstracted representation of agent data and actions, Agency enables full visibility and control of agent system states and actions across a wide variety of popular agent harnesses and models.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/Agency_Interposition_Platform_soft_white.svg">
-  <img alt="Agency Interposition Platform" src="docs/Agency_Interposition_Platform_outlined.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/Agency_Interposition_Platform_arc_white_background.svg">
+  <img alt="Agency Interposition Platform" src="docs/assets/Agency_Interposition_Platform_arch.svg">
 </picture>
 
 Agency is fully transparent, and can execute in the background of an interactive agent session (e.g., Claude Code or Codex), or in embedded in an agentic workflow using a Python API.
@@ -65,8 +65,7 @@ agency install-harnesses
 ```bash
 export AGENCY_API_KEY_INPUT="<YOUR_API_KEY>"
 
-uv run agency --llmconfig.model=<YOUR_MODEL_NAME> --llmconfig.base_url=<YOUR_MODEL_URL> \
-  <harness>
+uv run agency --llmconfig.model=<YOUR_MODEL_NAME> --llmconfig.base_url=<YOUR_MODEL_URL> <harness>
 
 # e.g., Claude Code
 uv run agency --llmconfig.model=<YOUR_MODEL_NAME> --llmconfig.base_url=<YOUR_MODEL_URL> claude
