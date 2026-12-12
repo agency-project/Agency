@@ -25,13 +25,13 @@ Agency is fully transparent, and can execute in the background of an interactive
 
 Once Agency is running in the background, you can use its Web UI to access the detailed Follow the [Get started](#getting-started) section for more execution details.
 
-## Agency can save you 35% of your token bill!
+## Agency can save you 35% of your token bill
 
 Using the monitoring and control capabilities of Agency, we implement 5 agent cost-optimization techniques. Long-running agents repeatedly process growing contexts, accumulate redundant tool outputs, and spend model calls on work that could be handled by the system.
 
 Agency can reduce end-to-end LLM costs by **up to 35%** on your existing coding agent setup, without changing the harness or the model you use. Simply launch your favorite harness wrapped in Agency and enable the cost optimization plugins in the Agency Web UI.
 
-**Currently the techniques are staged in PR #114. Please switch to the PR branch to use them, and feel free to leav feedbacks!**
+**Currently the techniques are staged in PR #114. Please switch to the PR branch to use them, and feel free to leave feedbacks!**
 
 Below are the available cost optimization techniques in PR #114.
 
@@ -60,7 +60,7 @@ cd agency
 uv sync --locked --python 3.12
 agency install-harnesses
 ```
-### Interactive Mode (Coding Agent Harness)
+### Interactive Mode (Unmodified Harness TUI)
 
 ```bash
 export AGENCY_API_KEY_INPUT="<YOUR_API_KEY>"
