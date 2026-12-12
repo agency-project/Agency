@@ -93,9 +93,11 @@ The default Agency Web UI is on port 7860. Open [localhost:7860](http://localhos
 
 | Component | Supported |
 | --- | --- |
-| Harnesses | Claude Code, Codex, OpenCode, Grok, Kimi, Antigravity CLI, Native (Lightweight ReAct for workflows) |
+| Harnesses | Claude Code, Codex, OpenCode, Grok, Kimi, Antigravity CLI, Native (Lightweight, For workflows) |
 | LLM Backends | OpenAI-compatible Chat Completions (including OpenAI, vLLM, LiteLLM, and OpenRouter), OpenAI Responses, Anthropic, AWS Bedrock, Google Gemini, Z.ai |
-| Sandboxes | Docker, Podman, chroot (No containers, requires root), Host (For interactive) |
+| Sandboxes | Docker, Podman, chroot (Can run inside containers), Host (For interactive) |
+
+The chroot sandbox requires passwordless root access. 
 
 ## Citation
 
