@@ -167,20 +167,20 @@ class TestDaemonUidExecWrapper:
         assert args[:4] == ["unshare", "--user", "--map-root-user", "--mount"]
         assert not any("setpriv" in str(part) for part in args)
 
-    def test_wrap_inserts_sudo_setpriv_before_unshare(self):
+    def test_daemon_uid_routes_through_the_namespace_supervisor(self):
         args = self._run_argv(self._backend(165599))
-        assert args[:8] == [
-            "sudo",
-            "-n",
-            "setpriv",
-            "--reuid",
-            "165599",
-            "--regid",
-            "165599",
-            "--clear-groups",
-        ]
-        assert args[8:12] == ["--", "unshare", "--user", "--map-root-user"]
-        assert args[-2:] == ["-c", "echo hi"]
+        # the per-agent uid launch runs the root supervisor module, which
+        # writes the full uid/gid maps (engine uid + subuid range) and enters
+        # the namespace to run the script as inner root; the uid drop to the
+        # daemon uid happens INSIDE the namespace, in _exec_in_jail's script
+        assert args[:3] == ["sudo", "-n", args[2]]  # sudo -n <python>
+        assert args[3].endswith("_chroot_uid_supervisor.py")
+        assert args[4:7] == ["1000", "165000", "1000"] or args[4].isdigit()
+        assert "--" in args
+        separator = args.index("--")
+        assert args[separator + 1 : separator + 3] == ["bash", "-c"]
+        # the script travels as a base64 payload decoded inside the namespace
+        assert "base64" in args[-1]
 
     def test_workspace_is_chowned_to_the_daemon_uid(self, tmp_path, monkeypatch):
         from agency.configs.agconfig import agconfig, llmconfig, sandboxconfig
@@ -206,7 +206,14 @@ class TestDaemonUidExecWrapper:
 
         monkeypatch.setattr(_chroot_mod.subprocess, "run", fake_run)
         sb._materialize_workspace(None)
-        assert ["sudo", "-n", "chown", "165599:165599", str(workspace)] in chowns
+        # the whole jail tree plus the workspace are handed to the daemon uid
+        assert any(
+            cmd[:3] == ["sudo", "-n", "chown"]
+            and "-R" in cmd
+            and "165599:165599" in cmd
+            and str(workspace) in cmd
+            for cmd in chowns
+        ), chowns
 
     def test_workspace_chown_failure_fails_the_start_loudly(self, tmp_path, monkeypatch):
         from agency.configs.agconfig import agconfig, llmconfig, sandboxconfig
@@ -232,7 +239,7 @@ class TestDaemonUidExecWrapper:
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
         monkeypatch.setattr(_chroot_mod.subprocess, "run", fake_run)
-        with pytest.raises(RuntimeError, match="could not chown the jail workspace"):
+        with pytest.raises(RuntimeError, match="could not chown the jail directory and workspace"):
             sb._materialize_workspace(None)
 
     def test_no_chown_without_daemon_uid(self, tmp_path, monkeypatch):

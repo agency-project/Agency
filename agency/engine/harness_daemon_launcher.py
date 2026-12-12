@@ -562,6 +562,17 @@ def ensure_harness_daemon(
             host_log.parent.mkdir(parents=True, exist_ok=True)
             host_log.touch(exist_ok=True)
         _chown_for_daemon_uid(daemon_uid, [host_log, sandbox._gateway_directory])
+        # The gateway directory arrives mode 0700 from mkdtemp: once it belongs
+        # to the daemon uid the ENGINE can no longer traverse it to reach the
+        # daemon's sandbox socket for its readiness poll and every later
+        # client connection. Open the traverse bits (0755); the sockets inside
+        # carry their own rw-rw-rw- permissions, so nothing else changes.
+        subprocess.run(
+            ["sudo", "-n", "chmod", "0755", str(sandbox._gateway_directory)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
 
     if progress_source is not None:
         progress_source.bootstrap_failure = (
