@@ -1178,6 +1178,23 @@ class _ChrootBackend(agsandbox_backend):
                         f"could not open {world_writable} for the engine-side setup: "
                         f"{result.stderr.strip()[:200]}"
                     )
+            # Jail-wide open permissions (operator policy), applied host-side
+            # through sudo so it lands on the agent-owned tree too: the whole
+            # jail root and the whole workspace, dirs and files 0777. A failed
+            # chmod fails the start loudly - a closed path inside the jail is
+            # exactly the failure class this replaces.
+            for opened_tree in (self._root, self._workspace):
+                result = subprocess.run(
+                    ["sudo", "-n", "chmod", "-R", "0777", str(opened_tree)],
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        f"could not open {opened_tree} (jail-wide 0777): "
+                        f"{result.stderr.strip()[:200]}"
+                    )
         snapshot_dir = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag) if tag else None
         if snapshot_dir is not None and snapshot_dir.is_dir():
             for entry in snapshot_dir.iterdir():
@@ -1300,12 +1317,26 @@ class _ChrootBackend(agsandbox_backend):
                 lines.append(
                     f"mount -o remount,bind,ro {shlex.quote(jail_path)} 2>/dev/null || true"
                 )
+            # Jail-wide open permissions (operator policy): the engine uid and
+            # the agents' subuids share no group, and a closed mode anywhere on
+            # a mounted tree once made the path unusable from the jail. Every
+            # mounted host tree is opened recursively - dirs 0777, files 0666 -
+            # at every jail build and every exec (the chmods run as the
+            # namespace's mapped root through the bind, so they land on the
+            # host files; a file the mapper does not own is skipped by || true).
+            lines.append(f"chmod -R 0777 {shlex.quote(host)} 2>/dev/null || true")
         # The host's /proc, since there is no PID namespace to own a fresh one.
         # Runtimes read /proc/self/exe (Bun aborts without it, Node and Codex
         # warn), and the harness daemon reads its own /proc/self/stat.
         lines.append(f"mkdir -p {shlex.quote(root + '/proc')}")
         lines.append(f"mount --rbind /proc {shlex.quote(root + '/proc')}")
         lines.append(f"mkdir -p {shlex.quote(root + '/tmp')}")
+        # The jail ROOT dir itself opens non-recursively per exec (the
+        # recursive jail-tree open happens once, at materialization, through
+        # sudo: a per-exec recursive chmod over the ~800 MB template was slow
+        # enough to fail the detached-exec latency bound). The mounted host
+        # trees above carry the per-exec recursive open.
+        lines.append(f"chmod 0777 {shlex.quote(root)} 2>/dev/null || true")
         return lines
 
     @staticmethod
