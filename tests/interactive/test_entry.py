@@ -179,6 +179,72 @@ def test_an_interactive_run_keeps_its_files_out_of_the_project(monkeypatch, tmp_
     assert agutil.default_runs_root() == "agency_runs"
 
 
+def test_the_startup_notice_gives_the_dashboard_link_and_the_session_log(tmp_path):
+    arguments = entry.parse_arguments(
+        ["--llmconfig.model=m", "--llmconfig.provider=litellm", "claude"]
+    )
+    config = entry.build_config(arguments)
+    config.llm.base_url = "http://router.test/v1"
+    log_path = tmp_path / "runs" / "one_run" / "logs" / "interactive-claude-x.log"
+    notice = entry.startup_notice(arguments, config, 7861, log_path)
+    assert "Claude Code" in notice and "Model:        m" in notice
+    assert "litellm at http://router.test/v1" in notice
+    assert "http://localhost:7861" in notice
+    assert f"Session log:  {log_path}" in notice
+    assert f"in {entry.STARTUP_NOTICE_SECONDS} seconds" in notice
+
+
+def test_the_startup_notice_never_includes_the_api_key(tmp_path):
+    arguments = entry.parse_arguments(
+        ["--llmconfig.model=m", "--llmconfig.api_key=secret-value", "claude"]
+    )
+    notice = entry.startup_notice(
+        arguments, entry.build_config(arguments), 7860, tmp_path / "a" / "logs" / "x.log"
+    )
+    assert "secret-value" not in notice
+
+
+def test_shutdown_lines_go_to_the_terminal_under_one_heading_and_to_the_log(monkeypatch, capsys):
+    import io
+
+    terminal = io.StringIO()
+    monkeypatch.setattr(entry.sys, "__stdout__", terminal)
+    show = entry.shutdown_notice_printer()
+    show("CLI", "exited with status 0")
+    show("Dashboard", "stopped, port 7860 released")
+    assert terminal.getvalue() == (
+        "\nAgency shutdown\n"
+        f"  {'CLI:':<22}exited with status 0\n"
+        f"  {'Dashboard:':<22}stopped, port 7860 released\n"
+    )
+    assert capsys.readouterr().out == (
+        "[shutdown] CLI: exited with status 0\n[shutdown] Dashboard: stopped, port 7860 released\n"
+    )
+
+
+def test_the_dashboard_status_is_checked_against_the_port(tmp_path):
+    import socket
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        assert entry.dashboard_shutdown_status(port) == f"still serving on port {port}"
+    assert entry.dashboard_shutdown_status(port) == f"stopped, port {port} released"
+
+
+def test_a_cli_session_samples_resources_once_per_second_unless_a_rate_was_chosen(monkeypatch):
+    from agency.observability.profiler.agprof import PROFILE_SAMPLE_HZ_ENV
+
+    monkeypatch.delenv(PROFILE_SAMPLE_HZ_ENV, raising=False)
+    entry.default_profile_sample_rate()
+    assert os.environ[PROFILE_SAMPLE_HZ_ENV] == "1"
+
+    monkeypatch.setenv(PROFILE_SAMPLE_HZ_ENV, "5")
+    entry.default_profile_sample_rate()
+    assert os.environ[PROFILE_SAMPLE_HZ_ENV] == "5"
+
+
 def test_exit_status_of_a_signalled_cli_follows_shell_convention():
     assert entry._exit_status(0) == 0
     assert entry._exit_status(7) == 7

@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 import pty
 import select
+import signal
 import socket
 import sys
+import termios
 import time
 from pathlib import Path
 
@@ -30,16 +32,46 @@ raise SystemExit(7)
 """
 
 
-def write_fake_cli(path: Path, harness: str, *, daemon_option: bool = True) -> Path:
+# A stand-in that ends the way $FAKE_DEATH says, optionally leaving the terminal
+# in raw mode and a process running in the background. It records how it was
+# launched in $FAKE_OUT. FAKE_DEATH is "exit:<status>", "unhandled_exception"
+# or the name of a signal the stand-in sends itself.
+DYING_STAND_IN_BODY = r"""
+import json, os, signal, subprocess, sys, tty
+out = os.environ.get("FAKE_OUT")
+if out:
+    with open(out, "w") as f:
+        json.dump({"argv": sys.argv[1:], "env": dict(os.environ)}, f)
+if os.environ.get("FAKE_RAW_TERMINAL"):
+    tty.setraw(0)
+background = os.environ.get("FAKE_BACKGROUND_PROCESS")
+if background:
+    subprocess.Popen(
+        [sys.executable, "-c", "import signal; signal.pause()"],
+        start_new_session=(background == "new_session"),
+    )
+os.write(1, b"FAKE-CLI-READY\r\n")
+death = os.environ["FAKE_DEATH"]
+if death.startswith("exit:"):
+    raise SystemExit(int(death.split(":")[1]))
+if death == "unhandled_exception":
+    raise RuntimeError("stand-in CLI crashed")
+os.kill(os.getpid(), getattr(signal, death))
+"""
+
+
+def write_fake_cli(
+    path: Path, harness: str, *, daemon_option: bool = True, body: str = _BODY
+) -> Path:
     """A stand-in for *harness*'s CLI that reports its pinned version, so the
-    install check passes, and otherwise runs the body above."""
+    install check passes, and otherwise runs *body*."""
     version = f"{harness} {harness_pins()[harness]}"
     help_text = "usage: cli\n  --no-daemon" if daemon_option else "usage: cli"
     path.write_text(
         f"#!{sys.executable}\n"
         "import sys\n"
         f"if '--version' in sys.argv: print({version!r}); raise SystemExit(0)\n"
-        f"if '--help' in sys.argv: print({help_text!r}); raise SystemExit(0)\n" + _BODY
+        f"if '--help' in sys.argv: print({help_text!r}); raise SystemExit(0)\n" + body
     )
     path.chmod(0o755)
     return path
@@ -138,3 +170,72 @@ def run_with_keyboard_stop(argv, *, cwd, env, timeout=120.0):
     os.waitpid(pid, 0)
     os.close(fd)
     raise TimeoutError(f"phase={phase} shown={shown!r}")
+
+
+def run_until_agency_exits(argv, *, cwd, env, timeout=90.0):
+    """Run *argv* with a pseudo-terminal as its terminal, without typing anything,
+    until it exits. Returns what the terminal showed, the exit status and the
+    terminal's attributes as they are afterwards. Raises TimeoutError, after
+    killing the session, if it is still running at *timeout*."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(cwd)
+        os.execvpe(argv[0], argv, env)
+    exit_notice = os.pidfd_open(pid)
+    shown = b""
+    status = None
+    terminal_open = True
+    deadline = time.monotonic() + timeout
+    try:
+        while status is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"still running after {timeout}s, showing {shown!r}")
+            watched = [exit_notice, *([fd] if terminal_open else [])]
+            ready, _, _ = select.select(watched, [], [], remaining)
+            if fd in ready:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError:
+                    data = b""
+                # Empty once every process holding the terminal has closed it.
+                terminal_open = bool(data)
+                shown += data
+            if exit_notice in ready:
+                _, raw_status = os.waitpid(pid, 0)
+                status = os.waitstatus_to_exitcode(raw_status)
+        return shown, status, termios.tcgetattr(fd)
+    finally:
+        if status is None:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        os.close(exit_notice)
+        os.close(fd)
+
+
+def live_processes_with_environment_marker(marker: str) -> "list[str]":
+    """The command lines of the running processes that inherited an environment
+    variable holding *marker*: the session's own processes and everything the
+    stand-in CLI started."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if marker.encode() not in (entry / "environ").read_bytes():
+                continue
+            if (entry / "stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                continue
+            command = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            continue
+        found.append(f"{entry.name}: {command.strip()}")
+    return found
+
+
+def kill_processes_with_environment_marker(marker: str) -> None:
+    for line in live_processes_with_environment_marker(marker):
+        try:
+            os.kill(int(line.split(":", 1)[0]), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
