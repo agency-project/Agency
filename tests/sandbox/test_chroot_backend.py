@@ -1454,7 +1454,9 @@ class TestBuildJailScript:
         script = sb._build_jail_script("echo hi", workdir="/work dir", shell="sh")
         exec_line = script.split("\n")[-1]
         assert shlex.split(exec_line)[:4] == ["exec", "chroot", str(sb._root), "sh"]
-        assert shlex.split(exec_line)[-1] == "cd '/work dir' 2>/dev/null; echo hi"
+        # umask 000 prefixes the inner command: the jail-wide open-permission
+        # policy covers files the jailed process creates
+        assert shlex.split(exec_line)[-1] == "umask 000; cd '/work dir' 2>/dev/null; echo hi"
 
     @chroot
     def test_a_failing_setup_line_neither_breaks_nor_pollutes_the_command(self, monkeypatch):
@@ -1790,13 +1792,18 @@ class TestOverlayJailMaterialization:
             shutil.rmtree(sb._jail_dir, ignore_errors=True)
 
     def test_materializing_again_discards_the_previous_upper_layer(self, overlay_jail):
+        """The overlay upper layer is discarded (the jail filesystem starts
+        from the template again); the workspace's own pre-existing content is
+        preserved and re-laid (an existing workspace is never overwritten -
+        the snapshot contract)."""
         sb, _template = overlay_jail
         sb._materialize_workspace(None)
         (sb._overlay_upper / "etc").mkdir()
         (sb._workspace / "kept.txt").write_text("old")
         sb._materialize_workspace(None)
         assert list(sb._overlay_upper.iterdir()) == []
-        assert list(sb._workspace.iterdir()) == []
+        assert [p.name for p in sb._workspace.iterdir()] == ["kept.txt"]
+        assert (sb._workspace / "kept.txt").read_text() == "old"
 
     def test_the_snapshot_goes_into_the_workspace_not_the_root(self, overlay_jail):
         sb, _template = overlay_jail

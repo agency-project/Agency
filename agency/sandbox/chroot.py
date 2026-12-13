@@ -1095,15 +1095,19 @@ class _ChrootBackend(agsandbox_backend):
                 "template can be built, or use a container backend instead."
             )
         if self._jail_dir.is_dir() and any(self._jail_dir.iterdir()):
-            # preserve the workspace when it lives inside the jail dir: a
-            # caller may have pre-created workspace mountpoints (a mount
-            # nested under /workspace) before start, and the wipe would eat
-            # them (the workspace is re-laid from the snapshot below instead)
+            # preserve the whole workspace when it lives inside the jail dir:
+            # an existing workspace is never overwritten by a re-materialization
+            # (the snapshot contract), and a caller's pre-created mountpoint
+            # dirs survive the same way. With a tag whose snapshot EXISTS the
+            # snapshot is the source of truth (restore replaces the workspace),
+            # so nothing is preserved; a tag with no snapshot dir (an
+            # ensure_started checkpoint label) preserves like the no-tag case.
             workspace_inside = self._workspace.resolve() != self._jail_dir.resolve() and (
                 str(self._workspace.resolve()) + "/"
             ).startswith(str(self._jail_dir.resolve()) + "/")
+            has_snapshot = bool(tag) and (_CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag)).is_dir()
             preserved = None
-            if workspace_inside and any(self._workspace.iterdir()):
+            if workspace_inside and not has_snapshot and any(self._workspace.iterdir()):
                 import tempfile
 
                 preserved = Path(tempfile.mkdtemp(prefix="agency_ws_preserve_"))
@@ -1113,7 +1117,7 @@ class _ChrootBackend(agsandbox_backend):
                     )
                     if result.returncode != 0:
                         raise RuntimeError(
-                            f"could not preserve the pre-created workspace entry {entry}: "
+                            f"could not preserve the workspace entry {entry}: "
                             f"{result.stderr.strip()[:200]}"
                         )
             _remove_jail_directory(self._jail_dir)
@@ -1130,7 +1134,7 @@ class _ChrootBackend(agsandbox_backend):
                     )
                     if result.returncode != 0:
                         raise RuntimeError(
-                            f"could not restore the preserved workspace entry {entry}: "
+                            f"could not restore the workspace entry {entry}: "
                             f"{result.stderr.strip()[:200]}"
                         )
                 import shutil as _shutil
