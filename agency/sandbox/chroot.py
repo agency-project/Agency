@@ -1023,7 +1023,12 @@ class _ChrootBackend(agsandbox_backend):
                     file=__import__("sys").stderr,
                     flush=True,
                 )
-        if not self._workspace.is_dir():
+        # Materialize on a missing JAIL ROOT (the real ground truth for "the
+        # jail has no filesystem"): the workspace alone is not it - a caller
+        # may pre-create workspace mountpoints (a mount nested under
+        # /workspace) before start, which used to skip the template copy and
+        # left the jail root empty (bash missing).
+        if not self._root.is_dir() or not any(self._root.iterdir() if self._root.is_dir() else []):
             self._materialize_workspace(self._checkpoint_image)
 
     def _overlay_options_for(self, template: Path) -> "str | None":
@@ -1090,12 +1095,47 @@ class _ChrootBackend(agsandbox_backend):
                 "template can be built, or use a container backend instead."
             )
         if self._jail_dir.is_dir() and any(self._jail_dir.iterdir()):
+            # preserve the workspace when it lives inside the jail dir: a
+            # caller may have pre-created workspace mountpoints (a mount
+            # nested under /workspace) before start, and the wipe would eat
+            # them (the workspace is re-laid from the snapshot below instead)
+            workspace_inside = self._workspace.resolve() != self._jail_dir.resolve() and (
+                str(self._workspace.resolve()) + "/"
+            ).startswith(str(self._jail_dir.resolve()) + "/")
+            preserved = None
+            if workspace_inside and any(self._workspace.iterdir()):
+                import tempfile
+
+                preserved = Path(tempfile.mkdtemp(prefix="agency_ws_preserve_"))
+                for entry in list(self._workspace.iterdir()):
+                    result = _engine_sudo(
+                        "mv", str(entry), str(preserved / entry.name), timeout=600
+                    )
+                    if result.returncode != 0:
+                        raise RuntimeError(
+                            f"could not preserve the pre-created workspace entry {entry}: "
+                            f"{result.stderr.strip()[:200]}"
+                        )
             _remove_jail_directory(self._jail_dir)
             if self._jail_dir.exists() and any(self._jail_dir.iterdir()):
                 raise RuntimeError(
                     f"could not clear the previous jail directory {self._jail_dir} "
                     "(an agent-owned tree the engine and root both failed to remove)"
                 )
+            if preserved is not None:
+                self._workspace.mkdir(parents=True, exist_ok=True)
+                for entry in list(preserved.iterdir()):
+                    result = _engine_sudo(
+                        "mv", str(entry), str(self._workspace / entry.name), timeout=600
+                    )
+                    if result.returncode != 0:
+                        raise RuntimeError(
+                            f"could not restore the preserved workspace entry {entry}: "
+                            f"{result.stderr.strip()[:200]}"
+                        )
+                import shutil as _shutil
+
+                _shutil.rmtree(preserved, ignore_errors=True)
         self._root.mkdir(parents=True, exist_ok=True)
         overlay_options = self._overlay_options_for(template)
         if overlay_options is not None:
@@ -1358,7 +1398,9 @@ class _ChrootBackend(agsandbox_backend):
     def _build_jail_script(self, sh_cmd: str, *, workdir: str, shell: str) -> str:
         root = str(self._root)
         setup = self._setup_script()
-        inner_cmd = f"cd {shlex.quote(workdir)} 2>/dev/null; {sh_cmd}"
+        # umask 000: the jail-wide open-permission policy covers files the
+        # jailed process creates (see _exec_in_jail)
+        inner_cmd = f"umask 000; cd {shlex.quote(workdir)} 2>/dev/null; {sh_cmd}"
         exec_line = f"exec chroot {shlex.quote(root)} {shell} -c {shlex.quote(inner_cmd)}"
         return f"{setup}\n{exec_line}"
 
@@ -1580,7 +1622,10 @@ class _ChrootBackend(agsandbox_backend):
         self._ensure_started()
         root = str(self._root)
         setup = self._setup_script(every_gpu=every_gpu)
-        inner_cmd = f"cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
+        # umask 000: the jail-wide open-permission policy covers files the
+        # agent creates too (a fresh dir is 0777, a fresh file 0666, whatever
+        # the creating process's own umask would have narrowed it to)
+        inner_cmd = f"umask 000; cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
         # With a per-agent daemon uid the jailed command drops to that uid
         # INSIDE the namespace, after the mounts are in place. The namespace's
         # uid map (written by the _chroot_uid_supervisor) maps inner uid
