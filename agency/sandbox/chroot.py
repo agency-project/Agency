@@ -1178,23 +1178,23 @@ class _ChrootBackend(agsandbox_backend):
                         f"could not open {world_writable} for the engine-side setup: "
                         f"{result.stderr.strip()[:200]}"
                     )
-            # Jail-wide open permissions (operator policy), applied host-side
-            # through sudo so it lands on the agent-owned tree too: the whole
-            # jail root and the whole workspace, dirs and files 0777. A failed
-            # chmod fails the start loudly - a closed path inside the jail is
-            # exactly the failure class this replaces.
-            for opened_tree in (self._root, self._workspace):
-                result = subprocess.run(
-                    ["sudo", "-n", "chmod", "-R", "0777", str(opened_tree)],
-                    capture_output=True,
-                    text=True,
-                    timeout=600,
+        # Jail-wide open permissions (operator policy), applied host-side
+        # through sudo so it lands on the agent-owned tree too: the whole jail
+        # root and the whole workspace, dirs and files 0777, in BOTH init paths
+        # (daemon_uid set or not). A failed chmod fails the start loudly - a
+        # closed path inside the jail is exactly the failure class this
+        # replaces.
+        for opened_tree in (self._root, self._workspace):
+            result = subprocess.run(
+                ["sudo", "-n", "chmod", "-R", "0777", str(opened_tree)],
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"could not open {opened_tree} (jail-wide 0777): {result.stderr.strip()[:200]}"
                 )
-                if result.returncode != 0:
-                    raise RuntimeError(
-                        f"could not open {opened_tree} (jail-wide 0777): "
-                        f"{result.stderr.strip()[:200]}"
-                    )
         snapshot_dir = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag) if tag else None
         if snapshot_dir is not None and snapshot_dir.is_dir():
             for entry in snapshot_dir.iterdir():
