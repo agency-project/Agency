@@ -18,15 +18,14 @@ from urllib.parse import urlsplit
 if TYPE_CHECKING:
     from ..configs.agconfig import agconfig as agconfig_cls
 
-VALID_AUTH_MODES: "frozenset[str]" = frozenset({"managed", "native"})
+NATIVE_PROVIDER = "native"
 NATIVE_AUTH_HARNESSES: "frozenset[str]" = frozenset({"claude_code", "codex"})
 
-# llmconfig fields that select or configure a managed Agency LLM backend and
-# therefore contradict native CLI login mode.
+# llmconfig fields that configure an explicit Agency LLM backend and therefore
+# contradict llmconfig.provider="native" (where the CLI owns auth and routing).
 MANAGED_BACKEND_FIELDS: "frozenset[str]" = frozenset(
     {
         "model",
-        "provider",
         "base_url",
         "api_key",
         "region",
@@ -86,18 +85,13 @@ def validate_native_upstream(base: str) -> str:
 
 
 def validate_llm_auth_config(config: "agconfig_cls", *, harness: "str | None" = None) -> None:
-    """Validate ``config.llm.auth_mode`` and reject contradictory combinations."""
-    mode = config.llm.auth_mode
-    if mode not in VALID_AUTH_MODES:
-        raise ValueError(
-            f"unknown llmconfig.auth_mode {mode!r}; expected one of {sorted(VALID_AUTH_MODES)}"
-        )
-    if mode != "native":
+    """Validate ``config.llm.provider == 'native'`` and reject contradictory settings."""
+    if config.llm.provider != NATIVE_PROVIDER:
         return
     resolved_harness = harness if harness is not None else config.agent.harness
     if resolved_harness not in NATIVE_AUTH_HARNESSES:
         raise ValueError(
-            f"native login mode (llmconfig.auth_mode='native') is only supported for "
+            f"native provider (llmconfig.provider='native') is only supported for "
             f"{sorted(NATIVE_AUTH_HARNESSES)}, not {resolved_harness!r}"
         )
     conflicts = sorted(
@@ -108,7 +102,7 @@ def validate_llm_auth_config(config: "agconfig_cls", *, harness: "str | None" = 
     if conflicts:
         joined = ", ".join(f"--llmconfig.{name}" for name in conflicts)
         raise ValueError(
-            f"cannot combine native login mode with managed LLM backend setting(s): {joined}"
+            f"cannot combine llmconfig.provider='native' with custom backend setting(s): {joined}"
         )
 
 

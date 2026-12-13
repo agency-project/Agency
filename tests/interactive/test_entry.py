@@ -84,62 +84,60 @@ def test_a_model_is_required_for_non_native_harnesses(command):
 
 
 @pytest.mark.parametrize(("command", "harness"), [("claude", "claude_code"), ("codex", "codex")])
-def test_claude_and_codex_default_to_native_auth_mode(monkeypatch, command, harness):
+def test_claude_and_codex_default_to_native_provider(monkeypatch, command, harness):
     monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
     config = entry.build_config(entry.parse_arguments([command]))
     assert config.agent.harness == harness
-    assert config.llm.auth_mode == "native"
+    assert config.llm.provider == "native"
     assert config.llm.model == ""
     assert config.llm.api_key is None
 
 
-def test_explicit_native_auth_mode_accepts_claude_and_codex(monkeypatch):
+def test_explicit_native_provider_accepts_claude_and_codex(monkeypatch):
     monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
-    config = entry.build_config(entry.parse_arguments(["--llmconfig.auth_mode=native", "claude"]))
-    assert config.llm.auth_mode == "native"
+    config = entry.build_config(entry.parse_arguments(["--llmconfig.provider=native", "claude"]))
+    assert config.llm.provider == "native"
 
 
-def test_explicit_native_auth_mode_rejects_unsupported_harness():
+def test_explicit_native_provider_rejects_unsupported_harness():
     with pytest.raises(entry.UsageError, match="only supported for"):
-        entry.build_config(entry.parse_arguments(["--llmconfig.auth_mode=native", "grok"]))
+        entry.build_config(entry.parse_arguments(["--llmconfig.provider=native", "grok"]))
 
 
-def test_explicit_native_auth_mode_rejects_managed_backend_flags():
-    with pytest.raises(entry.UsageError, match="cannot combine native login mode"):
+def test_explicit_native_provider_rejects_custom_backend_flags():
+    with pytest.raises(entry.UsageError, match="cannot combine llmconfig.provider='native'"):
         entry.build_config(
-            entry.parse_arguments(["--llmconfig.auth_mode=native", "--llmconfig.model=m", "claude"])
+            entry.parse_arguments(["--llmconfig.provider=native", "--llmconfig.model=m", "claude"])
         )
 
 
-def test_explicit_native_auth_mode_rejects_api_key_environment_variable(monkeypatch):
+def test_explicit_native_provider_rejects_api_key_environment_variable(monkeypatch):
     monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-secret")
     with pytest.raises(entry.UsageError, match="--llmconfig.api_key"):
-        entry.build_config(entry.parse_arguments(["--llmconfig.auth_mode=native", "codex"]))
+        entry.build_config(entry.parse_arguments(["--llmconfig.provider=native", "codex"]))
     assert entry.API_KEY_ENVIRONMENT_VARIABLE not in os.environ
 
 
-def test_managed_backend_flag_selects_managed_mode_and_requires_model(monkeypatch):
+def test_custom_backend_flag_preserves_none_provider_and_requires_model(monkeypatch):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    config = entry.build_config(
+        entry.parse_arguments(["--llmconfig.model=m", "--llmconfig.base_url=http://h/v1", "claude"])
+    )
+    assert config.llm.provider is None
+    with pytest.raises(entry.UsageError, match="--llmconfig.model=NAME"):
+        entry.build_config(entry.parse_arguments(["--llmconfig.base_url=http://h/v1", "claude"]))
+
+
+def test_explicit_provider_is_respected_and_requires_model(monkeypatch):
     monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
     with pytest.raises(entry.UsageError, match="--llmconfig.model=NAME"):
         entry.build_config(entry.parse_arguments(["--llmconfig.provider=anthropic", "claude"]))
 
 
-def test_api_key_env_without_model_selects_managed_mode_and_requires_model(monkeypatch):
+def test_api_key_env_without_model_does_not_default_to_native(monkeypatch):
     monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-secret")
     with pytest.raises(entry.UsageError, match="--llmconfig.model=NAME"):
         entry.build_config(entry.parse_arguments(["claude"]))
-
-
-def test_explicit_managed_mode_requires_model(monkeypatch):
-    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
-    with pytest.raises(entry.UsageError, match="--llmconfig.model=NAME"):
-        entry.build_config(entry.parse_arguments(["--llmconfig.auth_mode=managed", "claude"]))
-
-
-@pytest.mark.parametrize("bad_mode", ["oauth", "none", ""])
-def test_unknown_auth_mode_is_rejected(bad_mode):
-    with pytest.raises(entry.UsageError, match="unknown llmconfig.auth_mode"):
-        entry.build_config(entry.parse_arguments([f"--llmconfig.auth_mode={bad_mode}", "claude"]))
 
 
 def test_native_preflight_rejects_claude_bedrock_env(capsys, monkeypatch):

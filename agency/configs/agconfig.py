@@ -81,9 +81,6 @@ class llmconfig(confignamespace):
 
     provider: "str | None" = None
     model: str = ""
-    # "managed" uses Agency's configured backend/API key; "native" keeps the
-    # harness CLI's own login and forwards its credentials in memory only.
-    auth_mode: str = "managed"
     api_key: "str | None" = None
     base_url: "str | None" = None
     region: "str | None" = None

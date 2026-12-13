@@ -100,12 +100,11 @@ def build_config(arguments: Arguments):
     from ..harness.native_auth import (
         MANAGED_BACKEND_FIELDS,
         NATIVE_AUTH_HARNESSES,
+        NATIVE_PROVIDER,
         validate_llm_auth_config,
     )
 
     config = agconfig()
-    # CLI entry infers auth_mode when omitted; Python API keeps llmconfig's "managed" default.
-    config.llm.auth_mode = None  # type: ignore[assignment]
     for override in arguments.overrides:
         apply_override(config, override)
     # Consumed here, so no child process (daemon, dashboard, the CLI and its
@@ -121,20 +120,19 @@ def build_config(arguments: Arguments):
     # trapping every clock read in the CLI.
     config.ptrace.time_control = False
 
-    if config.llm.auth_mode is None:
+    if config.llm.provider is None and harness in NATIVE_AUTH_HARNESSES:
         has_managed_fields = any(
             getattr(config.llm, name) not in (None, "") for name in MANAGED_BACKEND_FIELDS
         )
-        config.llm.auth_mode = (
-            "managed" if has_managed_fields or harness not in NATIVE_AUTH_HARNESSES else "native"
-        )
+        if not has_managed_fields:
+            config.llm.provider = NATIVE_PROVIDER
 
     try:
         validate_llm_auth_config(config, harness=harness)
     except ValueError as exc:
         raise UsageError(str(exc)) from None
 
-    if config.llm.auth_mode == "managed" and not config.llm.model:
+    if config.llm.provider != NATIVE_PROVIDER and not config.llm.model:
         raise UsageError(
             "no model: pass --llmconfig.model=NAME (and --llmconfig.base_url, "
             "--llmconfig.provider as the backend needs; the API key goes in "
@@ -198,7 +196,7 @@ def main(argv: "list[str] | None" = None) -> int:
         if not cwd.is_dir():
             raise UsageError(f"{cwd} is not a directory")
         config = build_config(arguments)
-        if config.llm.auth_mode == "native":
+        if config.llm.provider == "native":
             from ..harness.native_auth import (
                 resolve_claude_native_upstream,
                 resolve_codex_native_routing,

@@ -1002,10 +1002,7 @@ def main(argv: "list[str] | None" = None) -> None:
         args.engine_name,
         args.harness,
         agconfig=agconfig_cls(
-            llmconfig(
-                provider=payload.get("llm_provider"),
-                auth_mode=payload.get("llm_auth_mode", "managed"),
-            ),
+            llmconfig(provider=payload.get("llm_provider")),
             agentconfig(**payload.get("agent", {})),
             harnessadapterconfig(**payload.get("harness_adapter", {})),
             ptraceconfig(**payload.get("ptrace", {})),
