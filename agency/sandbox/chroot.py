@@ -408,145 +408,70 @@ JAIL_777_DEFAULT_EXEMPTS: "list[str]" = [
 ]
 
 
-# The "type:" selectors an exemption entry may carry, mapped to the
-# filesystem-type bits stat.S_IFMT() returns for that type. A selector
-# narrows the entry to matching inodes only; without one the entry exempts
-# every type under its path. Sockets are the motivating case: connect
-# permission on a Unix domain socket IS the socket's own mode (owner-only
-# 0600 keeps other host users out), so widening it to 0777 would weaken the
-# access policy the socket's creator chose.
-_JAIL_777_TYPE_MODE_BITS = {
-    "socket:": 0o140000,
-    "file:": 0o100000,
-    "dir:": 0o040000,
-    "link:": 0o120000,
-    "fifo:": 0o010000,
-}
-
-# The find(1) -type letter for each selector's type bits.
-_JAIL_777_FIND_TYPE_LETTERS = {
-    0o140000: "s",
-    0o100000: "f",
-    0o040000: "d",
-    0o120000: "l",
-    0o010000: "p",
-}
+# The exemption list is plain host paths: a directory entry exempts its
+# whole subtree (itself included), a file entry exempts exactly that file.
+# The motivating file case is a Unix domain socket: connect permission on a
+# socket IS the socket's own mode (owner-only 0600 keeps other host users
+# out), so widening it to 0777 would weaken the access policy its creator
+# chose -- a specific socket goes on the list by its own path.
 
 
-def _split_jail_777_entry(entry: str) -> "tuple[int | None, str]":
-    """(type-mode-bits or None, host path) for one exemption entry: a leading
-    "type:" selector narrows the entry to that file type. An unknown selector
-    (a "word:" prefix that names no supported type) raises here, at the first
-    use of the config."""
-    for prefix, mode_bits in _JAIL_777_TYPE_MODE_BITS.items():
-        if entry.startswith(prefix):
-            return mode_bits, entry[len(prefix) :]
-    selector = entry.split(":", 1)[0]
-    if ":" in entry and selector and selector.isalpha() and selector.islower():
-        raise ValueError(
-            f"unknown type selector {selector!r} in chroot_777_exempt_paths entry "
-            f"{entry!r} (expected one of: {', '.join(_JAIL_777_TYPE_MODE_BITS)})"
-        )
-    return None, entry
-
-
-def _jail_777_exempt_prefixes(
-    agconfig: "agconfig_cls | None",
-) -> "list[tuple[int | None, str]]":
-    """The absolute host paths exempt from the 0777 application, as
-    (type-mode-bits or None, path) pairs: the defaults plus the sandbox
-    config's chroot_777_exempt_paths, resolved and de-duplicated (an entry
-    whose path is inside another entry of the same-or-wider type scope is
-    dropped)."""
-    raw: "list[tuple[int | None, str]]" = [(None, e) for e in JAIL_777_DEFAULT_EXEMPTS]
+def _jail_777_exempt_prefixes(agconfig: "agconfig_cls | None") -> "list[str]":
+    """The absolute host paths exempt from the 0777 application: the defaults
+    plus the sandbox config's chroot_777_exempt_paths, resolved and
+    de-duplicated (a path nested inside another exemption is dropped)."""
+    raw = list(JAIL_777_DEFAULT_EXEMPTS)
     if agconfig is not None:
-        raw.extend(_split_jail_777_entry(e) for e in agconfig.sandbox.chroot_777_exempt_paths)
-    resolved: "list[tuple[int | None, str]]" = []
-    for type_bits, entry in raw:
+        raw.extend(agconfig.sandbox.chroot_777_exempt_paths)
+    resolved: "list[str]" = []
+    for entry in raw:
         path = str(Path(entry).expanduser().resolve())
-        if (type_bits, path) not in resolved:
-            resolved.append((type_bits, path))
-
-    # an entry nested inside another is redundant when the outer entry covers
-    # its type: a bare outer entry (type None) covers every type, a typed
-    # outer entry covers only its own type
-    def _covers(outer_bits: "int | None", inner_bits: "int | None") -> bool:
-        return outer_bits is None or outer_bits == inner_bits
-
-    return [
-        (bits, path)
-        for bits, path in resolved
-        if not any(
-            other_path != path and path.startswith(other_path + "/") and _covers(other_bits, bits)
-            for other_bits, other_path in resolved
-        )
-    ]
+        if path not in resolved:
+            resolved.append(path)
+    # a prefix of another exempt path makes the other redundant
+    return [p for p in resolved if not any(q != p and p.startswith(q + "/") for q in resolved)]
 
 
-def _is_jail_777_exempt(
-    path: "str | Path",
-    prefixes: "list[tuple[int | None, str]]",
-    type_mode_bits: "int | None" = None,
-) -> bool:
-    """True when *path* is an exempt tree itself or lives under one. With
-    *type_mode_bits* set (the stat.S_IFMT() bits of the inode being decided),
-    an entry matches only when its type scope covers that type: a bare entry
-    matches everything under it, a "socket:" entry matches only sockets."""
+def _is_jail_777_exempt(path: "str | Path", prefixes: "list[str]") -> bool:
+    """True when *path* is an exempt tree itself or lives under one."""
     probe = str(Path(path).expanduser().resolve())
-    return any(
-        (probe == entry_path or probe.startswith(entry_path + "/"))
-        and (entry_bits is None or entry_bits == type_mode_bits)
-        for entry_bits, entry_path in prefixes
-    )
+    return any(probe == p or probe.startswith(p + "/") for p in prefixes)
 
 
-def _host_tree_chmod_argv(
-    tree: "str | Path", prefixes: "list[tuple[int | None, str]]"
-) -> "list[str]":
-    """The argv that opens *tree* to 0777 host-side under the typed
-    exemptions: a find(1) walk that feeds chmod every inode whose type no
-    exemption spares -- sockets always (connect permission on a Unix domain
-    socket IS the socket's own mode; widening it would weaken the access
-    policy its creator chose), plus any type a typed config entry exempts.
-    The walk covers the tree root itself: a directory is never a spared type
-    here, so the root always opens with the rest."""
-    tree_path = str(Path(tree).resolve())
-    typed_inside = [
-        entry_bits
-        for entry_bits, entry_path in prefixes
-        if entry_bits is not None
-        and (entry_path == tree_path or tree_path.startswith(entry_path + "/"))
-    ]
-    # Sockets are spared unconditionally (policy): connect permission on a
-    # Unix domain socket IS the socket's own mode, so widening it would
-    # weaken the access policy its creator chose. Typed config entries spare
-    # further types; a bare `chmod -R` remains only where no sparing applies
-    # at all -- which, with the socket rule, is never, so every sweep is a
-    # find walk (measured below CI budget; see _jail_tree_chmod_line).
-    letters = sorted({_JAIL_777_FIND_TYPE_LETTERS[bits] for bits in typed_inside} | {"s"})
-    type_tests = " ".join(f"! -type {letter}" for letter in letters)
-    quoted_tree = shlex.quote(tree_path)
-    script = f"find {quoted_tree} {type_tests} -exec chmod 0777 {{}} + 2>/dev/null || true"
-    return ["sudo", "-n", "bash", "-c", script]
-
-
-def _jail_tree_chmod_line(host_tree: str, prefixes: "list[tuple[int | None, str]]") -> str:
+def _jail_tree_chmod_line(host_tree: str, prefixes: "list[str]") -> str:
     """The per-exec shell line that opens *host_tree* to 0777 through its
-    jail bind, honoring typed exemptions (see `_host_tree_chmod_argv`, its
-    argv twin -- this one emits a shell line for the jail setup script
-    instead of a subprocess argv)."""
+    jail bind, honoring the exemptions: a find(1) walk that chmods everything
+    under the tree except the exempt subtrees (pruned, never descended into)
+    and the exempt files themselves. Sockets are exempt unconditionally (see
+    the comment at JAIL_777_DEFAULT_EXEMPTS), so they are never widened by
+    any sweep."""
     tree_path = str(Path(host_tree).resolve())
-    typed_inside = [
-        entry_bits
-        for entry_bits, entry_path in prefixes
-        if entry_bits is not None
-        and (entry_path == tree_path or tree_path.startswith(entry_path + "/"))
-    ]
-    # sockets are spared unconditionally (see _host_tree_chmod_argv)
-    letters = sorted({_JAIL_777_FIND_TYPE_LETTERS[bits] for bits in typed_inside} | {"s"})
-    type_tests = " ".join(f"! -type {letter}" for letter in letters)
+    pruned: "list[str]" = []
+    spared_files: "list[str]" = []
+    for entry in prefixes:
+        if entry == tree_path:
+            continue  # the caller already skipped this tree wholesale
+        if entry.startswith(tree_path + "/"):
+            if os.path.isdir(entry):
+                pruned.append(entry)
+            else:
+                spared_files.append(entry)
     quoted_tree = shlex.quote(host_tree)
-    return f"find {quoted_tree} {type_tests} -exec chmod 0777 {{}} + 2>/dev/null || true"
+    parts = [quoted_tree]
+    for entry in pruned:
+        parts.append(f"-path {shlex.quote(entry)} -prune -o")
+    for entry in spared_files:
+        parts.append(f"! -path {shlex.quote(entry)}")
+    # sockets: never widened, on any tree
+    parts.append("! -type s")
+    return f"find {' '.join(parts)} -exec chmod 0777 {{}} + 2>/dev/null || true"
+
+
+def _host_tree_chmod_argv(tree: "str | Path", prefixes: "list[str]") -> "list[str]":
+    """The argv form of `_jail_tree_chmod_line` (the same shell through a
+    subprocess argv): the host-side sweep that opens *tree* to 0777 while
+    sparing the exempt subtrees, the exempt files, and sockets."""
+    return ["sudo", "-n", "bash", "-c", _jail_tree_chmod_line(str(tree), prefixes)]
 
 
 # /dev cannot be bind-mounted as a whole directory (devtmpfs bind-mounting
@@ -1560,12 +1485,11 @@ class _ChrootBackend(agsandbox_backend):
             # Exempt trees (chroot_777_exempt_paths and the framework
             # defaults) never open: the read-only agency-package source keeps
             # its git modes, and a configured exemption keeps whatever modes
-            # its operator chose. Sockets are never widened on any tree (the
-            # open is a find walk that spares them; see _jail_tree_chmod_line),
-            # and typed exemptions spare further types. Typed exemptions ("socket:", ...) spare
-            # only their file types: the line becomes a find(1) walk that
-            # chmods every non-exempt-typed inode (a socket's owner-only
-            # mode IS its access policy; the sweep must not widen it).
+            # its operator chose. Exempt FILES (a socket's own path on the
+            # list) are spared individually, and sockets are never widened on
+            # any tree: connect permission on a Unix domain socket IS the
+            # socket's own mode, an owner-only socket's access policy must
+            # survive the sweep (see _jail_tree_chmod_line).
             if not _is_jail_777_exempt(host, exempt):
                 lines.append(_jail_tree_chmod_line(host, exempt))
         # The host's /proc, since there is no PID namespace to own a fresh one.

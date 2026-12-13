@@ -2280,18 +2280,19 @@ class TestJailWideOpenPermissions:
         assert rw_opens == [expected(rw)]
         assert ro_opens == [expected(ro)]
 
-    def test_the_open_sweep_never_widens_a_socket_even_with_typed_exemptions(self, tmp_path):
-        """A "socket:" exemption entry spares only the sockets (the default
-        already does); a "file:" entry spares regular files too, so the walk
-        then opens only directories -- here asserted through the emitted
-        line's type tests."""
+    def test_an_exempt_file_inside_a_mount_is_spared_individually(self, tmp_path):
+        """A file entry on the exemption list spares exactly that file: the
+        mount's walk opens everything else under the tree but leaves the
+        listed file's own mode untouched (the motivating case: a socket
+        whose owner-only mode IS its access policy)."""
         tree = tmp_path / "mixed"
+        keep = tree / "keep.sock"
         sb = _make_backend(mounts={"m": (str(tree), "/m", "rw")})
-        sb._agconfig.sandbox.chroot_777_exempt_paths = [f"file:{tree}"]
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [str(keep)]
         _sb, lines = _lines(sb)
         opens = [l for l in lines if str(tree) in l and "chmod 0777" in l]
         assert opens == [
-            f"find {tree} ! -type f ! -type s -exec chmod 0777 {{}} + 2>/dev/null || true"
+            f"find {tree} ! -path {keep} ! -type s -exec chmod 0777 {{}} + 2>/dev/null || true"
         ]
 
     def test_setup_lines_do_not_chmod_the_overlay_merged_jail_root(self):
