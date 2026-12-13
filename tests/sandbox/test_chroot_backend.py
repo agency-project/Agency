@@ -2452,6 +2452,27 @@ class TestJailWideOpenPermissionsLive:
         (host / "pkg").mkdir(parents=True)
         (host / "pkg" / "tracked_file").write_text("x")
         (host / "pkg" / "tracked_file").chmod(0o644)
+        # a real git checkout as the mount source: the sweep's failure mode
+        # was invisible to any functional test (zero content change, git
+        # status only), so the check IS git's view of the tree
+        subprocess.run(["git", "init", "-q", str(host)], check=True)
+        (host / "pkg" / "tracked_file").write_text("x")
+        subprocess.run(["git", "-C", str(host), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(host),
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+            check=True,
+        )
         sb._agconfig.sandbox.chroot_777_exempt_paths = [str(host)]
         sb._mounts["exempt_src"] = (str(host), "/exempt_src", "ro")
         sb._ensure_started()
@@ -2466,3 +2487,49 @@ class TestJailWideOpenPermissionsLive:
         # a second exec (the sweep re-runs per exec) keeps it 0644
         output, rc = sb.exec("stat -c '%a' /exempt_src/pkg/tracked_file")
         assert output.strip() == "644", f"the mode changed after a second exec: {output.strip()}"
+        # and git sees a clean checkout: the sweep never touched it
+        dirty = subprocess.run(
+            ["git", "-C", str(host), "status", "--porcelain"], capture_output=True, text=True
+        ).stdout
+        assert dirty == "", f"the exempted git checkout is dirty after execs: {dirty!r}"
+
+    def test_a_non_exempt_git_checkout_mount_goes_dirty_in_git_only(self, sb):
+        """The flip side, pinning the failure mode the exemption list exists
+        for: a NON-exempt git checkout mount keeps its content (git sees no
+        content change) but its modes flip - visible ONLY to git. Documents
+        why mounted checkouts must be exempted."""
+        import subprocess
+        import tempfile
+
+        host = Path(tempfile.mkdtemp(prefix="jail777_sweep_")) / "src"
+        (host / "pkg").mkdir(parents=True)
+        (host / "pkg" / "tracked_file").write_text("x")
+        subprocess.run(["git", "init", "-q", str(host)], check=True)
+        subprocess.run(["git", "-C", str(host), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(host),
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+            check=True,
+        )
+        sb._mounts["swept_src"] = (str(host), "/swept_src", "ro")
+        sb._ensure_started()
+        output, rc = sb.exec("stat -c '%a' /swept_src/pkg/tracked_file")
+        assert rc == 0, output
+        assert output.strip() == "777", (
+            f"the non-exempt mount's file is {output.strip()} inside the jail"
+        )
+        # zero content change: every functional test passes; only git sees it
+        dirty = subprocess.run(
+            ["git", "-C", str(host), "status", "--porcelain"], capture_output=True, text=True
+        ).stdout
+        assert "M" in dirty, "expected git to report the swept checkout as modified (mode-only)"
