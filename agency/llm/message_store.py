@@ -209,8 +209,10 @@ CONSUMED_REQUEST_FIELDS = frozenset(
     }
 )
 
-# Credential and transport-internal hop headers: never stored, never replayed.
-_CREDENTIAL_HEADER_NAMES = frozenset(
+# Credential and account-identifying headers: never stored in MessageStore,
+# never written to logs/traces/archives, and never forwarded as error/metadata
+# headers.
+CREDENTIAL_HEADER_NAMES = frozenset(
     {
         "authorization",
         "proxy-authorization",
@@ -218,23 +220,69 @@ _CREDENTIAL_HEADER_NAMES = frozenset(
         "set-cookie",
         "x-api-key",
         "x-goog-api-key",
+        "api-key",
         "anthropic-api-key",
+        "chatgpt-account-id",
         "openai-organization",
         "openai-project",
         "x-amz-security-token",
         "x-amz-date",
+        "x-agency-token",
+        "x-agency-attempt-token",
+    }
+)
+
+# Subset of credential/account headers that belong to the caller's upstream
+# provider session (never Agency/proxy hop credentials). Passed strictly in
+# memory during native-auth passthrough.
+NATIVE_UPSTREAM_AUTH_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "x-api-key",
+        "api-key",
+        "anthropic-api-key",
+        "chatgpt-account-id",
+        "openai-organization",
+        "openai-project",
+        "cookie",
+    }
+)
+
+# Credential and transport-internal hop headers: never stored, never replayed.
+_CREDENTIAL_HEADER_NAMES = CREDENTIAL_HEADER_NAMES | frozenset(
+    {
         "host",
         "content-length",
         "transfer-encoding",
         "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "te",
+        "trailer",
+        "upgrade",
         # Content framing describes the hop, not the payload: the backend's
         # own client sets it for its connection. Replaying an inbound
         # content-type alongside the client's merges into e.g.
-        # "application/json, application/json" and the provider 400s.
+        # "application/json, application/json", an inbound content-encoding
+        # describes an already-decoded body, and an inbound accept-encoding
+        # can advertise codecs (e.g. zstd) that httpx cannot decode.
         "content-type",
         "content-encoding",
+        "accept-encoding",
     }
 )
+
+
+def extract_native_auth_headers(headers) -> "dict[str, str]":
+    """Extract upstream provider auth/account headers for in-memory passthrough."""
+    if not headers:
+        return {}
+    items = headers.items() if hasattr(headers, "items") else headers
+    return {
+        key: value
+        for key, value in items
+        if key.lower() in NATIVE_UPSTREAM_AUTH_HEADER_NAMES and value
+    }
 
 
 def forwardable_headers(headers) -> "dict":

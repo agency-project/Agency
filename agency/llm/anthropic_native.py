@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 
-from .message_store import with_tool_schema
+from .message_store import forwardable_headers, with_tool_schema
 from .portable_content import BLOCK_BOOKKEEPING_FIELDS, block_remainder, remainder
 
 
@@ -156,31 +156,7 @@ def request_to_agency(body: dict, headers=None, query_params=None) -> dict:
             fields = copy.deepcopy(remainder(tool, "name", "description", "input_schema"))
             tools.append({"type": "function", "function": fn, _FIELDS: fields})
     options = copy.deepcopy(remainder(body, "messages", "system", "tools", "tool_choice", "stream"))
-    safe_headers = {
-        k.lower(): v
-        for k, v in (headers or {}).items()
-        if k.lower()
-        not in {
-            "authorization",
-            "proxy-authorization",
-            "cookie",
-            "set-cookie",
-            "x-api-key",
-            "anthropic-api-key",
-            "openai-organization",
-            "openai-project",
-            "x-amz-security-token",
-            "x-amz-date",
-            "host",
-            "content-length",
-            "transfer-encoding",
-            "connection",
-            # Hop framing, not payload: the SDK sets its own (an inbound
-            # copy merges into "application/json, application/json").
-            "content-type",
-            "content-encoding",
-        }
-    }
+    safe_headers = forwardable_headers(headers)
     query = {"beta": query_params["beta"]} if query_params and "beta" in query_params else {}
     native = {
         "options": options,
@@ -272,3 +248,258 @@ def request_from_agency(messages, tools, tool_choice, native, config) -> dict:
     if native.get("query"):
         kwargs["extra_query"] = copy.deepcopy(native["query"])
     return kwargs
+
+
+def _anthropic_usage_from_raw(raw_usage: "dict | None") -> dict:
+    usage_acc = dict(raw_usage or {})
+    input_tokens = usage_acc.get("input_tokens") or 0
+    output_tokens = usage_acc.get("output_tokens") or 0
+    usage = dict(usage_acc)
+    usage["prompt_tokens"] = input_tokens
+    usage["completion_tokens"] = output_tokens
+    usage["total_tokens"] = input_tokens + output_tokens
+    usage["cache_read_tokens"] = usage_acc.get("cache_read_input_tokens") or 0
+    usage["cache_write_tokens"] = usage_acc.get("cache_creation_input_tokens") or 0
+    return usage
+
+
+def _merge_anthropic_usage(target: dict, update: dict) -> None:
+    for key, value in update.items():
+        if value is not None:
+            target[key] = value
+
+
+class AnthropicRawSseStream:
+    """Raw Anthropic SSE stream over httpx without SDK retries or auth mutation."""
+
+    def __init__(self, response, owner, client) -> None:
+        self.response = response
+        self._owner = owner
+        self._client = client
+        self._closed = False
+
+    def __iter__(self):
+        event_name: "str | None" = None
+        data_lines: "list[str]" = []
+        for line in self.response.iter_lines():
+            if not line:
+                if data_lines:
+                    payload = "\n".join(data_lines)
+                    data_lines = []
+                    name = event_name
+                    event_name = None
+                    if payload != "[DONE]":
+                        try:
+                            parsed = json.loads(payload)
+                        except ValueError:
+                            continue
+                        if isinstance(parsed, dict):
+                            yield name or parsed.get("type"), parsed
+                else:
+                    event_name = None
+            elif line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].removeprefix(" "))
+        if data_lines:
+            payload = "\n".join(data_lines)
+            if payload != "[DONE]":
+                try:
+                    parsed = json.loads(payload)
+                except ValueError:
+                    return
+                if isinstance(parsed, dict):
+                    yield event_name or parsed.get("type"), parsed
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                self._owner.__exit__(None, None, None)
+            finally:
+                self._client.close()
+
+
+def native_result_to_agency(raw_result: dict) -> dict:
+    """Convert a raw Anthropic Messages JSON response into Agency blocks."""
+    blocks: "list[dict]" = []
+    for idx, block in enumerate(raw_result.get("content") or []):
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text":
+            entry = {"type": "text", "index": idx, "text": block.get("text", "")}
+            if block.get("citations"):
+                entry["citations"] = block["citations"]
+            blocks.append(entry)
+        elif btype == "thinking":
+            blocks.append(
+                {
+                    "type": "thinking",
+                    "index": idx,
+                    "text": block.get("thinking", ""),
+                    "signature": block.get("signature", ""),
+                }
+            )
+        elif btype == "tool_use":
+            blocks.append(
+                {
+                    "type": "tool_use",
+                    "index": idx,
+                    "id": block.get("id", ""),
+                    "name": block.get("name", ""),
+                    "arguments": json.dumps(block.get("input", {})),
+                }
+            )
+        elif btype:
+            blocks.append({"type": f"anthropic_{btype}", "index": idx, "data": dict(block)})
+    usage = _anthropic_usage_from_raw(raw_result.get("usage"))
+    stop_reason = raw_result.get("stop_reason")
+    blocks.append(
+        {
+            "type": "metadata",
+            "index": len(blocks),
+            "usage": usage,
+            "stop_reason": stop_reason,
+            "data": dict(raw_result),
+        }
+    )
+    return {
+        "message": {"role": "assistant", "blocks": blocks},
+        "usage": usage,
+        "stop_reason": stop_reason,
+    }
+
+
+def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=None):
+    """Translate raw Anthropic SSE (event_name, event_dict) pairs into Agency deltas."""
+    usage_acc: dict = {}
+    stop_reason = None
+    tool_blocks: "dict[int, dict]" = {}
+    unknown_blocks: "dict[int, dict]" = {}
+    metadata_events: "list[dict]" = []
+
+    for event_name, event in raw_stream:
+        etype = event.get("type") or event_name
+        if etype == "message_start":
+            metadata_events.append({"event": "message_start", "data": event})
+            message = event.get("message") or {}
+            if isinstance(message.get("usage"), dict):
+                _merge_anthropic_usage(usage_acc, message["usage"])
+        elif etype == "content_block_start":
+            index = int(event.get("index", 0))
+            block = event.get("content_block") or {}
+            btype = block.get("type")
+            if btype == "tool_use":
+                tool_blocks[index] = {
+                    "id": block.get("id", ""),
+                    "name": block.get("name", ""),
+                    "json_parts": [],
+                }
+            elif btype and btype not in ("text", "thinking"):
+                unknown_blocks[index] = {
+                    "native_type": btype,
+                    "start": dict(block),
+                    "deltas": [],
+                }
+        elif etype == "content_block_delta":
+            index = int(event.get("index", 0))
+            delta = event.get("delta") or {}
+            kind = delta.get("type")
+            if index in unknown_blocks:
+                unknown_blocks[index]["deltas"].append(dict(delta))
+            elif kind == "text_delta":
+                yield {
+                    "type": "block_delta",
+                    "index": index,
+                    "block_type": "text",
+                    "text": delta.get("text", ""),
+                }
+            elif kind == "thinking_delta":
+                yield {
+                    "type": "block_delta",
+                    "index": index,
+                    "block_type": "thinking",
+                    "text": delta.get("thinking", ""),
+                }
+            elif kind == "signature_delta":
+                yield {
+                    "type": "block_delta",
+                    "index": index,
+                    "block_type": "thinking",
+                    "signature": delta.get("signature", ""),
+                }
+            elif kind == "input_json_delta":
+                block = tool_blocks.get(index)
+                if block is not None:
+                    block["json_parts"].append(delta.get("partial_json") or "")
+            elif kind == "citations_delta":
+                yield {
+                    "type": "block_delta",
+                    "index": index,
+                    "block_type": "text",
+                    "citations": [delta.get("citation")],
+                }
+        elif etype == "content_block_stop":
+            index = int(event.get("index", 0))
+            block = tool_blocks.pop(index, None)
+            if block is not None:
+                yield {
+                    "type": "block_delta",
+                    "index": index,
+                    "block_type": "tool_use",
+                    "id": block["id"],
+                    "name": block["name"],
+                    "arguments": "".join(block["json_parts"]),
+                }
+            unknown = unknown_blocks.pop(index, None)
+            if unknown is not None:
+                yield {
+                    "type": "block_delta",
+                    "index": index,
+                    "block_type": f"anthropic_{unknown['native_type']}",
+                    "data": {"start": unknown["start"], "deltas": unknown["deltas"]},
+                }
+        elif etype == "message_delta":
+            if isinstance(event.get("usage"), dict):
+                _merge_anthropic_usage(usage_acc, event["usage"])
+            delta = event.get("delta") or {}
+            if delta.get("stop_reason") is not None:
+                stop_reason = delta["stop_reason"]
+            metadata_events.append({"event": "message_delta", "data": event})
+        elif etype == "error":
+            if on_error is not None:
+                raise on_error(event)
+            raise RuntimeError(f"Anthropic SSE stream error: {event}")
+
+    for index in sorted(tool_blocks):
+        block = tool_blocks[index]
+        yield {
+            "type": "block_delta",
+            "index": index,
+            "block_type": "tool_use",
+            "id": block["id"],
+            "name": block["name"],
+            "arguments": "".join(block["json_parts"]),
+        }
+    for index in sorted(unknown_blocks):
+        unknown = unknown_blocks[index]
+        yield {
+            "type": "block_delta",
+            "index": index,
+            "block_type": f"anthropic_{unknown['native_type']}",
+            "data": {"start": unknown["start"], "deltas": unknown["deltas"]},
+        }
+
+    usage = _anthropic_usage_from_raw(usage_acc)
+    yield {
+        "type": "block_delta",
+        "index": metadata_block_index,
+        "block_type": "metadata",
+        "data": {
+            "usage": usage,
+            "stop_reason": stop_reason,
+            "raw_events": metadata_events,
+        },
+    }
+    yield {"type": "usage", "usage": usage, "stop_reason": stop_reason}

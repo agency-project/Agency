@@ -157,8 +157,15 @@ def test_every_backend_class_is_in_the_contract_fixture():
                 and not attr.__name__.startswith("Mock")
             ):
                 backend_classes.add(attr.__name__)
+    # Native backends only forward provider-native requests (never
+    # generic cross-provider portable IR) and have their own contract suite in
+    # tests/llm/test_native_backend.py.
+    native_passthrough = {
+        "_NativeAnthropicPassthroughBackend",
+        "_NativeResponsesPassthroughBackend",
+    }
     fixture_classes = {cls.__name__ for _name, _fields, cls in BACKENDS}
-    missing = sorted(backend_classes - fixture_classes)
+    missing = sorted(backend_classes - fixture_classes - native_passthrough)
     assert not missing, (
         f"backend class(es) {missing} can be built by agllm.for_config but have "
         f"no row in this file's BACKENDS fixture, so they escape the whole "
