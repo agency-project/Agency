@@ -28,6 +28,7 @@ from tests.sandbox.conftest import (
     has_capability,
     make_sandbox,
     requires,
+    split_chroot_copy_kind,
 )
 
 # ---------------------------------------------------------------------------
@@ -48,7 +49,10 @@ class _Box:
     every sandbox and checkpoint tag it handed out, even when the test fails."""
 
     def __init__(self, kind: str) -> None:
-        self.kind = kind
+        # requested_kind keeps the fixture's synthetic kind (chroot-copy);
+        # kind is the real backend name every kind check reads
+        self.requested_kind = kind
+        self.kind = split_chroot_copy_kind(kind)[0]
         self._sandboxes: list = []
         self._tags: list[str] = []
 
@@ -74,7 +78,7 @@ class _Box:
         return cfg
 
     def sandbox(self, *, agconfig=None, **kwargs):
-        sb = make_sandbox(self.kind, agconfig=agconfig, **kwargs)
+        sb = make_sandbox(self.requested_kind, agconfig=agconfig, **kwargs)
         self._sandboxes.append(sb)
         return sb
 
@@ -276,7 +280,7 @@ def effective_limits(sandbox, kind: str) -> "tuple[float | None, int | None]":
     """``(cpus, memory_bytes)`` actually in force for *sandbox* (None =
     unlimited). Containers expose their cgroup inside the sandbox; a chroot
     jail has no /sys, so its limits are read back from its cgroup from outside."""
-    if kind == "chroot":
+    if split_chroot_copy_kind(kind)[0] == "chroot":
         driver = sandbox._backend._cgroup_driver()
         limits = driver.read_limits()
         return limits["cpus"], limits["memory_bytes"]
@@ -297,6 +301,9 @@ def require_enforced(box, sandbox, controller: str) -> None:
             pytest.fail(f"no cgroup {controller} controller usable for the chroot backend here")
     elif controller == "cpu" and not backend_class(box.kind)._cfs_supported():
         pytest.fail("kernel cannot enforce a CPU quota here (no cgroup cpu controller)")
+
+
+# (box.kind is already normalized: chroot-copy reads as chroot here)
 
 
 # Eight 4s busy loops; prints the average number of CPUs they consumed. A
@@ -320,7 +327,11 @@ tail -1 /tmp/.agency_times | awk '{ n = split($1, u, /[ms]/); m = split($2, k, /
 
 
 def average_cpus_used(sandbox, kind: str) -> float:
-    script = BURN_AND_MEASURE_TIMES if kind == "chroot" else BURN_AND_MEASURE_CGROUP
+    script = (
+        BURN_AND_MEASURE_TIMES
+        if split_chroot_copy_kind(kind)[0] == "chroot"
+        else BURN_AND_MEASURE_CGROUP
+    )
     return float(ok(sandbox, script).split("average_cpus_used=")[1].split()[0])
 
 

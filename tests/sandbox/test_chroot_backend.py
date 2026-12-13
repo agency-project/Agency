@@ -1454,7 +1454,9 @@ class TestBuildJailScript:
         script = sb._build_jail_script("echo hi", workdir="/work dir", shell="sh")
         exec_line = script.split("\n")[-1]
         assert shlex.split(exec_line)[:4] == ["exec", "chroot", str(sb._root), "sh"]
-        assert shlex.split(exec_line)[-1] == "cd '/work dir' 2>/dev/null; echo hi"
+        # umask 000 prefixes the inner command: the jail-wide open-permission
+        # policy covers files the jailed process creates
+        assert shlex.split(exec_line)[-1] == "umask 000; cd '/work dir' 2>/dev/null; echo hi"
 
     @chroot
     def test_a_failing_setup_line_neither_breaks_nor_pollutes_the_command(self, monkeypatch):
@@ -1790,13 +1792,18 @@ class TestOverlayJailMaterialization:
             shutil.rmtree(sb._jail_dir, ignore_errors=True)
 
     def test_materializing_again_discards_the_previous_upper_layer(self, overlay_jail):
+        """The overlay upper layer is discarded (the jail filesystem starts
+        from the template again); the workspace's own pre-existing content is
+        preserved and re-laid (an existing workspace is never overwritten -
+        the snapshot contract)."""
         sb, _template = overlay_jail
         sb._materialize_workspace(None)
         (sb._overlay_upper / "etc").mkdir()
         (sb._workspace / "kept.txt").write_text("old")
         sb._materialize_workspace(None)
         assert list(sb._overlay_upper.iterdir()) == []
-        assert list(sb._workspace.iterdir()) == []
+        assert [p.name for p in sb._workspace.iterdir()] == ["kept.txt"]
+        assert (sb._workspace / "kept.txt").read_text() == "old"
 
     def test_the_snapshot_goes_into_the_workspace_not_the_root(self, overlay_jail):
         sb, _template = overlay_jail
@@ -2249,3 +2256,348 @@ class TestChrootCpuPinning:
         assert copy._cpu_pin_sink is None
         copy._cpu_pin_lock.acquire()
         copy._cpu_pin_lock.release()
+
+
+# ===========================================================================
+# Jail-wide open permissions (operator policy): every tree the jail touches is
+# opened 0777 (dirs) / 0666 (files) - at materialization, per mounted mount,
+# and for files the agent adds later.
+# ===========================================================================
+class TestJailWideOpenPermissions:
+    def test_setup_lines_open_every_mounted_host_tree_recursively(self, tmp_path):
+        """Each configured mount's setup lines carry a recursive 0777 of the
+        mount's HOST tree (the chmods run as the namespace's mapped root
+        through the bind, so they land on the host files). The open is a
+        find(1) walk that spares sockets: connect permission on a Unix
+        domain socket IS the socket's own mode, so the sweep must not
+        widen it (an owner-only socket's access policy survives)."""
+        rw, ro = tmp_path / "rw", tmp_path / "ro"
+        sb = _make_backend(mounts={"a": (str(rw), "/data", "rw"), "b": (str(ro), "/ro/x", "ro")})
+        _sb, lines = _lines(sb)
+        expected = lambda tree: f"find {tree} ! -type s -exec chmod 0777 {{}} + 2>/dev/null || true"
+        rw_opens = [l for l in lines if str(rw) in l and "chmod 0777" in l]
+        ro_opens = [l for l in lines if str(ro) in l and "chmod 0777" in l]
+        assert rw_opens == [expected(rw)]
+        assert ro_opens == [expected(ro)]
+
+    def test_an_exempt_file_inside_a_mount_is_spared_individually(self, tmp_path):
+        """A file entry on the exemption list spares exactly that file: the
+        mount's walk opens everything else under the tree but leaves the
+        listed file's own mode untouched (the motivating case: a socket
+        whose owner-only mode IS its access policy)."""
+        tree = tmp_path / "mixed"
+        keep = tree / "keep.sock"
+        sb = _make_backend(mounts={"m": (str(tree), "/m", "rw")})
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [str(keep)]
+        _sb, lines = _lines(sb)
+        opens = [l for l in lines if str(tree) in l and "chmod 0777" in l]
+        assert opens == [
+            f"find {tree} ! -path {keep} ! -type s -exec chmod 0777 {{}} + 2>/dev/null || true"
+        ]
+
+    def test_setup_lines_do_not_chmod_the_overlay_merged_jail_root(self):
+        """The setup lines never chmod the jail root: a chmod on the merged
+        root directory of an overlay mount triggers a root copy-up that
+        breaks cross-exec upper-layer consistency (files a previous exec
+        wrote vanished from the next exec). The root mode is set once, at
+        materialization, host-side. (/dev/shm's 1777 is a different path.)"""
+        sb, lines = _lines()
+        root = str(sb._root)
+        offenders = [
+            l
+            for l in lines
+            if "chmod" in l and (l.strip().startswith(f"chmod {root}") or f"chmod -R {root}" in l)
+        ]
+        assert not offenders, f"the setup lines chmod the overlay-merged jail root: {offenders}"
+
+
+class TestJailWideOpenPermissionsExempts:
+    """The jail-wide 0777 application skips exempt trees: the framework's
+    own read-only source mount (whose git modes the sweep would flip on
+    every exec) and any path the sandbox config lists."""
+
+    def test_the_agency_package_source_is_exempt_by_default(self):
+        sb, lines = _lines()
+        source = str(_chroot_mod._agency_package_dir())
+        assert not [l for l in lines if source in l and "chmod 0777" in l], (
+            "the setup lines chmod the agency package source tree"
+        )
+
+    def test_a_configured_exempt_mount_is_never_chmodded(self, tmp_path):
+        host = tmp_path / "keep_modes"
+        sb = _make_backend(mounts={"keep": (str(host), "/keep", "ro")})
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [str(host)]
+        _sb, lines = _lines(sb)
+        assert [l for l in lines if str(host) in l and "chmod 0777" in l] == []
+
+    def test_a_configured_exempt_prefix_covers_descendant_mounts(self, tmp_path):
+        """An exemption on a directory exempts every tree under it, so a
+        mount source nested inside an exempted checkout needs no entry."""
+        root = tmp_path / "checkout"
+        nested = root / "sub" / "mount_source"
+        sb = _make_backend(mounts={"nested": (str(nested), "/nested", "rw")})
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [str(root)]
+        _sb, lines = _lines(sb)
+        assert [l for l in lines if str(nested) in l and "chmod 0777" in l] == []
+
+    def test_non_exempt_mounts_still_open(self, tmp_path):
+        keep, other = tmp_path / "keep", tmp_path / "other"
+        sb = _make_backend(
+            mounts={"keep": (str(keep), "/keep", "ro"), "other": (str(other), "/o", "rw")}
+        )
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [str(keep)]
+        _sb, lines = _lines(sb)
+        assert [l for l in lines if str(keep) in l and "chmod 0777" in l] == []
+        assert [l for l in lines if str(other) in l and "chmod 0777" in l] == [
+            f"find {other} ! -type s -exec chmod 0777 {{}} + 2>/dev/null || true"
+        ]
+
+    def test_an_exempted_workspace_is_skipped_at_materialization(self, tmp_path):
+        """The materialization 0777 skips an exempted workspace (the jail
+        root stays under the policy: the jail tree is never a checkout)."""
+        sb = _make_backend()
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [str(sb._workspace)]
+        calls = []
+        run = _chroot_mod.subprocess.run
+
+        def fake_run(argv, **kwargs):
+            # both sweep forms: plain ["sudo","-n","chmod","-R",tree] and the
+            # find walk ["sudo","-n","bash","-c", script] -- record the tree
+            if argv[:3] == ["sudo", "-n", "chmod"] and "-R" in argv:
+                calls.append(argv[-1])
+            elif argv[:3] == ["sudo", "-n", "bash"] and "chmod 0777" in argv[-1]:
+                calls.append(argv[-1].split()[1])
+            return run(argv, **kwargs)
+
+        _chroot_mod.subprocess.run = fake_run
+        try:
+            sb._materialize_workspace(None)
+        finally:
+            _chroot_mod.subprocess.run = run
+            sb.destroy()
+        assert str(sb._root) in calls, "materialization never opened the jail root"
+        assert str(sb._workspace) not in calls, "materialization opened an exempted workspace"
+
+
+class TestJailWideOpenPermissionsLive:
+    """Real-jail checks across both init methods (overlay and copied
+    template): closed paths shipped inside a mount, closed template paths,
+    and files the agent adds after the jail starts, all end up 0777/0666."""
+
+    @pytest.fixture(params=["overlay", "copy"])
+    def sb(self, request):
+        if request.param == "overlay" and _chroot_mod._overlay_mount_options() is None:
+            pytest.skip("overlay mounts are not usable in an unprivileged user namespace here")
+        sb = _make_backend()
+        sb._agconfig.sandbox.chroot_copy_filesystem_template = request.param == "copy"
+        yield sb
+        sb.destroy()
+
+    def test_mounted_closed_paths_are_opened_inside_and_on_the_host(self, sb):
+        """A 0700 directory and a 0600 file shipped inside an rw mount land
+        0777/0666 - inside the jail and on the host - and the agent can read
+        and write them. The mount lives under /workspace: its mountpoint is
+        pre-created inside the workspace source (the workspace mount shadows
+        everything else there)."""
+        host = sb._workspace / "closed"
+        host.mkdir(parents=True, exist_ok=True)
+        closed_dir = host / "closed_dir"
+        closed_dir.mkdir(parents=True, exist_ok=True)
+        (closed_dir / "closed_file").write_text("x")
+        closed_dir.chmod(0o700)
+        (closed_dir / "closed_file").chmod(0o600)
+        sb._mounts["closed"] = (str(host), "/workspace/closed", "rw")
+        sb._ensure_started()
+        output, rc = sb.exec(
+            "stat -c '%a' /workspace/closed/closed_dir /workspace/closed/closed_dir/closed_file"
+        )
+        assert rc == 0, output
+        modes = output.strip().splitlines()
+        assert modes[0].strip() == "777", f"the closed dir is {modes[0]} inside the jail"
+        assert modes[1].strip() in ("666", "777"), f"the closed file is {modes[1]} inside the jail"
+        assert (closed_dir.stat().st_mode & 0o777) == 0o777
+        assert (closed_dir / "closed_file").stat().st_mode & 0o777 in (0o666, 0o777)
+        # the agent can write the previously closed file
+        output, rc = sb.exec("echo agent-writes > /workspace/closed/closed_dir/closed_file")
+        assert rc == 0, output
+
+    def test_an_ro_mount_host_tree_is_opened_but_stays_read_only_in_the_jail(self, sb):
+        """An ro mount's host tree is opened 0777 (so other consumers can use
+        it), and the ro bind still blocks jail writes: the two layers are
+        independent. Mounted outside /workspace so the workspace mount does
+        not shadow it."""
+        import tempfile
+
+        host = Path(tempfile.mkdtemp(prefix="jail777_ro_")) / "ro"
+        (host / "sub").mkdir(parents=True)
+        (host / "sub" / "data").write_text("x")
+        (host / "sub").chmod(0o700)
+        sb._mounts["ro_test"] = (str(host), "/ro_data", "ro")
+        sb._ensure_started()
+        output, rc = sb.exec("stat -c '%a' /ro_data/sub")
+        assert rc == 0, output
+        assert output.strip() == "777", f"the ro mount's host dir is {output.strip()}"
+        output, rc = sb.exec("touch /ro_data/sub/agent-file 2>&1; echo rc=$?")
+        assert "rc=1" in output or "Permission denied" in output, (
+            f"a write through the ro bind succeeded: {output}"
+        )
+        assert not (host / "sub" / "agent-file").exists()
+
+    def test_template_paths_and_agent_added_files_are_opened(self, sb):
+        """A template path closed at copy/overlay time is opened jail-wide,
+        and a file the agent creates itself lands 0777/0666 (umask 000 in the
+        jail setup's namespace)."""
+        sb._ensure_started()
+        # a template path that carries a closed mode after init: probe /root,
+        # which the template ships 0700
+        output, rc = sb.exec("stat -c '%a' /root 2>&1; echo rc=$?")
+        if "rc=0" in output and output.splitlines()[0].strip() == "700":
+            # /root stayed 0700: only if the jail-wide open missed it
+            raise AssertionError(f"/root inside the jail is {output.splitlines()[0]}, not 777")
+        # files the agent adds: the jail's umask is 000 (set in the namespace),
+        # so a fresh file is 0666 and a fresh dir 0777
+        output, rc = sb.exec(
+            "mkdir /workspace/agent_dir && echo x > /workspace/agent_dir/agent_file && "
+            "stat -c '%a' /workspace/agent_dir /workspace/agent_dir/agent_file"
+        )
+        assert rc == 0, output
+        modes = output.strip().splitlines()
+        assert modes[0].strip() == "777", f"the agent-added dir is {modes[0]}"
+        assert modes[1].strip() in ("666", "777"), f"the agent-added file is {modes[1]}"
+
+    def test_a_socket_on_a_mounted_tree_keeps_its_mode_across_execs(self, sb):
+        """The sweep never widens a socket: a 0600 Unix domain socket on a
+        mounted host tree keeps its mode through every exec (the open runs
+        per exec), because connect permission on a socket IS the socket's
+        own mode -- an owner-only socket's access policy must survive the
+        jail-wide open. Regular files beside it still open."""
+        import socket as _socket
+        import tempfile
+
+        host = Path(tempfile.mkdtemp(prefix="jail777_uds_"))
+        server = _socket.socket(_socket.AF_UNIX)
+        sock_path = host / "owner_only.sock"
+        server.bind(str(sock_path))
+        sock_path.chmod(0o600)
+        plain = host / "plain_file"
+        plain.write_text("x")
+        plain.chmod(0o644)
+        sb._mounts["uds"] = (str(host), "/uds", "rw")
+        sb._ensure_started()
+        try:
+            # two execs: the per-exec open runs twice over the tree
+            for _ in range(2):
+                output, rc = sb.exec("stat -c '%a' /uds/owner_only.sock /uds/plain_file")
+                assert rc == 0, output
+                modes = output.strip().splitlines()
+                assert modes[0].strip() == "600", f"the sweep widened the socket to {modes[0]}"
+                assert modes[1].strip() in ("666", "777"), (
+                    f"the plain file did not open: {modes[1]}"
+                )
+            # the socket still accepts connections from inside the jail
+            # (connect permission is the socket's own mode: 0600 + the jail's
+            # uid mapping as the owner) -- the permission contract the test
+            # guards; no data exchange needed here
+            server.listen(4)
+            output, rc = sb.exec(
+                'python3 -c "'
+                "import socket; s=socket.socket(socket.AF_UNIX); "
+                "s.settimeout(5); s.connect('/uds/owner_only.sock'); print('connected')\""
+            )
+            assert rc == 0, output
+            assert output.strip() == "connected", output
+        finally:
+            server.close()
+            sock_path.unlink(missing_ok=True)
+
+    def test_a_configured_exempt_mount_keeps_its_modes_across_execs(self, sb):
+        """A mount listed in chroot_777_exempt_paths keeps the modes its
+        operator set: a 0644 file in an exempted tree survives every exec
+        unopened, while the rest of the jail still opens."""
+        import tempfile
+
+        host = Path(tempfile.mkdtemp(prefix="jail777_exempt_")) / "src"
+        (host / "pkg").mkdir(parents=True)
+        (host / "pkg" / "tracked_file").write_text("x")
+        (host / "pkg" / "tracked_file").chmod(0o644)
+        # a real git checkout as the mount source: the sweep's failure mode
+        # was invisible to any functional test (zero content change, git
+        # status only), so the check IS git's view of the tree
+        subprocess.run(["git", "init", "-q", str(host)], check=True)
+        (host / "pkg" / "tracked_file").write_text("x")
+        subprocess.run(["git", "-C", str(host), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(host),
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+            check=True,
+        )
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [str(host)]
+        sb._mounts["exempt_src"] = (str(host), "/exempt_src", "ro")
+        sb._ensure_started()
+        output, rc = sb.exec("stat -c '%a' /exempt_src/pkg/tracked_file")
+        assert rc == 0, output
+        assert output.strip() == "644", (
+            f"the exempted file's mode inside the jail is {output.strip()}, not 644"
+        )
+        assert (host / "pkg" / "tracked_file").stat().st_mode & 0o777 == 0o644, (
+            "the exempted file's host mode changed"
+        )
+        # a second exec (the sweep re-runs per exec) keeps it 0644
+        output, rc = sb.exec("stat -c '%a' /exempt_src/pkg/tracked_file")
+        assert output.strip() == "644", f"the mode changed after a second exec: {output.strip()}"
+        # and git sees a clean checkout: the sweep never touched it
+        dirty = subprocess.run(
+            ["git", "-C", str(host), "status", "--porcelain"], capture_output=True, text=True
+        ).stdout
+        assert dirty == "", f"the exempted git checkout is dirty after execs: {dirty!r}"
+
+    def test_a_non_exempt_git_checkout_mount_goes_dirty_in_git_only(self, sb):
+        """The flip side, pinning the failure mode the exemption list exists
+        for: a NON-exempt git checkout mount keeps its content (git sees no
+        content change) but its modes flip - visible ONLY to git. Documents
+        why mounted checkouts must be exempted."""
+        import subprocess
+        import tempfile
+
+        host = Path(tempfile.mkdtemp(prefix="jail777_sweep_")) / "src"
+        (host / "pkg").mkdir(parents=True)
+        (host / "pkg" / "tracked_file").write_text("x")
+        subprocess.run(["git", "init", "-q", str(host)], check=True)
+        subprocess.run(["git", "-C", str(host), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(host),
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+            check=True,
+        )
+        sb._mounts["swept_src"] = (str(host), "/swept_src", "ro")
+        sb._ensure_started()
+        output, rc = sb.exec("stat -c '%a' /swept_src/pkg/tracked_file")
+        assert rc == 0, output
+        assert output.strip() == "777", (
+            f"the non-exempt mount's file is {output.strip()} inside the jail"
+        )
+        # zero content change: every functional test passes; only git sees it
+        dirty = subprocess.run(
+            ["git", "-C", str(host), "status", "--porcelain"], capture_output=True, text=True
+        ).stdout
+        assert "M" in dirty, "expected git to report the swept checkout as modified (mode-only)"
