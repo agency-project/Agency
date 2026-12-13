@@ -2267,14 +2267,32 @@ class TestJailWideOpenPermissions:
     def test_setup_lines_open_every_mounted_host_tree_recursively(self, tmp_path):
         """Each configured mount's setup lines carry a recursive 0777 of the
         mount's HOST tree (the chmods run as the namespace's mapped root
-        through the bind, so they land on the host files)."""
+        through the bind, so they land on the host files). The open is a
+        find(1) walk that spares sockets: connect permission on a Unix
+        domain socket IS the socket's own mode, so the sweep must not
+        widen it (an owner-only socket's access policy survives)."""
         rw, ro = tmp_path / "rw", tmp_path / "ro"
         sb = _make_backend(mounts={"a": (str(rw), "/data", "rw"), "b": (str(ro), "/ro/x", "ro")})
         _sb, lines = _lines(sb)
-        rw_opens = [l for l in lines if l.startswith(f"chmod -R 0777 {rw}")]
-        ro_opens = [l for l in lines if l.startswith(f"chmod -R 0777 {ro}")]
-        assert rw_opens == [f"chmod -R 0777 {rw} 2>/dev/null || true"]
-        assert ro_opens == [f"chmod -R 0777 {ro} 2>/dev/null || true"]
+        expected = lambda tree: f"find {tree} ! -type s -exec chmod 0777 {{}} + 2>/dev/null || true"
+        rw_opens = [l for l in lines if str(rw) in l and "chmod 0777" in l]
+        ro_opens = [l for l in lines if str(ro) in l and "chmod 0777" in l]
+        assert rw_opens == [expected(rw)]
+        assert ro_opens == [expected(ro)]
+
+    def test_the_open_sweep_never_widens_a_socket_even_with_typed_exemptions(self, tmp_path):
+        """A "socket:" exemption entry spares only the sockets (the default
+        already does); a "file:" entry spares regular files too, so the walk
+        then opens only directories -- here asserted through the emitted
+        line's type tests."""
+        tree = tmp_path / "mixed"
+        sb = _make_backend(mounts={"m": (str(tree), "/m", "rw")})
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [f"file:{tree}"]
+        _sb, lines = _lines(sb)
+        opens = [l for l in lines if str(tree) in l and "chmod 0777" in l]
+        assert opens == [
+            f"find {tree} ! -type f ! -type s -exec chmod 0777 {{}} + 2>/dev/null || true"
+        ]
 
     def test_setup_lines_do_not_chmod_the_overlay_merged_jail_root(self):
         """The setup lines never chmod the jail root: a chmod on the merged
@@ -2300,7 +2318,7 @@ class TestJailWideOpenPermissionsExempts:
     def test_the_agency_package_source_is_exempt_by_default(self):
         sb, lines = _lines()
         source = str(_chroot_mod._agency_package_dir())
-        assert not [l for l in lines if f"chmod -R 0777 {source}" in l], (
+        assert not [l for l in lines if source in l and "chmod 0777" in l], (
             "the setup lines chmod the agency package source tree"
         )
 
@@ -2309,7 +2327,7 @@ class TestJailWideOpenPermissionsExempts:
         sb = _make_backend(mounts={"keep": (str(host), "/keep", "ro")})
         sb._agconfig.sandbox.chroot_777_exempt_paths = [str(host)]
         _sb, lines = _lines(sb)
-        assert [l for l in lines if l.startswith(f"chmod -R 0777 {host}")] == []
+        assert [l for l in lines if str(host) in l and "chmod 0777" in l] == []
 
     def test_a_configured_exempt_prefix_covers_descendant_mounts(self, tmp_path):
         """An exemption on a directory exempts every tree under it, so a
@@ -2319,7 +2337,7 @@ class TestJailWideOpenPermissionsExempts:
         sb = _make_backend(mounts={"nested": (str(nested), "/nested", "rw")})
         sb._agconfig.sandbox.chroot_777_exempt_paths = [str(root)]
         _sb, lines = _lines(sb)
-        assert [l for l in lines if l.startswith(f"chmod -R 0777 {nested}")] == []
+        assert [l for l in lines if str(nested) in l and "chmod 0777" in l] == []
 
     def test_non_exempt_mounts_still_open(self, tmp_path):
         keep, other = tmp_path / "keep", tmp_path / "other"
@@ -2328,9 +2346,9 @@ class TestJailWideOpenPermissionsExempts:
         )
         sb._agconfig.sandbox.chroot_777_exempt_paths = [str(keep)]
         _sb, lines = _lines(sb)
-        assert [l for l in lines if l.startswith(f"chmod -R 0777 {keep}")] == []
-        assert [l for l in lines if l.startswith(f"chmod -R 0777 {other}")] == [
-            f"chmod -R 0777 {other} 2>/dev/null || true"
+        assert [l for l in lines if str(keep) in l and "chmod 0777" in l] == []
+        assert [l for l in lines if str(other) in l and "chmod 0777" in l] == [
+            f"find {other} ! -type s -exec chmod 0777 {{}} + 2>/dev/null || true"
         ]
 
     def test_an_exempted_workspace_is_skipped_at_materialization(self, tmp_path):
@@ -2342,8 +2360,12 @@ class TestJailWideOpenPermissionsExempts:
         run = _chroot_mod.subprocess.run
 
         def fake_run(argv, **kwargs):
+            # both sweep forms: plain ["sudo","-n","chmod","-R",tree] and the
+            # find walk ["sudo","-n","bash","-c", script] -- record the tree
             if argv[:3] == ["sudo", "-n", "chmod"] and "-R" in argv:
                 calls.append(argv[-1])
+            elif argv[:3] == ["sudo", "-n", "bash"] and "chmod 0777" in argv[-1]:
+                calls.append(argv[-1].split()[1])
             return run(argv, **kwargs)
 
         _chroot_mod.subprocess.run = fake_run
@@ -2353,7 +2375,7 @@ class TestJailWideOpenPermissionsExempts:
             _chroot_mod.subprocess.run = run
             sb.destroy()
         assert str(sb._root) in calls, "materialization never opened the jail root"
-        assert str(sb._workspace) not in calls, "materialization chmod -R'ed an exempted workspace"
+        assert str(sb._workspace) not in calls, "materialization opened an exempted workspace"
 
 
 class TestJailWideOpenPermissionsLive:
@@ -2441,6 +2463,51 @@ class TestJailWideOpenPermissionsLive:
         modes = output.strip().splitlines()
         assert modes[0].strip() == "777", f"the agent-added dir is {modes[0]}"
         assert modes[1].strip() in ("666", "777"), f"the agent-added file is {modes[1]}"
+
+    def test_a_socket_on_a_mounted_tree_keeps_its_mode_across_execs(self, sb):
+        """The sweep never widens a socket: a 0600 Unix domain socket on a
+        mounted host tree keeps its mode through every exec (the open runs
+        per exec), because connect permission on a socket IS the socket's
+        own mode -- an owner-only socket's access policy must survive the
+        jail-wide open. Regular files beside it still open."""
+        import socket as _socket
+        import tempfile
+
+        host = Path(tempfile.mkdtemp(prefix="jail777_uds_"))
+        server = _socket.socket(_socket.AF_UNIX)
+        sock_path = host / "owner_only.sock"
+        server.bind(str(sock_path))
+        sock_path.chmod(0o600)
+        plain = host / "plain_file"
+        plain.write_text("x")
+        plain.chmod(0o644)
+        sb._mounts["uds"] = (str(host), "/uds", "rw")
+        sb._ensure_started()
+        try:
+            # two execs: the per-exec open runs twice over the tree
+            for _ in range(2):
+                output, rc = sb.exec("stat -c '%a' /uds/owner_only.sock /uds/plain_file")
+                assert rc == 0, output
+                modes = output.strip().splitlines()
+                assert modes[0].strip() == "600", f"the sweep widened the socket to {modes[0]}"
+                assert modes[1].strip() in ("666", "777"), (
+                    f"the plain file did not open: {modes[1]}"
+                )
+            # the socket still accepts connections from inside the jail
+            # (connect permission is the socket's own mode: 0600 + the jail's
+            # uid mapping as the owner) -- the permission contract the test
+            # guards; no data exchange needed here
+            server.listen(4)
+            output, rc = sb.exec(
+                'python3 -c "'
+                "import socket; s=socket.socket(socket.AF_UNIX); "
+                "s.settimeout(5); s.connect('/uds/owner_only.sock'); print('connected')\""
+            )
+            assert rc == 0, output
+            assert output.strip() == "connected", output
+        finally:
+            server.close()
+            sock_path.unlink(missing_ok=True)
 
     def test_a_configured_exempt_mount_keeps_its_modes_across_execs(self, sb):
         """A mount listed in chroot_777_exempt_paths keeps the modes its

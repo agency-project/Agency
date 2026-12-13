@@ -408,26 +408,145 @@ JAIL_777_DEFAULT_EXEMPTS: "list[str]" = [
 ]
 
 
-def _jail_777_exempt_prefixes(agconfig: "agconfig_cls | None") -> "list[str]":
-    """The absolute host paths exempt from the 0777 application: the defaults
-    plus the sandbox config's chroot_777_exempt_paths, resolved and
-    de-duplicated (a path nested inside another exemption is dropped)."""
-    raw = list(JAIL_777_DEFAULT_EXEMPTS)
+# The "type:" selectors an exemption entry may carry, mapped to the
+# filesystem-type bits stat.S_IFMT() returns for that type. A selector
+# narrows the entry to matching inodes only; without one the entry exempts
+# every type under its path. Sockets are the motivating case: connect
+# permission on a Unix domain socket IS the socket's own mode (owner-only
+# 0600 keeps other host users out), so widening it to 0777 would weaken the
+# access policy the socket's creator chose.
+_JAIL_777_TYPE_MODE_BITS = {
+    "socket:": 0o140000,
+    "file:": 0o100000,
+    "dir:": 0o040000,
+    "link:": 0o120000,
+    "fifo:": 0o010000,
+}
+
+# The find(1) -type letter for each selector's type bits.
+_JAIL_777_FIND_TYPE_LETTERS = {
+    0o140000: "s",
+    0o100000: "f",
+    0o040000: "d",
+    0o120000: "l",
+    0o010000: "p",
+}
+
+
+def _split_jail_777_entry(entry: str) -> "tuple[int | None, str]":
+    """(type-mode-bits or None, host path) for one exemption entry: a leading
+    "type:" selector narrows the entry to that file type. An unknown selector
+    (a "word:" prefix that names no supported type) raises here, at the first
+    use of the config."""
+    for prefix, mode_bits in _JAIL_777_TYPE_MODE_BITS.items():
+        if entry.startswith(prefix):
+            return mode_bits, entry[len(prefix) :]
+    selector = entry.split(":", 1)[0]
+    if ":" in entry and selector and selector.isalpha() and selector.islower():
+        raise ValueError(
+            f"unknown type selector {selector!r} in chroot_777_exempt_paths entry "
+            f"{entry!r} (expected one of: {', '.join(_JAIL_777_TYPE_MODE_BITS)})"
+        )
+    return None, entry
+
+
+def _jail_777_exempt_prefixes(
+    agconfig: "agconfig_cls | None",
+) -> "list[tuple[int | None, str]]":
+    """The absolute host paths exempt from the 0777 application, as
+    (type-mode-bits or None, path) pairs: the defaults plus the sandbox
+    config's chroot_777_exempt_paths, resolved and de-duplicated (an entry
+    whose path is inside another entry of the same-or-wider type scope is
+    dropped)."""
+    raw: "list[tuple[int | None, str]]" = [(None, e) for e in JAIL_777_DEFAULT_EXEMPTS]
     if agconfig is not None:
-        raw.extend(agconfig.sandbox.chroot_777_exempt_paths)
-    resolved: "list[str]" = []
-    for entry in raw:
+        raw.extend(_split_jail_777_entry(e) for e in agconfig.sandbox.chroot_777_exempt_paths)
+    resolved: "list[tuple[int | None, str]]" = []
+    for type_bits, entry in raw:
         path = str(Path(entry).expanduser().resolve())
-        if path not in resolved:
-            resolved.append(path)
-    # a prefix of another exempt path makes the other redundant
-    return [p for p in resolved if not any(q != p and p.startswith(q + "/") for q in resolved)]
+        if (type_bits, path) not in resolved:
+            resolved.append((type_bits, path))
+
+    # an entry nested inside another is redundant when the outer entry covers
+    # its type: a bare outer entry (type None) covers every type, a typed
+    # outer entry covers only its own type
+    def _covers(outer_bits: "int | None", inner_bits: "int | None") -> bool:
+        return outer_bits is None or outer_bits == inner_bits
+
+    return [
+        (bits, path)
+        for bits, path in resolved
+        if not any(
+            other_path != path and path.startswith(other_path + "/") and _covers(other_bits, bits)
+            for other_bits, other_path in resolved
+        )
+    ]
 
 
-def _is_jail_777_exempt(path: "str | Path", prefixes: "list[str]") -> bool:
-    """True when *path* is an exempt tree itself or lives under one."""
+def _is_jail_777_exempt(
+    path: "str | Path",
+    prefixes: "list[tuple[int | None, str]]",
+    type_mode_bits: "int | None" = None,
+) -> bool:
+    """True when *path* is an exempt tree itself or lives under one. With
+    *type_mode_bits* set (the stat.S_IFMT() bits of the inode being decided),
+    an entry matches only when its type scope covers that type: a bare entry
+    matches everything under it, a "socket:" entry matches only sockets."""
     probe = str(Path(path).expanduser().resolve())
-    return any(probe == p or probe.startswith(p + "/") for p in prefixes)
+    return any(
+        (probe == entry_path or probe.startswith(entry_path + "/"))
+        and (entry_bits is None or entry_bits == type_mode_bits)
+        for entry_bits, entry_path in prefixes
+    )
+
+
+def _host_tree_chmod_argv(
+    tree: "str | Path", prefixes: "list[tuple[int | None, str]]"
+) -> "list[str]":
+    """The argv that opens *tree* to 0777 host-side under the typed
+    exemptions: a find(1) walk that feeds chmod every inode whose type no
+    exemption spares -- sockets always (connect permission on a Unix domain
+    socket IS the socket's own mode; widening it would weaken the access
+    policy its creator chose), plus any type a typed config entry exempts.
+    The walk covers the tree root itself: a directory is never a spared type
+    here, so the root always opens with the rest."""
+    tree_path = str(Path(tree).resolve())
+    typed_inside = [
+        entry_bits
+        for entry_bits, entry_path in prefixes
+        if entry_bits is not None
+        and (entry_path == tree_path or tree_path.startswith(entry_path + "/"))
+    ]
+    # Sockets are spared unconditionally (policy): connect permission on a
+    # Unix domain socket IS the socket's own mode, so widening it would
+    # weaken the access policy its creator chose. Typed config entries spare
+    # further types; a bare `chmod -R` remains only where no sparing applies
+    # at all -- which, with the socket rule, is never, so every sweep is a
+    # find walk (measured below CI budget; see _jail_tree_chmod_line).
+    letters = sorted({_JAIL_777_FIND_TYPE_LETTERS[bits] for bits in typed_inside} | {"s"})
+    type_tests = " ".join(f"! -type {letter}" for letter in letters)
+    quoted_tree = shlex.quote(tree_path)
+    script = f"find {quoted_tree} {type_tests} -exec chmod 0777 {{}} + 2>/dev/null || true"
+    return ["sudo", "-n", "bash", "-c", script]
+
+
+def _jail_tree_chmod_line(host_tree: str, prefixes: "list[tuple[int | None, str]]") -> str:
+    """The per-exec shell line that opens *host_tree* to 0777 through its
+    jail bind, honoring typed exemptions (see `_host_tree_chmod_argv`, its
+    argv twin -- this one emits a shell line for the jail setup script
+    instead of a subprocess argv)."""
+    tree_path = str(Path(host_tree).resolve())
+    typed_inside = [
+        entry_bits
+        for entry_bits, entry_path in prefixes
+        if entry_bits is not None
+        and (entry_path == tree_path or tree_path.startswith(entry_path + "/"))
+    ]
+    # sockets are spared unconditionally (see _host_tree_chmod_argv)
+    letters = sorted({_JAIL_777_FIND_TYPE_LETTERS[bits] for bits in typed_inside} | {"s"})
+    type_tests = " ".join(f"! -type {letter}" for letter in letters)
+    quoted_tree = shlex.quote(host_tree)
+    return f"find {quoted_tree} {type_tests} -exec chmod 0777 {{}} + 2>/dev/null || true"
 
 
 # /dev cannot be bind-mounted as a whole directory (devtmpfs bind-mounting
@@ -1065,7 +1184,26 @@ class _ChrootBackend(agsandbox_backend):
         # may pre-create workspace mountpoints (a mount nested under
         # /workspace) before start, which used to skip the template copy and
         # left the jail root empty (bash missing).
-        if not self._root.is_dir() or not any(self._root.iterdir() if self._root.is_dir() else []):
+        #
+        # An overlay jail's merged root is a mountpoint that exists only
+        # inside each exec's transient mount namespace: from the host the
+        # directory is always empty between execs, so an empty root there
+        # is NOT evidence of a missing filesystem. The overlay options file
+        # distinguishes the two empty-root states: a missing file means no
+        # filesystem was ever laid (materialize); a present file means the
+        # template and the upper/work pair exist and the next exec mounts
+        # them (skip). Re-materializing with the file present would wipe
+        # the upper layer, discarding every earlier exec's writes. A
+        # vanished workspace still materializes in both layouts: it is the
+        # rm_container()/restore() contract (the workspace comes back from
+        # the checkpoint).
+        if self._overlay_options_file.is_file() and self._workspace.is_dir():
+            pass
+        elif (
+            not self._workspace.is_dir()
+            or not self._root.is_dir()
+            or not any(self._root.iterdir() if self._root.is_dir() else [])
+        ):
             self._materialize_workspace(self._checkpoint_image)
 
     def _overlay_options_for(self, template: Path) -> "str | None":
@@ -1144,7 +1282,12 @@ class _ChrootBackend(agsandbox_backend):
             ).startswith(str(self._jail_dir.resolve()) + "/")
             has_snapshot = bool(tag) and (_CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag)).is_dir()
             preserved = None
-            if workspace_inside and not has_snapshot and any(self._workspace.iterdir()):
+            if (
+                workspace_inside
+                and not has_snapshot
+                and self._workspace.is_dir()
+                and any(self._workspace.iterdir())
+            ):
                 import tempfile
 
                 preserved = Path(tempfile.mkdtemp(prefix="agency_ws_preserve_"))
@@ -1268,13 +1411,14 @@ class _ChrootBackend(agsandbox_backend):
         # closed path inside the jail is exactly the failure class this
         # replaces. Exempt trees (chroot_777_exempt_paths and the framework
         # defaults) are skipped entirely: an exempted workspace keeps its own
-        # modes across materialization.
+        # modes across materialization. Sockets are never widened (see
+        # _host_tree_chmod_argv): the walk spares them on every tree.
         exempt = _jail_777_exempt_prefixes(self._agconfig)
         for opened_tree in (self._root, self._workspace):
             if _is_jail_777_exempt(opened_tree, exempt):
                 continue
             result = subprocess.run(
-                ["sudo", "-n", "chmod", "-R", "0777", str(opened_tree)],
+                _host_tree_chmod_argv(opened_tree, exempt),
                 capture_output=True,
                 text=True,
                 timeout=600,
@@ -1416,9 +1560,14 @@ class _ChrootBackend(agsandbox_backend):
             # Exempt trees (chroot_777_exempt_paths and the framework
             # defaults) never open: the read-only agency-package source keeps
             # its git modes, and a configured exemption keeps whatever modes
-            # its operator chose.
+            # its operator chose. Sockets are never widened on any tree (the
+            # open is a find walk that spares them; see _jail_tree_chmod_line),
+            # and typed exemptions spare further types. Typed exemptions ("socket:", ...) spare
+            # only their file types: the line becomes a find(1) walk that
+            # chmods every non-exempt-typed inode (a socket's owner-only
+            # mode IS its access policy; the sweep must not widen it).
             if not _is_jail_777_exempt(host, exempt):
-                lines.append(f"chmod -R 0777 {shlex.quote(host)} 2>/dev/null || true")
+                lines.append(_jail_tree_chmod_line(host, exempt))
         # The host's /proc, since there is no PID namespace to own a fresh one.
         # Runtimes read /proc/self/exe (Bun aborts without it, Node and Codex
         # warn), and the harness daemon reads its own /proc/self/stat.

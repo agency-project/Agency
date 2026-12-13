@@ -271,15 +271,23 @@ class sandboxconfig(confignamespace):
     # Chroot only: host files and directories EXEMPT from the jail-wide 0777
     # application. Each entry is a host path; entries are matched exactly or
     # as a path prefix (a directory entry exempts the whole subtree, itself
-    # included). Default mounts the policy must never touch are exempt
-    # automatically (see chroot.JAIL_777_DEFAULT_EXEMPTS: the read-only
-    # agency-package source tree, whose git-tracked modes the sweep would
-    # otherwise flip 0644->0755 on every exec). Append entries here for
-    # project-specific cases: trees that must keep their own modes (git
-    # checkouts mounted into the jail) or must stay closed (write-once
-    # exports other readers depend on, e.g. model weights under /dev/shm).
-    # The jail root, the workspace, and every non-exempt mount still open
-    # 0777 as before.
+    # included). A leading "type:" selector narrows an entry to one file
+    # type: "socket:" exempts Unix domain sockets only ("socket:/run/agw"
+    # keeps every socket under /run/agw at its own mode while the rest of
+    # the tree still opens 0777), "file:" exempts regular files, "dir:"
+    # directories, "link:" symlinks, "fifo:" FIFOs. Without a selector the
+    # entry exempts every type under that path. Default mounts the policy
+    # must never touch are exempt automatically (see
+    # chroot.JAIL_777_DEFAULT_EXEMPTS: the read-only agency-package source
+    # tree, whose git-tracked modes the sweep would otherwise flip
+    # 0644->0755 on every exec). Append entries here for project-specific
+    # cases: trees that must keep their own modes (git checkouts mounted
+    # into the jail) or must stay closed (write-once exports other readers
+    # depend on, e.g. model weights under /dev/shm). Sockets need no entry:
+    # the sweep never widens any socket's mode by default (connect
+    # permission on a Unix domain socket IS the socket's own mode, so an
+    # owner-only socket's access policy survives the sweep). The jail root,
+    # the workspace, and every non-exempt mount still open 0777 as before.
     chroot_777_exempt_paths: "list[str]" = field(default_factory=list)
     # Container creation constraints, retained across hibernation and rollback.
     # Changing these on an existing container requires recreating that container.

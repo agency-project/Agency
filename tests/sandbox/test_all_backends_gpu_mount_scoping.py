@@ -15,7 +15,7 @@ import pytest
 from agency.orchestrator.agresources import agResourcePool
 from agency.sandbox import gpu_scope
 from agency.utils.agutil import AGENCY_PACKAGE_CONTAINER_MOUNT
-from tests.sandbox.conftest import CONTAINER_BACKENDS
+from tests.sandbox.conftest import CONTAINER_BACKENDS, split_chroot_copy_kind
 from tests.sandbox.test_all_backends_common import (  # noqa: F401
     _NODE_VIEW_COMMAND,
     box,
@@ -110,7 +110,7 @@ class TestNothingInTheSandboxCanUndoTheScope:
     @pytest.fixture(autouse=True)
     def _containers_only(self, sandbox_kind):
         # A chroot jail is not given the hidden nodes at all, so there is nothing to undo.
-        if sandbox_kind not in CONTAINER_BACKENDS:
+        if split_chroot_copy_kind(sandbox_kind)[0] not in CONTAINER_BACKENDS:
             pytest.skip("a chroot jail never has the hidden nodes")
 
     def test_the_hidden_node_is_the_null_device(self, gpu_sandbox, pool):
@@ -154,7 +154,7 @@ class TestNothingInTheSandboxCanUndoTheScope:
 class TestChrootJailBindsOnlyWhatItIsLeased:
     @pytest.fixture(autouse=True)
     def _chroot_only(self, sandbox_kind):
-        if sandbox_kind != "chroot":
+        if split_chroot_copy_kind(sandbox_kind)[0] != "chroot":
             pytest.skip("only a chroot jail is assembled node by node")
 
     def test_an_unleased_node_is_absent_not_replaced(self, gpu_sandbox, pool):
@@ -180,7 +180,7 @@ class TestChrootJailBindsOnlyWhatItIsLeased:
 class TestContainerIsCreatedAbleToScope:
     @pytest.fixture(autouse=True)
     def _containers_only(self, sandbox_kind):
-        if sandbox_kind not in CONTAINER_BACKENDS:
+        if split_chroot_copy_kind(sandbox_kind)[0] not in CONTAINER_BACKENDS:
             pytest.skip("a chroot jail needs no extra privilege")
 
     def test_the_container_has_sys_admin_when_the_host_has_per_gpu_nodes(self, gpu_sandbox):
