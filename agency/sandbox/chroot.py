@@ -1377,12 +1377,12 @@ class _ChrootBackend(agsandbox_backend):
         lines.append(f"mkdir -p {shlex.quote(root + '/proc')}")
         lines.append(f"mount --rbind /proc {shlex.quote(root + '/proc')}")
         lines.append(f"mkdir -p {shlex.quote(root + '/tmp')}")
-        # The jail ROOT dir itself opens non-recursively per exec (the
-        # recursive jail-tree open happens once, at materialization, through
-        # sudo: a per-exec recursive chmod over the ~800 MB template was slow
-        # enough to fail the detached-exec latency bound). The mounted host
-        # trees above carry the per-exec recursive open.
-        lines.append(f"chmod 0777 {shlex.quote(root)} 2>/dev/null || true")
+        # The jail ROOT dir's mode is set at materialization (host-side) and
+        # is NOT re-chmod'ed here: a chmod on the merged root directory of an
+        # overlay mount triggers a root-directory copy-up which, with
+        # index=off, breaks cross-exec upper-layer consistency (files written
+        # by a previous exec vanished from the next exec's view - the CI
+        # workdir/detached-marker failures).
         return lines
 
     @staticmethod

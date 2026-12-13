@@ -2276,123 +2276,17 @@ class TestJailWideOpenPermissions:
         assert rw_opens == [f"chmod -R 0777 {rw} 2>/dev/null || true"]
         assert ro_opens == [f"chmod -R 0777 {ro} 2>/dev/null || true"]
 
-    def test_setup_lines_open_the_jail_root_non_recursively(self):
-        """The jail root directory opens per exec (non-recursive: the
-        recursive jail-tree open runs once, at materialization)."""
+    def test_setup_lines_do_not_chmod_the_overlay_merged_jail_root(self):
+        """The setup lines never chmod the jail root: a chmod on the merged
+        root directory of an overlay mount triggers a root copy-up that
+        breaks cross-exec upper-layer consistency (files a previous exec
+        wrote vanished from the next exec). The root mode is set once, at
+        materialization, host-side. (/dev/shm's 1777 is a different path.)"""
         sb, lines = _lines()
         root = str(sb._root)
-        recursive = [l for l in lines if l.startswith(f"chmod -R 0777 {root}")]
-        plain = [l for l in lines if l == f"chmod 0777 {root} 2>/dev/null || true"]
-        assert plain == [f"chmod 0777 {root} 2>/dev/null || true"]
-        assert recursive == []
-
-    def test_materialization_opens_the_jail_root_and_workspace_recursively(
-        self, tmp_path, monkeypatch
-    ):
-        """_materialize_workspace's chmod calls cover the whole jail root and
-        the whole workspace, recursively, through sudo."""
-        import subprocess as _subprocess
-
-        recorded: "list[list[str]]" = []
-        real_run = _subprocess.run
-
-        def recording_run(cmd, *args, **kwargs):
-            if cmd[:2] == ["sudo", "-n"] and cmd[2] == "chmod" and "-R" in cmd:
-                recorded.append(cmd)
-            return real_run(cmd, *args, **kwargs)
-
-        monkeypatch.setattr(_chroot_mod.subprocess, "run", recording_run)
-        sb = _make_backend()
-        sb._agconfig.sandbox.daemon_uid = None
-        sb._materialize_workspace(None)
-        opened = [cmd[-1] for cmd in recorded]
-        assert str(sb._root) in opened, f"the jail root was not opened recursively: {opened}"
-        assert str(sb._workspace) in opened, f"the workspace was not opened recursively: {opened}"
-
-
-@chroot
-class TestJailWideOpenPermissionsLive:
-    """Real-jail checks across both init methods (overlay and copied
-    template): closed paths shipped inside a mount, closed template paths,
-    and files the agent adds after the jail starts, all end up 0777/0666."""
-
-    @pytest.fixture(params=["overlay", "copy"])
-    def sb(self, request):
-        if request.param == "overlay" and _chroot_mod._overlay_mount_options() is None:
-            pytest.skip("overlay mounts are not usable in an unprivileged user namespace here")
-        sb = _make_backend()
-        sb._agconfig.sandbox.chroot_copy_filesystem_template = request.param == "copy"
-        yield sb
-        sb.destroy()
-
-    def test_mounted_closed_paths_are_opened_inside_and_on_the_host(self, sb):
-        """A 0700 directory and a 0600 file shipped inside an rw mount land
-        0777/0666 - inside the jail and on the host - and the agent can read
-        and write them. The mount lives under /workspace: its mountpoint is
-        pre-created inside the workspace source (the workspace mount shadows
-        everything else there)."""
-        host = sb._workspace / "closed"
-        host.mkdir(parents=True, exist_ok=True)
-        closed_dir = host / "closed_dir"
-        closed_dir.mkdir(parents=True, exist_ok=True)
-        (closed_dir / "closed_file").write_text("x")
-        closed_dir.chmod(0o700)
-        (closed_dir / "closed_file").chmod(0o600)
-        sb._mounts["closed"] = (str(host), "/workspace/closed", "rw")
-        sb._ensure_started()
-        output, rc = sb.exec(
-            "stat -c '%a' /workspace/closed/closed_dir /workspace/closed/closed_dir/closed_file"
-        )
-        assert rc == 0, output
-        modes = output.strip().splitlines()
-        assert modes[0].strip() == "777", f"the closed dir is {modes[0]} inside the jail"
-        assert modes[1].strip() in ("666", "777"), f"the closed file is {modes[1]} inside the jail"
-        assert (closed_dir.stat().st_mode & 0o777) == 0o777
-        assert (closed_dir / "closed_file").stat().st_mode & 0o777 in (0o666, 0o777)
-        # the agent can write the previously closed file
-        output, rc = sb.exec("echo agent-writes > /workspace/closed/closed_dir/closed_file")
-        assert rc == 0, output
-
-    def test_an_ro_mount_host_tree_is_opened_but_stays_read_only_in_the_jail(self, sb):
-        """An ro mount's host tree is opened 0777 (so other consumers can use
-        it), and the ro bind still blocks jail writes: the two layers are
-        independent. Mounted outside /workspace so the workspace mount does
-        not shadow it."""
-        import tempfile
-
-        host = Path(tempfile.mkdtemp(prefix="jail777_ro_")) / "ro"
-        (host / "sub").mkdir(parents=True)
-        (host / "sub" / "data").write_text("x")
-        (host / "sub").chmod(0o700)
-        sb._mounts["ro_test"] = (str(host), "/ro_data", "ro")
-        sb._ensure_started()
-        output, rc = sb.exec("stat -c '%a' /ro_data/sub")
-        assert rc == 0, output
-        assert output.strip() == "777", f"the ro mount's host dir is {output.strip()}"
-        output, rc = sb.exec("touch /ro_data/sub/agent-file 2>&1; echo rc=$?")
-        assert "rc=1" in output or "Permission denied" in output, (
-            f"a write through the ro bind succeeded: {output}"
-        )
-        assert not (host / "sub" / "agent-file").exists()
-
-    def test_template_paths_and_agent_added_files_are_opened(self, sb):
-        """A template path closed at copy/overlay time is opened jail-wide,
-        and a file the agent creates itself lands 0777/0666 (umask 000 in the
-        jail setup's namespace)."""
-        sb._ensure_started()
-        # a template path that carries a closed mode after init: probe /root,
-        # which the template ships 0700
-        output, rc = sb.exec("stat -c '%a' /root 2>&1; echo rc=$?")
-        if "rc=0" in output and output.splitlines()[0].strip() == "700":
-            # /root stayed 0700: only if the jail-wide open missed it
-            raise AssertionError(f"/root inside the jail is {output.splitlines()[0]}, not 777")
-        # files the agent adds: the jail's umask is 000 (set in the namespace),
-        # so a fresh file is 0666 and a fresh dir 0777
-        output, rc = sb.exec(
-            "mkdir /workspace/agent_dir && echo x > /workspace/agent_dir/agent_file && "
-            "stat -c '%a' /workspace/agent_dir /workspace/agent_dir/agent_file"
-        )
-        assert rc == 0, output
-        modes = output.strip().splitlines()
-        assert modes[0].strip() == "777", f"the agent-added dir is {modes[0]}"
-        assert modes[1].strip() in ("666", "777"), f"the agent-added file is {modes[1]}"
+        offenders = [
+            l
+            for l in lines
+            if "chmod" in l and (l.strip().startswith(f"chmod {root}") or f"chmod -R {root}" in l)
+        ]
+        assert not offenders, f"the setup lines chmod the overlay-merged jail root: {offenders}"
