@@ -90,6 +90,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_harness_permission_hook.py",
         "tests/harness/test_host_client_routes.py",
         "tests/harness/test_native_hooks.py",
+        "tests/harness/test_native_auth.py",
         "tests/harness/test_harness_pins.py",
         "tests/harness/test_sandbox_mcp.py",
         "tests/harness/test_time_ctrl_linux.py",

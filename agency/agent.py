@@ -25,7 +25,7 @@ _live_agents: "weakref.WeakSet[agent]" = weakref.WeakSet()
 # credentials used to leak into checkpoints while only api_key was stripped
 # by hand here.
 _LLM_CHECKPOINT_FIELDS = (
-    "provider", "model", "base_url", "region", "context_limit",
+    "provider", "model", "auth_mode", "base_url", "region", "context_limit",
     "temperature", "reasoning_effort", "max_completion_tokens", "max_tokens",
     "top_p", "frequency_penalty", "presence_penalty", "n", "stop", "logprobs",
     "seed", "extra_body", "top_k", "repetition_penalty", "min_p", "min_tokens",
@@ -117,8 +117,10 @@ class agent:
         with agprof.span("agent:create"):
             # Resolve agconfig
             def _has_configured_llm(cfg: "agconfig_cls | None") -> bool:
-                """Whether a config selects an LLM provider or model."""
-                return cfg is not None and bool(cfg.llm.provider or cfg.llm.model)
+                """Whether a config selects an LLM provider, model, or native login."""
+                return cfg is not None and bool(
+                    cfg.llm.provider or cfg.llm.model or cfg.llm.auth_mode == "native"
+                )
 
             # An explicit config takes precedence over the process-wide default.
             source_config = agconfig if agconfig is not None else agent.default_agconfig
@@ -152,6 +154,9 @@ class agent:
 
             self.harness: str = harness if harness is not None else self.agconfig.agent.harness
             self.agconfig.agent.harness = self.harness  # keep config snapshot consistent
+            from .harness.native_auth import validate_llm_auth_config
+
+            validate_llm_auth_config(self.agconfig, harness=self.harness)
             if self.agconfig.agent.annotation_arm != "baseline" and self.harness != "native":
                 raise ValueError("Tool annotation treatments support only the native harness")
             self.context: agcontext = agcontext()

@@ -77,9 +77,87 @@ def test_the_cli_arguments_reach_the_config_unchanged():
     assert config.agent.cli_arguments == ["exec", "--flag", "value"]
 
 
-def test_a_model_is_required():
+@pytest.mark.parametrize("command", ["grok", "kimi", "opencode"])
+def test_a_model_is_required_for_non_native_harnesses(command):
     with pytest.raises(entry.UsageError, match="--llmconfig.model"):
+        entry.build_config(entry.parse_arguments([command]))
+
+
+@pytest.mark.parametrize(("command", "harness"), [("claude", "claude_code"), ("codex", "codex")])
+def test_claude_and_codex_default_to_native_auth_mode(monkeypatch, command, harness):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    config = entry.build_config(entry.parse_arguments([command]))
+    assert config.agent.harness == harness
+    assert config.llm.auth_mode == "native"
+    assert config.llm.model == ""
+    assert config.llm.api_key is None
+
+
+def test_explicit_native_auth_mode_accepts_claude_and_codex(monkeypatch):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    config = entry.build_config(entry.parse_arguments(["--llmconfig.auth_mode=native", "claude"]))
+    assert config.llm.auth_mode == "native"
+
+
+def test_explicit_native_auth_mode_rejects_unsupported_harness():
+    with pytest.raises(entry.UsageError, match="only supported for"):
+        entry.build_config(entry.parse_arguments(["--llmconfig.auth_mode=native", "grok"]))
+
+
+def test_explicit_native_auth_mode_rejects_managed_backend_flags():
+    with pytest.raises(entry.UsageError, match="cannot combine native login mode"):
+        entry.build_config(
+            entry.parse_arguments(["--llmconfig.auth_mode=native", "--llmconfig.model=m", "claude"])
+        )
+
+
+def test_explicit_native_auth_mode_rejects_api_key_environment_variable(monkeypatch):
+    monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-secret")
+    with pytest.raises(entry.UsageError, match="--llmconfig.api_key"):
+        entry.build_config(entry.parse_arguments(["--llmconfig.auth_mode=native", "codex"]))
+    assert entry.API_KEY_ENVIRONMENT_VARIABLE not in os.environ
+
+
+def test_managed_backend_flag_selects_managed_mode_and_requires_model(monkeypatch):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    with pytest.raises(entry.UsageError, match="--llmconfig.model=NAME"):
+        entry.build_config(entry.parse_arguments(["--llmconfig.provider=anthropic", "claude"]))
+
+
+def test_api_key_env_without_model_selects_managed_mode_and_requires_model(monkeypatch):
+    monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-secret")
+    with pytest.raises(entry.UsageError, match="--llmconfig.model=NAME"):
         entry.build_config(entry.parse_arguments(["claude"]))
+
+
+def test_explicit_managed_mode_requires_model(monkeypatch):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    with pytest.raises(entry.UsageError, match="--llmconfig.model=NAME"):
+        entry.build_config(entry.parse_arguments(["--llmconfig.auth_mode=managed", "claude"]))
+
+
+@pytest.mark.parametrize("bad_mode", ["oauth", "none", ""])
+def test_unknown_auth_mode_is_rejected(bad_mode):
+    with pytest.raises(entry.UsageError, match="unknown llmconfig.auth_mode"):
+        entry.build_config(entry.parse_arguments([f"--llmconfig.auth_mode={bad_mode}", "claude"]))
+
+
+def test_native_preflight_rejects_claude_bedrock_env(capsys, monkeypatch):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
+    assert entry.main(["claude"]) == 2
+    assert "CLAUDE_CODE_USE_BEDROCK" in capsys.readouterr().err
+
+
+def test_native_preflight_rejects_codex_oss_flag(capsys, monkeypatch, tmp_path):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
+    assert entry.main(["codex", "--oss"]) == 2
+    assert "--oss" in capsys.readouterr().err
 
 
 def _api_key_after(monkeypatch, *arguments, environment_value=None):

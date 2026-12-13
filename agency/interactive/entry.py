@@ -27,6 +27,8 @@ usage: agency [--cwd DIR] [--port PORT] [--policy FILE] [--NAMESPACE.FIELD=VALUE
               {claude,codex,grok,kimi,opencode} [CLI arguments ...]
 
 Options before the command are Agency's; everything after it goes to the CLI.
+By default, `agency claude` and `agency codex` use each CLI's own native login.
+Pass `--llmconfig.model=NAME` to route through a managed Agency LLM backend.
   --cwd DIR                 directory the CLI works in (default: current)
   --port PORT               dashboard port on 127.0.0.1 (default: 7860, or next free)
   --policy FILE             Python file exporting policy = agpolicy(...)
@@ -95,8 +97,15 @@ def build_config(arguments: Arguments):
     """The agconfig for this session: the caller's overrides with CLI mode on,
     which brings the host sandbox with it."""
     from ..configs.agconfig import agconfig
+    from ..harness.native_auth import (
+        MANAGED_BACKEND_FIELDS,
+        NATIVE_AUTH_HARNESSES,
+        validate_llm_auth_config,
+    )
 
     config = agconfig()
+    # CLI entry infers auth_mode when omitted; Python API keeps llmconfig's "managed" default.
+    config.llm.auth_mode = None  # type: ignore[assignment]
     for override in arguments.overrides:
         apply_override(config, override)
     # Consumed here, so no child process (daemon, dashboard, the CLI and its
@@ -104,13 +113,28 @@ def build_config(arguments: Arguments):
     key_from_environment = os.environ.pop(API_KEY_ENVIRONMENT_VARIABLE, None)
     if config.llm.api_key is None and key_from_environment:
         config.llm.api_key = key_from_environment
-    config.agent.harness = HARNESSES[arguments.command][0]
+    harness = HARNESSES[arguments.command][0]
+    config.agent.harness = harness
     config.agent.cli_mode = True
     config.agent.cli_arguments = list(arguments.cli_args)
     # Pausing freezes clocks only when asked to; CLI mode never pays for
     # trapping every clock read in the CLI.
     config.ptrace.time_control = False
-    if not config.llm.model:
+
+    if config.llm.auth_mode is None:
+        has_managed_fields = any(
+            getattr(config.llm, name) not in (None, "") for name in MANAGED_BACKEND_FIELDS
+        )
+        config.llm.auth_mode = (
+            "managed" if has_managed_fields or harness not in NATIVE_AUTH_HARNESSES else "native"
+        )
+
+    try:
+        validate_llm_auth_config(config, harness=harness)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from None
+
+    if config.llm.auth_mode == "managed" and not config.llm.model:
         raise UsageError(
             "no model: pass --llmconfig.model=NAME (and --llmconfig.base_url, "
             "--llmconfig.provider as the backend needs; the API key goes in "
@@ -174,6 +198,19 @@ def main(argv: "list[str] | None" = None) -> int:
         if not cwd.is_dir():
             raise UsageError(f"{cwd} is not a directory")
         config = build_config(arguments)
+        if config.llm.auth_mode == "native":
+            from ..harness.native_auth import (
+                resolve_claude_native_upstream,
+                resolve_codex_native_routing,
+            )
+
+            try:
+                if config.agent.harness == "claude_code":
+                    resolve_claude_native_upstream()
+                elif config.agent.harness == "codex":
+                    resolve_codex_native_routing(config.agent.cli_arguments)
+            except ValueError as exc:
+                raise UsageError(str(exc)) from None
         policy = _load_policy(arguments.policy)
         from ..harness.executable import external_binary
         from ..harness.pins import HarnessNotInstalled
