@@ -210,7 +210,12 @@ from pathlib import Path
 from typing import Callable
 
 from ..configs.agconfig import agconfig as agconfig_cls
-from ..utils.agutil import _ensure_owned_by_us, agency_run_dir_name, agency_tmp_dir
+from ..utils.agutil import (
+    _ensure_owned_by_us,
+    agency_package_dir as _agency_package_dir,
+    agency_run_dir_name,
+    agency_tmp_dir,
+)
 from ._chroot_cgroup import CgroupDriver, select_cgroup_factory
 from ._chroot_cpu_pinning import cpu_pin_planner, parse_cpu_list
 from .base import (
@@ -392,6 +397,38 @@ def _chroot_state_root() -> Path:
 _CHROOT_STATE_ROOT = _chroot_state_root()
 _CHROOT_JAILS_DIR = _CHROOT_STATE_ROOT / "jails"
 _CHROOT_SNAPSHOTS_DIR = _CHROOT_STATE_ROOT / "snapshots"
+
+# Host trees the jail-wide 0777 application never touches, matched exactly or
+# as a path prefix (a directory entry exempts its whole subtree, itself
+# included). The framework's own read-only source mount must keep its git
+# modes: the sweep would otherwise flip every tracked file 0644->0755 on
+# every exec, dirtying the checkout and churning the filesystem it lives on.
+JAIL_777_DEFAULT_EXEMPTS: "list[str]" = [
+    str(_agency_package_dir()),
+]
+
+
+def _jail_777_exempt_prefixes(agconfig: "agconfig_cls | None") -> "list[str]":
+    """The absolute host paths exempt from the 0777 application: the defaults
+    plus the sandbox config's chroot_777_exempt_paths, resolved and
+    de-duplicated (a path nested inside another exemption is dropped)."""
+    raw = list(JAIL_777_DEFAULT_EXEMPTS)
+    if agconfig is not None:
+        raw.extend(agconfig.sandbox.chroot_777_exempt_paths)
+    resolved: "list[str]" = []
+    for entry in raw:
+        path = str(Path(entry).expanduser().resolve())
+        if path not in resolved:
+            resolved.append(path)
+    # a prefix of another exempt path makes the other redundant
+    return [p for p in resolved if not any(q != p and p.startswith(q + "/") for q in resolved)]
+
+
+def _is_jail_777_exempt(path: "str | Path", prefixes: "list[str]") -> bool:
+    """True when *path* is an exempt tree itself or lives under one."""
+    probe = str(Path(path).expanduser().resolve())
+    return any(probe == p or probe.startswith(p + "/") for p in prefixes)
+
 
 # /dev cannot be bind-mounted as a whole directory (devtmpfs bind-mounting
 # is refused from a nested unprivileged user namespace -- see module
@@ -1229,8 +1266,13 @@ class _ChrootBackend(agsandbox_backend):
         # root and the whole workspace, dirs and files 0777, in BOTH init paths
         # (daemon_uid set or not). A failed chmod fails the start loudly - a
         # closed path inside the jail is exactly the failure class this
-        # replaces.
+        # replaces. Exempt trees (chroot_777_exempt_paths and the framework
+        # defaults) are skipped entirely: an exempted workspace keeps its own
+        # modes across materialization.
+        exempt = _jail_777_exempt_prefixes(self._agconfig)
         for opened_tree in (self._root, self._workspace):
+            if _is_jail_777_exempt(opened_tree, exempt):
+                continue
             result = subprocess.run(
                 ["sudo", "-n", "chmod", "-R", "0777", str(opened_tree)],
                 capture_output=True,
@@ -1283,6 +1325,7 @@ class _ChrootBackend(agsandbox_backend):
         host's /proc from outside the jail (`_read_proc_table()`/
         `_exec_with_pid_tracking()`).
         """
+        exempt = _jail_777_exempt_prefixes(self._agconfig)
         root = str(self._root)
         lines: "list[str]" = []
         overlay_options = self._jail_overlay_options()
@@ -1370,7 +1413,12 @@ class _ChrootBackend(agsandbox_backend):
             # at every jail build and every exec (the chmods run as the
             # namespace's mapped root through the bind, so they land on the
             # host files; a file the mapper does not own is skipped by || true).
-            lines.append(f"chmod -R 0777 {shlex.quote(host)} 2>/dev/null || true")
+            # Exempt trees (chroot_777_exempt_paths and the framework
+            # defaults) never open: the read-only agency-package source keeps
+            # its git modes, and a configured exemption keeps whatever modes
+            # its operator chose.
+            if not _is_jail_777_exempt(host, exempt):
+                lines.append(f"chmod -R 0777 {shlex.quote(host)} 2>/dev/null || true")
         # The host's /proc, since there is no PID namespace to own a fresh one.
         # Runtimes read /proc/self/exe (Bun aborts without it, Node and Codex
         # warn), and the harness daemon reads its own /proc/self/stat.

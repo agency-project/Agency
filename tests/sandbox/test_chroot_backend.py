@@ -2292,6 +2292,70 @@ class TestJailWideOpenPermissions:
         assert not offenders, f"the setup lines chmod the overlay-merged jail root: {offenders}"
 
 
+class TestJailWideOpenPermissionsExempts:
+    """The jail-wide 0777 application skips exempt trees: the framework's
+    own read-only source mount (whose git modes the sweep would flip on
+    every exec) and any path the sandbox config lists."""
+
+    def test_the_agency_package_source_is_exempt_by_default(self):
+        sb, lines = _lines()
+        source = str(_chroot_mod._agency_package_dir())
+        assert not [l for l in lines if f"chmod -R 0777 {source}" in l], (
+            "the setup lines chmod the agency package source tree"
+        )
+
+    def test_a_configured_exempt_mount_is_never_chmodded(self, tmp_path):
+        host = tmp_path / "keep_modes"
+        sb = _make_backend(mounts={"keep": (str(host), "/keep", "ro")})
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [str(host)]
+        _sb, lines = _lines(sb)
+        assert [l for l in lines if l.startswith(f"chmod -R 0777 {host}")] == []
+
+    def test_a_configured_exempt_prefix_covers_descendant_mounts(self, tmp_path):
+        """An exemption on a directory exempts every tree under it, so a
+        mount source nested inside an exempted checkout needs no entry."""
+        root = tmp_path / "checkout"
+        nested = root / "sub" / "mount_source"
+        sb = _make_backend(mounts={"nested": (str(nested), "/nested", "rw")})
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [str(root)]
+        _sb, lines = _lines(sb)
+        assert [l for l in lines if l.startswith(f"chmod -R 0777 {nested}")] == []
+
+    def test_non_exempt_mounts_still_open(self, tmp_path):
+        keep, other = tmp_path / "keep", tmp_path / "other"
+        sb = _make_backend(
+            mounts={"keep": (str(keep), "/keep", "ro"), "other": (str(other), "/o", "rw")}
+        )
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [str(keep)]
+        _sb, lines = _lines(sb)
+        assert [l for l in lines if l.startswith(f"chmod -R 0777 {keep}")] == []
+        assert [l for l in lines if l.startswith(f"chmod -R 0777 {other}")] == [
+            f"chmod -R 0777 {other} 2>/dev/null || true"
+        ]
+
+    def test_an_exempted_workspace_is_skipped_at_materialization(self, tmp_path):
+        """The materialization 0777 skips an exempted workspace (the jail
+        root stays under the policy: the jail tree is never a checkout)."""
+        sb = _make_backend()
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [str(sb._workspace)]
+        calls = []
+        run = _chroot_mod.subprocess.run
+
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ["sudo", "-n", "chmod"] and "-R" in argv:
+                calls.append(argv[-1])
+            return run(argv, **kwargs)
+
+        _chroot_mod.subprocess.run = fake_run
+        try:
+            sb._materialize_workspace(None)
+        finally:
+            _chroot_mod.subprocess.run = run
+            sb.destroy()
+        assert str(sb._root) in calls, "materialization never opened the jail root"
+        assert str(sb._workspace) not in calls, "materialization chmod -R'ed an exempted workspace"
+
+
 class TestJailWideOpenPermissionsLive:
     """Real-jail checks across both init methods (overlay and copied
     template): closed paths shipped inside a mount, closed template paths,
@@ -2377,3 +2441,28 @@ class TestJailWideOpenPermissionsLive:
         modes = output.strip().splitlines()
         assert modes[0].strip() == "777", f"the agent-added dir is {modes[0]}"
         assert modes[1].strip() in ("666", "777"), f"the agent-added file is {modes[1]}"
+
+    def test_a_configured_exempt_mount_keeps_its_modes_across_execs(self, sb):
+        """A mount listed in chroot_777_exempt_paths keeps the modes its
+        operator set: a 0644 file in an exempted tree survives every exec
+        unopened, while the rest of the jail still opens."""
+        import tempfile
+
+        host = Path(tempfile.mkdtemp(prefix="jail777_exempt_")) / "src"
+        (host / "pkg").mkdir(parents=True)
+        (host / "pkg" / "tracked_file").write_text("x")
+        (host / "pkg" / "tracked_file").chmod(0o644)
+        sb._agconfig.sandbox.chroot_777_exempt_paths = [str(host)]
+        sb._mounts["exempt_src"] = (str(host), "/exempt_src", "ro")
+        sb._ensure_started()
+        output, rc = sb.exec("stat -c '%a' /exempt_src/pkg/tracked_file")
+        assert rc == 0, output
+        assert output.strip() == "644", (
+            f"the exempted file's mode inside the jail is {output.strip()}, not 644"
+        )
+        assert (host / "pkg" / "tracked_file").stat().st_mode & 0o777 == 0o644, (
+            "the exempted file's host mode changed"
+        )
+        # a second exec (the sweep re-runs per exec) keeps it 0644
+        output, rc = sb.exec("stat -c '%a' /exempt_src/pkg/tracked_file")
+        assert output.strip() == "644", f"the mode changed after a second exec: {output.strip()}"
