@@ -219,8 +219,10 @@ def make_backend(kind: str, **kwargs):
 
 
 def backend_class(kind: str):
-    """The backend class for *kind* (for its static image helpers)."""
-    return sandbox_class(kind)
+    """The backend class for *kind* (for its static image helpers). The
+    chroot-copy synthetic kind reads as chroot: static image/snapshot helpers
+    are mode-blind."""
+    return sandbox_class(split_chroot_copy_kind(kind)[0])
 
 
 def checkpoint_exists(kind: str, tag: str) -> bool:
