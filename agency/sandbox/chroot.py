@@ -1116,6 +1116,8 @@ class _ChrootBackend(agsandbox_backend):
                         "mv", str(entry), str(preserved / entry.name), timeout=600
                     )
                     if result.returncode != 0:
+                        if "No such file or directory" in result.stderr:
+                            continue  # a concurrent writer removed it first
                         raise RuntimeError(
                             f"could not preserve the workspace entry {entry}: "
                             f"{result.stderr.strip()[:200]}"
