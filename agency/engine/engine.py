@@ -15,6 +15,7 @@ from ..harness.protocol import (
 )
 from ..observability.profiler import agprof
 from ..sandbox.agsandbox import agSandbox
+from ..interactive.shutdown_notices import announce_shutdown, describe_process_exit
 from .harness_daemon_launcher import ensure_harness_daemon
 from .host_servers.host_server_manager import HostServerManager
 
@@ -208,8 +209,10 @@ class AgentEngine:
                         if not pending:
                             try:
                                 sandbox.stop()
+                                announce_shutdown("Harness daemon", "stopped")
                             except Exception as exc:
                                 hibernation = "failed"
+                                announce_shutdown("Harness daemon", f"failed to stop: {exc}")
                                 # DATACOLLECTOR: append -- ad-hoc print, uncaptured by any structured channel today.
                                 print(
                                     f"[engine] WARNING: post-commit hibernate failed "
@@ -240,6 +243,7 @@ class AgentEngine:
                         # reserved must not count toward later reservations.
                         if sandbox._cpu_acquired or sandbox._memory_acquired_mb:
                             resource_pool.release_cpu_mem(sandbox, cpu=True, memory=True)
+                    announce_shutdown("Harness daemon", "stopped")
         finally:
             try:
                 sandbox_lock.release()
@@ -534,7 +538,12 @@ class AgentEngine:
         finally:
             try:
                 with agprof.span("agency:services_close"):
-                    self.close()
+                    try:
+                        self.close()
+                    except BaseException as exc:
+                        announce_shutdown("Host services", f"failed to stop: {exc}")
+                        raise
+                    announce_shutdown("Host services", "stopped")
             finally:
                 if self._agtype_cleanup_paths:
                     sandbox.remove_files(sorted(self._agtype_cleanup_paths))
@@ -558,6 +567,19 @@ class AgentEngine:
         )
         if attempt.exit_code is None:
             return agerror(attempt.error_message or "CLI mode session did not start")
+        announce_shutdown("CLI", describe_process_exit(attempt.exit_code))
+        killed = attempt.leftover_processes_killed
+        if killed is not None:
+            announce_shutdown(
+                "Left-over processes", f"{killed} killed" if killed else "none left running"
+            )
+        if attempt.launch_files_removed is not None:
+            announce_shutdown(
+                "Session files",
+                "CLI launch files removed"
+                if attempt.launch_files_removed
+                else "CLI launch files could not be removed",
+            )
         return agdata(exit_code=attempt.exit_code)
 
     def _build_prompt_payload(

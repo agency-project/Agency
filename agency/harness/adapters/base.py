@@ -66,6 +66,10 @@ class AttemptResult:
     error_message: str = ""
     # Only a CLI mode session reports one: the CLI's own exit status.
     exit_code: "int | None" = None
+    # CLI mode only: processes the CLI left running that were killed, and whether
+    # the files made for the launch were removed.
+    leftover_processes_killed: "int | None" = None
+    launch_files_removed: "bool | None" = None
 
 
 class AdapterSandbox(Protocol):

@@ -635,6 +635,8 @@ def _run_adapter_attempt(
         ),
         error_message=result.error_message,
         exit_code=result.exit_code,
+        leftover_processes_killed=result.leftover_processes_killed,
+        launch_files_removed=result.launch_files_removed,
     )
 
 
