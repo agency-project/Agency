@@ -25,15 +25,15 @@ Agency is fully transparent, and can execute in the background of an interactive
 
 Once Agency is running in the background, you can use its Web UI to access the profiler, system metrics, and execution modifer plugin features of Agency. Follow the [Get started](#getting-started) section for more details.
 
-## Agency can save you 35% of your token bill
+## Agency can save you half of your token bill!
 
-Using the monitoring and control capabilities of Agency, we implement 5 agent cost-optimization techniques. We find many agent executions hold onto uneeded context, accumulate redundant tool outputs, and spend model calls on work that could be more efficiently handled by the system.
+Using the monitoring and control capabilities of Agency, we implemented 5 agent cost-optimization techniques. Our monitoring finds that many agent executions hold onto uneeded context, accumulate redundant tool outputs, and spend model calls on work that could be more efficiently handled by the system.
 
-Agency can reduce end-to-end LLM costs by **up to 35%** on your existing coding agent setup, without changing the harness or the model you use. Simply launch your favorite harness wrapped in Agency and enable the cost optimization plugins in the Agency Web UI.
+Agency can reduce end-to-end LLM costs by **up to half** on your existing coding agent setup, without changing the harness or the model you use. Simply launch your favorite harness wrapped in Agency and enable the cost optimization plugins in the Agency Web UI.
 
 **Currently the techniques are staged in PR #114. Please switch to the PR branch to use them, and feel free to leave feedbacks!**
 
-Below are the available cost optimization techniques in PR #114. These techniques are implemented within Agency's interposition layer as shown in the figure above.
+Below are the available cost optimization techniques in PR #114. These techniques are implemented within Agency's interposition layer as shown in the figure above. More to come!
 
 | Pass | What it does |
 | --- | --- |
