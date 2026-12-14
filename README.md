@@ -33,7 +33,7 @@ Agency can reduce end-to-end LLM costs by **up to 35%** on your existing coding 
 
 **Currently the techniques are staged in PR #114. Please switch to the PR branch to use them, and feel free to leave feedbacks!**
 
-Below are the available cost optimization techniques in PR #114.
+Below are the available cost optimization techniques in PR #114. These techniques are implemented within Agency's interposition layer as shown in the figure above.
 
 | Pass | What it does |
 | --- | --- |
