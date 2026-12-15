@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, AsyncIterator, Mapping
 
 import httpx
 
-from ...llm.message_store import extract_native_auth_headers
+from ...llm.message_store import extract_native_auth_headers, forwardable_headers
 from ...native_harness.guarded_call import guarded_call, may_be_repeated
 from ..protocol import ATTEMPT_TOKEN_HEADER
 
@@ -390,13 +390,29 @@ class HostServicesClient:
         ) as resp:
             if resp.status_code != 200:
                 resp.read()
-                raise RuntimeError(f"host dispatch failed: {resp.status_code} {resp.text}")
+                try:
+                    error = resp.json()["error"]
+                except (ValueError, KeyError, TypeError):
+                    error = {}
+                if not isinstance(error, dict):
+                    error = {}
+                raise HostDispatchError(
+                    {
+                        "message": error.get(
+                            "message", f"host dispatch failed: {resp.status_code} {resp.text}"
+                        ),
+                        "status_code": resp.status_code,
+                        "transient": error.get("transient", resp.status_code >= 500),
+                        "provider_error": error.get("provider_error"),
+                        "provider_headers": error.get("provider_headers"),
+                    }
+                )
             for line in resp.iter_lines():
                 if not line:
                     continue
                 item = json.loads(line)
                 if item["type"] == "error":
-                    raise RuntimeError(f"host dispatch failed: {item['message']}")
+                    raise HostDispatchError(item)
                 yield item
                 if item["type"] == "done":
                     return
@@ -444,6 +460,34 @@ class HostServicesClient:
                     yield item
                     if item["type"] == "done":
                         return
+
+    def native_http(
+        self,
+        token: str,
+        method: str,
+        path: str,
+        *,
+        query: str = "",
+        headers: "Mapping[str, str] | None" = None,
+        content: bytes = b"",
+        native_auth_headers: "Mapping[str, str] | None" = None,
+        mount: str = "llm",
+    ) -> "tuple[int, dict[str, str], bytes]":
+        """Forward one authenticated auxiliary native CLI request through the host."""
+        outbound = forwardable_headers(headers)
+        if headers:
+            for key, value in headers.items():
+                if key.lower() == "content-type" and value:
+                    outbound["content-type"] = value
+                    break
+        outbound.update(self._dispatch_headers(token, native_auth_headers))
+        resp = self.client.post(
+            f"/{mount}/native_http",
+            params={"method": method, "path": path, "query": query},
+            content=content,
+            headers=outbound,
+        )
+        return resp.status_code, dict(resp.headers), resp.content
 
     @asynccontextmanager
     async def forward_mcp_request(

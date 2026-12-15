@@ -547,3 +547,470 @@ def test_synthetic_secrets_absent_from_body_store_db_errors_and_profiler(tmp_pat
         server.stop()
         _stop_uds_app(uv, thread)
         logger.stop()
+
+
+def test_native_model_changes_unknown_context_limit_and_success_usage_headers(
+    tmp_path: Path, monkeypatch
+):
+    import httpx
+
+    from agency.llm.native_backend import (
+        _NativeAnthropicPassthroughBackend,
+        _NativeResponsesPassthroughBackend,
+    )
+    from agency.llm.responses_translator import request_to_agency as responses_request_to_agency
+
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex_home"))
+
+    # --- Anthropic: sync + streaming model changes and usage-limit headers ---
+    anth_cfg = agconfig(
+        llmconfig(provider="harness_default"),
+        agentconfig(harness="claude_code"),
+        dataloggerconfig(db_path=str(tmp_path / "anth.db")),
+    )
+    anth_logger = agDataLogger(anth_cfg, default_name="anth-test")
+    anth_logger.start()
+    anth_server = LlmHandlerServer(anth_cfg, anth_logger, LlmUsageTracker())
+    assert isinstance(anth_server._backend, _NativeAnthropicPassthroughBackend)
+
+    def anth_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        model = body["model"]
+        resp_headers = {
+            "anthropic-ratelimit-tokens-remaining": "9500",
+            "set-cookie": "session=drop-me",
+        }
+        if body.get("stream"):
+            sse = (
+                f'event: message_start\ndata: {{"type":"message_start","message":{{"id":"m1","model":"{model}","usage":{{"input_tokens":8}}}}}}\n\n'
+                'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+                f'event: content_block_delta\ndata: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"hi {model}"}}}}\n\n'
+                'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+                'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}\n\n'
+            ).encode()
+            return httpx.Response(
+                200,
+                content=sse,
+                headers={**resp_headers, "content-type": "text/event-stream"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "m0",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [{"type": "text", "text": f"sync {model}"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 6, "output_tokens": 3},
+            },
+            headers=resp_headers,
+        )
+
+    monkeypatch.setattr(
+        anth_server._backend,
+        "_client",
+        lambda _url: httpx.Client(transport=httpx.MockTransport(anth_handler)),
+    )
+    uds_path = tmp_path / "anth.sock"
+    captured: list[dict] = []
+    uv, thread = _start_uds_app(
+        uds_path, anth_server, expected_attempt_token="att", captured_uds_requests=captured
+    )
+    client = HostServicesClient(str(uds_path))
+    client.register_attempt_token("att", local_token="loc")
+    try:
+        # Unknown context limit and no invented default model.
+        assert client.context_limit("loc") is None
+        assert client.resolve_model("loc") == ""
+
+        req1 = anthropic_request_to_agency(
+            {
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "t1"}],
+            },
+            {"Authorization": "Bearer tok"},
+        )
+        res1 = client.dispatch("loc", req1, native_auth_headers={"Authorization": "Bearer tok"})
+        assert res1["provider_headers"]["anthropic-ratelimit-tokens-remaining"] == "9500"
+        assert "set-cookie" not in res1["provider_headers"]
+        meta1 = [b for b in res1["message"]["blocks"] if b.get("type") == "metadata"][0]
+        assert meta1["model"] == "claude-sonnet-4-6"
+
+        req2 = anthropic_request_to_agency(
+            {
+                "model": "claude-opus-5-5",
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "t2"}],
+            },
+            {"Authorization": "Bearer tok"},
+        )
+        stream_items = list(
+            client.dispatch_stream("loc", req2, native_auth_headers={"Authorization": "Bearer tok"})
+        )
+        done2 = [i for i in stream_items if i["type"] == "done"][0]
+        assert done2["provider_headers"]["anthropic-ratelimit-tokens-remaining"] == "9500"
+        assert "set-cookie" not in done2["provider_headers"]
+        meta2 = [b for b in done2["message"]["blocks"] if b.get("type") == "metadata"][0]
+        assert meta2["model"] == "claude-opus-5-5"
+    finally:
+        client.close()
+        anth_server.stop()
+        _stop_uds_app(uv, thread)
+        anth_logger.stop()
+
+    # Verify per-request models were recorded in agent_state events in SQLite.
+    conn = sqlite3.connect(str(tmp_path / "anth.db"))
+    try:
+        rows = conn.execute(
+            "SELECT payload FROM events WHERE type = 'agent_state' ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+    logged_models = [json.loads(r[0]).get("model") for r in rows]
+    assert "claude-sonnet-4-6" in logged_models
+    assert "claude-opus-5-5" in logged_models
+
+    # --- Codex: streaming usage-limit headers preserved on success ---
+    codex_cfg = agconfig(
+        llmconfig(provider="harness_default"),
+        agentconfig(harness="codex"),
+        dataloggerconfig(db_path=str(tmp_path / "codex.db")),
+    )
+    codex_logger = agDataLogger(codex_cfg, default_name="codex-test")
+    codex_logger.start()
+    codex_server = LlmHandlerServer(codex_cfg, codex_logger, LlmUsageTracker())
+    assert isinstance(codex_server._backend, _NativeResponsesPassthroughBackend)
+
+    def codex_handler(request: httpx.Request) -> httpx.Response:
+        sse = (
+            'data: {"type":"response.completed","response":{"id":"r1","status":"completed",'
+            '"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],'
+            '"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}\n\n'
+        ).encode()
+        return httpx.Response(
+            200,
+            content=sse,
+            headers={
+                "content-type": "text/event-stream",
+                "x-codex-usage-remaining": "80",
+                "set-cookie": "secret=1",
+            },
+        )
+
+    monkeypatch.setattr(
+        codex_server._backend,
+        "_client",
+        lambda _url: httpx.Client(transport=httpx.MockTransport(codex_handler)),
+    )
+    c_uds = tmp_path / "codex.sock"
+    c_uv, c_thread = _start_uds_app(
+        c_uds, codex_server, expected_attempt_token="att", captured_uds_requests=[]
+    )
+    c_client = HostServicesClient(str(c_uds))
+    c_client.register_attempt_token("att", local_token="loc")
+    try:
+        c_req = responses_request_to_agency(
+            {"model": "gpt-6.2-sol", "input": "hi"},
+            {"Authorization": "Bearer oauth", "ChatGPT-Account-Id": "acct_1"},
+        )
+        c_done = [
+            i
+            for i in c_client.dispatch_stream(
+                "loc",
+                c_req,
+                native_auth_headers={
+                    "Authorization": "Bearer oauth",
+                    "ChatGPT-Account-Id": "acct_1",
+                },
+            )
+            if i["type"] == "done"
+        ][0]
+        assert c_done["provider_headers"]["x-codex-usage-remaining"] == "80"
+        assert "set-cookie" not in c_done["provider_headers"]
+    finally:
+        c_client.close()
+        codex_server.stop()
+        _stop_uds_app(c_uv, c_thread)
+        codex_logger.stop()
+
+
+@pytest.mark.parametrize(
+    ("status", "err_type", "extra_hdrs"),
+    [
+        (401, "authentication_error", {"www-authenticate": "Bearer", "set-cookie": "s=1"}),
+        (
+            429,
+            "rate_limit_error",
+            {"retry-after": "7", "anthropic-ratelimit-requests-remaining": "0"},
+        ),
+        (503, "overloaded_error", {"x-request-id": "req_503"}),
+    ],
+)
+def test_native_upstream_errors_and_partial_stream_disconnects_never_retry(
+    tmp_path: Path, monkeypatch, status: int, err_type: str, extra_hdrs: dict
+):
+    import httpx
+
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    cfg = agconfig(
+        llmconfig(provider="harness_default"),
+        agentconfig(harness="claude_code"),
+        dataloggerconfig(db_path=str(tmp_path / f"err_{status}.db")),
+    )
+    logger = agDataLogger(cfg, default_name="err-test")
+    logger.start()
+    server = LlmHandlerServer(cfg, logger, LlmUsageTracker())
+    calls = []
+
+    def err_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            status,
+            json={"type": "error", "error": {"type": err_type, "message": f"err {status}"}},
+            headers=extra_hdrs,
+        )
+
+    monkeypatch.setattr(
+        server._backend,
+        "_client",
+        lambda _url: httpx.Client(transport=httpx.MockTransport(err_handler)),
+    )
+    uds_path = tmp_path / f"err_{status}.sock"
+    uv, thread = _start_uds_app(
+        uds_path, server, expected_attempt_token="att", captured_uds_requests=[]
+    )
+    client = HostServicesClient(str(uds_path))
+    client.register_attempt_token("att", local_token="loc")
+    try:
+        req = _sample_agency_request("hello")
+
+        # 1. Sync dispatch preserves status, body, and safe headers with 1 attempt.
+        calls.clear()
+        with pytest.raises(HostDispatchError) as sync_exc:
+            client.dispatch("loc", req, native_auth_headers={"Authorization": "Bearer tok"})
+        assert len(calls) == 1
+        assert sync_exc.value.status_code == status
+        assert sync_exc.value.provider_error["error"]["type"] == err_type
+        assert "set-cookie" not in (sync_exc.value.provider_headers or {})
+        for k, v in extra_hdrs.items():
+            if k != "set-cookie":
+                assert (sync_exc.value.provider_headers or {}).get(k) == v
+
+        # 2. Streaming dispatch (pre-first-frame error) preserves status/body/headers with 1 attempt.
+        calls.clear()
+        with pytest.raises(HostDispatchError) as stream_exc:
+            list(
+                client.dispatch_stream(
+                    "loc", req, native_auth_headers={"Authorization": "Bearer tok"}
+                )
+            )
+        assert len(calls) == 1
+        assert stream_exc.value.status_code == status
+        assert stream_exc.value.provider_error["error"]["type"] == err_type
+        assert "set-cookie" not in (stream_exc.value.provider_headers or {})
+    finally:
+        client.close()
+        server.stop()
+        _stop_uds_app(uv, thread)
+        logger.stop()
+
+
+def test_native_partial_stream_disconnect_surfaces_without_duplicate_call(
+    tmp_path: Path, monkeypatch
+):
+    import httpx
+
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    cfg = agconfig(
+        llmconfig(provider="harness_default"),
+        agentconfig(harness="claude_code"),
+        dataloggerconfig(db_path=str(tmp_path / "partial.db")),
+    )
+    logger = agDataLogger(cfg, default_name="partial-test")
+    logger.start()
+    server = LlmHandlerServer(cfg, logger, LlmUsageTracker())
+    calls = 0
+
+    class _DroppingStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield (
+                b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":5}}}\n\n'
+                b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+                b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}\n\n'
+            )
+            raise httpx.RemoteProtocolError("peer closed connection mid-stream")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_DroppingStream(),
+        )
+
+    monkeypatch.setattr(
+        server._backend,
+        "_client",
+        lambda _url: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    uds_path = tmp_path / "partial.sock"
+    uv, thread = _start_uds_app(
+        uds_path, server, expected_attempt_token="att", captured_uds_requests=[]
+    )
+    client = HostServicesClient(str(uds_path))
+    client.register_attempt_token("att", local_token="loc")
+    try:
+        with pytest.raises(HostDispatchError) as exc_info:
+            list(
+                client.dispatch_stream(
+                    "loc",
+                    _sample_agency_request("hi"),
+                    native_auth_headers={"Authorization": "Bearer tok"},
+                )
+            )
+        assert exc_info.value.status_code == 503
+        assert calls == 1
+    finally:
+        client.close()
+        server.stop()
+        _stop_uds_app(uv, thread)
+        logger.stop()
+
+
+def test_native_http_aux_helper_narrows_routes_and_excludes_recording(tmp_path: Path, monkeypatch):
+    import httpx
+
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex_home"))
+
+    # --- Anthropic auxiliary route ---
+    a_cfg = agconfig(
+        llmconfig(provider="harness_default"),
+        agentconfig(harness="claude_code"),
+        dataloggerconfig(db_path=str(tmp_path / "aux_a.db")),
+    )
+    a_logger = agDataLogger(a_cfg, default_name="aux-a")
+    a_logger.start()
+    a_server = LlmHandlerServer(a_cfg, a_logger, LlmUsageTracker())
+    a_seen = []
+
+    def a_handler(request: httpx.Request) -> httpx.Response:
+        a_seen.append((request.method, request.url.path, dict(request.headers)))
+        return httpx.Response(200, json={"input_tokens": 42}, headers={"set-cookie": "drop=1"})
+
+    monkeypatch.setattr(
+        a_server._backend,
+        "_client",
+        lambda _url: httpx.Client(transport=httpx.MockTransport(a_handler)),
+    )
+    a_uds = tmp_path / "aux_a.sock"
+    a_uv, a_thread = _start_uds_app(
+        a_uds, a_server, expected_attempt_token="att", captured_uds_requests=[]
+    )
+    a_client = HostServicesClient(str(a_uds))
+    a_client.register_attempt_token("att", local_token="loc")
+    try:
+        status, hdrs, body = a_client.native_http(
+            "loc",
+            "POST",
+            "/v1/messages/count_tokens",
+            headers={"content-type": "application/json", "anthropic-version": "2023-06-01"},
+            content=b'{"model":"claude-opus-5-5","messages":[]}',
+            native_auth_headers={
+                "Authorization": "Bearer sk-oauth",
+                AGENCY_NATIVE_TOKEN_HEADER: "loc",
+            },
+        )
+        assert status == 200
+        assert json.loads(body) == {"input_tokens": 42}
+        assert "set-cookie" not in {k.lower() for k in hdrs}
+        assert a_seen[-1][0] == "POST"
+        assert a_seen[-1][1] == "/v1/messages/count_tokens"
+        assert a_seen[-1][2]["authorization"] == "Bearer sk-oauth"
+        assert AGENCY_NATIVE_TOKEN_HEADER not in a_seen[-1][2]
+
+        # Inference, account/login, wrong method, and traversal routes are rejected (404).
+        for bad_method, bad_path in (
+            ("POST", "/v1/messages"),
+            ("GET", "/v1/messages/count_tokens"),
+            ("GET", "/api/oauth/profile"),
+            ("GET", "/v1/../secret"),
+        ):
+            bad_status, _, _ = a_client.native_http("loc", bad_method, bad_path)
+            assert bad_status == 404
+
+        # Auxiliary calls are excluded from recording.
+        assert a_server._transcript == []
+        assert getattr(a_server._message_store, "_blocks", {}) == {}
+    finally:
+        a_client.close()
+        a_server.stop()
+        _stop_uds_app(a_uv, a_thread)
+        a_logger.stop()
+
+    # --- Codex auxiliary routes ---
+    c_cfg = agconfig(
+        llmconfig(provider="harness_default"),
+        agentconfig(harness="codex"),
+        dataloggerconfig(db_path=str(tmp_path / "aux_c.db")),
+    )
+    c_logger = agDataLogger(c_cfg, default_name="aux-c")
+    c_logger.start()
+    c_server = LlmHandlerServer(c_cfg, c_logger, LlmUsageTracker())
+    c_seen = []
+
+    def c_handler(request: httpx.Request) -> httpx.Response:
+        c_seen.append((request.method, str(request.url), dict(request.headers)))
+        return httpx.Response(200, json={"models": []})
+
+    monkeypatch.setattr(
+        c_server._backend,
+        "_client",
+        lambda _url: httpx.Client(transport=httpx.MockTransport(c_handler)),
+    )
+    c_uds = tmp_path / "aux_c.sock"
+    c_uv, c_thread = _start_uds_app(
+        c_uds, c_server, expected_attempt_token="att", captured_uds_requests=[]
+    )
+    c_client = HostServicesClient(str(c_uds))
+    c_client.register_attempt_token("att", local_token="loc")
+    try:
+        status, _, body = c_client.native_http(
+            "loc",
+            "GET",
+            "/v1/models",
+            query="client_version=0.172.0",
+            native_auth_headers={
+                "Authorization": "Bearer oauth",
+                "ChatGPT-Account-Id": "acct_1",
+            },
+        )
+        assert status == 200
+        assert (
+            c_seen[-1][1] == "https://chatgpt.com/backend-api/codex/models?client_version=0.172.0"
+        )
+        assert c_seen[-1][2]["chatgpt-account-id"] == "acct_1"
+
+        # Inference, account/login, wrong method, and unknown routes are rejected (404).
+        for bad_method, bad_path in (
+            ("POST", "/v1/responses"),
+            ("POST", "/v1/models"),
+            ("GET", "/v1/admin"),
+            ("GET", "/backend-api/wham/accounts/check"),
+        ):
+            bad_status, _, _ = c_client.native_http("loc", bad_method, bad_path)
+            assert bad_status == 404
+
+        assert c_server._transcript == []
+        assert getattr(c_server._message_store, "_blocks", {}) == {}
+    finally:
+        c_client.close()
+        c_server.stop()
+        _stop_uds_app(c_uv, c_thread)
+        c_logger.stop()

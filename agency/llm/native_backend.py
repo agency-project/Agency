@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import contextvars
 import json
-import re
 from contextlib import contextmanager
 from typing import Mapping
 from urllib.parse import urlencode, urlsplit
@@ -39,11 +38,19 @@ _NATIVE_AUTH_HEADERS: "contextvars.ContextVar[dict[str, str] | None]" = contextv
     "agency_native_auth_headers", default=None
 )
 
-# Safe auxiliary API paths forwarded unrecorded when the CLI calls non-inference
-# endpoints on the same base URL (e.g. token counting, model listing, compaction).
-_ANTHROPIC_PASSTHROUGH_PATH_RE = re.compile(r"^/(?:v1|api)/[A-Za-z0-9._/@-]+$")
-_CODEX_PASSTHROUGH_PATH_RE = re.compile(
-    r"^/v1/(?:responses(?:/compact|/[A-Za-z0-9_-]+(?:/cancel)?)?|models)$"
+# Exact auxiliary (method, path) pairs demonstrated by the pinned CLIs in commit 06.
+# Inference (/v1/messages, /v1/responses) must always stay on normal host dispatch,
+# and account/login/unknown routes are rejected here.
+_ANTHROPIC_AUX_ROUTES: "frozenset[tuple[str, str]]" = frozenset(
+    {
+        ("POST", "/v1/messages/count_tokens"),
+    }
+)
+_CODEX_AUX_ROUTES: "frozenset[tuple[str, str]]" = frozenset(
+    {
+        ("GET", "/v1/models"),
+        ("POST", "/v1/responses/compact"),
+    }
 )
 
 _HOP_RESPONSE_HEADERS = frozenset(
@@ -223,9 +230,18 @@ class _NativeAnthropicPassthroughBackend(agllm):
             _reject_redirect(response)
             if response.status_code >= 400:
                 raise _upstream_error_from_response(response)
-            return response.json()
+            return {
+                "body": response.json(),
+                "provider_headers": _safe_response_headers(response.headers),
+            }
 
     def _format_context_backend_to_agency(self, raw_result: dict) -> dict:
+        if "body" in raw_result and isinstance(raw_result["body"], dict):
+            result = anthropic_result_to_agency(raw_result["body"])
+            headers = raw_result.get("provider_headers") or {}
+            if headers:
+                result["provider_headers"] = headers
+            return result
         return anthropic_result_to_agency(raw_result)
 
     def _call_backend_stream(self, backend_request: dict, on_client=None):
@@ -260,11 +276,26 @@ class _NativeAnthropicPassthroughBackend(agllm):
         return raw_stream, raw_stream
 
     def _format_stream_to_agency(self, raw_stream):
-        return anthropic_stream_to_agency(
+        resp_headers = _safe_response_headers(
+            getattr(getattr(raw_stream, "response", None), "headers", None)
+        )
+        attached = False
+        for item in anthropic_stream_to_agency(
             raw_stream,
             metadata_block_index=_METADATA_BLOCK_INDEX,
             on_error=lambda event: NativeUpstreamError(502, provider_error=event),
-        )
+        ):
+            if resp_headers and item.get("type") == "usage" and not attached:
+                item = {**item, "provider_headers": resp_headers}
+                attached = True
+            yield item
+        if resp_headers and not attached:
+            yield {
+                "type": "usage",
+                "usage": None,
+                "stop_reason": None,
+                "provider_headers": resp_headers,
+            }
 
     def passthrough_http(
         self,
@@ -276,7 +307,7 @@ class _NativeAnthropicPassthroughBackend(agllm):
         content: bytes = b"",
         native_auth_headers: "Mapping[str, str] | None" = None,
     ) -> "tuple[int, dict[str, str], bytes]":
-        if ".." in path.split("/") or not _ANTHROPIC_PASSTHROUGH_PATH_RE.fullmatch(path):
+        if (method.upper(), path) not in _ANTHROPIC_AUX_ROUTES:
             return 404, {"content-type": "application/json"}, b'{"error":"unsupported endpoint"}'
         url = self._url(path, query)
         safe = forwardable_headers(headers)
@@ -360,9 +391,15 @@ class _NativeResponsesPassthroughBackend(agllm):
             _reject_redirect(response)
             if response.status_code >= 400:
                 raise _upstream_error_from_response(response)
-            return NativeResult(response.json())
+            return NativeResult(response.json()), _safe_response_headers(response.headers)
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
+        if isinstance(raw_result, tuple):
+            native_result, resp_headers = raw_result
+            result = native_result_to_agency(native_result.value)
+            if resp_headers:
+                result["provider_headers"] = resp_headers
+            return result
         return native_result_to_agency(raw_result.value)
 
     def _call_backend_stream(self, backend_request: dict, on_client=None):
@@ -413,7 +450,17 @@ class _NativeResponsesPassthroughBackend(agllm):
                 "block_type": block["type"],
                 **{k: v for k, v in block.items() if k != "type"},
             }
-        yield {"type": "usage", "usage": result["usage"], "stop_reason": result["stop_reason"]}
+        resp_headers = _safe_response_headers(
+            getattr(getattr(raw_stream, "response", None), "headers", None)
+        )
+        usage_item = {
+            "type": "usage",
+            "usage": result["usage"],
+            "stop_reason": result["stop_reason"],
+        }
+        if resp_headers:
+            usage_item["provider_headers"] = resp_headers
+        yield usage_item
 
     def passthrough_http(
         self,
@@ -425,7 +472,7 @@ class _NativeResponsesPassthroughBackend(agllm):
         content: bytes = b"",
         native_auth_headers: "Mapping[str, str] | None" = None,
     ) -> "tuple[int, dict[str, str], bytes]":
-        if not _CODEX_PASSTHROUGH_PATH_RE.fullmatch(path):
+        if (method.upper(), path) not in _CODEX_AUX_ROUTES:
             return 404, {"content-type": "application/json"}, b'{"error":"unsupported endpoint"}'
         safe = forwardable_headers(headers)
         content_type = (headers or {}).get("content-type")

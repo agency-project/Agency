@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Callable, Mapping
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
 from ...llm import (
@@ -36,11 +36,12 @@ from ...llm.response_check import (
 from ...llm.message_store import (
     MessageStore,
     extract_native_auth_headers,
+    forwardable_headers,
     replace_envelope_headers,
     split_request_envelope,
     split_tool_schema,
 )
-from ...llm.native_backend import native_auth_context
+from ...llm.native_backend import NativeUpstreamError, native_auth_context
 from ...llm.usage_tracker import LlmUsageTracker
 
 if TYPE_CHECKING:
@@ -165,6 +166,8 @@ def _classify_dispatch_exception(
 ) -> "tuple[int, bool] | None":
     """(status_code, transient) for a known LLM-backend failure category, or
     None if *error* isn't one of them (caller re-raises it unmodified)."""
+    if isinstance(error, NativeUpstreamError):
+        return error.status_code, error.transient
     if native:
         status = getattr(getattr(error, "response", None), "status_code", None)
         if isinstance(status, int) and 400 <= status <= 599:
@@ -187,7 +190,7 @@ def _retry_in_place(error: BaseException) -> bool:
     withheld where it cannot help or would be rude: a request the provider
     rejects, a rate limit (the transport/caller owns bounded backoff), and anything that is not an ordinary exception.
     """
-    if not isinstance(error, Exception):
+    if not isinstance(error, Exception) or isinstance(error, NativeUpstreamError):
         return False
     if isinstance(error, UnusableResponseError):
         return error.retryable
@@ -605,6 +608,7 @@ class LlmHandlerServer:
         *,
         ttft_ms: "float | None" = None,
         retries: "list[dict] | None" = None,
+        model: "str | None" = None,
     ) -> None:
         """Enrich this exchange's metadata block with its own new (non-
         cumulative) prompt token count and the skill/request it belongs to."""
@@ -641,6 +645,8 @@ class LlmHandlerServer:
         )
         metadata_block["request_id"] = self._request_id
         metadata_block["skill"] = self._skill_name
+        if model:
+            metadata_block["model"] = model
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
         self._agconfig = agconfig
@@ -649,7 +655,21 @@ class LlmHandlerServer:
     def resolve_model(self) -> str:
         return self._backend.model or ""
 
-    def context_limit(self) -> int:
+    def _request_model(self, request: dict) -> str:
+        extra = split_request_envelope(request.get("messages") or [])[1].get("extra") or {}
+        for key in ("anthropic_native_request", "openai_responses_native_request"):
+            native = extra.get(key)
+            if isinstance(native, dict):
+                for section in (native.get("options"), native.get("body"), native):
+                    if (
+                        isinstance(section, dict)
+                        and isinstance(section.get("model"), str)
+                        and section["model"]
+                    ):
+                        return section["model"]
+        return self.resolve_model()
+
+    def context_limit(self) -> "int | None":
         return self._backend.fetch_context_limit()
 
     def _record_retry(self, call_label, attempt: int, reason: str, detail: str, **extra) -> dict:
@@ -686,13 +706,14 @@ class LlmHandlerServer:
             call_label=call_label,
             internal_kind=internal_kind,
         )
+        request_model = self._request_model(request)
         self._data_logger.record_event(
             type="agent_state",
             payload={
                 "state": "waiting_llm",
                 "causal_evidence": self._request_evidence(request),
                 "request_id": self._request_id,
-                "model": self.resolve_model(),
+                "model": request_model,
             },
             update_latest_snapshot=True,
             flush=True,
@@ -719,6 +740,7 @@ class LlmHandlerServer:
         def aborted() -> bool:
             return abort_event is not None and abort_event.is_set()
 
+        request_model = self._request_model(request)
         policy = _ResponsePolicy(
             self._agconfig.llm,
             native=bool(
@@ -746,7 +768,7 @@ class LlmHandlerServer:
                     _annotate(
                         attempt_span,
                         **self._profile_attributes,
-                        model=backend.model,
+                        model=request_model or backend.model,
                         provider=type(backend).__name__,
                         call_label=call_label,
                         **agprof.detail_metadata("llm.messages", request.get("messages", [])),
@@ -822,6 +844,7 @@ class LlmHandlerServer:
                                 result["message"],
                                 ttft_ms=ttft_ms,
                                 retries=retries,
+                                model=request_model,
                             )
                             with self._transcript_lock:
                                 self._transcript.append(
@@ -919,13 +942,14 @@ class LlmHandlerServer:
             call_label=call_label,
             internal_kind=internal_kind,
         )
+        request_model = self._request_model(request)
         self._data_logger.record_event(
             type="agent_state",
             payload={
                 "state": "waiting_llm",
                 "causal_evidence": self._request_evidence(request),
                 "request_id": self._request_id,
-                "model": self.resolve_model(),
+                "model": request_model,
             },
             update_latest_snapshot=True,
             flush=True,
@@ -1176,6 +1200,43 @@ class LlmHandlerServer:
         def _context_limit(http_request: Request) -> JSONResponse:
             server = http_request.app.state.llm_handler_server
             return JSONResponse({"context_limit": server.context_limit()})
+
+        @app.post("/native_http")
+        async def _native_http(
+            http_request: Request,
+            method: str,
+            path: str,
+            query: str = "",
+        ):
+            server = http_request.app.state.llm_handler_server
+            passthrough = getattr(server._backend, "passthrough_http", None)
+            if passthrough is None:
+                return JSONResponse({"error": "unsupported endpoint"}, status_code=404)
+            content = await http_request.body()
+            native_auth_headers = extract_native_auth_headers(http_request.headers)
+            safe_headers = forwardable_headers(http_request.headers)
+            content_type = http_request.headers.get("content-type")
+            if content_type:
+                safe_headers["content-type"] = content_type
+            worker, result = server._spawn_http_worker(
+                passthrough,
+                method,
+                path,
+                query=query,
+                headers=safe_headers,
+                content=content,
+                native_auth_headers=native_auth_headers,
+            )
+            disconnected = await server._wait_for_http_worker(
+                http_request,
+                worker,
+                result,
+                lambda: None,
+            )
+            if disconnected:
+                raise ClientDisconnect
+            status_code, resp_headers, resp_body = result.result()
+            return Response(content=resp_body, status_code=status_code, headers=resp_headers)
 
         return app
 
@@ -1468,6 +1529,7 @@ class LlmHandlerServer:
                 finalize_cancelled()
             return enqueued
 
+        request_model = self._request_model(request)
         policy = _ResponsePolicy(
             self._agconfig.llm,
             native=bool(
@@ -1493,7 +1555,7 @@ class LlmHandlerServer:
                 _annotate(
                     attempt_span,
                     **self._profile_attributes,
-                    model=backend.model,
+                    model=request_model or backend.model,
                     provider=type(backend).__name__,
                     call_label=handle.call_label,
                     **agprof.detail_metadata("llm.messages", request.get("messages", [])),
@@ -1563,6 +1625,7 @@ class LlmHandlerServer:
                     blocks: "dict[int, dict]" = {}
                     usage = None
                     stop_reason = None
+                    provider_headers = None
                     try:
                         with native_auth_context(native_auth_headers):
                             for stream_item in itertools.chain([first_item], stream_iter):
@@ -1578,6 +1641,8 @@ class LlmHandlerServer:
                                         usage = stream_item["usage"]
                                     if stream_item.get("stop_reason") is not None:
                                         stop_reason = stream_item["stop_reason"]
+                                    if stream_item.get("provider_headers"):
+                                        provider_headers = stream_item["provider_headers"]
                                     continue
                                 accumulate_stream_item_to_agency(stream_item, blocks, time.time())
                                 message = _blocks_to_agency_message(blocks)
@@ -1593,7 +1658,7 @@ class LlmHandlerServer:
                         if handle._cancel_event.is_set():
                             finalize_cancelled()
                             output = ("stop",)
-                        elif _retry_in_place(e):
+                        elif not policy.native and _retry_in_place(e):
                             if not getattr(e, "response_ids", None):
                                 with suppress(Exception):
                                     e.response_ids = _response_ids_of(partial)
@@ -1638,7 +1703,15 @@ class LlmHandlerServer:
                                 **_response_profile_metadata(message, usage, stop_reason),
                             )
                             if verdict.usable:
-                                output = ("ok", message, usage, stop_reason, ttft_ms, verdict)
+                                output = (
+                                    "ok",
+                                    message,
+                                    usage,
+                                    stop_reason,
+                                    ttft_ms,
+                                    verdict,
+                                    provider_headers,
+                                )
                             elif verdict.reason == TRUNCATED:
                                 output = (
                                     "truncated",
@@ -1654,17 +1727,18 @@ class LlmHandlerServer:
                                 output = ("retry", verdict.reason, verdict.detail, cause)
             return output
 
-        def deliver(message, usage, stop_reason, ttft_ms) -> None:
+        def deliver(message, usage, stop_reason, ttft_ms, provider_headers=None) -> None:
+            done_item = {
+                "type": "done",
+                "message": message,
+                "usage": usage,
+                "stop_reason": stop_reason,
+                "structured_output_complete": self._can_finish_empty(stop_reason, internal_kind),
+            }
+            if provider_headers:
+                done_item["provider_headers"] = provider_headers
             enqueued = handle.register_stream_exchange(
-                {
-                    "type": "done",
-                    "message": message,
-                    "usage": usage,
-                    "stop_reason": stop_reason,
-                    "structured_output_complete": self._can_finish_empty(
-                        stop_reason, internal_kind
-                    ),
-                },
+                done_item,
                 request=request,
                 response=message,
                 usage=usage,
@@ -1679,6 +1753,7 @@ class LlmHandlerServer:
                 message,
                 ttft_ms=ttft_ms,
                 retries=retries,
+                model=request_model,
             )
             finalize_success(message)
 
@@ -1701,7 +1776,7 @@ class LlmHandlerServer:
                 if kind == "stop":
                     return
                 if kind == "ok":
-                    deliver(*outcome[1:5])
+                    deliver(*outcome[1:5], provider_headers=outcome[6])
                     return
                 if kind == "truncated":
                     _, message, usage, stop_reason, ttft_ms, verdict = outcome
