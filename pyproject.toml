@@ -27,11 +27,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# The trained models the mechanical compaction plugin ships (plugins/cost_optimization/models)
-# are pickled with this version of scikit-learn; another version may not load them.
-cost-optimization = [
-    "scikit-learn==1.9.1",
-]
 dev = [
     "pytest",
     "pytest-mock",
@@ -39,7 +34,6 @@ dev = [
     "pytest-xdist",
     "pre-commit",
     "ruff",
-    "scikit-learn==1.9.1",
 ]
 
 [project.scripts]

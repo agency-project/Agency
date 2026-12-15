@@ -195,9 +195,9 @@ def test_a_prefixed_file_in_a_subdirectory_is_read(tmp_path):
 
 
 def test_the_test_helpers_of_the_repository_are_not_listed_as_plugins():
-    names = {plugin.name for plugin in discover_plugins()}
-    assert names.isdisjoint({"code_tree_at_engine_start", "shorten_checks"})
-    assert all(Path(plugin.file).name.startswith("plugin_") for plugin in discover_plugins())
+    files = [Path(plugin.file) for plugin in discover_plugins()]
+    assert all(file.name.startswith("plugin_") for file in files)
+    assert not [file for file in files if "tests" in file.parts]
 
 
 def test_discovery_does_not_import_what_it_reads(tmp_path):
@@ -229,17 +229,11 @@ def test_the_default_directory_is_the_repository_plugins_directory_unless_the_en
 
 def test_the_repository_plugins_are_all_found_with_their_options():
     found = by_name(discover_plugins())
-    assert {
-        "batched_tool_calls",
-        "tool_output_compaction",
-        "mechanical_compaction",
-        "subtask_compaction",
-        "filesystem_metadata_index",
-    } <= set(found)
+    assert {"batched_tool_calls", "tool_output_compaction"} <= set(found)
     level = {o.name: o for o in found["tool_output_compaction"].options}["level"]
     assert level.default == "heavy"
-    assert found["subtask_compaction"].import_reference == (
-        "plugins.cost_optimization.plugin_subtask_compaction:SubtaskCompaction"
+    assert found["tool_output_compaction"].import_reference == (
+        "plugins.cost_optimization.plugin_tool_output_compaction:ToolOutputCompaction"
     )
 
 
