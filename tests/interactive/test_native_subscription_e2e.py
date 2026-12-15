@@ -201,7 +201,7 @@ def test_subscription_patch_usage_and_credential_isolation(
     upstream = _MockUpstreamServer(handle_upstream)
     if harness == "claude_code":
         monkeypatch.setattr(
-            "agency.llm.native_backend.resolve_claude_native_upstream",
+            "agency.llm.harness_default.resolve_claude_native_upstream",
             lambda: upstream.base_url,
         )
         path, headers = "/v1/messages", {"anthropic-version": "2023-06-01"}
@@ -214,7 +214,7 @@ def test_subscription_patch_usage_and_credential_isolation(
         provider_header = ("anthropic-ratelimit-requests-remaining", "42")
     else:
         monkeypatch.setattr(
-            "agency.llm.native_backend.resolve_codex_native_routing",
+            "agency.llm.harness_default.resolve_codex_native_routing",
             lambda cli_args=None: upstream.base_url,
         )
         path, headers = "/v1/responses", {"ChatGPT-Account-Id": account_id}

@@ -41,7 +41,7 @@ from ...llm.message_store import (
     split_request_envelope,
     split_tool_schema,
 )
-from ...llm.native_backend import (
+from ...llm.harness_default import (
     ANTHROPIC_NATIVE_REQUEST,
     RESPONSES_NATIVE_REQUEST,
     NativeUpstreamError,

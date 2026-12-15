@@ -157,9 +157,9 @@ def test_every_backend_class_is_in_the_contract_fixture():
                 and not attr.__name__.startswith("Mock")
             ):
                 backend_classes.add(attr.__name__)
-    # Native backends only forward provider-native requests (never
+    # harness_default backends only forward provider-native requests (never
     # generic cross-provider portable IR) and have their own contract suite in
-    # tests/llm/test_native_backend.py.
+    # tests/llm/test_harness_default.py.
     native_passthrough = {
         "_NativeAnthropicPassthroughBackend",
         "_NativeResponsesPassthroughBackend",

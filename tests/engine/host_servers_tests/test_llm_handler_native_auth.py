@@ -22,7 +22,7 @@ from agency.harness.clients.host_services_client import HostDispatchError, HostS
 from agency.harness.native_auth import AGENCY_NATIVE_TOKEN_HEADER
 from agency.harness.protocol import ATTEMPT_TOKEN_HEADER
 from agency.llm.anthropic_translator import request_to_agency as anthropic_request_to_agency
-from agency.llm.native_backend import _NATIVE_AUTH_HEADERS
+from agency.llm.harness_default import _NATIVE_AUTH_HEADERS
 from agency.llm.usage_tracker import LlmUsageTracker
 from tests.product_space import SUBSCRIPTION_HARNESSES
 from tests.native_host import native_stack, start_uds_host, stop_uds_host

@@ -1,4 +1,4 @@
-"""Unit tests for credential hygiene and native LLM backends."""
+"""Unit tests for credential hygiene and harness_default LLM backends."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from agency.llm.message_store import (
     extract_native_auth_headers,
     forwardable_headers,
 )
-from agency.llm.native_backend import (
+from agency.llm.harness_default import (
     NativeUpstreamError,
     _NativeAnthropicPassthroughBackend,
     _NativeResponsesPassthroughBackend,
@@ -88,7 +88,7 @@ def test_agllm_for_config_selects_native_passthrough_backends(monkeypatch, tmp_p
 
 
 @pytest.mark.anyio
-async def test_native_backends_reject_upstream_redirects(monkeypatch, tmp_path):
+async def test_harness_default_backends_reject_upstream_redirects(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
@@ -168,7 +168,7 @@ class _CountingCloseClient:
 
 
 def test_raw_sse_streams_handle_multiline_eof_done_and_idempotent_close():
-    from agency.llm.native_backend import _json_object, open_sse_stream
+    from agency.llm.harness_default import _json_object, open_sse_stream
 
     anthropic_lines = [
         "event: content_block_delta",

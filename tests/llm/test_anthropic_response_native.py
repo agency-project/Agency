@@ -168,7 +168,7 @@ def test_anthropic_sdk_and_raw_result_stream_and_edited_request_parity(monkeypat
         request_to_agency,
     )
     from agency.llm.message_store import MessageBlock, MessageStore
-    from agency.llm.native_backend import _NativeAnthropicPassthroughBackend
+    from agency.llm.harness_default import _NativeAnthropicPassthroughBackend
 
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     sdk_backend = agllm.for_config(

@@ -28,7 +28,7 @@ import agency.llm.bedrock as bedrock_llm
 import agency.llm.gemini  # noqa: F401  (registers _GeminiBackend)
 import agency.llm.openai as openai_llm
 import agency.llm.anthropic_translator as anthropic_translator_llm
-import agency.llm.native_backend  # noqa: F401  (registers native backends)
+import agency.llm.harness_default  # noqa: F401  (registers harness_default backends)
 import agency.llm.openai_responses as openai_responses_llm
 import agency.llm.responses_translator as responses_translator_llm
 import agency.llm.zai  # noqa: F401  (registers _ZaiBackend)

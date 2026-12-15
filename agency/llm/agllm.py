@@ -249,7 +249,7 @@ class agllm:
         provider = agconfig.llm.provider
         model = agconfig.llm.model or ""
         if provider == "harness_default":
-            from .native_backend import (
+            from .harness_default import (
                 _NativeAnthropicPassthroughBackend,
                 _NativeResponsesPassthroughBackend,
             )

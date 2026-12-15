@@ -22,7 +22,7 @@ import copy
 from . import portable_content
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
 from .openai import _OpenAICompatibleBackend, _serialize_sdk_object
-from .native_backend import RawSseStream, open_sse_stream
+from .harness_default import RawSseStream, open_sse_stream
 from .responses_translator import (
     NATIVE_REQUEST,
     NativeRequest,

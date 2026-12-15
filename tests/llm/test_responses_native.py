@@ -516,7 +516,7 @@ def test_responses_sdk_and_raw_result_and_edited_request_parity(monkeypatch, tmp
     """Compare OpenAIResponsesLLM (SDK) and _NativeResponsesPassthroughBackend (raw) on identical fixtures."""
     from agency.configs.agconfig import agconfig, agentconfig, llmconfig
     from agency.llm.message_store import MessageBlock, MessageStore
-    from agency.llm.native_backend import _NativeResponsesPassthroughBackend
+    from agency.llm.harness_default import _NativeResponsesPassthroughBackend
     from agency.llm.agllm import agllm
     from agency.llm.responses_translator import request_to_agency
 
