@@ -71,6 +71,7 @@ def main() -> int:
 
     _ANTIGRAVITY = _ANTIGRAVITY or isinstance(payload.get("toolCall"), dict)
     hook_event_name = payload.get("hook_event_name") or {
+        "session_start": "SessionStart",
         "pre_tool_use": "PreToolUse",
         "post_tool_use": "PostToolUse",
         "post_tool_use_failure": "PostToolUseFailure",
@@ -80,11 +81,14 @@ def main() -> int:
         "interrupt": "Interrupt",
     }.get(payload.get("hookEventName"), "PreToolUse")
     if hook_event_name != "PreToolUse":
-        if hook_event_name in ("PostToolUse", "PostToolUseFailure"):
+        if hook_event_name == "SessionStart":
+            _bind_session(payload, hook_event_name)
+        elif hook_event_name in ("PostToolUse", "PostToolUseFailure"):
             _report_completion(payload, hook_event_name)
             if _ANTIGRAVITY:
                 print("{}")
         elif hook_event_name in ("Stop", "Interrupt"):
+            _bind_session(payload, hook_event_name)
             _sweep_orphaned_calls(payload)
         else:
             _emit("deny", "Cannot check invocation admission: unknown hook event")
@@ -128,11 +132,13 @@ def _check_tool_policy(payload: dict) -> "tuple[str, str | None, str | None]":
         return "deny", "Cannot check invocation admission: agpolicy gateway not configured", None
 
     try:
+        session_id = _session_id(payload)
         body = json.dumps(
             {
                 "tool_name": tool_name,
                 "tool_input": tool_input,
                 "model_tool_call_id": _tool_use_id(payload),
+                **({"session_id": session_id} if session_id else {}),
             }
         ).encode()
         req = urllib.request.Request(
@@ -203,6 +209,26 @@ def _session_id(payload: dict) -> "str | None":
         if isinstance(value, str) and value:
             return value
     return None
+
+
+def _bind_session(payload: dict, source: str) -> None:
+    """Best-effort report of the CLI's session ID so Agency's per-run DB can be
+    correlated across `--resume` invocations without mutating older DBs."""
+    session_id = _session_id(payload)
+    base_url = os.environ.get("AGPOLICY_BASE_URL")
+    token = os.environ.get("AGPOLICY_TOKEN")
+    if not session_id or not base_url or not token:
+        return
+    body = json.dumps({"session_id": session_id, "source": source}).encode()
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/agpolicy/bind_session",
+        data=body,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    with suppress(Exception):
+        with urllib.request.urlopen(req, timeout=_COMPLETION_TIMEOUT_S) as resp:
+            resp.read()
 
 
 def _remember_call_id(payload: dict, call_id: "str | None") -> None:

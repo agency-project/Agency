@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -849,6 +850,55 @@ def read_llm_exchanges(db_path: str, exchange_type: "str | None" = None) -> "lis
         return reconstruct_llm_exchanges(connection, exchange_type)
     finally:
         connection.close()
+
+
+def read_harness_sessions(db_path: "str | Path") -> "list[dict]":
+    """Return every `harness_session_bound` record in *db_path* in recorded
+    order as ``{"session_id": ..., "timestamp": ..., "source": ...}``."""
+    connection = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=1)
+    try:
+        rows = connection.execute(
+            "SELECT timestamp, payload FROM events WHERE type = 'harness_session_bound' ORDER BY id"
+        ).fetchall()
+    finally:
+        connection.close()
+    sessions: "list[dict]" = []
+    for timestamp, payload_json in rows:
+        try:
+            payload = json.loads(payload_json)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict) or not isinstance(timestamp, (int, float)):
+            continue
+        session_id = payload.get("session_id")
+        if isinstance(session_id, str) and session_id.strip():
+            sessions.append({**payload, "timestamp": timestamp})
+    return sessions
+
+
+@lru_cache(maxsize=2048)
+def _session_bindings(path: Path, modified_ns: int, wal_version: tuple[int, int] | None):
+    # WAL size also catches consecutive appends within one filesystem clock tick.
+    return tuple((e["session_id"], e["timestamp"]) for e in read_harness_sessions(path))
+
+
+def harness_session_runs(runs_root: str | Path) -> dict[str, dict[Path, float]]:
+    """Map each session to its agent databases and first binding time per database."""
+    sessions: dict[str, dict[Path, float]] = {}
+    for db_path in Path(runs_root).glob("*/logs/*_data.sqlite3"):
+        if db_path.name == "global_data.sqlite3":
+            continue
+        try:
+            wal = db_path.with_name(db_path.name + "-wal")
+            info = wal.stat() if wal.exists() else None
+            version = (info.st_mtime_ns, info.st_size) if info else None
+            entries = _session_bindings(db_path, db_path.stat().st_mtime_ns, version)
+        except (OSError, sqlite3.Error):
+            continue
+        for sid, ts in entries:
+            dbs = sessions.setdefault(sid, {})
+            dbs[db_path] = min(dbs.get(db_path, ts), ts)
+    return sessions
 
 
 def resolve_global_db_path(log_dir: "str | Path") -> Path:
