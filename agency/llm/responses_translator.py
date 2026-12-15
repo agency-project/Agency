@@ -60,6 +60,7 @@ def native_result_to_agency(body, events=None):
     usage["total_tokens"] = raw_usage.get("total_tokens", 0)
     for field, details, key in (
         ("cached_tokens", "input_tokens_details", "cached_tokens"),
+        ("cache_write_tokens", "input_tokens_details", "cache_write_tokens"),
         ("reasoning_tokens", "output_tokens_details", "reasoning_tokens"),
     ):
         value = (raw_usage.get(details) or {}).get(key)
