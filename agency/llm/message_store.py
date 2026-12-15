@@ -298,6 +298,16 @@ def forwardable_headers(headers) -> "dict":
     }
 
 
+def auxiliary_headers(headers) -> dict:
+    """Raw auxiliary bodies retain the original media type across hops."""
+    safe = forwardable_headers(headers)
+    for key, value in (headers or {}).items():
+        if key.lower() == "content-type" and value:
+            safe["content-type"] = value
+            break
+    return safe
+
+
 def request_envelope_parts(
     body: dict, headers=None, query_params=None
 ) -> "tuple[dict, dict, dict, dict]":

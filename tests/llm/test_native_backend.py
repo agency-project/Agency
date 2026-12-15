@@ -31,6 +31,15 @@ def _mock_client(handler):
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
+def _mock_clients(monkeypatch, backend, handler):
+    monkeypatch.setattr(backend, "_client", lambda url: _mock_client(handler))
+    monkeypatch.setattr(
+        backend,
+        "_aux_client",
+        lambda url: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+
 def test_credential_hygiene_strips_secrets_and_extracts_upstream_auth():
     raw = {
         "Authorization": "Bearer sk-ant-oat01-secret",
@@ -108,7 +117,7 @@ def test_claude_native_dispatch_preserves_oauth_and_applies_message_store_patch(
     backend = _NativeAnthropicPassthroughBackend(
         agconfig(llmconfig(provider="harness_default"), agentconfig(harness="claude_code"))
     )
-    monkeypatch.setattr(backend, "_client", lambda _url: _mock_client(handler))
+    _mock_clients(monkeypatch, backend, handler)
 
     raw_body = {
         "model": "claude-opus-5-5",
@@ -150,7 +159,8 @@ def test_claude_native_dispatch_preserves_oauth_and_applies_message_store_patch(
     assert result["usage"]["completion_tokens"] == 4
 
 
-def test_claude_native_stream_and_error_and_passthrough_http(monkeypatch):
+@pytest.mark.anyio
+async def test_claude_native_stream_and_error_and_passthrough_http(monkeypatch):
     monkeypatch.setattr(
         native_backend, "resolve_claude_native_upstream", lambda: "http://127.0.0.1:4101"
     )
@@ -184,7 +194,7 @@ def test_claude_native_stream_and_error_and_passthrough_http(monkeypatch):
     backend = _NativeAnthropicPassthroughBackend(
         agconfig(llmconfig(provider="harness_default"), agentconfig(harness="claude_code"))
     )
-    monkeypatch.setattr(backend, "_client", lambda _url: _mock_client(handler))
+    _mock_clients(monkeypatch, backend, handler)
 
     agency_req = anthropic_request_to_agency(
         {
@@ -217,7 +227,7 @@ def test_claude_native_stream_and_error_and_passthrough_http(monkeypatch):
     assert "set-cookie" not in exc_info.value.provider_headers
 
     # Auxiliary passthrough_http allows /v1/... and blocks path traversal.
-    status, headers, body = backend.passthrough_http(
+    status, headers, body = await backend.passthrough_http(
         "POST",
         "/v1/messages/count_tokens",
         headers={"content-type": "application/json"},
@@ -228,11 +238,12 @@ def test_claude_native_stream_and_error_and_passthrough_http(monkeypatch):
     assert json.loads(body) == {"input_tokens": 42}
     assert "set-cookie" not in headers
 
-    bad_status, _, _ = backend.passthrough_http("GET", "/v1/../secret")
+    bad_status, _, _ = await backend.passthrough_http("GET", "/v1/../secret")
     assert bad_status == 404
 
 
-def test_codex_native_dispatch_stream_routing_ws_and_passthrough(monkeypatch, tmp_path):
+@pytest.mark.anyio
+async def test_codex_native_dispatch_stream_routing_ws_and_passthrough(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     captured = []
@@ -253,6 +264,7 @@ def test_codex_native_dispatch_stream_routing_ws_and_passthrough(monkeypatch, tm
             )
         return httpx.Response(
             200,
+            headers={"x-codex-usage-remaining": "80", "set-cookie": "drop"},
             json={
                 "id": "resp_1",
                 "status": "completed",
@@ -270,7 +282,7 @@ def test_codex_native_dispatch_stream_routing_ws_and_passthrough(monkeypatch, tm
     backend = _NativeResponsesPassthroughBackend(
         agconfig(llmconfig(provider="harness_default"), agentconfig(harness="codex"))
     )
-    monkeypatch.setattr(backend, "_client", lambda _url: _mock_client(handler))
+    _mock_clients(monkeypatch, backend, handler)
 
     # ChatGPT account header routes to chatgpt.com/backend-api/codex.
     req = responses_request_to_agency(
@@ -282,6 +294,8 @@ def test_codex_native_dispatch_stream_routing_ws_and_passthrough(monkeypatch, tm
         stream_items = list(backend.dispatch_stream(req))
     assert captured[0][0] == "https://chatgpt.com/backend-api/codex/responses"
     assert captured[0][1]["chatgpt-account-id"] == "acct_1"
+    assert res["provider_headers"]["x-codex-usage-remaining"] == "80"
+    assert "set-cookie" not in res["provider_headers"]
     assert res["usage"]["total_tokens"] == 17
     assert any(i.get("type") == "usage" and i["usage"]["total_tokens"] == 17 for i in stream_items)
 
@@ -297,7 +311,7 @@ def test_codex_native_dispatch_stream_routing_ws_and_passthrough(monkeypatch, tm
     )
 
     # Auxiliary passthrough_http supports /v1/models and rejects unknown routes.
-    status, _, body = backend.passthrough_http(
+    status, _, body = await backend.passthrough_http(
         "GET",
         "/v1/models",
         native_auth_headers={"Authorization": "Bearer oauth", "ChatGPT-Account-Id": "acct_1"},
@@ -306,11 +320,12 @@ def test_codex_native_dispatch_stream_routing_ws_and_passthrough(monkeypatch, tm
     assert json.loads(body) == {"data": [{"id": "gpt-6"}]}
     assert captured[-1][0] == "https://chatgpt.com/backend-api/codex/models"
 
-    bad_status, _, _ = backend.passthrough_http("GET", "/v1/admin")
+    bad_status, _, _ = await backend.passthrough_http("GET", "/v1/admin")
     assert bad_status == 404
 
 
-def test_native_backends_reject_upstream_redirects(monkeypatch, tmp_path):
+@pytest.mark.anyio
+async def test_native_backends_reject_upstream_redirects(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
@@ -321,7 +336,7 @@ def test_native_backends_reject_upstream_redirects(monkeypatch, tmp_path):
     claude = _NativeAnthropicPassthroughBackend(
         agconfig(llmconfig(provider="harness_default"), agentconfig(harness="claude_code"))
     )
-    monkeypatch.setattr(claude, "_client", lambda _url: _mock_client(redirect_handler))
+    _mock_clients(monkeypatch, claude, redirect_handler)
     claude_req = anthropic_request_to_agency(
         {
             "model": "claude-opus-5-5",
@@ -337,14 +352,14 @@ def test_native_backends_reject_upstream_redirects(monkeypatch, tmp_path):
         with pytest.raises(NativeUpstreamError) as stream_exc:
             list(claude.dispatch_stream(claude_req))
         assert stream_exc.value.status_code == 502
-    pt_status, pt_headers, _ = claude.passthrough_http("POST", "/v1/messages/count_tokens")
+    pt_status, pt_headers, _ = await claude.passthrough_http("POST", "/v1/messages/count_tokens")
     assert pt_status == 502
     assert "location" not in pt_headers
 
     codex = _NativeResponsesPassthroughBackend(
         agconfig(llmconfig(provider="harness_default"), agentconfig(harness="codex"))
     )
-    monkeypatch.setattr(codex, "_client", lambda _url: _mock_client(redirect_handler))
+    _mock_clients(monkeypatch, codex, redirect_handler)
     codex_req = responses_request_to_agency(
         {"model": "gpt-6", "input": "hi"},
         {"Authorization": "Bearer oauth", "ChatGPT-Account-Id": "acct_1"},
@@ -356,6 +371,6 @@ def test_native_backends_reject_upstream_redirects(monkeypatch, tmp_path):
         with pytest.raises(NativeUpstreamError) as stream_exc:
             list(codex.dispatch_stream(codex_req))
         assert stream_exc.value.status_code == 502
-    pt_status, pt_headers, _ = codex.passthrough_http("GET", "/v1/models")
+    pt_status, pt_headers, _ = await codex.passthrough_http("GET", "/v1/models")
     assert pt_status == 502
     assert "location" not in pt_headers

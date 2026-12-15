@@ -29,28 +29,13 @@ from .anthropic_translator import (
     native_stream_to_agency as anthropic_stream_to_agency,
     request_from_agency as anthropic_request_from_agency,
 )
-from .message_store import CREDENTIAL_HEADER_NAMES, forwardable_headers, split_request_envelope
+from .message_store import CREDENTIAL_HEADER_NAMES, auxiliary_headers, split_request_envelope
 from .responses_translator import NATIVE_REQUEST as RESPONSES_NATIVE_REQUEST
-from .responses_translator import NativeResult, NativeStream, native_result_to_agency
+from .responses_translator import NativeStream, native_result_to_agency
 from .responses_translator import request_from_agency as responses_request_from_agency
 
 _NATIVE_AUTH_HEADERS: "contextvars.ContextVar[dict[str, str] | None]" = contextvars.ContextVar(
     "agency_native_auth_headers", default=None
-)
-
-# Exact auxiliary (method, path) pairs demonstrated by the pinned CLIs in commit 06.
-# Inference (/v1/messages, /v1/responses) must always stay on normal host dispatch,
-# and account/login/unknown routes are rejected here.
-_ANTHROPIC_AUX_ROUTES: "frozenset[tuple[str, str]]" = frozenset(
-    {
-        ("POST", "/v1/messages/count_tokens"),
-    }
-)
-_CODEX_AUX_ROUTES: "frozenset[tuple[str, str]]" = frozenset(
-    {
-        ("GET", "/v1/models"),
-        ("POST", "/v1/responses/compact"),
-    }
 )
 
 _HOP_RESPONSE_HEADERS = frozenset(
@@ -97,7 +82,7 @@ class NativeUpstreamError(RuntimeError):
         self.provider_headers = dict(provider_headers) if provider_headers else {}
 
 
-def _safe_response_headers(headers) -> "dict[str, str]":
+def safe_response_headers(headers) -> "dict[str, str]":
     excluded = CREDENTIAL_HEADER_NAMES | _HOP_RESPONSE_HEADERS
     items = headers.items() if hasattr(headers, "items") else headers
     return {k: v for k, v in (items or ()) if k.lower() not in excluded}
@@ -128,7 +113,7 @@ def _upstream_error_from_response(response: httpx.Response) -> NativeUpstreamErr
     return NativeUpstreamError(
         response.status_code,
         provider_error=body,
-        provider_headers=_safe_response_headers(response.headers),
+        provider_headers=safe_response_headers(response.headers),
     )
 
 
@@ -171,15 +156,100 @@ class _ResponsesRawSseStream(NativeStream):
                 self._client.close()
 
 
-class _NativeAnthropicPassthroughBackend(agllm):
+class _NativeHttpMixin:
+    """Share HTTP transport while each provider owns routing and translation."""
+
+    def fetch_context_limit(self):
+        return None
+
+    def _client(self, url: str) -> httpx.Client:
+        return httpx.Client(
+            timeout=self._client_timeout(),
+            follow_redirects=False,
+            trust_env=not _is_loopback_url(url),
+        )
+
+    def _aux_client(self, url: str) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            timeout=self._client_timeout(),
+            follow_redirects=False,
+            trust_env=not _is_loopback_url(url),
+        )
+
+    async def passthrough_http(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: str = "",
+        headers: Mapping[str, str] | None = None,
+        content: bytes = b"",
+        native_auth_headers: Mapping[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        # Only explicitly supported auxiliary calls may bypass recorded inference.
+        if (method.upper(), path) != self._aux_route:
+            return 404, {"content-type": "application/json"}, b'{"error":"unsupported endpoint"}'
+        outbound = _merge_outbound_headers(
+            auxiliary_headers(headers), native_auth_headers, content_type=None
+        )
+        url = self._aux_url(outbound, path, query)
+        async with self._aux_client(url) as client:
+            response = await client.request(method, url, headers=outbound, content=content)
+            if 300 <= response.status_code < 400:
+                return (
+                    502,
+                    {"content-type": "application/json"},
+                    b'{"error":"native auth upstream redirects are not allowed"}',
+                )
+            return response.status_code, safe_response_headers(response.headers), response.content
+
+    def _call_backend(self, backend_request):
+        url, headers = self._url_and_headers(backend_request)
+        with self._client(url) as client:
+            response = client.post(url, json=backend_request["body"], headers=headers)
+            _reject_redirect(response)
+            if response.status_code >= 400:
+                raise _upstream_error_from_response(response)
+            return response.json(), safe_response_headers(response.headers)
+
+    def _format_context_backend_to_agency(self, raw_result):
+        body, headers = raw_result
+        result = self._translate(body)
+        if headers:
+            result["provider_headers"] = headers
+        return result
+
+    def _call_backend_stream(self, backend_request: dict, on_client=None):
+        url, headers = self._url_and_headers(backend_request)
+        client = self._client(url)
+        if on_client is not None:
+            on_client(client)
+        body = {**backend_request["body"], "stream": True}
+        owner = client.stream("POST", url, json=body, headers=headers)
+        try:
+            response = owner.__enter__()
+            _reject_redirect(response)
+            if response.status_code >= 400:
+                raise _upstream_error_from_response(response)
+        except BaseException:
+            try:
+                owner.__exit__(None, None, None)
+            except Exception:  # noqa: S110 - best-effort stream cleanup after setup failure
+                pass
+            client.close()
+            raise
+        raw_stream = self._stream_type(response, owner, client)
+        if on_client is not None:
+            on_client(raw_stream)
+        return raw_stream, raw_stream
+
+
+class _NativeAnthropicPassthroughBackend(_NativeHttpMixin, agllm):
     """Native-login Anthropic Messages backend for Claude Code."""
 
     def _validate_config(self) -> None:
         super()._validate_config()
         self._api_base_url = resolve_claude_native_upstream()
-
-    def fetch_context_limit(self):
-        return None
 
     def _format_context_agency_to_backend(self, request: dict) -> dict:
         messages, envelope = split_request_envelope(request["messages"])
@@ -212,123 +282,28 @@ class _NativeAnthropicPassthroughBackend(agllm):
             + ("?" + query_str if query_str else "")
         )
 
-    def _client(self, url: str) -> httpx.Client:
-        return httpx.Client(
-            timeout=self._client_timeout(),
-            follow_redirects=False,
-            trust_env=not _is_loopback_url(url),
-        )
+    _stream_type = AnthropicRawSseStream
+    _aux_route = ("POST", "/v1/messages/count_tokens")
+    _translate = staticmethod(anthropic_result_to_agency)
 
-    def _call_backend(self, backend_request: dict):
+    def _aux_url(self, headers, path, query):
+        return self._url(path, query)
+
+    def _url_and_headers(self, backend_request):
         url = self._url("/v1/messages", backend_request.get("query"))
-        headers = _merge_outbound_headers(
-            backend_request.get("headers") or {},
-            _NATIVE_AUTH_HEADERS.get(),
+        return url, _merge_outbound_headers(
+            backend_request.get("headers") or {}, _NATIVE_AUTH_HEADERS.get()
         )
-        with self._client(url) as client:
-            response = client.post(url, json=backend_request["body"], headers=headers)
-            _reject_redirect(response)
-            if response.status_code >= 400:
-                raise _upstream_error_from_response(response)
-            return {
-                "body": response.json(),
-                "provider_headers": _safe_response_headers(response.headers),
-            }
-
-    def _format_context_backend_to_agency(self, raw_result: dict) -> dict:
-        if "body" in raw_result and isinstance(raw_result["body"], dict):
-            result = anthropic_result_to_agency(raw_result["body"])
-            headers = raw_result.get("provider_headers") or {}
-            if headers:
-                result["provider_headers"] = headers
-            return result
-        return anthropic_result_to_agency(raw_result)
-
-    def _call_backend_stream(self, backend_request: dict, on_client=None):
-        url = self._url("/v1/messages", backend_request.get("query"))
-        headers = _merge_outbound_headers(
-            backend_request.get("headers") or {},
-            _NATIVE_AUTH_HEADERS.get(),
-        )
-        client = self._client(url)
-        if on_client is not None:
-            on_client(client)
-        body = {**backend_request["body"], "stream": True}
-        owner = client.stream("POST", url, json=body, headers=headers)
-        try:
-            response = owner.__enter__()
-            _reject_redirect(response)
-            if response.status_code >= 400:
-                error = _upstream_error_from_response(response)
-                owner.__exit__(None, None, None)
-                client.close()
-                raise error
-        except BaseException:
-            try:
-                owner.__exit__(None, None, None)
-            except Exception:  # noqa: S110 - best-effort stream cleanup after setup failure
-                pass
-            client.close()
-            raise
-        raw_stream = AnthropicRawSseStream(response, owner, client)
-        if on_client is not None:
-            on_client(raw_stream)
-        return raw_stream, raw_stream
 
     def _format_stream_to_agency(self, raw_stream):
-        resp_headers = _safe_response_headers(
-            getattr(getattr(raw_stream, "response", None), "headers", None)
-        )
-        attached = False
-        for item in anthropic_stream_to_agency(
+        return anthropic_stream_to_agency(
             raw_stream,
             metadata_block_index=_METADATA_BLOCK_INDEX,
             on_error=lambda event: NativeUpstreamError(502, provider_error=event),
-        ):
-            if resp_headers and item.get("type") == "usage" and not attached:
-                item = {**item, "provider_headers": resp_headers}
-                attached = True
-            yield item
-        if resp_headers and not attached:
-            yield {
-                "type": "usage",
-                "usage": None,
-                "stop_reason": None,
-                "provider_headers": resp_headers,
-            }
-
-    def passthrough_http(
-        self,
-        method: str,
-        path: str,
-        *,
-        query: str = "",
-        headers: "Mapping[str, str] | None" = None,
-        content: bytes = b"",
-        native_auth_headers: "Mapping[str, str] | None" = None,
-    ) -> "tuple[int, dict[str, str], bytes]":
-        if (method.upper(), path) not in _ANTHROPIC_AUX_ROUTES:
-            return 404, {"content-type": "application/json"}, b'{"error":"unsupported endpoint"}'
-        url = self._url(path, query)
-        safe = forwardable_headers(headers)
-        content_type = (headers or {}).get("content-type")
-        outbound = _merge_outbound_headers(
-            safe,
-            native_auth_headers,
-            content_type=content_type if content else None,
         )
-        with self._client(url) as client:
-            response = client.request(method, url, headers=outbound, content=content)
-            if 300 <= response.status_code < 400:
-                return (
-                    502,
-                    {"content-type": "application/json"},
-                    b'{"error":"native auth upstream redirects are not allowed"}',
-                )
-            return response.status_code, _safe_response_headers(response.headers), response.content
 
 
-class _NativeResponsesPassthroughBackend(agllm):
+class _NativeResponsesPassthroughBackend(_NativeHttpMixin, agllm):
     """Native-login OpenAI/ChatGPT Responses backend for Codex."""
 
     def _validate_config(self) -> None:
@@ -336,9 +311,6 @@ class _NativeResponsesPassthroughBackend(agllm):
         self._routing: CodexNativeRouting = resolve_codex_native_routing(
             self.agconfig.agent.cli_arguments
         )
-
-    def fetch_context_limit(self):
-        return None
 
     def ws_upstream_target(self, headers: Mapping[str, str], path: str, query: str = "") -> str:
         url = self._routing.upstream(headers, path, query)
@@ -369,12 +341,12 @@ class _NativeResponsesPassthroughBackend(agllm):
             "query": kwargs.get("extra_query") or {},
         }
 
-    def _client(self, url: str) -> httpx.Client:
-        return httpx.Client(
-            timeout=self._client_timeout(),
-            follow_redirects=False,
-            trust_env=not _is_loopback_url(url),
-        )
+    _stream_type = _ResponsesRawSseStream
+    _aux_route = ("GET", "/v1/models")
+    _translate = staticmethod(native_result_to_agency)
+
+    def _aux_url(self, headers, path, query):
+        return self._routing.upstream(headers, path, query)
 
     def _url_and_headers(self, backend_request: dict, path: str = "v1/responses"):
         auth_headers = _NATIVE_AUTH_HEADERS.get()
@@ -383,51 +355,6 @@ class _NativeResponsesPassthroughBackend(agllm):
         query_str = urlencode(query) if isinstance(query, Mapping) else str(query)
         url = self._routing.upstream(headers, path, query_str)
         return url, headers
-
-    def _call_backend(self, backend_request: dict):
-        url, headers = self._url_and_headers(backend_request)
-        with self._client(url) as client:
-            response = client.post(url, json=backend_request["body"], headers=headers)
-            _reject_redirect(response)
-            if response.status_code >= 400:
-                raise _upstream_error_from_response(response)
-            return NativeResult(response.json()), _safe_response_headers(response.headers)
-
-    def _format_context_backend_to_agency(self, raw_result) -> dict:
-        if isinstance(raw_result, tuple):
-            native_result, resp_headers = raw_result
-            result = native_result_to_agency(native_result.value)
-            if resp_headers:
-                result["provider_headers"] = resp_headers
-            return result
-        return native_result_to_agency(raw_result.value)
-
-    def _call_backend_stream(self, backend_request: dict, on_client=None):
-        url, headers = self._url_and_headers(backend_request)
-        client = self._client(url)
-        if on_client is not None:
-            on_client(client)
-        body = {**backend_request["body"], "stream": True}
-        owner = client.stream("POST", url, json=body, headers=headers)
-        try:
-            response = owner.__enter__()
-            _reject_redirect(response)
-            if response.status_code >= 400:
-                error = _upstream_error_from_response(response)
-                owner.__exit__(None, None, None)
-                client.close()
-                raise error
-        except BaseException:
-            try:
-                owner.__exit__(None, None, None)
-            except Exception:  # noqa: S110 - best-effort stream cleanup after setup failure
-                pass
-            client.close()
-            raise
-        raw_stream = _ResponsesRawSseStream(response, owner, client)
-        if on_client is not None:
-            on_client(raw_stream)
-        return raw_stream, raw_stream
 
     def _format_stream_to_agency(self, raw_stream):
         events = []
@@ -450,44 +377,4 @@ class _NativeResponsesPassthroughBackend(agllm):
                 "block_type": block["type"],
                 **{k: v for k, v in block.items() if k != "type"},
             }
-        resp_headers = _safe_response_headers(
-            getattr(getattr(raw_stream, "response", None), "headers", None)
-        )
-        usage_item = {
-            "type": "usage",
-            "usage": result["usage"],
-            "stop_reason": result["stop_reason"],
-        }
-        if resp_headers:
-            usage_item["provider_headers"] = resp_headers
-        yield usage_item
-
-    def passthrough_http(
-        self,
-        method: str,
-        path: str,
-        *,
-        query: str = "",
-        headers: "Mapping[str, str] | None" = None,
-        content: bytes = b"",
-        native_auth_headers: "Mapping[str, str] | None" = None,
-    ) -> "tuple[int, dict[str, str], bytes]":
-        if (method.upper(), path) not in _CODEX_AUX_ROUTES:
-            return 404, {"content-type": "application/json"}, b'{"error":"unsupported endpoint"}'
-        safe = forwardable_headers(headers)
-        content_type = (headers or {}).get("content-type")
-        outbound = _merge_outbound_headers(
-            safe,
-            native_auth_headers,
-            content_type=content_type if content else None,
-        )
-        url = self._routing.upstream(outbound, path, query)
-        with self._client(url) as client:
-            response = client.request(method, url, headers=outbound, content=content)
-            if 300 <= response.status_code < 400:
-                return (
-                    502,
-                    {"content-type": "application/json"},
-                    b'{"error":"native auth upstream redirects are not allowed"}',
-                )
-            return response.status_code, _safe_response_headers(response.headers), response.content
+        yield {"type": "usage", "usage": result["usage"], "stop_reason": result["stop_reason"]}
