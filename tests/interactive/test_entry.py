@@ -88,33 +88,39 @@ def test_claude_and_codex_default_to_native_provider(monkeypatch, command, harne
     monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
     config = entry.build_config(entry.parse_arguments([command]))
     assert config.agent.harness == harness
-    assert config.llm.provider == "native"
+    assert config.llm.provider == "harness_default"
     assert config.llm.model == ""
     assert config.llm.api_key is None
 
 
 def test_explicit_native_provider_accepts_claude_and_codex(monkeypatch):
     monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
-    config = entry.build_config(entry.parse_arguments(["--llmconfig.provider=native", "claude"]))
-    assert config.llm.provider == "native"
+    config = entry.build_config(
+        entry.parse_arguments(["--llmconfig.provider=harness_default", "claude"])
+    )
+    assert config.llm.provider == "harness_default"
 
 
 def test_explicit_native_provider_rejects_unsupported_harness():
     with pytest.raises(entry.UsageError, match="only supported for"):
-        entry.build_config(entry.parse_arguments(["--llmconfig.provider=native", "grok"]))
+        entry.build_config(entry.parse_arguments(["--llmconfig.provider=harness_default", "grok"]))
 
 
 def test_explicit_native_provider_rejects_custom_backend_flags():
-    with pytest.raises(entry.UsageError, match="cannot combine llmconfig.provider='native'"):
+    with pytest.raises(
+        entry.UsageError, match="cannot combine llmconfig.provider='harness_default'"
+    ):
         entry.build_config(
-            entry.parse_arguments(["--llmconfig.provider=native", "--llmconfig.model=m", "claude"])
+            entry.parse_arguments(
+                ["--llmconfig.provider=harness_default", "--llmconfig.model=m", "claude"]
+            )
         )
 
 
 def test_explicit_native_provider_rejects_api_key_environment_variable(monkeypatch):
     monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-secret")
     with pytest.raises(entry.UsageError, match="--llmconfig.api_key"):
-        entry.build_config(entry.parse_arguments(["--llmconfig.provider=native", "codex"]))
+        entry.build_config(entry.parse_arguments(["--llmconfig.provider=harness_default", "codex"]))
     assert entry.API_KEY_ENVIRONMENT_VARIABLE not in os.environ
 
 

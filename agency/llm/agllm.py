@@ -261,7 +261,7 @@ class agllm:
 
         provider = agconfig.llm.provider
         model = agconfig.llm.model or ""
-        if provider == "native":
+        if provider == "harness_default":
             from .native_backend import (
                 _NativeAnthropicPassthroughBackend,
                 _NativeResponsesPassthroughBackend,
@@ -273,7 +273,7 @@ class agllm:
             if harness == "codex":
                 return _NativeResponsesPassthroughBackend(agconfig)
             raise ValueError(
-                f"native provider is only supported for claude_code and codex, not {harness!r}"
+                f"harness_default provider is only supported for claude_code and codex, not {harness!r}"
             )
         if provider == "mock":
             from .mock import _MockBackend

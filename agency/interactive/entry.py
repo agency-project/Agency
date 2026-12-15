@@ -196,7 +196,7 @@ def main(argv: "list[str] | None" = None) -> int:
         if not cwd.is_dir():
             raise UsageError(f"{cwd} is not a directory")
         config = build_config(arguments)
-        if config.llm.provider == "native":
+        if config.llm.provider == "harness_default":
             from ..harness.native_auth import (
                 resolve_claude_native_upstream,
                 resolve_codex_native_routing,

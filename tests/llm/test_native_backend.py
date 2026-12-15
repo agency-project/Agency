@@ -65,19 +65,21 @@ def test_agllm_for_config_selects_native_passthrough_backends(monkeypatch, tmp_p
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
 
     claude_backend = agllm.for_config(
-        agconfig(llmconfig(provider="native"), agentconfig(harness="claude_code"))
+        agconfig(llmconfig(provider="harness_default"), agentconfig(harness="claude_code"))
     )
     assert isinstance(claude_backend, _NativeAnthropicPassthroughBackend)
     assert claude_backend.fetch_context_limit() is None
 
     codex_backend = agllm.for_config(
-        agconfig(llmconfig(provider="native"), agentconfig(harness="codex"))
+        agconfig(llmconfig(provider="harness_default"), agentconfig(harness="codex"))
     )
     assert isinstance(codex_backend, _NativeResponsesPassthroughBackend)
     assert codex_backend.fetch_context_limit() is None
 
     with pytest.raises(ValueError, match="only supported for claude_code and codex"):
-        agllm.for_config(agconfig(llmconfig(provider="native"), agentconfig(harness="native")))
+        agllm.for_config(
+            agconfig(llmconfig(provider="harness_default"), agentconfig(harness="native"))
+        )
 
 
 def test_claude_native_dispatch_preserves_oauth_and_applies_message_store_patch(monkeypatch):
@@ -101,7 +103,7 @@ def test_claude_native_dispatch_preserves_oauth_and_applies_message_store_patch(
         )
 
     backend = _NativeAnthropicPassthroughBackend(
-        agconfig(llmconfig(provider="native"), agentconfig(harness="claude_code"))
+        agconfig(llmconfig(provider="harness_default"), agentconfig(harness="claude_code"))
     )
     monkeypatch.setattr(backend, "_client", lambda _url: _mock_client(handler))
 
@@ -175,7 +177,7 @@ def test_claude_native_stream_and_error_and_passthrough_http(monkeypatch):
         )
 
     backend = _NativeAnthropicPassthroughBackend(
-        agconfig(llmconfig(provider="native"), agentconfig(harness="claude_code"))
+        agconfig(llmconfig(provider="harness_default"), agentconfig(harness="claude_code"))
     )
     monkeypatch.setattr(backend, "_client", lambda _url: _mock_client(handler))
 
@@ -261,7 +263,7 @@ def test_codex_native_dispatch_stream_routing_ws_and_passthrough(monkeypatch, tm
         )
 
     backend = _NativeResponsesPassthroughBackend(
-        agconfig(llmconfig(provider="native"), agentconfig(harness="codex"))
+        agconfig(llmconfig(provider="harness_default"), agentconfig(harness="codex"))
     )
     monkeypatch.setattr(backend, "_client", lambda _url: _mock_client(handler))
 

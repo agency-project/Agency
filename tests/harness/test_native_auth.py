@@ -50,31 +50,31 @@ def test_validate_native_upstream_rejects_unsafe_urls(url):
 
 def test_validate_llm_auth_config_allows_native_for_claude_and_codex():
     for harness in ("claude_code", "codex"):
-        cfg = agconfig(llmconfig(provider="native"), agentconfig(harness=harness))
+        cfg = agconfig(llmconfig(provider="harness_default"), agentconfig(harness=harness))
         validate_llm_auth_config(cfg)
 
 
 def test_validate_llm_auth_config_rejects_unsupported_harness_and_conflicts():
-    bad_harness = agconfig(llmconfig(provider="native"), agentconfig(harness="native"))
+    bad_harness = agconfig(llmconfig(provider="harness_default"), agentconfig(harness="native"))
     with pytest.raises(ValueError, match="only supported for"):
         validate_llm_auth_config(bad_harness)
 
     conflict = agconfig(
-        llmconfig(provider="native", api_key="sk-test"), agentconfig(harness="claude_code")
+        llmconfig(provider="harness_default", api_key="sk-test"), agentconfig(harness="claude_code")
     )
     with pytest.raises(ValueError, match="--llmconfig.api_key"):
         validate_llm_auth_config(conflict)
 
 
 def test_agent_accepts_native_provider_without_model():
-    cfg = agconfig(llmconfig(provider="native"), agentconfig(harness="claude_code"))
+    cfg = agconfig(llmconfig(provider="harness_default"), agentconfig(harness="claude_code"))
     ag = agent(agconfig=cfg)
-    assert ag.agconfig.llm.provider == "native"
+    assert ag.agconfig.llm.provider == "harness_default"
     assert ag.harness == "claude_code"
 
 
 def test_agent_rejects_invalid_native_provider_config():
-    cfg = agconfig(llmconfig(provider="native"), agentconfig(harness="native"))
+    cfg = agconfig(llmconfig(provider="harness_default"), agentconfig(harness="native"))
     with pytest.raises(ValueError, match="only supported for"):
         agent(agconfig=cfg)
 

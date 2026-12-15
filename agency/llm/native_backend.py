@@ -1,6 +1,6 @@
 """Native-login LLM backends for Claude Code and Codex.
 
-Used by ``LlmHandlerServer`` when ``agconfig.llm.provider == "native"``.
+Used by ``LlmHandlerServer`` when ``agconfig.llm.provider == "harness_default"``.
 Caller authentication and account headers are supplied strictly in memory via
 ``native_auth_context`` and are never written into ``MessageStore``, logs,
 profiler metadata, or error strings.

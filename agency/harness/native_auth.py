@@ -18,11 +18,11 @@ from urllib.parse import urlsplit
 if TYPE_CHECKING:
     from ..configs.agconfig import agconfig as agconfig_cls
 
-NATIVE_PROVIDER = "native"
+NATIVE_PROVIDER = "harness_default"
 NATIVE_AUTH_HARNESSES: "frozenset[str]" = frozenset({"claude_code", "codex"})
 
 # llmconfig fields that configure an explicit Agency LLM backend and therefore
-# contradict llmconfig.provider="native" (where the CLI owns auth and routing).
+# contradict llmconfig.provider="harness_default" (where the CLI owns auth and routing).
 MANAGED_BACKEND_FIELDS: "frozenset[str]" = frozenset(
     {
         "model",
@@ -85,13 +85,13 @@ def validate_native_upstream(base: str) -> str:
 
 
 def validate_llm_auth_config(config: "agconfig_cls", *, harness: "str | None" = None) -> None:
-    """Validate ``config.llm.provider == 'native'`` and reject contradictory settings."""
+    """Validate ``config.llm.provider == 'harness_default'`` and reject contradictory settings."""
     if config.llm.provider != NATIVE_PROVIDER:
         return
     resolved_harness = harness if harness is not None else config.agent.harness
     if resolved_harness not in NATIVE_AUTH_HARNESSES:
         raise ValueError(
-            f"native provider (llmconfig.provider='native') is only supported for "
+            f"harness_default provider (llmconfig.provider='harness_default') is only supported for "
             f"{sorted(NATIVE_AUTH_HARNESSES)}, not {resolved_harness!r}"
         )
     conflicts = sorted(
@@ -102,7 +102,7 @@ def validate_llm_auth_config(config: "agconfig_cls", *, harness: "str | None" = 
     if conflicts:
         joined = ", ".join(f"--llmconfig.{name}" for name in conflicts)
         raise ValueError(
-            f"cannot combine llmconfig.provider='native' with custom backend setting(s): {joined}"
+            f"cannot combine llmconfig.provider='harness_default' with custom backend setting(s): {joined}"
         )
 
 
