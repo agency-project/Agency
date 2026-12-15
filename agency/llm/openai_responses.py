@@ -27,8 +27,9 @@ from .responses_translator import (
     NativeRequest,
     NativeResult,
     NativeStream,
-    request_from_agency,
     native_result_to_agency,
+    native_stream_to_agency,
+    request_from_agency,
 )
 
 _RESPONSES_TYPE_PREFIX = "openai_responses_"
@@ -779,7 +780,7 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
 
     def _format_stream_to_agency(self, raw_stream):
         if isinstance(raw_stream, NativeStream):
-            yield from self._native_stream_to_agency(raw_stream)
+            yield from native_stream_to_agency(raw_stream)
             return
         indexes = _StreamBlockIndexes()
         events = 0
@@ -843,33 +844,6 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
                 f"responses stream ended without a terminal event after {events} event(s)",
                 details={"events": events},
             )
-
-    def _native_stream_to_agency(self, raw_stream):
-        events = []
-        body = {}
-        for data in raw_stream:
-            events.append(data)
-            if data.get("type") in {
-                "response.completed",
-                "response.incomplete",
-                "response.failed",
-                "error",
-            }:
-                body = data.get("response", {})
-        # EOF is native protocol state too. Some routers end an HTTP 200 SSE
-        # stream with an untyped error object and no completion event. Replay
-        # those events unchanged and let the CLI apply its stream retry policy;
-        # converting EOF to an HTTP error selects a different retry path.
-        result = native_result_to_agency(body, events)
-        for block in result["message"]["blocks"]:
-            yield {
-                "type": "block_delta",
-                "block_type": block["type"],
-                **{k: v for k, v in block.items() if k != "type"},
-            }
-        # Everything the result holds beyond its blocks rides on the usage
-        # item, whatever the native translation puts there.
-        yield {"type": "usage", **portable_content.remainder(result, "message")}
 
     @staticmethod
     def _final_deltas(response: dict, terminal_event_fields: dict):

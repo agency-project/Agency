@@ -31,7 +31,11 @@ from .anthropic_translator import (
 )
 from .message_store import CREDENTIAL_HEADER_NAMES, auxiliary_headers, split_request_envelope
 from .responses_translator import NATIVE_REQUEST as RESPONSES_NATIVE_REQUEST
-from .responses_translator import NativeStream, native_result_to_agency
+from .responses_translator import (
+    NativeStream,
+    native_result_to_agency,
+    native_stream_to_agency as responses_stream_to_agency,
+)
 from .responses_translator import request_from_agency as responses_request_from_agency
 
 _NATIVE_AUTH_HEADERS: "contextvars.ContextVar[dict[str, str] | None]" = contextvars.ContextVar(
@@ -357,24 +361,4 @@ class _NativeResponsesPassthroughBackend(_NativeHttpMixin, agllm):
         return url, headers
 
     def _format_stream_to_agency(self, raw_stream):
-        events = []
-        body = {}
-        for data in raw_stream:
-            events.append(data)
-            if data.get("type") in {
-                "response.completed",
-                "response.incomplete",
-                "response.failed",
-                "response.cancelled",
-                "error",
-            }:
-                if isinstance(data.get("response"), dict):
-                    body = data["response"]
-        result = native_result_to_agency(body, events)
-        for block in result["message"]["blocks"]:
-            yield {
-                "type": "block_delta",
-                "block_type": block["type"],
-                **{k: v for k, v in block.items() if k != "type"},
-            }
-        yield {"type": "usage", "usage": result["usage"], "stop_reason": result["stop_reason"]}
+        return responses_stream_to_agency(raw_stream)

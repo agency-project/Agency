@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 from .message_store import forwardable_headers, with_tool_schema
+from .portable_content import remainder
 
 NATIVE_REQUEST = "openai_responses_native_request"
 
@@ -97,6 +98,41 @@ def native_result_to_agency(body, events=None):
         "usage": usage,
         "stop_reason": reason,
     }
+
+
+_TERMINAL_EVENT_TYPES = frozenset(
+    {
+        "response.completed",
+        "response.incomplete",
+        "response.failed",
+        "response.cancelled",
+        "error",
+    }
+)
+
+
+def native_stream_to_agency(raw_stream):
+    """Translate raw Responses SSE event dicts into Agency block_delta and usage items."""
+    events = []
+    body = {}
+    for data in raw_stream:
+        events.append(data)
+        if isinstance(data, dict) and data.get("type") in _TERMINAL_EVENT_TYPES:
+            response = data.get("response")
+            if isinstance(response, dict):
+                body = response
+    # EOF is native protocol state too. Some routers end an HTTP 200 SSE
+    # stream with an untyped error object and no completion event. Replay
+    # those events unchanged and let the CLI apply its stream retry policy;
+    # converting EOF to an HTTP error selects a different retry path.
+    result = native_result_to_agency(body, events)
+    for block in result["message"]["blocks"]:
+        yield {
+            "type": "block_delta",
+            "block_type": block["type"],
+            **remainder(block, "type"),
+        }
+    yield {"type": "usage", **remainder(result, "message")}
 
 
 def request_to_agency(body, headers=None, query_params=None):
@@ -194,18 +230,17 @@ def request_to_agency(body, headers=None, query_params=None):
                             ],
                         }
                     )
+    consumed_locations = tuple(
+        k for k in ("instructions", "input") if isinstance(body.get(k), (str, list))
+    )
     native = {
-        "options": {
-            k: copy.deepcopy(v)
-            for k, v in body.items()
-            if k not in {"tools", "tool_choice", "stream"}
-            and not (k in {"instructions", "input"} and isinstance(v, (str, list)))
-        },
+        "options": copy.deepcopy(
+            remainder(body, "tools", "tool_choice", "stream", *consumed_locations)
+        ),
         "present": [
             k
             for k in ("instructions", "input", "tools", "tool_choice")
-            if k in body
-            and (k not in {"instructions", "input"} or isinstance(body[k], (str, list)))
+            if k in body and (k not in ("instructions", "input") or k in consumed_locations)
         ],
         "strings": [k for k in ("instructions", "input") if isinstance(body.get(k), str)],
         # Everything except credentials and transport-internal hop headers;
@@ -309,11 +344,7 @@ def response_fields(message):
     return None
 
 
-_BLOCK_TRANSIENT_KEYS = frozenset({"index", "ts_start", "ts_end"})
-
-
-def _normalize_visible_block(block: dict) -> dict:
-    return {k: v for k, v in block.items() if k not in _BLOCK_TRANSIENT_KEYS}
+_BLOCK_TRANSIENT_KEYS = ("index", "ts_start", "ts_end")
 
 
 def visible_blocks_unchanged(message: dict) -> bool:
@@ -332,9 +363,10 @@ def visible_blocks_unchanged(message: dict) -> bool:
     if not isinstance(orig_body, dict):
         return False
     blocks = message.get("blocks", [])
-    current = [_normalize_visible_block(b) for b in blocks if b.get("type") != "metadata"]
+    current = [remainder(b, *_BLOCK_TRANSIENT_KEYS) for b in blocks if b.get("type") != "metadata"]
     expected = [
-        _normalize_visible_block(b) for b in _output_items_to_agency_blocks(orig_body.get("output"))
+        remainder(b, *_BLOCK_TRANSIENT_KEYS)
+        for b in _output_items_to_agency_blocks(orig_body.get("output"))
     ]
     if not current and expected and len(blocks) == 1 and blocks[0].get("index") == 0:
         return True
