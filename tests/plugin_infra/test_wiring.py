@@ -377,6 +377,111 @@ def test_a_denied_exec_gets_no_environment_variables():
     assert admission["allowed"] is False and admission["env_overrides"] is None
 
 
+class SyscallGate(Plugin):
+    name = "syscall_gate"
+
+    def __init__(self, blocked_paths, syscalls=("unlink",), **kwargs):
+        super().__init__(**kwargs)
+        self.blocked_paths = blocked_paths
+        self.asked = []
+        self.bind(HookPoint.SYSCALL_ADMISSION, self.check, syscalls=syscalls)
+
+    def check(self, context):
+        self.asked.append(context.syscall.path)
+        if context.syscall.path in self.blocked_paths:
+            context.deny("this path is protected")
+
+
+def file_event(syscall="unlink", path="/work/a.txt"):
+    return agsyscallevent(
+        syscall=syscall, pid=5, tid=5, argv=None, envp=None, path=path, timestamp=0.0
+    )
+
+
+def test_a_plugin_can_deny_a_syscall_the_daemon_holds_until_the_host_answers():
+    gate = SyscallGate({"/work/secret.txt"})
+    recorder = Recorder(["syscall_call_admitted"])
+    server, _runtime = interaction_server([gate, recorder])
+    denied = server.admit_syscall(file_event(path="/work/secret.txt"), "key-1")
+    allowed = server.admit_syscall(file_event(path="/work/a.txt"), "key-2")
+    assert (denied["allowed"], denied["reason"]) == (False, "this path is protected")
+    assert allowed["allowed"] is True
+    assert [payload["path"] for _name, payload in recorder.seen] == ["/work/a.txt"]
+
+
+def test_a_syscall_the_daemon_does_not_hold_is_not_offered_to_admission_hooks():
+    gate = SyscallGate({"/work/secret.txt"})
+    server, _runtime = interaction_server([gate])
+    admission = server.admit_syscall(file_event(path="/work/secret.txt"))
+    assert admission["allowed"] is True
+    assert gate.asked == []
+
+
+def test_the_policy_decides_first_and_a_denied_syscall_never_reaches_the_plugins():
+    gate = SyscallGate(set())
+    server, _runtime = interaction_server([gate], policy=agpolicy(default_to_deny=True))
+    assert server.admit_syscall(file_event(), "key")["allowed"] is False
+    assert gate.asked == []
+
+
+def test_a_syscall_admission_hook_is_asked_only_about_the_syscalls_it_names():
+    gate = SyscallGate(set(), syscalls=("unlink",))
+    server, _runtime = interaction_server([gate])
+    server.admit_syscall(file_event("rename"), "key-1")
+    server.admit_syscall(file_event("unlink"), "key-2")
+    assert gate.asked == ["/work/a.txt"]
+
+
+def test_an_admitted_syscall_and_its_completion_are_published_with_the_outcome():
+    recorder = Recorder(["syscall_call_admitted", "syscall_call_completed"])
+    server, _runtime = interaction_server([recorder])
+    failed = server.admit_syscall(file_event("openat", "/work/missing.txt"))
+    worked = server.admit_syscall(file_event("openat", "/work/a.txt"))
+    unreported = server.admit_syscall(file_event("openat", "/work/b.txt"))
+    server.complete_syscall(failed["call_id"], return_value=-2, error="ENOENT")
+    server.complete_syscall(worked["call_id"], return_value=3)
+    server.complete_syscall(worked["call_id"], return_value=3)
+    server.complete_syscall(unreported["call_id"])
+    completed = [payload for name, payload in recorder.seen if name == "syscall_call_completed"]
+    assert [(p["path"], p["outcome"], p["return_value"], p["error"]) for p in completed] == [
+        ("/work/missing.txt", "failure", -2, "ENOENT"),
+        ("/work/a.txt", "success", 3, None),
+        ("/work/b.txt", "unknown", None, None),
+    ]
+    assert recorder.names().count("syscall_call_admitted") == 3
+    assert all(p["syscall"] == "openat" and p["pid"] == 5 for p in completed)
+
+
+def test_a_denied_syscall_publishes_no_events():
+    gate = SyscallGate({"/work/a.txt"})
+    recorder = Recorder(["syscall_call_admitted", "syscall_call_completed"])
+    server, _runtime = interaction_server([gate, recorder])
+    denied = server.admit_syscall(file_event(), "key")
+    server.complete_syscall(denied["call_id"], return_value=0)
+    assert recorder.seen == []
+
+
+def test_the_syscalls_plugins_name_join_the_ones_the_daemon_holds_at_harness_launch():
+    from agency.engine.engine import AgentEngine
+    from tests.engine.test_engine import _FakeAgent
+
+    seen = []
+    engine = AgentEngine(_FakeAgent())
+    engine._plugin_runtime = PluginRuntime(
+        [SyscallGate(set(), syscalls=("unlinkat", "rename"))], registry=PluginRegistry()
+    )
+    engine._host_server_manager = SimpleNamespace(
+        bind_attempt_token=lambda token: None, clear_attempt_token=lambda token: True
+    )
+    engine._sandbox_interaction_client = SimpleNamespace(
+        run_harness_attempt=lambda request: (
+            seen.append(request) or HarnessAttemptResult(ok=True, final_text="done")
+        )
+    )
+    engine._run_attempt(SimpleNamespace(system="system", user="user"), max_turns=1)
+    assert seen[0].syscall_hooked_names == ["rename", "unlinkat"]
+
+
 # -- engine ----------------------------------------------------------------------------------
 
 

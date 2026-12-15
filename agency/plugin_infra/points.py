@@ -33,6 +33,13 @@ class HookPoint(Enum):
     trigger says so. The plugin may replace its text. It runs before the LLM egress hooks of the
     same request, so those hooks see the result as the plugin left it."""
 
+    SYSCALL_ADMISSION = "syscall_admission"
+    """A syscall of a process in the sandbox reached admission, after the permission policy allowed
+    it. The plugin names the syscalls it gates. It may deny the syscall and cannot change it. The
+    daemon holds a syscall until the host answers only for the exec family, the syscalls the
+    policy hooks and the syscalls the plugins present at the harness launch name, so a denial
+    stops only those."""
+
     SANDBOX_ENGINE_START = "sandbox_engine_start"
     """The engine started a skill run, before the harness daemon launches. The plugin gets the
     sandbox and the engine's configuration and may set environment variables, run commands and

@@ -24,6 +24,7 @@ from .contexts import (
     RunHandle,
     SandboxEngineStartContext,
     SandboxExecContext,
+    SyscallAdmissionContext,
     ToolInputAdmissionContext,
     ToolInputRewriteContext,
     ToolOutputContext,
@@ -45,6 +46,8 @@ from .events import (
     PLUGIN_REPLACED,
     STEP_END,
     STEP_START,
+    SYSCALL_CALL_ADMITTED,
+    SYSCALL_CALL_COMPLETED,
     TOOL_CALL_ADMITTED,
     TOOL_CALL_COMPLETED,
     TURN_END,
@@ -788,6 +791,60 @@ class PluginRuntime:
             {"tool_name": tool_name, "call_id": call_id, "outcome": outcome},
         )
 
+    # -- syscall admission and syscall events -----------------------------------------
+
+    def admission_syscall_names(self) -> "list[str]":
+        """The syscalls the syscall admission hooks of the attached plugins name, sorted. The
+        engine has the harness daemon hold these syscalls until the host answers."""
+        return sorted(
+            {name for hook in self._hooks[HookPoint.SYSCALL_ADMISSION] for name in hook.syscalls}
+        )
+
+    def check_syscall_admission(self, syscall: Any) -> "tuple[bool, str | None]":
+        """Whether the admission hooks that name this syscall let it run after the policy allowed
+        it. The first denial wins. A hook that raises under ``ErrorPolicy.RAISE`` propagates."""
+        name = getattr(syscall, "syscall", None)
+        for hook in self._hooks[HookPoint.SYSCALL_ADMISSION]:
+            if name not in hook.syscalls:
+                continue
+            context = SyscallAdmissionContext(self.handle, hook.plugin, syscall)
+            started = time.monotonic()
+            if not self._invoke(hook, context):
+                continue
+            if context.denied:
+                self._record_applied(
+                    hook, context, started, syscall=name, denied=True, reason=context.reason
+                )
+                return False, context.reason or f"denied by plugin {hook.plugin.instance_name}"
+        return True, None
+
+    def syscall_call_admitted(self, syscall: str, call_id: str, attributes: dict) -> RunEvent:
+        return self.publish(
+            SYSCALL_CALL_ADMITTED.name,
+            {"syscall": syscall, "call_id": call_id, **_syscall_fields(attributes)},
+        )
+
+    def syscall_call_completed(
+        self,
+        syscall: str,
+        call_id: str,
+        outcome: str,
+        attributes: dict,
+        return_value: "int | None" = None,
+        error: "str | None" = None,
+    ) -> RunEvent:
+        return self.publish(
+            SYSCALL_CALL_COMPLETED.name,
+            {
+                "syscall": syscall,
+                "call_id": call_id,
+                "outcome": outcome,
+                "return_value": return_value,
+                "error": error,
+                **_syscall_fields(attributes),
+            },
+        )
+
     # -- sandbox environment --------------------------------------------------------
 
     def apply_sandbox_engine_start(self, sandbox: Any, agconfig: Any, skill: Any) -> None:
@@ -819,6 +876,13 @@ class PluginRuntime:
             context = SandboxExecContext(self.handle, hook.plugin, syscall, overrides)
             self._run(hook, context, program=getattr(syscall, "program", None))
         return dict(overrides) or None
+
+
+def _syscall_fields(attributes: dict) -> dict:
+    """The fields of a syscall's admission record that its events carry."""
+    return {
+        key: attributes.get(key) for key in ("pid", "path", "argv", "program", "address", "port")
+    }
 
 
 def _ordered(hooks: "list[Hook]", position: "dict[str, int]") -> "list[Hook]":

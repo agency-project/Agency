@@ -155,9 +155,13 @@ class HostInteractionServer:
         return result if isinstance(result, tuple) else (result, None)
 
     def check_syscall(
-        self, syscall: "agsyscallevent"
+        self, syscall: "agsyscallevent", *, hold: bool = False
     ) -> "tuple[bool, str | None, dict[str, str] | None, str | None, list[str] | None]":
         """Returns (allowed, reason, env_overrides, gpu_state, hidden_devices).
+
+        *hold* says the daemon holds the syscall until this answer arrives, so a plugin's
+        admission hook may deny it. For any other syscall the daemon lets the call run before
+        asking, and the plugin admission hooks are not asked.
 
         *gpu_state* is "granted" or "pending". *hidden_devices* lists the GPU device nodes
         the exec must not see (the nodes of every GPU not leased to it); None when the exec
@@ -177,6 +181,8 @@ class HostInteractionServer:
         gpu_state = None
         hidden_devices = None
         sandbox = self._sandbox
+        if allowed and hold and self._plugin_runtime is not None:
+            allowed, reason = self._plugin_runtime.check_syscall_admission(syscall)
         if allowed and self._plugin_runtime is not None:
             env_overrides = self._plugin_runtime.apply_sandbox_exec(syscall)
         if allowed and syscall.syscall in _GPU_GATED_SYSCALLS and sandbox is not None:
@@ -381,6 +387,15 @@ class HostInteractionServer:
         )
         if kind == "tool" and self._plugin_runtime is not None:
             self._plugin_runtime.tool_call_completed(name, call_id, outcome, end_ts - start_ts)
+        if kind == "syscall" and self._plugin_runtime is not None:
+            self._plugin_runtime.syscall_call_completed(
+                name,
+                call_id,
+                outcome,
+                attributes,
+                return_value=extra.get("return_value"),
+                error=extra.get("error"),
+            )
 
     def finalize_profile(self) -> None:
         """Retired attempts cannot finish later; retain unmatched starts explicitly."""
@@ -547,7 +562,7 @@ class HostInteractionServer:
                     del self._syscall_admissions[oldest]
         if first:
             try:
-                admission.result = self._admit_syscall(syscall, call_id)
+                admission.result = self._admit_syscall(syscall, call_id, hold=True)
             except BaseException:
                 with self._syscall_admissions_lock:
                     self._syscall_admissions.pop(idempotency_key, None)
@@ -560,26 +575,28 @@ class HostInteractionServer:
                 raise RuntimeError("the first attempt at this syscall admission failed")
         return dict(admission.result)
 
-    def _admit_syscall(self, syscall: "agsyscallevent", call_id: "str | None" = None) -> dict:
-        allowed, reason, env_overrides, gpu_state, hidden_devices = self.check_syscall(syscall)
-        call_id = self._record_admission(
-            "syscall",
-            syscall.syscall,
-            {
-                "syscall": syscall.syscall,
-                "pid": syscall.pid,
-                "path": syscall.path,
-                "argv": syscall.argv,
-                "program": syscall.program,
-                "address": syscall.address,
-                "port": syscall.port,
-                "env_overrides": env_overrides,
-                "hidden_gpu_devices": hidden_devices,
-            },
-            allowed,
-            reason,
-            call_id=call_id,
+    def _admit_syscall(
+        self, syscall: "agsyscallevent", call_id: "str | None" = None, *, hold: bool = False
+    ) -> dict:
+        allowed, reason, env_overrides, gpu_state, hidden_devices = self.check_syscall(
+            syscall, hold=hold
         )
+        attributes = {
+            "syscall": syscall.syscall,
+            "pid": syscall.pid,
+            "path": syscall.path,
+            "argv": syscall.argv,
+            "program": syscall.program,
+            "address": syscall.address,
+            "port": syscall.port,
+            "env_overrides": env_overrides,
+            "hidden_gpu_devices": hidden_devices,
+        }
+        call_id = self._record_admission(
+            "syscall", syscall.syscall, attributes, allowed, reason, call_id=call_id
+        )
+        if allowed and self._plugin_runtime is not None:
+            self._plugin_runtime.syscall_call_admitted(syscall.syscall, call_id, attributes)
         return {
             "allowed": allowed,
             "reason": reason,

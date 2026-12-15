@@ -50,6 +50,8 @@ def test_every_built_in_event_kind_is_registered_with_a_description():
             "turn_end",
             "tool_call_admitted",
             "tool_call_completed",
+            "syscall_call_admitted",
+            "syscall_call_completed",
             "metrics_sample",
             "plugin_applied",
             "plugin_error",

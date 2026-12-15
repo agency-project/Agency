@@ -19,11 +19,14 @@ Each hook point has its own context type, defined in [contexts.py](../../agency/
 | LLM ingress | In the LLM handler server, on a complete usable response before it is recorded and delivered. | Edit a copy of the response's blocks. |
 | Tool input rewrite | Right after the LLM ingress hooks, on each tool call of the response. | Rewrite the arguments of the call. |
 | Tool input admission | In the host interaction server, after the permission policy allowed a tool call. | Deny the call with a reason. |
+| Syscall admission | In the host interaction server, after the permission policy allowed a syscall that the handler names. | Deny the syscall with a reason. |
 | Sandbox engine start | In the engine, at the start of a run, before the harness daemon launches. | Set environment variables for the harness launch or for the whole sandbox, run commands and write files in the sandbox. |
 | Sandbox exec | In the host interaction server, when a process in the sandbox is admitted to exec. | Add environment variables to the new process. |
 | Event | When an event is published. | Observe it. |
 
 Tool input is changed in the model's response because every harness receives its tool calls from there. External CLI harnesses expose only allow and deny at their own tool hooks, so admission cannot change input.
+
+A syscall admission handler is declared with `syscall_admission(syscalls)` and runs only for the syscalls it names, which must be syscalls the ptrace supervisor traces. The harness daemon lets most syscalls run before the host answers and reports them to the host in the background, so a denial can stop only a syscall the daemon holds until the host answers. The daemon holds the exec family, the syscalls the permission policy hooks and the syscalls that the syscall admission handlers of the plugins present at the harness launch name. The engine passes the last group to the daemon at launch. The host asks the handlers only for held syscalls, so a plugin that joins a run after the harness launched is asked only about syscalls that were already held. The syscall events cover every admitted syscall, held or not.
 
 ## Events
 
@@ -35,6 +38,7 @@ Event kinds are registered by name with a description; publishing or referring t
 | `step_start`, `step_end` | A harness invocation starts and ends. |
 | `turn_start`, `turn_end` | A turn starts (the harness's request arrived) and ends (ok, error or cancelled). |
 | `tool_call_admitted`, `tool_call_completed` | A tool call passed admission, and an admitted call finished. |
+| `syscall_call_admitted`, `syscall_call_completed` | A syscall of a process in the sandbox passed admission, and an admitted syscall finished. The completion carries the outcome (success, failure or unknown), the return value and the error name. Both carry the syscall name, the call id, the pid and the path, argv, program, address and port the supervisor resolved. |
 | `metrics_sample` | The metrics were updated from a finished turn. |
 | `plugin_applied` | A handler ran and changed something: it reported or marked a change, or left a patch in the message store. Written to the agent's data log, with the patches it made (see [Records in the data log](#records-in-the-data-log)). |
 | `plugin_error` | A handler raised. Written to the agent's data log. |
@@ -176,7 +180,7 @@ The settings are in the plugin namespace of the [configuration](../api/configura
 
 The webui is a separate process. When an agent starts its control server it records a `plugin_server_started` event (the socket path and the token file path, never the token) in its own data log, and the webui reads the newest one. It uses the socket only if the token file is the one named after the socket and both belong to the webui's user and are owner-only; the token is read from its file for each request and never appears in a response. A socket that is gone means the server stopped; an agent that never recorded the event has no control server.
 
-[discovery.py](../../agency/plugin_infra/discovery.py) finds the plugins in a directory by reading the source with `ast`, without importing it: a top-level class that subclasses `Plugin` and sets its own `name`, with the file reference that loads it, its import reference when every directory is a package, the first paragraph of its description and the fields of its options dataclass. The webui lists these and adds a plugin only by one of these references, so a request to it never makes an agent load other code.
+[discovery.py](../../agency/plugin_infra/discovery.py) finds the plugins in a directory by reading the source with `ast`, without importing it. Only files whose names start with `plugin_` are read, so helper modules and test files that define plugin classes are not listed. In such a file, a plugin is a top-level class that subclasses `Plugin` and sets its own `name`, with the file reference that loads it, its import reference when every directory is a package, the first paragraph of its description and the fields of its options dataclass. The webui lists these and adds a plugin only by one of these references, so a request to it never makes an agent load other code.
 
 ## Sandbox environment
 

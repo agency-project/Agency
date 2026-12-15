@@ -21,6 +21,7 @@ from agency.plugin_infra import (
     observe_event,
     sandbox_engine_start,
     sandbox_exec,
+    syscall_admission,
     tool_input_admission,
     tool_input_rewrite,
     tool_output,
@@ -765,6 +766,151 @@ def test_tool_events_move_the_tool_counter_and_the_tool_seconds_metric():
     rt.tool_call_completed("bash", "id1", "success", duration_s=1.5)
     assert rt.state.counter("tool_calls") == 1
     assert rt.state.metric("tool_seconds_total") == 1.5
+
+
+# -- syscall admission ----------------------------------------------------------------------
+
+
+def test_a_syscall_admission_hook_runs_only_for_the_syscalls_it_names_and_can_deny():
+    class Guard(Plugin):
+        name = "guard"
+
+        @syscall_admission(("unlink", "unlinkat"))
+        def check(self, context):
+            context.deny("deletions are not allowed")
+
+    logger = FakeLogger()
+    rt = runtime(Guard(), data_logger=logger)
+    assert rt.check_syscall_admission(SimpleNamespace(syscall="unlink")) == (
+        False,
+        "deletions are not allowed",
+    )
+    assert rt.check_syscall_admission(SimpleNamespace(syscall="openat")) == (True, None)
+    (applied,) = logger.of("plugin_applied")
+    assert applied["point"] == "syscall_admission"
+    assert applied["details"]["denied"] is True and applied["details"]["syscall"] == "unlink"
+    assert runtime().check_syscall_admission(SimpleNamespace(syscall="unlink")) == (True, None)
+
+
+def test_the_first_syscall_denial_wins_and_a_hook_that_allows_leaves_the_next_to_decide():
+    class Allows(Plugin):
+        name = "allows"
+
+        @syscall_admission("unlink")
+        def check(self, context):
+            return None
+
+    class First(Plugin):
+        name = "first"
+
+        @syscall_admission("unlink")
+        def check(self, context):
+            context.deny("first says no")
+
+    class Second(Plugin):
+        name = "second"
+
+        @syscall_admission("unlink")
+        def check(self, context):
+            context.deny("second says no")
+
+    rt = runtime(Allows(), First(), Second())
+    assert rt.check_syscall_admission(SimpleNamespace(syscall="unlink")) == (False, "first says no")
+
+
+def test_a_syscall_admission_hook_that_raises_under_the_raise_policy_propagates():
+    class Strict(Plugin):
+        name = "strict"
+        error_policy = ErrorPolicy.RAISE
+
+        @syscall_admission("unlink")
+        def check(self, context):
+            raise RuntimeError("cannot decide")
+
+    with pytest.raises(RuntimeError, match="cannot decide"):
+        runtime(Strict()).check_syscall_admission(SimpleNamespace(syscall="unlink"))
+
+
+def test_the_runtime_lists_the_syscalls_its_admission_hooks_name():
+    class One(Plugin):
+        name = "one"
+
+        @syscall_admission(("unlinkat", "rename"))
+        def check(self, context):
+            return None
+
+    class Two(Plugin):
+        name = "two"
+
+        @syscall_admission("rename")
+        def check(self, context):
+            return None
+
+    assert runtime(One(), Two()).admission_syscall_names() == ["rename", "unlinkat"]
+    assert runtime().admission_syscall_names() == []
+
+
+@pytest.mark.parametrize("names", [(), "", ("unlink", ""), (3,)])
+def test_a_syscall_admission_hook_must_name_its_syscalls_as_non_empty_strings(names):
+    with pytest.raises(ValueError, match="syscall"):
+        syscall_admission(names)
+
+
+def test_a_syscall_admission_hook_bound_at_run_time_names_its_syscalls_too():
+    class Bound(Plugin):
+        name = "bound"
+
+        def attach(self, run):
+            self.bind(HookPoint.SYSCALL_ADMISSION, self.check, syscalls="unlink")
+
+        def check(self, context):
+            context.deny("bound says no")
+
+    plugin = Bound()
+    with pytest.raises(ValueError, match="syscall"):
+        plugin.bind(HookPoint.SYSCALL_ADMISSION, plugin.check)
+    rt = runtime(plugin)
+    rt.attach()
+    assert rt.check_syscall_admission(SimpleNamespace(syscall="unlink")) == (False, "bound says no")
+
+
+def test_syscall_events_carry_the_call_and_its_outcome():
+    seen = []
+
+    class Watcher(Plugin):
+        name = "watcher"
+
+        @observe_event("syscall_call_admitted")
+        def admitted(self, context):
+            seen.append((context.event.name, dict(context.event.payload)))
+
+        @observe_event("syscall_call_completed")
+        def completed(self, context):
+            seen.append((context.event.name, dict(context.event.payload)))
+
+    rt = runtime(Watcher())
+    attributes = {"pid": 7, "path": "/work/a.txt", "argv": None, "program": None, "port": None}
+    rt.syscall_call_admitted("openat", "call-1", attributes)
+    rt.syscall_call_completed(
+        "openat", "call-1", "failure", attributes, return_value=-2, error="ENOENT"
+    )
+    assert [name for name, _ in seen] == ["syscall_call_admitted", "syscall_call_completed"]
+    assert seen[0][1] == {
+        "syscall": "openat",
+        "call_id": "call-1",
+        "pid": 7,
+        "path": "/work/a.txt",
+        "argv": None,
+        "program": None,
+        "address": None,
+        "port": None,
+    }
+    assert seen[1][1]["outcome"] == "failure"
+    assert (seen[1][1]["return_value"], seen[1][1]["error"], seen[1][1]["path"]) == (
+        -2,
+        "ENOENT",
+        "/work/a.txt",
+    )
 
 
 # -- sandbox environment --------------------------------------------------------------------
