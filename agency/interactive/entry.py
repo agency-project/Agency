@@ -111,6 +111,8 @@ def build_config(arguments: Arguments):
     )
 
     config = agconfig()
+    # Set before the overrides, so an explicit --plugin.server_enabled=false wins.
+    config.plugin.server_enabled = True
     for override in arguments.overrides:
         apply_override(config, override)
     # Consumed here, so no child process (daemon, dashboard, the CLI and its

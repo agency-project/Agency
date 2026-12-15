@@ -95,6 +95,10 @@ reports each of its steps (loading the samples, writing the trace, writing the
 summaries) with the time each step took. A part that could not be stopped says so
 and why.
 
+A CLI session serves the plugin control API, so the dashboard's Plugins page can
+turn plugins on and off. Passing `--plugin.server_enabled=false` before the
+command turns the server off.
+
 A CLI session samples resources once per second. Setting
 `AGENCY_PROFILE_SAMPLE_HZ` before launching `agency` chooses another rate.
 

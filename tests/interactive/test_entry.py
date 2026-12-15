@@ -73,6 +73,15 @@ def test_config_is_the_overrides_with_cli_mode_on():
     assert config.tool.timeout_s is None
 
 
+def test_a_cli_session_serves_the_plugin_control_api_unless_told_not_to():
+    base = ["--llmconfig.model=m"]
+    assert entry.build_config(entry.parse_arguments([*base, "claude"])).plugin.server_enabled
+    switched_off = entry.build_config(
+        entry.parse_arguments([*base, "--plugin.server_enabled=false", "claude"])
+    )
+    assert switched_off.plugin.server_enabled is False
+
+
 def test_the_cli_arguments_reach_the_config_unchanged():
     config = entry.build_config(
         entry.parse_arguments(["--llmconfig.model=m", "codex", "exec", "--flag", "value"])

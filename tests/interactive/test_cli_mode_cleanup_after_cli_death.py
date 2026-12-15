@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import signal
 import socket
+import sqlite3
 import termios
 import uuid
 from pathlib import Path
@@ -118,6 +119,17 @@ class _Session:
         """Samples per second the profiler of the session's single run was configured with."""
         (summary_path,) = (self.home / ".local/share/agency/runs").glob("*/profiler/summary.json")
         return json.loads(summary_path.read_text())["sampling"]["configured_hz"]
+
+    def plugin_control_server_events(self) -> int:
+        """How many times the session's agent recorded starting its plugin control server."""
+        (database,) = (self.home / ".local/share/agency/runs").glob("*/logs/agent_*_data.sqlite3")
+        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+        try:
+            return connection.execute(
+                "SELECT COUNT(*) FROM events WHERE type = 'plugin_server_started'"
+            ).fetchone()[0]
+        finally:
+            connection.close()
 
     def gateway_token_files(self) -> "list[str]":
         """Files under the CLI homes Agency owns that still hold this session's
@@ -237,3 +249,9 @@ def test_the_sample_rate_variable_overrides_the_one_second_default_of_a_cli_sess
     monkeypatch.delenv("AGENCY_PROFILE_SAMPLE_HZ", raising=False)
     session.run_until_agency_exits(CLI_MODE_HARNESSES[0], "exit:0", AGENCY_PROFILE_SAMPLE_HZ="2")
     assert session.profiler_sample_rate() == 2.0
+
+
+def test_a_cli_session_starts_the_plugin_control_server_and_leaves_no_socket(session):
+    session.run_until_agency_exits(CLI_MODE_HARNESSES[0], "exit:0")
+    assert session.plugin_control_server_events() == 1
+    assert session.session_files_left_behind() == []
