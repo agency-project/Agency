@@ -321,7 +321,7 @@ class AnthropicRawSseStream:
                 self._client.close()
 
 
-def native_result_to_agency(raw_result: dict) -> dict:
+def native_result_to_agency(raw_result: dict, *, metadata_data=None) -> dict:
     """Convert a raw Anthropic Messages JSON response into Agency blocks."""
     blocks: "list[dict]" = []
     for idx, block in enumerate(raw_result.get("content") or []):
@@ -371,13 +371,24 @@ def native_result_to_agency(raw_result: dict) -> dict:
             "index": len(blocks),
             "usage": usage,
             "stop_reason": stop_reason,
-            "data": dict(raw_result),
+            "data": dict(raw_result) if metadata_data is None else metadata_data,
         }
     )
     return {
         "message": {"role": "assistant", "blocks": blocks},
         "usage": usage,
         "stop_reason": stop_reason,
+    }
+
+
+def _buffered_unknown_delta(buffered: dict, index: int) -> dict:
+    return {
+        **buffered["extra_fields"],
+        **remainder(buffered, "native_type", "start", "deltas", "extra_fields"),
+        "type": "block_delta",
+        "index": index,
+        "block_type": f"anthropic_{buffered['native_type']}",
+        "data": {"start": buffered["start"], "deltas": buffered["deltas"]},
     }
 
 
@@ -390,52 +401,78 @@ def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=N
     metadata_events: "list[dict]" = []
 
     for event_name, event in raw_stream:
+        if not isinstance(event, dict):
+            continue
         etype = event.get("type") or event_name
+        event_extra = remainder(
+            event, "type", "index", "content_block", "delta", "message", "usage"
+        )
         if etype == "message_start":
             metadata_events.append({"event": "message_start", "data": event})
             message = event.get("message") or {}
-            if isinstance(message.get("usage"), dict):
+            if isinstance(message, dict) and isinstance(message.get("usage"), dict):
                 _merge_anthropic_usage(usage_acc, message["usage"])
         elif etype == "content_block_start":
             index = int(event.get("index", 0))
             block = event.get("content_block") or {}
-            btype = block.get("type")
+            btype = block.get("type") if isinstance(block, dict) else None
             if btype == "text":
-                extra = block_fields_from_anthropic_wire(block, (), "type", "text", "citations")
-                if extra:
-                    yield {"type": "block_delta", "index": index, "block_type": "text", **extra}
-            elif btype == "thinking":
-                extra = block_fields_from_anthropic_wire(block, (), "type", "thinking", "signature")
+                extra = {
+                    **event_extra,
+                    **block_fields_from_anthropic_wire(block, (), "type", "text", "citations"),
+                }
                 if extra:
                     yield {
+                        **extra,
+                        "type": "block_delta",
+                        "index": index,
+                        "block_type": "text",
+                        "text": block.get("text", ""),
+                    }
+            elif btype == "thinking":
+                extra = {
+                    **event_extra,
+                    **block_fields_from_anthropic_wire(block, (), "type", "thinking", "signature"),
+                }
+                if extra:
+                    yield {
+                        **extra,
                         "type": "block_delta",
                         "index": index,
                         "block_type": "thinking",
-                        **extra,
+                        "text": block.get("thinking", ""),
+                        "signature": block.get("signature", ""),
                     }
             elif btype == "tool_use":
                 tool_blocks[index] = {
                     "id": block.get("id", ""),
                     "name": block.get("name", ""),
                     "json_parts": [],
-                    "extra": block_fields_from_anthropic_wire(
-                        block, _TOOL_USE_BLOCK_SLOTS, "type", "id", "name", "input"
-                    ),
+                    "extra_fields": {
+                        **event_extra,
+                        **block_fields_from_anthropic_wire(
+                            block, _TOOL_USE_BLOCK_SLOTS, "type", "id", "name", "input"
+                        ),
+                    },
                 }
             elif btype:
                 unknown_blocks[index] = {
                     "native_type": btype,
                     "start": dict(block),
                     "deltas": [],
+                    "extra_fields": dict(event_extra),
                 }
         elif etype == "content_block_delta":
             index = int(event.get("index", 0))
             delta = event.get("delta") or {}
-            kind = delta.get("type")
+            kind = delta.get("type") if isinstance(delta, dict) else None
             if index in unknown_blocks:
                 unknown_blocks[index]["deltas"].append(dict(delta))
+                unknown_blocks[index]["extra_fields"].update(event_extra)
             elif kind == "text_delta":
                 yield {
+                    **event_extra,
+                    **remainder(delta, "type", "text"),
                     "type": "block_delta",
                     "index": index,
                     "block_type": "text",
@@ -443,6 +480,8 @@ def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=N
                 }
             elif kind == "thinking_delta":
                 yield {
+                    **event_extra,
+                    **remainder(delta, "type", "thinking"),
                     "type": "block_delta",
                     "index": index,
                     "block_type": "thinking",
@@ -450,6 +489,8 @@ def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=N
                 }
             elif kind == "signature_delta":
                 yield {
+                    **event_extra,
+                    **remainder(delta, "type", "signature"),
                     "type": "block_delta",
                     "index": index,
                     "block_type": "thinking",
@@ -459,19 +500,28 @@ def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=N
                 block = tool_blocks.get(index)
                 if block is not None:
                     block["json_parts"].append(delta.get("partial_json") or "")
+                    block["extra_fields"].update(event_extra)
+                    block["extra_fields"].update(remainder(delta, "type", "partial_json"))
+                else:
+                    metadata_events.append({"event": "content_block_delta", "data": event})
             elif kind == "citations_delta":
                 yield {
+                    **event_extra,
+                    **remainder(delta, "type", "citation"),
                     "type": "block_delta",
                     "index": index,
                     "block_type": "text",
                     "citations": [delta.get("citation")],
                 }
+            else:
+                metadata_events.append({"event": "content_block_delta", "data": event})
         elif etype == "content_block_stop":
             index = int(event.get("index", 0))
             block = tool_blocks.pop(index, None)
             if block is not None:
                 yield {
-                    **block.get("extra", {}),
+                    **block["extra_fields"],
+                    **event_extra,
                     "type": "block_delta",
                     "index": index,
                     "block_type": "tool_use",
@@ -481,17 +531,13 @@ def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=N
                 }
             unknown = unknown_blocks.pop(index, None)
             if unknown is not None:
-                yield {
-                    "type": "block_delta",
-                    "index": index,
-                    "block_type": f"anthropic_{unknown['native_type']}",
-                    "data": {"start": unknown["start"], "deltas": unknown["deltas"]},
-                }
+                unknown["extra_fields"].update(event_extra)
+                yield _buffered_unknown_delta(unknown, index)
         elif etype == "message_delta":
             if isinstance(event.get("usage"), dict):
                 _merge_anthropic_usage(usage_acc, event["usage"])
             delta = event.get("delta") or {}
-            if delta.get("stop_reason") is not None:
+            if isinstance(delta, dict) and delta.get("stop_reason") is not None:
                 stop_reason = delta["stop_reason"]
             metadata_events.append({"event": "message_delta", "data": event})
         elif etype == "error":
@@ -501,8 +547,13 @@ def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=N
 
     for index in sorted(tool_blocks):
         block = tool_blocks[index]
+        print(
+            f"[agllm] WARNING: tool_use block {block['name']!r} "
+            f"(id={block['id']}) truncated mid-stream (likely hit max_tokens) "
+            f"— flushing partial arguments instead of dropping the call"
+        )
         yield {
-            **block.get("extra", {}),
+            **block["extra_fields"],
             "type": "block_delta",
             "index": index,
             "block_type": "tool_use",
@@ -511,13 +562,7 @@ def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=N
             "arguments": "".join(block["json_parts"]),
         }
     for index in sorted(unknown_blocks):
-        unknown = unknown_blocks[index]
-        yield {
-            "type": "block_delta",
-            "index": index,
-            "block_type": f"anthropic_{unknown['native_type']}",
-            "data": {"start": unknown["start"], "deltas": unknown["deltas"]},
-        }
+        yield _buffered_unknown_delta(unknown_blocks[index], index)
 
     usage = _anthropic_usage_from_raw(usage_acc)
     yield {
