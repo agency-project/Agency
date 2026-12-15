@@ -4,7 +4,7 @@ through the LLM handler server on a long scripted session."""
 from __future__ import annotations
 
 from plugins.cost_optimization._subtask_compaction_labels import SUMMARY_HEADER
-from plugins.cost_optimization.batched_tool_calls import CALLING_RULES
+from plugins.cost_optimization.plugin_batched_tool_calls import CALLING_RULES
 from plugins.cost_optimization.tests.test_mechanical_compaction import position_models
 from plugins.cost_optimization.tests.test_stack import (
     history,

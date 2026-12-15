@@ -25,14 +25,51 @@
 .plugin-card .plugin-error {grid-column:1 / 3;color:var(--red);font-size:12px}
 .log-toolbar {display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;font-size:12px}
 .log-toolbar label {display:flex;align-items:center;gap:6px}
-.log-entry {border:1px solid var(--line);border-radius:5px;margin:6px 0;background:var(--panel)}
-.log-entry summary {cursor:pointer;padding:8px 10px;display:grid;grid-template-columns:190px 150px 90px 1fr;gap:10px;font-size:12px;align-items:baseline}
-.log-entry summary .log-time {font-family:var(--font-mono);font-size:11px;color:var(--muted)}
-.log-entry summary .log-summary {overflow-wrap:anywhere}
-.log-entry.error {border-color:var(--red)}
-.log-entry .log-body {border-top:1px solid var(--line);padding:8px 10px;font-size:12px}
-.log-entry pre {font-size:11px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto;background:var(--bg);padding:8px;border-radius:5px;margin:6px 0}
+.log-table {width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px;border:1px solid var(--line);border-radius:var(--radius-surface)}
+.log-table th {position:sticky;top:-16px;z-index:1;background:var(--panel2);color:var(--text-secondary);font-weight:600;text-align:left;padding:9px 12px;border-bottom:1px solid var(--border-strong)}
+.log-table th:nth-child(1) {width:152px}
+.log-table th:nth-child(2) {width:19%}
+.log-table th:nth-child(3) {width:22%}
+.log-table th:nth-child(4) {width:15%}
+.log-table th:nth-child(5) {width:14%}
+.log-table th:nth-child(6) {width:104px}
+.log-table th:last-child, .log-row td:last-child {text-align:right}
+.log-row {cursor:pointer;background:var(--panel)}
+.log-row:hover {background:var(--surface-hover)}
+.log-row td {padding:8px 12px;border-bottom:1px solid var(--line);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
+.log-row td:nth-child(1), .log-row td:nth-child(4), .log-row td:nth-child(5), .log-row td:nth-child(6) {font-family:var(--font-mono);font-size:11px}
+.log-row td:nth-child(1) {color:var(--muted)}
+.log-row td:nth-child(6) {color:var(--text-secondary)}
+.log-row.error td:nth-child(5) {color:var(--red)}
+.log-toggle {display:inline-block;width:18px;margin:0 4px 0 -4px;padding:0;border:0;background:none;color:var(--muted);font-size:11px;line-height:1;cursor:pointer}
+.log-detail td {padding:0;border-bottom:1px solid var(--line);background:var(--bg)}
+.log-detail .log-body {padding:10px 12px 12px;font-size:12px}
+.log-detail pre {font-size:11px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto;background:var(--panel2);padding:8px;border-radius:5px;margin:0 0 10px}
+.log-detail details summary {cursor:pointer;color:var(--text-secondary);margin-bottom:6px}
+.log-row.arrived {animation:log-arrived 2.4s ease-out}
+@keyframes log-arrived {from {background:color-mix(in srgb,var(--blue) 28%,var(--panel))} to {background:var(--panel)}}
+@media(prefers-reduced-motion:reduce) {.log-row.arrived {animation:none}}
+.diff {border:1px solid var(--line);border-radius:var(--radius-surface);margin:0 0 10px;overflow:hidden;background:var(--bg)}
+.diff-head {display:flex;justify-content:space-between;align-items:center;gap:12px;padding:7px 12px;background:var(--panel2);border-bottom:1px solid var(--line);font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)}
+.diff-stat b {font-weight:600}
+.diff-stat .added {color:var(--green)}
+.diff-stat .removed {color:var(--red)}
+.diff-table {width:100%;border-collapse:collapse;table-layout:fixed;font-family:var(--font-mono);font-size:12px;line-height:1.5}
+.diff-table td {padding:0 8px;vertical-align:top}
+.diff-number-column {width:52px}
+.diff-sign-column {width:22px}
+.diff-number {text-align:right;color:var(--muted);user-select:none;font-size:11px;padding-right:10px}
+.diff-sign {text-align:center;color:var(--muted);user-select:none}
+.diff-code {white-space:pre-wrap;overflow-wrap:anywhere}
+.diff-hunk td {background:color-mix(in srgb,var(--blue) 12%,var(--bg));color:var(--blue);padding:3px 12px;font-size:11px}
+.diff-line.add td {background:color-mix(in srgb,var(--green) 13%,var(--bg))}
+.diff-line.add .diff-number, .diff-line.add .diff-sign {background:color-mix(in srgb,var(--green) 22%,var(--bg));color:var(--green)}
+.diff-line.remove td {background:color-mix(in srgb,var(--red) 13%,var(--bg))}
+.diff-line.remove .diff-number, .diff-line.remove .diff-sign {background:color-mix(in srgb,var(--red) 22%,var(--bg));color:var(--red)}
+.diff-line.add mark {background:color-mix(in srgb,var(--green) 38%,var(--bg));color:inherit;border-radius:2px}
+.diff-line.remove mark {background:color-mix(in srgb,var(--red) 38%,var(--bg));color:inherit;border-radius:2px}
+.diff-note {margin:0;padding:10px 12px;color:var(--muted);font-size:12px}
 .log-pager {display:flex;gap:8px;align-items:center;margin-top:10px;font-size:12px;color:var(--muted)}
 .plugins-workspace a {color:var(--blue)}
-@media(max-width:1050px) {.plugins-selection {grid-template-columns:1fr 1fr;padding:12px}#plugins-content {padding:12px}.plugins-tabs {padding:8px 12px}.log-entry summary {display:block}}
+@media(max-width:1050px) {.plugins-selection {grid-template-columns:1fr 1fr;padding:12px}#plugins-content {padding:12px}.plugins-tabs {padding:8px 12px}}
 @media(max-width:720px) {.plugins-selection {grid-template-columns:1fr}.plugin-card {grid-template-columns:1fr}.plugin-switch {grid-column:1;grid-row:auto}}

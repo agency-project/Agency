@@ -12,15 +12,15 @@ import pytest
 
 from agency.llm.message_store import split_request_envelope
 from plugins.cost_optimization._filesystem_metadata_index_builder import describe_index
-from plugins.cost_optimization.batched_tool_calls import CALLING_RULES, BatchedToolCalls
-from plugins.cost_optimization.filesystem_metadata_index import FilesystemMetadataIndex
-from plugins.cost_optimization.mechanical_compaction import (
+from plugins.cost_optimization.plugin_batched_tool_calls import CALLING_RULES, BatchedToolCalls
+from plugins.cost_optimization.plugin_filesystem_metadata_index import FilesystemMetadataIndex
+from plugins.cost_optimization.plugin_mechanical_compaction import (
     MechanicalCompaction,
     MechanicalCompactionOptions,
 )
-from plugins.cost_optimization.subtask_compaction import SubtaskCompaction
+from plugins.cost_optimization.plugin_subtask_compaction import SubtaskCompaction
 from plugins.cost_optimization._subtask_compaction_labels import SUMMARY_HEADER
-from plugins.cost_optimization.tool_output_compaction import POINTER, ToolOutputCompaction
+from plugins.cost_optimization.plugin_tool_output_compaction import POINTER, ToolOutputCompaction
 from plugins.cost_optimization.tests.test_mechanical_compaction import constant_models
 from tests.plugins.end_to_end.real_run import FINAL_ANSWER, logged_events
 from plugins.cost_optimization.tests.end_to_end.real_run_cost_optimization import (

@@ -11,7 +11,7 @@ import pytest
 from agency.llm.message_store import split_request_envelope
 from agency.plugin_infra import Plugin, PluginRegistry, PluginRuntime, load_plugin_type, tool_output
 from plugins.cost_optimization._subtask_compaction_labels import SUMMARY_HEADER
-from plugins.cost_optimization.subtask_compaction import (
+from plugins.cost_optimization.plugin_subtask_compaction import (
     BOUNDARY_KEYS,
     SUBTASK_COMPACTION_EVENT,
     SubtaskCompaction,
@@ -489,15 +489,19 @@ def test_options_are_checked_when_the_plugin_is_built(options, message):
 
 def test_the_plugin_is_found_by_import_reference_and_by_file_reference():
     by_import = PluginRegistry().create(
-        "plugins.cost_optimization.subtask_compaction:SubtaskCompaction"
+        "plugins.cost_optimization.plugin_subtask_compaction:SubtaskCompaction"
     )
-    by_file = load_plugin_type("plugins/cost_optimization/subtask_compaction.py:SubtaskCompaction")
+    by_file = load_plugin_type(
+        "plugins/cost_optimization/plugin_subtask_compaction.py:SubtaskCompaction"
+    )
     assert type(by_import) is SubtaskCompaction
     assert by_file.__name__ == "SubtaskCompaction" and by_file.name == PLUGIN_NAME
 
 
 def test_a_plugin_loaded_by_file_reference_compacts_like_the_imported_one():
-    by_file = load_plugin_type("plugins/cost_optimization/subtask_compaction.py:SubtaskCompaction")
+    by_file = load_plugin_type(
+        "plugins/cost_optimization/plugin_subtask_compaction.py:SubtaskCompaction"
+    )
     registry = PluginRegistry()
     server, _ = server_with([[]])
     backend = RecordingBackend([GOOD_TOOL])

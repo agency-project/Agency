@@ -1,7 +1,8 @@
 """Find the plugins in a directory by reading their source, never by importing it.
 
-A plugin is a top-level class that subclasses ``Plugin`` (directly, or through another plugin class
-of the same file) and gives itself, in its own body, a ``name`` string. A module or class whose name starts with an
+Only a file whose name starts with ``plugin_`` is read. A plugin is a top-level class in such a file
+that subclasses ``Plugin`` (directly, or through another plugin class of the same file) and gives
+itself, in its own body, a ``name`` string. A module, directory or class whose name starts with an
 underscore is private and is not listed. Each plugin comes with the references that load it, its
 option fields as its options dataclass declares them, and the first paragraph of its description.
 """
@@ -17,6 +18,7 @@ from pathlib import Path
 
 PLUGINS_DIRECTORY_ENVIRONMENT_VARIABLE = "AGENCY_PLUGINS_DIRECTORY"
 SUMMARY_MAXIMUM_CHARACTERS = 400
+PLUGIN_FILE_PREFIX = "plugin_"
 
 
 @dataclass(frozen=True)
@@ -232,6 +234,8 @@ def discover_plugins(directory: "str | Path | None" = None) -> "list[DiscoveredP
     plugins: "list[DiscoveredPlugin]" = []
     for file in sorted(root.rglob("*.py")):
         relative = file.relative_to(root)
+        if not file.name.startswith(PLUGIN_FILE_PREFIX):
+            continue
         if any(_is_private(part) for part in relative.parts):
             continue
         plugins.extend(_plugins_of_file(root, file))

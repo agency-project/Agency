@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-import plugins.cost_optimization.tool_output_compaction as plugin_module
+import plugins.cost_optimization.plugin_tool_output_compaction as plugin_module
 from agency.llm.message_store import split_request_envelope, with_tool_schema
 from agency.plugin_infra import PluginRegistry, PluginRuntime, load_plugin_type
 from plugins.cost_optimization._tool_output_compaction import (
@@ -22,7 +22,7 @@ from plugins.cost_optimization._tool_output_compaction import (
     classify,
     compact_text,
 )
-from plugins.cost_optimization.tool_output_compaction import (
+from plugins.cost_optimization.plugin_tool_output_compaction import (
     POINTERS_KEY,
     ToolOutputCompaction,
     ToolOutputCompactionOptions,
@@ -738,10 +738,10 @@ def test_options_are_checked_when_the_plugin_is_built():
 
 def test_the_plugin_is_found_by_import_reference_and_by_file_reference():
     by_import = PluginRegistry().create(
-        "plugins.cost_optimization.tool_output_compaction:ToolOutputCompaction"
+        "plugins.cost_optimization.plugin_tool_output_compaction:ToolOutputCompaction"
     )
     by_file = load_plugin_type(
-        "plugins/cost_optimization/tool_output_compaction.py:ToolOutputCompaction"
+        "plugins/cost_optimization/plugin_tool_output_compaction.py:ToolOutputCompaction"
     )
     assert type(by_import) is ToolOutputCompaction
     assert by_file.__name__ == "ToolOutputCompaction" and by_file.name == "tool_output_compaction"

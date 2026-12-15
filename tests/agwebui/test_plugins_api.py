@@ -59,7 +59,7 @@ class Other(Plugin):
 def plugins_directory(tmp_path):
     directory = tmp_path / "available_plugins"
     directory.mkdir()
-    (directory / "tagging.py").write_text(PLUGIN_FILE_SOURCE)
+    (directory / "plugin_tagging.py").write_text(PLUGIN_FILE_SOURCE)
     return directory
 
 
@@ -107,7 +107,7 @@ def url(ag, suffix=""):
 
 
 def tagger_reference(plugins_directory):
-    return f"{(plugins_directory / 'tagging.py').resolve()}:Tagger"
+    return f"{(plugins_directory / 'plugin_tagging.py').resolve()}:Tagger"
 
 
 def names_on(client, ag):
@@ -451,6 +451,81 @@ def test_logs_are_paged_by_a_cursor(client, logged):
             break
     assert pages == 3 and len(seen) == 8 and len(set(seen)) == 8
     assert seen == sorted(seen, reverse=True)
+
+
+def store_block(ag, digest, payload):
+    import sqlite3
+
+    connection = sqlite3.connect(str(ag.data_logger.db_path))
+    try:
+        connection.execute(
+            "INSERT INTO message_block_lookup (hash, payload, timestamp) VALUES (?, ?, ?)",
+            (digest, json.dumps(payload), 0.0),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_a_row_with_patches_carries_a_diff_of_each_patch(client, served_agent):
+    store_block(served_agent, "before", {"role": "tool", "type": "tool_result", "text": "a  \nb"})
+    store_block(served_agent, "after", {"role": "tool", "type": "tool_result", "text": "a\nb"})
+    record(
+        served_agent,
+        "plugin_applied",
+        {
+            "plugin": "alpha",
+            "patches": [
+                {"original_block_hash": "before", "replacement_block_hashes": ["after"]},
+                {"original_block_hash": "before", "replacement_block_hashes": ["missing"]},
+            ],
+            "patch_count": 2,
+        },
+    )
+    record(served_agent, "plugin_added", {"plugin": "alpha", "plugin_type": "T", "position": 0})
+    served_agent.data_logger.flush()
+    added, applied = client.get(url(served_agent, "/logs")).json()["entries"]
+    assert "diffs" not in added
+    first, second = applied["diffs"]
+    assert (first["added"], first["removed"], first["block_type"]) == (1, 1, "tool_result")
+    assert "unavailable" in second
+
+
+def test_only_rows_newer_than_the_after_row_are_returned(client, logged):
+    everything = client.get(url(logged, "/logs")).json()["entries"]
+    newest_first_ids = [entry["id"] for entry in everything]
+    after = newest_first_ids[3]
+    newer = client.get(url(logged, "/logs"), params={"after": after}).json()
+    assert [entry["id"] for entry in newer["entries"]] == newest_first_ids[:3]
+    assert newer["next_before"] is None
+    assert (
+        client.get(url(logged, "/logs"), params={"after": newest_first_ids[0]}).json()["entries"]
+        == []
+    )
+
+
+def test_rows_recorded_after_a_page_was_read_are_what_the_after_parameter_brings(client, logged):
+    newest = client.get(url(logged, "/logs"), params={"limit": 1}).json()["entries"][0]["id"]
+    record(logged, "plugin_applied", {"plugin": "gamma", "point": "llm_egress"})
+    record(logged, "plugin_error", {"plugin": "gamma.handler", "error": "late"})
+    logged.data_logger.flush()
+    page = client.get(url(logged, "/logs"), params={"after": newest}).json()
+    assert [(entry["type"], entry["plugin"]) for entry in page["entries"]] == [
+        ("plugin_error", "gamma"),
+        ("plugin_applied", "gamma"),
+    ]
+    assert "gamma" in page["plugins"]
+    only_alpha = client.get(
+        url(logged, "/logs"), params={"after": newest, "plugin": "alpha"}
+    ).json()
+    assert only_alpha["entries"] == []
+
+
+def test_more_new_rows_than_a_page_hold_are_reported_with_a_cursor(client, logged):
+    oldest = client.get(url(logged, "/logs")).json()["entries"][-1]["id"]
+    page = client.get(url(logged, "/logs"), params={"after": oldest, "limit": 3}).json()
+    assert len(page["entries"]) == 3
+    assert page["next_before"] == page["entries"][-1]["id"]
 
 
 def test_a_very_large_patch_list_keeps_its_first_patches_and_says_how_many_were_left_out(

@@ -25,6 +25,8 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
+from .plugin_diffs import patch_diffs
+
 CONTROL_SERVER_TOKEN_HEADER = "X-Agency-Plugin-Token"
 CONTROL_SERVER_EVENT = "plugin_server_started"
 LOG_EVENT_TYPES = (
@@ -280,9 +282,12 @@ def plugin_logs(
     plugin: "str | None" = None,
     limit: int = DEFAULT_LOG_PAGE_SIZE,
     before: "str | None" = None,
+    after: "str | None" = None,
 ) -> dict:
     """A page of plugin log rows of one agent, newest first. *plugin* keeps only that plugin
-    instance's rows; *before* is the ``next_before`` of the page before."""
+    instance's rows; *before* is the ``next_before`` of the page before; *after* keeps only the
+    rows newer than that row id, so a page that is already shown can be brought up to date. A
+    ``plugin_applied`` row that lists patches also carries ``diffs``, one line diff per patch."""
     limit = max(1, min(int(limit), MAXIMUM_LOG_PAGE_SIZE))
     if not Path(database).is_file():
         return {"entries": [], "next_before": None, "plugins": []}
@@ -292,8 +297,9 @@ def plugin_logs(
         rows = connection.execute(
             f"SELECT id, type, timestamp, payload FROM events WHERE type IN ({marks}) "
             + ("AND id < ? " if before else "")
+            + ("AND id > ? " if after else "")
             + "ORDER BY id DESC",
-            (*LOG_EVENT_TYPES, *((before,) if before else ())),
+            (*LOG_EVENT_TYPES, *((before,) if before else ()), *((after,) if after else ())),
         )
         entries: "list[dict]" = []
         more = False
@@ -310,15 +316,17 @@ def plugin_logs(
             if len(entries) == limit:
                 more = True
                 break
-            entries.append(
-                {
-                    "id": row_id,
-                    "type": row_type,
-                    "timestamp": timestamp,
-                    "plugin": _instance_of(row_type, who),
-                    "payload": _bounded(payload),
-                }
-            )
+            entry = {
+                "id": row_id,
+                "type": row_type,
+                "timestamp": timestamp,
+                "plugin": _instance_of(row_type, who),
+                "payload": _bounded(payload),
+            }
+            patches = payload.get("patches")
+            if row_type == "plugin_applied" and isinstance(patches, list) and patches:
+                entry["diffs"] = patch_diffs(connection, patches[:KEPT_PATCHES_OF_LARGE_ENTRY])
+            entries.append(entry)
         seen = {
             _instance_of(row_type, who)
             for row_type, who in connection.execute(
@@ -477,12 +485,18 @@ def create_router(
         plugin: "str | None" = None,
         limit: int = DEFAULT_LOG_PAGE_SIZE,
         before: "str | None" = None,
+        after: "str | None" = None,
     ) -> JSONResponse:
         database = database_of(agname)
         if database is None:
             return unknown_agent(agname)
         page = await asyncio.to_thread(
-            plugin_logs, database, plugin=plugin or None, limit=limit, before=before or None
+            plugin_logs,
+            database,
+            plugin=plugin or None,
+            limit=limit,
+            before=before or None,
+            after=after or None,
         )
         return JSONResponse({"agname": agname, **page})
 

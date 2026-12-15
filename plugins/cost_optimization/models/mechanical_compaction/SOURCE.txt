@@ -1,4 +1,4 @@
-Trained models and table for the mechanical compaction plugin (plugins/cost_optimization/mechanical_compaction.py).
+Trained models and table for the mechanical compaction plugin (plugins/cost_optimization/plugin_mechanical_compaction.py).
 
 Origin: /home/cakeng/agency/agency_mlsys/projects/cost_optimization/mechanical_compaction/
 mlsys commit: 23b40f115d6cbccd121552fbc5f1aa71a64edcf5

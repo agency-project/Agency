@@ -6,7 +6,7 @@ import pytest
 
 from agency.llm.message_store import split_request_envelope, with_tool_schema
 from agency.plugin_infra import Plugin, PluginRegistry, PluginRuntime, load_plugin_type
-from plugins.cost_optimization.batched_tool_calls import (
+from plugins.cost_optimization.plugin_batched_tool_calls import (
     CALLING_RULES,
     BatchedToolCalls,
     BatchedToolCallsOptions,
@@ -301,9 +301,11 @@ def test_options_are_checked_when_the_plugin_is_built():
 
 def test_the_plugin_is_found_by_import_reference_and_by_file_reference():
     by_import = PluginRegistry().create(
-        "plugins.cost_optimization.batched_tool_calls:BatchedToolCalls"
+        "plugins.cost_optimization.plugin_batched_tool_calls:BatchedToolCalls"
     )
-    by_file = load_plugin_type("plugins/cost_optimization/batched_tool_calls.py:BatchedToolCalls")
+    by_file = load_plugin_type(
+        "plugins/cost_optimization/plugin_batched_tool_calls.py:BatchedToolCalls"
+    )
     assert type(by_import) is BatchedToolCalls
     assert by_file.__name__ == "BatchedToolCalls" and by_file.name == "batched_tool_calls"
     assert issubclass(by_file, Plugin)

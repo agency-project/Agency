@@ -24,7 +24,7 @@ from plugins.cost_optimization._mechanical_compaction_text_features import (
     view_rows,
     window_line_features,
 )
-from plugins.cost_optimization.mechanical_compaction import (
+from plugins.cost_optimization.plugin_mechanical_compaction import (
     DEFAULT_PRICE_TABLE,
     MechanicalCompaction,
     MechanicalCompactionOptions,
@@ -262,7 +262,7 @@ def test_the_plugin_is_registered_by_its_import_reference():
     from agency.plugin_infra import load_plugin_type
 
     plugin_type = load_plugin_type(
-        "plugins.cost_optimization.mechanical_compaction:MechanicalCompaction"
+        "plugins.cost_optimization.plugin_mechanical_compaction:MechanicalCompaction"
     )
     assert plugin_type is MechanicalCompaction and plugin_type.name == "mechanical_compaction"
 
