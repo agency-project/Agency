@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict
 
 from ...plugin_infra import PluginNameConflictError, PluginReferenceError, UnknownPluginError
 from ...utils.agutil import UDS_SUN_PATH_MAX, _agency_run_dir
+from ...utils.serialized_server_construction import build_uvicorn_config
 from .controller import NoActiveRunError
 
 if TYPE_CHECKING:
@@ -236,7 +237,7 @@ class HostPluginServer:
                     "an explicit plugin socket path serves one agent"
                 )
             server = uvicorn.Server(
-                uvicorn.Config(self.build_app(), uds=self._uds_path, log_level="warning")
+                build_uvicorn_config(self.build_app(), uds=self._uds_path, log_level="warning")
             )
             thread = threading.Thread(target=server.run, daemon=True, name="host-plugin-server")
             self._server, self._thread = server, thread
