@@ -6,22 +6,18 @@ import json
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agency.configs.agconfig import agconfig, agentconfig, dataloggerconfig, llmconfig
-from agency.engine.host_servers.llm_handler_server import LlmHandlerServer
 from agency.harness.adapters.base import AdapterRuntime
 from agency.harness.adapters.codex import CodexAdapter
-from agency.harness.clients.host_services_client import HostServicesClient
 from agency.harness.native_auth import (
     AGENCY_NATIVE_TOKEN_HEADER,
     CODEX_NATIVE_PROVIDER_NAME,
     NATIVE_PROVIDER,
 )
-from agency.llm.usage_tracker import LlmUsageTracker
-from tests.native_host import start_uds_host, stop_uds_host
-from agency.observability.agdatalogger import agDataLogger
+from tests.native_host import native_stack
+from agency.observability.agdatalogger import read_llm_exchanges
 
 
 def test_codex_native_cli_mode_overlay_uses_agency_native_without_model_or_catalog(
@@ -75,9 +71,6 @@ def test_codex_native_end_to_end_responses_http_sse_and_models_discovery(
         agentconfig(harness="codex", cli_mode=True),
         dataloggerconfig(db_path=str(tmp_path / "codex_e2e.db")),
     )
-    logger = agDataLogger(cfg, default_name="codex-e2e")
-    logger.start()
-    server = LlmHandlerServer(cfg, logger, LlmUsageTracker())
 
     upstream_calls: list[dict] = []
 
@@ -131,27 +124,6 @@ def test_codex_native_end_to_end_responses_http_sse_and_models_discovery(
             headers=resp_headers,
         )
 
-    monkeypatch.setattr(
-        server._backend,
-        "_client",
-        lambda _url: httpx.Client(transport=httpx.MockTransport(upstream_handler)),
-    )
-    monkeypatch.setattr(
-        server._backend,
-        "_aux_client",
-        lambda _url: httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler)),
-    )
-
-    uds_path = tmp_path / "host.sock"
-    uv, thread = start_uds_host(uds_path, server, attempt_token="attempt-codex")
-    router = HostServicesClient(str(uds_path))
-    router.register_attempt_token("attempt-codex", local_token="local-codex-tok")
-
-    adapter = CodexAdapter(cfg)
-    app = FastAPI()
-    adapter.register(app, router)
-    cli_client = TestClient(app)
-
     cli_headers = {
         "Authorization": "Bearer synth-chatgpt-jwt",
         "ChatGPT-Account-Id": "acct_synth_plus_001",
@@ -164,7 +136,14 @@ def test_codex_native_end_to_end_responses_http_sse_and_models_discovery(
         ],
     }
 
-    try:
+    with native_stack(
+        cfg,
+        tmp_path,
+        attempt_token="attempt-codex",
+        local_token="local-codex-tok",
+        upstream=upstream_handler,
+    ) as stack:
+        cli_client = TestClient(stack.app)
         # Signed-out `codex exec` (x-agency-token without Authorization) is rejected with 401.
         assert (
             cli_client.post(
@@ -211,8 +190,13 @@ def test_codex_native_end_to_end_responses_http_sse_and_models_discovery(
         assert r_json.headers.get("x-codex-usage-remaining") == "75"
         assert r_json.json()["id"] == "resp_json_1"
         assert upstream_calls[-1]["headers"]["chatgpt-account-id"] == "acct_synth_plus_001"
-    finally:
-        router.close()
-        server.stop()
-        stop_uds_host(uv, thread)
-        logger.stop()
+
+        # The upstream response names no model: the logged turn records the requested one.
+        stack.logger.stop()
+        models = [
+            block["model"]
+            for exchange in read_llm_exchanges(str(tmp_path / "codex_e2e.db"))
+            for block in exchange["response"]
+            if block["type"] == "metadata"
+        ]
+        assert models == ["gpt-6.2-sol", "gpt-6.2-sol"]

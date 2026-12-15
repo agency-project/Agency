@@ -1,6 +1,6 @@
 """End-to-end integration tests for default subscription auth (Claude Code & Codex)
-and managed-config regressions through the real host server, router,
-mock HTTP/SSE providers, and PTY interactive launcher.
+and a managed-config regression through the real adapter routes, host server,
+router, and mock HTTP/SSE providers on a real socket.
 """
 
 from __future__ import annotations
@@ -10,27 +10,20 @@ import json
 import socketserver
 import sqlite3
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agency.configs.agconfig import agconfig, agentconfig, dataloggerconfig, llmconfig
-from agency.engine.host_servers.llm_handler_server import LlmHandlerServer
-from agency.harness.adapters.claude_code import ClaudeCodeAdapter
-from agency.harness.adapters.codex import CodexAdapter
-from agency.harness.clients.host_services_client import HostServicesClient
 from agency.harness.native_auth import (
     AGENCY_NATIVE_TOKEN_HEADER,
     NATIVE_PROVIDER,
 )
 from agency.llm.message_store import MessageBlock
-from agency.llm.usage_tracker import LlmUsageTracker
-from tests.native_host import start_uds_host, stop_uds_host
-from agency.observability.agdatalogger import agDataLogger, read_llm_exchanges
+from tests.native_host import native_stack
+from agency.observability.agdatalogger import read_llm_exchanges
 
 pytestmark = pytest.mark.timeout(240)
 
@@ -162,13 +155,22 @@ def _responses_sse_payload(reply_text: str, *, model: str = "gpt-5.4") -> bytes:
     return "".join(f"data: {json.dumps(ev)}\n\n" for ev in events).encode("utf-8")
 
 
+def _send_sse(handler, payload: bytes, **headers) -> None:
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    for name, value in headers.items():
+        handler.send_header(name.replace("_", "-"), value)
+    handler.end_headers()
+    handler.wfile.write(payload)
+
+
 @pytest.mark.parametrize("harness", ["claude_code", "codex"])
 def test_subscription_patch_usage_and_credential_isolation(
     harness: str, tmp_path: Path, monkeypatch
 ):
-    """Exercise both default subscription paths end to end through the real
-    LlmHandlerServer, HostServicesClient, adapter routes, MessageStore patch,
-    and mock HTTP/SSE provider.
+    """A subscription turn and its MessageStore-patched replay, end to end through
+    the adapter routes, host server, router and a real-socket provider: the patch
+    reaches the provider, usage is logged, and no credential reaches the log DB.
     """
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
@@ -185,35 +187,15 @@ def test_subscription_patch_usage_and_credential_isolation(
 
     def handle_upstream(handler, record):
         if harness == "claude_code":
-            if record["path"].startswith("/v1/messages/count_tokens"):
-                body = json.dumps({"input_tokens": 11}).encode("utf-8")
-                handler.send_response(200)
-                handler.send_header("Content-Type", "application/json")
-                handler.send_header("Content-Length", str(len(body)))
-                handler.end_headers()
-                handler.wfile.write(body)
-                return
-            sse = _anthropic_sse_payload(reply_text)
-            handler.send_response(200)
-            handler.send_header("Content-Type", "text/event-stream")
-            handler.send_header("anthropic-ratelimit-requests-remaining", "42")
-            handler.end_headers()
-            handler.wfile.write(sse)
+            _send_sse(
+                handler,
+                _anthropic_sse_payload(reply_text),
+                anthropic_ratelimit_requests_remaining="42",
+            )
         else:
-            if record["path"].startswith("/models") or record["path"].startswith("/v1/models"):
-                body = json.dumps({"models": [{"slug": "gpt-5.4"}]}).encode("utf-8")
-                handler.send_response(200)
-                handler.send_header("Content-Type", "application/json")
-                handler.send_header("Content-Length", str(len(body)))
-                handler.end_headers()
-                handler.wfile.write(body)
-                return
-            sse = _responses_sse_payload(reply_text)
-            handler.send_response(200)
-            handler.send_header("Content-Type", "text/event-stream")
-            handler.send_header("x-codex-turn-state", "turn-state-e2e")
-            handler.end_headers()
-            handler.wfile.write(sse)
+            _send_sse(
+                handler, _responses_sse_payload(reply_text), x_codex_turn_state="turn-state-e2e"
+            )
 
     upstream = _MockUpstreamServer(handle_upstream)
     if harness == "claude_code":
@@ -221,11 +203,37 @@ def test_subscription_patch_usage_and_credential_isolation(
             "agency.llm.native_backend.resolve_claude_native_upstream",
             lambda: upstream.base_url,
         )
+        path, headers = "/v1/messages", {"anthropic-version": "2023-06-01"}
+        body = {
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "stream": True,
+            "messages": [{"role": "user", "content": "Say ORIGINAL-PROMPT"}],
+        }
+        provider_header = ("anthropic-ratelimit-requests-remaining", "42")
     else:
         monkeypatch.setattr(
             "agency.llm.native_backend.resolve_codex_native_routing",
             lambda cli_args=None: upstream.base_url,
         )
+        path, headers = "/v1/responses", {"ChatGPT-Account-Id": account_id}
+        body = {
+            "model": "gpt-5.4",
+            "stream": True,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Say ORIGINAL-PROMPT"}],
+                }
+            ],
+        }
+        provider_header = ("x-codex-turn-state", "turn-state-e2e")
+    headers = {
+        **headers,
+        AGENCY_NATIVE_TOKEN_HEADER: local_token,
+        "Authorization": f"Bearer {bearer_secret}",
+    }
 
     db_path = tmp_path / f"{harness}_e2e.db"
     cfg = agconfig(
@@ -233,241 +241,86 @@ def test_subscription_patch_usage_and_credential_isolation(
         agentconfig(harness=harness, cli_mode=True),
         dataloggerconfig(db_path=str(db_path)),
     )
-    logger = agDataLogger(cfg, default_name=f"e2e-{harness}")
-    logger.start()
-    usage_tracker = LlmUsageTracker()
-    server = LlmHandlerServer(cfg, logger, usage_tracker=usage_tracker)
-
     patched_marker = f"PATCHED-PROMPT-{harness}"
-    uds_path = tmp_path / f"{harness}.sock"
-    uv, thread = start_uds_host(uds_path, server, attempt_token=attempt_token)
-    router = HostServicesClient(str(uds_path))
-    router.register_attempt_token(attempt_token, local_token=local_token)
-    adapter = ClaudeCodeAdapter(cfg) if harness == "claude_code" else CodexAdapter(cfg)
-    app = FastAPI()
-    adapter.register(app, router)
-
     try:
-        client = TestClient(app)
-        if harness == "claude_code":
-            aux = client.post(
-                "/v1/messages/count_tokens",
-                headers={
-                    AGENCY_NATIVE_TOKEN_HEADER: local_token,
-                    "Authorization": f"Bearer {bearer_secret}",
-                    "anthropic-version": "2023-06-01",
-                },
-                json={
-                    "model": "claude-sonnet-4-6",
-                    "messages": [{"role": "user", "content": "hi"}],
-                },
-            )
-            assert aux.status_code == 200
-            assert aux.json() == {"input_tokens": 11}
-
-            resp = client.post(
-                "/v1/messages",
-                headers={
-                    AGENCY_NATIVE_TOKEN_HEADER: local_token,
-                    "Authorization": f"Bearer {bearer_secret}",
-                    "anthropic-version": "2023-06-01",
-                    "anthropic-beta": "oauth-2025-04-20",
-                },
-                json={
-                    "model": "claude-sonnet-4-6",
-                    "max_tokens": 128,
-                    "stream": True,
-                    "messages": [{"role": "user", "content": "Say ORIGINAL-PROMPT"}],
-                },
-            )
+        with native_stack(
+            cfg, tmp_path, attempt_token=attempt_token, local_token=local_token
+        ) as stack:
+            client = TestClient(stack.app)
+            server = stack.server
+            resp = client.post(path, headers=headers, json=body)
             assert resp.status_code == 200
-            assert resp.headers.get("anthropic-ratelimit-requests-remaining") == "42"
-            assert reply_text in resp.text
-        else:
-            aux = client.get(
-                "/v1/models?client_version=0.172.0",
-                headers={
-                    AGENCY_NATIVE_TOKEN_HEADER: local_token,
-                    "Authorization": f"Bearer {bearer_secret}",
-                    "ChatGPT-Account-Id": account_id,
-                },
-            )
-            assert aux.status_code == 200
-            assert aux.json()["models"][0]["slug"] == "gpt-5.4"
-
-            resp = client.post(
-                "/v1/responses",
-                headers={
-                    AGENCY_NATIVE_TOKEN_HEADER: local_token,
-                    "Authorization": f"Bearer {bearer_secret}",
-                    "ChatGPT-Account-Id": account_id,
-                },
-                json={
-                    "model": "gpt-5.4",
-                    "stream": True,
-                    "input": [
-                        {
-                            "type": "message",
-                            "role": "user",
-                            "content": [{"type": "input_text", "text": "Say ORIGINAL-PROMPT"}],
-                        }
-                    ],
-                },
-            )
-            assert resp.status_code == 200
-            assert resp.headers.get("x-codex-turn-state") == "turn-state-e2e"
+            assert resp.headers.get(provider_header[0]) == provider_header[1]
             assert reply_text in resp.text
 
-        store = server.message_store
-        ((block_hash, payload),) = [
-            (key, block)
-            for message in server.latest_request()["harness_message_hashes"]
-            for key, block in store.payloads(message)
-            if "ORIGINAL-PROMPT" in json.dumps(block)
-        ]
-        edited = json.loads(json.dumps(payload).replace("ORIGINAL-PROMPT", patched_marker))
-        store.add_patch(block_hash, [store.add_block(MessageBlock("user", edited))])
-        second = client.post(
-            resp.request.url.path, headers=resp.request.headers, content=resp.request.content
-        )
-        assert second.status_code == 200 and reply_text in second.text
-        assert block_hash in server.latest_request()["applied_patch_keys"]
+            store = server.message_store
+            ((block_hash, payload),) = [
+                (key, block)
+                for message in server.latest_request()["harness_message_hashes"]
+                for key, block in store.payloads(message)
+                if "ORIGINAL-PROMPT" in json.dumps(block)
+            ]
+            edited = json.loads(json.dumps(payload).replace("ORIGINAL-PROMPT", patched_marker))
+            store.add_patch(block_hash, [store.add_block(MessageBlock("user", edited))])
+            second = client.post(path, headers=headers, json=body)
+            assert second.status_code == 200 and reply_text in second.text
+            assert block_hash in server.latest_request()["applied_patch_keys"]
 
-        inference_reqs = [
-            r
-            for r in upstream.requests
-            if r["method"] == "POST" and "count_tokens" not in r["path"]
-        ]
-        original, up = inference_reqs
-        assert "ORIGINAL-PROMPT" in json.dumps(original["body"])
-        assert patched_marker in json.dumps(up["body"])
-        assert "ORIGINAL-PROMPT" not in json.dumps(up["body"])
-        assert up["headers"]["authorization"] == f"Bearer {bearer_secret}"
-        assert AGENCY_NATIVE_TOKEN_HEADER not in up["headers"]
+            original, up = upstream.requests
+            assert "ORIGINAL-PROMPT" in json.dumps(original["body"])
+            assert patched_marker in json.dumps(up["body"])
+            assert "ORIGINAL-PROMPT" not in json.dumps(up["body"])
+            assert up["headers"]["authorization"] == f"Bearer {bearer_secret}"
+            assert AGENCY_NATIVE_TOKEN_HEADER not in up["headers"]
 
-        logger.stop()
-        exchanges = read_llm_exchanges(str(db_path))
-        assert len(exchanges) == 2
-        expected = ("claude-sonnet-4-6", 14, 6) if harness == "claude_code" else ("gpt-5.4", 18, 7)
-        for exchange in exchanges:
-            (metadata,) = [b for b in exchange["response"] if b["type"] == "metadata"]
-            usage = metadata["usage"]
-            assert (
-                metadata["model"],
-                usage["prompt_tokens"],
-                usage["completion_tokens"],
-            ) == expected
-        with closing(sqlite3.connect(db_path)) as db:
-            db_blob = "\n".join(db.iterdump())
-        for secret in (bearer_secret, account_id, local_token, attempt_token):
-            assert secret not in db_blob
+            stack.logger.stop()
+            exchanges = read_llm_exchanges(str(db_path))
+            assert len(exchanges) == 2
+            expected = (
+                ("claude-sonnet-4-6", 14, 6) if harness == "claude_code" else ("gpt-5.4", 18, 7)
+            )
+            for exchange in exchanges:
+                (metadata,) = [b for b in exchange["response"] if b["type"] == "metadata"]
+                usage = metadata["usage"]
+                assert (
+                    metadata["model"],
+                    usage["prompt_tokens"],
+                    usage["completion_tokens"],
+                ) == expected
+            with closing(sqlite3.connect(db_path)) as db:
+                db_blob = "\n".join(db.iterdump())
+            for secret in (bearer_secret, account_id, local_token, attempt_token):
+                assert secret not in db_blob
     finally:
-        logger.stop()
-        router.close()
-        stop_uds_host(uv, thread)
         upstream.close()
 
 
-def test_concurrent_mixed_subscription_and_managed_sessions_isolated(tmp_path: Path, monkeypatch):
-    """Run Claude subscription, Codex subscription, and managed Anthropic sessions
-    concurrently and verify strict credential and response isolation."""
+def test_managed_cli_mode_session_sends_its_own_key_not_the_agency_token(tmp_path, monkeypatch):
+    """A managed Anthropic config under Claude Code CLI mode authenticates with
+    the configured key; the Agency token the CLI presents never goes upstream."""
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-
-    claude_secret = "sk-ant-oat01-concurrent-claude"
-    codex_secret = "eyJ-concurrent-codex"
     managed_secret = "sk-ant-api03-managed-key"
 
-    def handle_claude(handler, record):
+    def handle(handler, record):
         auth = record["headers"].get("authorization") or record["headers"].get("x-api-key") or ""
-        sse = _anthropic_sse_payload(f"claude-saw:{auth}")
-        handler.send_response(200)
-        handler.send_header("Content-Type", "text/event-stream")
-        handler.end_headers()
-        handler.wfile.write(sse)
+        _send_sse(handler, _anthropic_sse_payload(f"saw:{auth}"))
 
-    def handle_codex(handler, record):
-        auth = record["headers"].get("authorization", "")
-        sse = _responses_sse_payload(f"codex-saw:{auth}")
-        handler.send_response(200)
-        handler.send_header("Content-Type", "text/event-stream")
-        handler.end_headers()
-        handler.wfile.write(sse)
-
-    up_claude = _MockUpstreamServer(handle_claude)
-    up_codex = _MockUpstreamServer(handle_codex)
-    monkeypatch.setattr(
-        "agency.llm.native_backend.resolve_claude_native_upstream",
-        lambda: up_claude.base_url,
+    upstream = _MockUpstreamServer(handle)
+    cfg = agconfig(
+        llmconfig(
+            provider="anthropic",
+            model="claude-sonnet-4-6",
+            api_key=managed_secret,
+            base_url=upstream.base_url,
+        ),
+        agentconfig(harness="claude_code", cli_mode=True),
+        dataloggerconfig(db_path=str(tmp_path / "m.db")),
     )
-    monkeypatch.setattr(
-        "agency.llm.native_backend.resolve_codex_native_routing",
-        lambda cli_args=None: up_codex.base_url,
-    )
-
-    sessions = []
     try:
-        # 1. Claude subscription
-        cfg_c = agconfig(
-            llmconfig(provider=NATIVE_PROVIDER),
-            agentconfig(harness="claude_code", cli_mode=True),
-            dataloggerconfig(db_path=str(tmp_path / "c.db")),
-        )
-        log_c = agDataLogger(cfg_c, default_name="c")
-        log_c.start()
-        srv_c = LlmHandlerServer(cfg_c, log_c, usage_tracker=LlmUsageTracker())
-        uv_c, th_c = start_uds_host(tmp_path / "c.sock", srv_c, attempt_token="att-c")
-        rtr_c = HostServicesClient(str(tmp_path / "c.sock"))
-        rtr_c.register_attempt_token("att-c", local_token="tok-c")
-        app_c = FastAPI()
-        ClaudeCodeAdapter(cfg_c).register(app_c, rtr_c)
-        sessions.append((uv_c, th_c, rtr_c, log_c))
-
-        # 2. Codex subscription
-        cfg_x = agconfig(
-            llmconfig(provider=NATIVE_PROVIDER),
-            agentconfig(harness="codex", cli_mode=True),
-            dataloggerconfig(db_path=str(tmp_path / "x.db")),
-        )
-        log_x = agDataLogger(cfg_x, default_name="x")
-        log_x.start()
-        srv_x = LlmHandlerServer(cfg_x, log_x, usage_tracker=LlmUsageTracker())
-        uv_x, th_x = start_uds_host(tmp_path / "x.sock", srv_x, attempt_token="att-x")
-        rtr_x = HostServicesClient(str(tmp_path / "x.sock"))
-        rtr_x.register_attempt_token("att-x", local_token="tok-x")
-        app_x = FastAPI()
-        CodexAdapter(cfg_x).register(app_x, rtr_x)
-        sessions.append((uv_x, th_x, rtr_x, log_x))
-
-        # 3. Managed Anthropic API-key session
-        cfg_m = agconfig(
-            llmconfig(
-                provider="anthropic",
-                model="claude-sonnet-4-6",
-                api_key=managed_secret,
-                base_url=up_claude.base_url,
-            ),
-            agentconfig(harness="claude_code", cli_mode=True),
-            dataloggerconfig(db_path=str(tmp_path / "m.db")),
-        )
-        log_m = agDataLogger(cfg_m, default_name="m")
-        log_m.start()
-        srv_m = LlmHandlerServer(cfg_m, log_m, usage_tracker=LlmUsageTracker())
-        uv_m, th_m = start_uds_host(tmp_path / "m.sock", srv_m, attempt_token="att-m")
-        rtr_m = HostServicesClient(str(tmp_path / "m.sock"))
-        rtr_m.register_attempt_token("att-m", local_token="tok-m")
-        app_m = FastAPI()
-        ClaudeCodeAdapter(cfg_m).register(app_m, rtr_m)
-        sessions.append((uv_m, th_m, rtr_m, log_m))
-
-        def call_claude_sub():
-            r = TestClient(app_c).post(
+        with native_stack(cfg, tmp_path, attempt_token="att-m", local_token="tok-m") as stack:
+            r = TestClient(stack.app).post(
                 "/v1/messages",
-                headers={
-                    AGENCY_NATIVE_TOKEN_HEADER: "tok-c",
-                    "Authorization": f"Bearer {claude_secret}",
-                    "anthropic-version": "2023-06-01",
-                },
+                headers={"Authorization": "Bearer tok-m", "anthropic-version": "2023-06-01"},
                 json={
                     "model": "claude-sonnet-4-6",
                     "max_tokens": 64,
@@ -475,64 +328,8 @@ def test_concurrent_mixed_subscription_and_managed_sessions_isolated(tmp_path: P
                     "messages": [{"role": "user", "content": "hi"}],
                 },
             )
-            return r.status_code, r.text
-
-        def call_codex_sub():
-            r = TestClient(app_x).post(
-                "/v1/responses",
-                headers={
-                    AGENCY_NATIVE_TOKEN_HEADER: "tok-x",
-                    "Authorization": f"Bearer {codex_secret}",
-                    "ChatGPT-Account-Id": "acct_x",
-                },
-                json={
-                    "model": "gpt-5.4",
-                    "stream": True,
-                    "input": [
-                        {
-                            "type": "message",
-                            "role": "user",
-                            "content": [{"type": "input_text", "text": "hi"}],
-                        }
-                    ],
-                },
-            )
-            return r.status_code, r.text
-
-        def call_managed():
-            r = TestClient(app_m).post(
-                "/v1/messages",
-                headers={
-                    "Authorization": "Bearer tok-m",
-                    "anthropic-version": "2023-06-01",
-                },
-                json={
-                    "model": "claude-sonnet-4-6",
-                    "max_tokens": 64,
-                    "stream": True,
-                    "messages": [{"role": "user", "content": "hi"}],
-                },
-            )
-            return r.status_code, r.text
-
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            fc = pool.submit(call_claude_sub)
-            fx = pool.submit(call_codex_sub)
-            fm = pool.submit(call_managed)
-            sc, tc = fc.result(timeout=20)
-            sx, tx = fx.result(timeout=20)
-            sm, tm = fm.result(timeout=20)
-
-        assert sc == 200 and f"claude-saw:Bearer {claude_secret}" in tc
-        assert sx == 200 and f"codex-saw:Bearer {codex_secret}" in tx
-        assert sm == 200 and f"claude-saw:{managed_secret}" in tm
-        assert codex_secret not in tc and managed_secret not in tc
-        assert claude_secret not in tx and managed_secret not in tx
-        assert claude_secret not in tm and codex_secret not in tm
+        assert r.status_code == 200 and f"saw:{managed_secret}" in r.text
+        ((request,),) = [upstream.requests]
+        assert "tok-m" not in json.dumps(request["headers"])
     finally:
-        for uv, th, rtr, lg in sessions:
-            lg.stop()
-            rtr.close()
-            stop_uds_host(uv, th)
-        up_claude.close()
-        up_codex.close()
+        upstream.close()

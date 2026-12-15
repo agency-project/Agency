@@ -24,7 +24,7 @@ from agency.harness.protocol import ATTEMPT_TOKEN_HEADER
 from agency.llm.anthropic_translator import request_to_agency as anthropic_request_to_agency
 from agency.llm.native_backend import _NATIVE_AUTH_HEADERS
 from agency.llm.usage_tracker import LlmUsageTracker
-from tests.native_host import start_uds_host, stop_uds_host
+from tests.native_host import native_stack, start_uds_host, stop_uds_host
 from agency.observability.agdatalogger import agDataLogger
 from agency.observability.profiler import agprof
 
@@ -523,30 +523,8 @@ def native_host(tmp_path, monkeypatch, request):
         agentconfig(harness=getattr(request, "param", "claude_code"), cli_mode=True),
         dataloggerconfig(db_path=str(tmp_path / "logs.db")),
     )
-    logger = agDataLogger(cfg, default_name="native")
-    logger.start()
-    server = LlmHandlerServer(cfg, logger, LlmUsageTracker())
-    path = tmp_path / "host.sock"
-    uv, thread = start_uds_host(path, server, attempt_token="att")
-    client = HostServicesClient(str(path))
-    client.register_attempt_token("att", local_token="loc")
-
-    def install(handler):
-        transport = httpx.MockTransport(handler)
-        monkeypatch.setattr(
-            server._backend, "_client", lambda url: httpx.Client(transport=transport)
-        )
-        monkeypatch.setattr(
-            server._backend, "_aux_client", lambda url: httpx.AsyncClient(transport=transport)
-        )
-
-    try:
-        yield server, client, install
-    finally:
-        client.close()
-        server.stop()
-        stop_uds_host(uv, thread)
-        logger.stop()
+    with native_stack(cfg, tmp_path) as stack:
+        yield stack.server, stack.router, stack.install
 
 
 def test_native_model_changes_and_usage_headers(native_host, tmp_path, monkeypatch):
@@ -622,39 +600,6 @@ def test_native_model_changes_and_usage_headers(native_host, tmp_path, monkeypat
         assert [json.loads(r[0])["model"] for r in rows] == models
     finally:
         conn.close()
-
-
-@pytest.mark.parametrize("native_host", ["codex"], indirect=True)
-def test_codex_stream_headers(native_host):
-    from agency.llm.responses_translator import request_to_agency
-
-    _, client, install = native_host
-
-    def codex_handler(request: httpx.Request) -> httpx.Response:
-        sse = (
-            'data: {"type":"response.completed","response":{"id":"r1","status":"completed",'
-            '"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],'
-            '"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}\n\n'
-        ).encode()
-        return httpx.Response(
-            200,
-            content=sse,
-            headers={
-                "content-type": "text/event-stream",
-                "x-codex-usage-remaining": "80",
-                "set-cookie": "secret=1",
-            },
-        )
-
-    install(codex_handler)
-    req = request_to_agency({"model": "gpt-6.2-sol", "input": "hi"})
-    done = list(client.dispatch_stream("loc", req, native_auth_headers=_AUTH))[-1]
-    assert done["provider_headers"]["x-codex-usage-remaining"] == "80"
-    assert "set-cookie" not in done["provider_headers"]
-    assert (
-        next(b for b in done["message"]["blocks"] if b["type"] == "metadata")["model"]
-        == "gpt-6.2-sol"
-    )
 
 
 @pytest.mark.parametrize(

@@ -7,19 +7,14 @@ from pathlib import Path
 
 import httpx
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agency.configs.agconfig import agconfig, agentconfig, dataloggerconfig, llmconfig
-from agency.engine.host_servers.llm_handler_server import LlmHandlerServer
 from agency.harness.adapters.base import AdapterRuntime
 from agency.harness.adapters.claude_code import ClaudeCodeAdapter, _merge_anthropic_custom_headers
-from agency.harness.clients.host_services_client import HostServicesClient
 from agency.harness.native_auth import AGENCY_NATIVE_TOKEN_HEADER, NATIVE_PROVIDER
 from agency.llm.anthropic_translator import native_result_to_agency, native_stream_to_agency
-from agency.llm.usage_tracker import LlmUsageTracker
-from tests.native_host import start_uds_host, stop_uds_host
-from agency.observability.agdatalogger import agDataLogger
+from tests.native_host import native_stack
 
 
 def test_merge_anthropic_custom_headers_preserves_unrelated_and_rejects_conflict():
@@ -177,9 +172,6 @@ def test_claude_native_end_to_end_json_sse_count_tokens_and_metadata(tmp_path: P
         agentconfig(harness="claude_code", cli_mode=True),
         dataloggerconfig(db_path=str(tmp_path / "claude_e2e.db")),
     )
-    logger = agDataLogger(cfg, default_name="claude-e2e")
-    logger.start()
-    server = LlmHandlerServer(cfg, logger, LlmUsageTracker())
 
     upstream_calls: list[dict] = []
 
@@ -236,27 +228,6 @@ def test_claude_native_end_to_end_json_sse_count_tokens_and_metadata(tmp_path: P
             headers=resp_headers,
         )
 
-    monkeypatch.setattr(
-        server._backend,
-        "_client",
-        lambda _url: httpx.Client(transport=httpx.MockTransport(upstream_handler)),
-    )
-    monkeypatch.setattr(
-        server._backend,
-        "_aux_client",
-        lambda _url: httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler)),
-    )
-
-    uds_path = tmp_path / "host.sock"
-    uv, thread = start_uds_host(uds_path, server, attempt_token="attempt-secret")
-    router = HostServicesClient(str(uds_path))
-    router.register_attempt_token("attempt-secret", local_token="local-tok-99")
-
-    adapter = ClaudeCodeAdapter(cfg)
-    app = FastAPI()
-    adapter.register(app, router)
-    cli_client = TestClient(app)
-
     cli_headers = {
         "Authorization": "Bearer sk-ant-oat01-synth-live",
         AGENCY_NATIVE_TOKEN_HEADER: "local-tok-99",
@@ -272,7 +243,14 @@ def test_claude_native_end_to_end_json_sse_count_tokens_and_metadata(tmp_path: P
         ],
     }
 
-    try:
+    with native_stack(
+        cfg,
+        tmp_path,
+        attempt_token="attempt-secret",
+        local_token="local-tok-99",
+        upstream=upstream_handler,
+    ) as stack:
+        cli_client = TestClient(stack.app)
         # Missing/wrong local token or missing provider auth is rejected with 401.
         assert cli_client.post("/v1/messages", json=payload).status_code == 401
         assert (
@@ -334,8 +312,3 @@ def test_claude_native_end_to_end_json_sse_count_tokens_and_metadata(tmp_path: P
         assert upstream_calls[-1]["url"] == "https://api.anthropic.com/v1/messages/count_tokens"
         assert upstream_calls[-1]["headers"]["authorization"] == "Bearer sk-ant-oat01-synth-live"
         assert AGENCY_NATIVE_TOKEN_HEADER not in upstream_calls[-1]["headers"]
-    finally:
-        router.close()
-        server.stop()
-        stop_uds_host(uv, thread)
-        logger.stop()

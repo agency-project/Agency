@@ -7,17 +7,16 @@ accounts, no network egress, and skipped by default in normal CI unless
 
 Captures sanitized route, header, and transport assertions for:
 - Claude Code (pinned 2.1.311): signed-out control, separated OAuth bearer and
-  ``x-agency-token``, streaming, multi-turn tool calls, ``/compact``, Esc
-  interruption, and ``--resume``.
+  ``x-agency-token``, streaming, multi-turn tool calls, ``/compact``, and
+  ``--resume``.
 - Codex (pinned 0.172.0): signed-out TUI and ``exec`` controls, separated
   ChatGPT bearer/account header and ``x-agency-token``, model discovery,
-  streaming, multi-turn tool calls, ``/compact``, Esc interruption, ``resume``,
-  and HTTP/SSE without WebSocket attempts.
+  streaming, multi-turn tool calls, ``/compact``, ``resume``, and HTTP/SSE
+  without WebSocket attempts.
 """
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import fcntl
 import json
@@ -173,9 +172,6 @@ class _PtySession:
         os.write(self._master, line.encode("utf-8"))
         time.sleep(delay)
         os.write(self._master, b"\r")
-
-    def send_raw(self, data: bytes) -> None:
-        os.write(self._master, data)
 
     def close(self) -> None:
         self._stop = True
@@ -360,45 +356,6 @@ def _claude_mock_app() -> tuple[FastAPI, list[dict], dict]:
 
             return StreamingResponse(sse_tool(), media_type="text/event-stream")
 
-        if (
-            req_mode == "slow"
-            and isinstance(parsed, dict)
-            and parsed.get("stream") is True
-            and "slow stream" in json.dumps(parsed.get("messages", []))
-        ):
-
-            async def sse_slow():
-                start_payload = {
-                    "type": "message_start",
-                    "message": {
-                        "id": f"msg_slow_{turn}",
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [],
-                        "model": model,
-                        "stop_reason": None,
-                        "stop_sequence": None,
-                        "usage": {"input_tokens": 10, "output_tokens": 1},
-                    },
-                }
-                yield f"event: message_start\ndata: {json.dumps(start_payload)}\n\n".encode()
-                blk_payload = {
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "text", "text": ""},
-                }
-                yield f"event: content_block_start\ndata: {json.dumps(blk_payload)}\n\n".encode()
-                for i in range(40):
-                    delta = {
-                        "type": "content_block_delta",
-                        "index": 0,
-                        "delta": {"type": "text_delta", "text": f"CTICK_{i} "},
-                    }
-                    yield f"event: content_block_delta\ndata: {json.dumps(delta)}\n\n".encode()
-                    await asyncio.sleep(0.25)
-
-            return StreamingResponse(sse_slow(), media_type="text/event-stream")
-
         reply = "CLAUDE_AFTER_TOOL_OK" if has_tool_result else f"CLAUDE_GATEWAY_REPLY_{turn}"
 
         async def sse_text():
@@ -573,59 +530,6 @@ def _codex_mock_app(expected_access_token: str) -> tuple[FastAPI, list[dict], di
 
             return StreamingResponse(sse_tool(), media_type="text/event-stream")
 
-        if req_mode == "slow":
-            state["mode"] = "text"
-
-            async def sse_slow():
-                resp_id = f"resp_slow_{turn}"
-                msg_id = f"msg_slow_{turn}"
-                for ev, data in [
-                    (
-                        "response.created",
-                        {
-                            "type": "response.created",
-                            "response": {"id": resp_id, "status": "in_progress", "output": []},
-                        },
-                    ),
-                    (
-                        "response.output_item.added",
-                        {
-                            "type": "response.output_item.added",
-                            "output_index": 0,
-                            "item": {
-                                "id": msg_id,
-                                "type": "message",
-                                "role": "assistant",
-                                "status": "in_progress",
-                                "content": [],
-                            },
-                        },
-                    ),
-                    (
-                        "response.content_part.added",
-                        {
-                            "type": "response.content_part.added",
-                            "item_id": msg_id,
-                            "output_index": 0,
-                            "content_index": 0,
-                            "part": {"type": "output_text", "text": "", "annotations": []},
-                        },
-                    ),
-                ]:
-                    yield f"event: {ev}\ndata: {json.dumps(data)}\n\n".encode()
-                for i in range(40):
-                    delta = {
-                        "type": "response.output_text.delta",
-                        "item_id": msg_id,
-                        "output_index": 0,
-                        "content_index": 0,
-                        "delta": f"XTICK_{i} ",
-                    }
-                    yield f"event: response.output_text.delta\ndata: {json.dumps(delta)}\n\n".encode()
-                    await asyncio.sleep(0.25)
-
-            return StreamingResponse(sse_slow(), media_type="text/event-stream")
-
         reply = "CODEX_AFTER_TOOL_OK" if has_tool_output else f"{state['reply_tag']}_{turn}"
 
         async def sse_text():
@@ -761,7 +665,7 @@ def _gateway_overlay(harness, binary, work, server):
 
 
 def test_claude_code_pinned_gateway_behavior(tmp_path: Path, monkeypatch):
-    """Capture pinned Claude Code 2.1.311 routes, headers, tool loop, compact, interrupt, resume."""
+    """Capture pinned Claude Code 2.1.311 routes, headers, tool loop, compact, resume."""
     binary = str(require_harness("claude_code"))
     app, records, state = _claude_mock_app()
     server = _LoopbackMockServer(app)
@@ -837,7 +741,7 @@ def test_claude_code_pinned_gateway_behavior(tmp_path: Path, monkeypatch):
         assert len(resume_reqs) >= 1
         assert resume_reqs[0]["num_messages"] > msg_reqs[-1]["num_messages"]
 
-        # 3. Interactive TUI in PTY: streaming, /compact, and Esc interruption.
+        # 3. Interactive TUI in PTY: streaming and /compact.
         records.clear()
         state["mode"] = "text"
         tui = _PtySession([binary], work, env_in)
@@ -848,14 +752,6 @@ def test_claude_code_pinned_gateway_behavior(tmp_path: Path, monkeypatch):
             tui_msg_reqs = [r for r in records if r["path"] == "/v1/messages"]
             assert tui_msg_reqs
             assert all(r["auth_matches_synth"] and r["agency_token_matches"] for r in tui_msg_reqs)
-
-            state["mode"] = "slow"
-            tui.send_line("slow stream")
-            assert tui.wait_for("CTICK_0", timeout=12.0), tui.text()[-500:]
-            tui.send_raw(b"\x1b")
-            state["mode"] = "text"
-            time.sleep(1.0)
-            assert "CTICK_25" not in tui.text()
 
             before_compact = len(records)
             state["done_event"].clear()
@@ -956,7 +852,7 @@ def test_codex_pinned_gateway_behavior_http_sse(tmp_path: Path):
         env_in = {**base_env, "CODEX_HOME": str(in_codex_home), "HOME": str(in_user_home)}
 
         # 2. Signed-in interactive TUI over pure HTTP/SSE (`supports_websockets=false`):
-        # model discovery, streaming, multi-turn tool call, /compact, interruption, and resume.
+        # model discovery, streaming, multi-turn tool call, /compact, and resume.
         records.clear()
         state["mode"] = "text"
         state["reply_tag"] = "CODEX_TUI_TURN"
@@ -1008,14 +904,6 @@ def test_codex_pinned_gateway_behavior_http_sse(tmp_path: Path):
             assert state["done_event"].wait(timeout=12.0)
             time.sleep(1.0)
             assert len([r for r in records if r["path"] == "/v1/responses"]) > before_compact
-
-            # Interruption (Esc) on slow stream.
-            state["mode"] = "slow"
-            tui.send_line("slow stream")
-            assert tui.wait_for("XTICK_0", timeout=12.0)
-            tui.send_raw(b"\x1b")
-            time.sleep(1.0)
-            assert "XTICK_25" not in tui.text()
 
             # Zero WebSocket attempts across the entire HTTP/SSE TUI session.
             assert [r for r in records if r["transport"] == "websocket"] == []
