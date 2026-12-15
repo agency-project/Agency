@@ -12,7 +12,6 @@ import httpx
 from . import portable_content, prompt_cache
 from .agllm import _METADATA_BLOCK_INDEX, agllm
 from .anthropic_translator import (
-    _anthropic_usage_from_raw,
     native_result_to_agency,
     native_stream_to_agency,
 )
@@ -186,12 +185,6 @@ def _sdk_items_from_anthropic(raw_result):
     except TypeError:
         return None
     return [_serialize_sdk_object(item) for item in items] if isinstance(items, list) else None
-
-
-def _serialize_anthropic_usage(usage) -> dict:
-    """Normalize an SDK usage object to a dict via the shared Anthropic usage helper."""
-    raw = _sdk_to_wire(usage) if usage is not None else {}
-    return _anthropic_usage_from_raw(raw if isinstance(raw, dict) else {})
 
 
 def _flatten_unknown_fragment(fragment) -> dict:

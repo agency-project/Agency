@@ -8,13 +8,10 @@ from agency.agent import agent
 from agency.configs.agconfig import agconfig, agentconfig, llmconfig
 from agency.harness.native_auth import (
     CLAUDE_API_BASE_URL,
-    CODEX_API_BASE_URL,
     CODEX_CHATGPT_BASE_URL,
-    CodexNativeRouting,
     resolve_claude_native_upstream,
     resolve_codex_native_routing,
     validate_llm_auth_config,
-    validate_native_upstream,
 )
 
 
@@ -22,50 +19,11 @@ def test_python_default_llm_provider_remains_none():
     assert llmconfig().provider is None
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "https://api.anthropic.com",
-        "https://chatgpt.com/backend-api/codex",
-    ],
-)
-def test_validate_native_upstream_accepts_https(url):
-    assert validate_native_upstream(url) == url
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        "http://127.0.0.1:8080",
-        "http://localhost:9000/v1",
-        "http://[::1]:8000",
-    ],
-)
-def test_validate_native_upstream_requires_opt_in_for_loopback(url):
-    with pytest.raises(ValueError, match="native auth upstream"):
-        validate_native_upstream(url)
-    assert validate_native_upstream(url, allow_loopback=True) == url
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        "",
-        "http://example.com/v1",
-        "https://user:pass@api.anthropic.com",
-        "https://api.anthropic.com/v1?beta=true",
-        "https://api.anthropic.com/v1#frag",
-        "ftp://api.anthropic.com",
-    ],
-)
-def test_validate_native_upstream_rejects_unsafe_urls(url):
-    with pytest.raises(ValueError, match="native auth upstream"):
-        validate_native_upstream(url, allow_loopback=True)
-
-
 def test_validate_llm_auth_config_allows_native_for_claude_and_codex():
     for harness in ("claude_code", "codex"):
-        cfg = agconfig(llmconfig(provider="harness_default"), agentconfig(harness=harness))
+        cfg = agconfig(
+            llmconfig(provider="harness_default"), agentconfig(harness=harness, cli_mode=True)
+        )
         validate_llm_auth_config(cfg)
 
 
@@ -79,17 +37,17 @@ def test_validate_llm_auth_config_rejects_unsupported_harnesses(harness):
 def test_validate_llm_auth_config_rejects_managed_field_conflicts():
     conflict = agconfig(
         llmconfig(provider="harness_default", api_key="sk-test"),
-        agentconfig(harness="claude_code"),
+        agentconfig(harness="claude_code", cli_mode=True),
     )
     with pytest.raises(ValueError, match="--llmconfig.api_key"):
         validate_llm_auth_config(conflict)
 
 
-def test_agent_accepts_native_provider_without_model():
-    cfg = agconfig(llmconfig(provider="harness_default"), agentconfig(harness="claude_code"))
-    ag = agent(agconfig=cfg)
-    assert ag.agconfig.llm.provider == "harness_default"
-    assert ag.harness == "claude_code"
+@pytest.mark.parametrize("harness", ["codex", "claude_code"])
+def test_agent_rejects_subscription_outside_cli_mode(harness):
+    cfg = agconfig(llmconfig(provider="harness_default"), agentconfig(harness=harness))
+    with pytest.raises(ValueError, match="cli_mode"):
+        agent(agconfig=cfg)
 
 
 def test_agent_rejects_invalid_native_provider_config():
@@ -120,33 +78,26 @@ def test_resolve_claude_native_upstream_pins_anthropic_and_rejects_conflicts():
             resolve_claude_native_upstream(env={cloud_var: "true"})
 
 
-def test_codex_native_routing_never_falls_back_to_api_billing_without_account_header():
-    routing = CodexNativeRouting()
-    # Missing optional ChatGPT-Account-Id must still route to ChatGPT Codex, never api.openai.com.
-    no_acct_url = routing.upstream({"Authorization": "Bearer tok"}, "/v1/responses", "a=1")
-    assert no_acct_url == f"{CODEX_CHATGPT_BASE_URL}/responses?a=1"
-    assert CODEX_API_BASE_URL not in no_acct_url
-    assert (
-        routing.upstream(
-            {"Authorization": "Bearer tok", "ChatGPT-Account-Id": "acct_123"}, "/v1/responses"
-        )
-        == f"{CODEX_CHATGPT_BASE_URL}/responses"
-    )
-
-
-def test_codex_native_routing_pins_upstream_unless_loopback_test_opt_in():
-    with pytest.raises(ValueError, match="pins Codex upstream"):
-        CodexNativeRouting(chatgpt_base_url="https://proxy.example.com/codex")
-    with pytest.raises(ValueError, match="native auth upstream"):
-        CodexNativeRouting(chatgpt_base_url="http://127.0.0.1:9999/v1")
-
-    loopback = CodexNativeRouting(chatgpt_base_url="http://127.0.0.1:9999/v1", allow_loopback=True)
-    assert loopback.upstream({}, "/v1/responses") == "http://127.0.0.1:9999/v1/responses"
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-c", "model_provider=openai"],
+        ["exec", "--config=model_provider=openai"],
+        ["-cmodel_provider=openai"],
+        ["-c=model_provider=openai"],
+    ],
+)
+def test_codex_explicit_provider_cannot_override_gateway(tmp_path, args):
+    env = {"CODEX_HOME": str(tmp_path)}
+    (tmp_path / "config.toml").write_text('model_provider = "openai"')
+    assert resolve_codex_native_routing(env=env) == CODEX_CHATGPT_BASE_URL
+    with pytest.raises(ValueError, match="model_provider"):
+        resolve_codex_native_routing(args, env=env)
 
 
 def test_resolve_codex_native_routing_pins_first_party_and_rejects_overrides_and_profiles(tmp_path):
     env = {"CODEX_HOME": str(tmp_path)}
-    assert resolve_codex_native_routing(env=env) == CodexNativeRouting()
+    assert resolve_codex_native_routing(env=env) == CODEX_CHATGPT_BASE_URL
 
     # Rejects OPENAI_BASE_URL env override (including loopback).
     for bad_base in (
@@ -162,7 +113,7 @@ def test_resolve_codex_native_routing_pins_first_party_and_rejects_overrides_and
         resolve_codex_native_routing(["--oss"], env=env)
     with pytest.raises(ValueError, match="--oss"):
         resolve_codex_native_routing(["--local-provider=ollama"], env=env)
-    with pytest.raises(ValueError, match="model_provider='openai'"):
+    with pytest.raises(ValueError, match="model_provider"):
         resolve_codex_native_routing(["-c", 'model_provider="ollama"'], env=env)
     with pytest.raises(ValueError, match="pins Codex upstream"):
         resolve_codex_native_routing(["-c", 'openai_base_url="https://evil.example/v1"'], env=env)

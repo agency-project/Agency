@@ -5,7 +5,7 @@ import json
 import httpx
 import openai
 import pytest
-from agency.configs.agconfig import agconfig, llmconfig
+from agency.configs.agconfig import agconfig, agentconfig, llmconfig
 from agency.llm.agllm import agllm
 from agency.llm.responses_translator import request_to_agency
 from agency.harness.adapters.codex import CodexAdapter
@@ -163,9 +163,11 @@ def test_native_sdk_no_hidden_retries(monkeypatch, stream, status):
 
 
 @pytest.mark.parametrize(
-    "terminal", ["response.completed", "response.incomplete", "response.failed", "error"]
+    "terminal",
+    ["response.completed", "response.incomplete", "response.failed", "response.cancelled", "error"],
 )
-def test_native_all_stream_events_exact(monkeypatch, terminal):
+@pytest.mark.parametrize("provider", ["openai_responses", "harness_default"])
+def test_native_all_stream_events_exact(monkeypatch, terminal, provider, tmp_path):
     result = {
         "id": "resp-real",
         "object": "response",
@@ -225,22 +227,50 @@ def test_native_all_stream_events_exact(monkeypatch, terminal):
     def handler(req):
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=payload)
 
-    backend, adapter = setup_backend(monkeypatch, handler)
-    kwargs = backend._format_context_agency_to_backend(
-        request_to_agency({"model": "gpt-6.1-sol", "input": "hi"})
-    )
-    stream, client = backend._call_backend_stream(kwargs)
-    try:
-        deltas = list(backend._format_stream_to_agency(stream))
-    finally:
-        client.close()
-    metadata = next(d for d in deltas if d.get("block_type") == "metadata")
-    message = {"blocks": [{"type": "metadata", "index": 0, "data": [metadata["data"]]}]}
-    wire = "".join(
-        adapter._format_agency_stream_to_harness([{"type": "done", "message": message}], "wrong")
-    )
+    if provider == "openai_responses":
+        backend, adapter = setup_backend(monkeypatch, handler)
+    else:
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        cfg = agconfig(llmconfig(provider=provider), agentconfig(harness="codex", cli_mode=True))
+        backend, adapter = agllm.for_config(cfg), CodexAdapter(cfg)
+        monkeypatch.setattr(
+            backend, "_client", lambda url: httpx.Client(transport=httpx.MockTransport(handler))
+        )
+    done = _host_turn(backend)
+    wire = "".join(adapter._format_agency_stream_to_harness([done], "wrong"))
     actual = [json.loads(line[6:]) for line in wire.splitlines() if line.startswith("data: ")]
     assert actual == events
+    if terminal != "error":
+        done["message"]["blocks"] = [
+            b for b in done["message"]["blocks"] if b["type"] == "metadata"
+        ]
+        if terminal == "response.completed":
+            with pytest.raises(ValueError, match="no message"):
+                list(adapter._format_agency_stream_to_harness([done], "wrong"))
+        else:
+            edited = "".join(adapter._format_agency_stream_to_harness([done], "wrong"))
+            assert terminal in edited
+            assert "response.completed" not in edited and "custom_tool_call" not in edited
+
+
+def _host_turn(backend):
+    from agency.engine.host_servers.llm_handler_server import LlmHandlerServer
+    from agency.llm.usage_tracker import LlmUsageTracker
+    from tests.engine.host_servers_tests.test_llm_handler_server import _FakeDataLogger, _drain
+
+    server = LlmHandlerServer(backend.agconfig, _FakeDataLogger(), usage_tracker=LlmUsageTracker())
+    server._backend = backend
+    try:
+        handle = server.start_stream(
+            request_to_agency({"model": "gpt-6.1-sol", "input": "hi"}),
+            native_auth_headers={"authorization": "Bearer fixture"},
+        )
+        done = _drain(handle)[-1]
+        assert done["type"] == "done", done
+        return done
+    finally:
+        server.stop()
 
 
 @pytest.mark.parametrize("shape", ["partial", "untyped_error", "empty"])
@@ -271,25 +301,13 @@ def test_native_nonterminal_stream_is_replayed_without_host_error_or_retry(monke
         )
 
     backend, adapter = setup_backend(monkeypatch, handler)
-    kwargs = backend._format_context_agency_to_backend(
-        request_to_agency({"model": "gpt-6.1-sol", "input": "hi"})
-    )
-    stream, client = backend._call_backend_stream(kwargs)
-    try:
-        deltas = list(backend._format_stream_to_agency(stream))
-    finally:
-        stream.close()
-        client.close()
-    block = next(value for value in deltas if value.get("block_type") == "metadata")
-    message = {"blocks": [{"type": "metadata", "index": 0, "data": [block["data"]]}]}
-    wire = "".join(
-        adapter._format_agency_stream_to_harness([{"type": "done", "message": message}], "wrong")
-    )
+    done = _host_turn(backend)
+    wire = "".join(adapter._format_agency_stream_to_harness([done], "wrong"))
     assert [
         json.loads(line[6:]) for line in wire.splitlines() if line.startswith("data: ")
     ] == events
     assert len(calls) == 1
-    assert deltas[-1]["stop_reason"] is None  # No fabricated successful completion.
+    assert done["stop_reason"] is None  # No fabricated successful completion.
 
 
 def test_responses_translator_pairs_tools_round_trips_losslessly_and_honors_patches():
@@ -481,21 +499,26 @@ def test_codex_replays_cached_response_only_when_visible_blocks_unchanged(provid
     # 4. SSE mutated -> rebuilds SSE from edited blocks while preserving resp_orig_42 and usage.
     mutated_sse = {"type": "done", **native_result_to_agency(orig_body, orig_events)}
     mutated_sse["message"]["blocks"][0]["text"] = "edited stream reply"
+    mutated_sse["message"]["blocks"].append(
+        {"type": "metadata", "data": [{"response_ids": {"x-request-id": "req_1"}}]}
+    )
     frames_mutated = "".join(
         adapter._format_agency_stream_to_harness(iter([mutated_sse]), "gpt-6.2-sol")
     )
+    assert "original text" not in frames_mutated
+    assert "native_responses" not in frames_mutated
     assert "exact-replay" not in frames_mutated
     assert "edited stream reply" in frames_mutated
     assert "resp_orig_42" in frames_mutated
 
 
-def test_responses_sdk_and_raw_result_stream_and_edited_request_parity(monkeypatch, tmp_path):
+def test_responses_sdk_and_raw_result_and_edited_request_parity(monkeypatch, tmp_path):
     """Compare OpenAIResponsesLLM (SDK) and _NativeResponsesPassthroughBackend (raw) on identical fixtures."""
     from agency.configs.agconfig import agconfig, agentconfig, llmconfig
     from agency.llm.message_store import MessageBlock, MessageStore
     from agency.llm.native_backend import _NativeResponsesPassthroughBackend
     from agency.llm.agllm import agllm
-    from agency.llm.responses_translator import NativeResult, NativeStream, request_to_agency
+    from agency.llm.responses_translator import NativeResult, request_to_agency
 
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
@@ -557,34 +580,7 @@ def test_responses_sdk_and_raw_result_stream_and_edited_request_parity(monkeypat
     assert raw_res["usage"] == sdk_res["usage"]
     assert raw_res["stop_reason"] == sdk_res["stop_reason"] == "tool_calls"
 
-    # 2. Streaming SSE parity (completed + failed).
-    for status, term_type in (("completed", "response.completed"), ("failed", "response.failed")):
-        term_body = {**raw_body, "status": status}
-        events = [
-            {"type": "response.created", "response": {"id": "resp_cmp_1", "status": "in_progress"}},
-            {"type": term_type, "response": term_body},
-        ]
-
-        class _FakeNativeStream(NativeStream):
-            def __init__(self, evs):
-                self._evs = evs
-                self.response = None
-
-            def __iter__(self):
-                return iter(self._evs)
-
-        sdk_stream = list(sdk_backend._format_stream_to_agency(_FakeNativeStream(events)))
-        raw_stream = list(raw_backend._format_stream_to_agency(_FakeNativeStream(events)))
-        # Both paths emit identical block deltas and usage/stop_reason (only raw may attach provider_headers).
-        assert [i for i in raw_stream if i["type"] == "block_delta"] == [
-            i for i in sdk_stream if i["type"] == "block_delta"
-        ]
-        sdk_u = next(i for i in sdk_stream if i["type"] == "usage")
-        raw_u = next(i for i in raw_stream if i["type"] == "usage")
-        assert raw_u["usage"] == sdk_u["usage"]
-        assert raw_u["stop_reason"] == sdk_u["stop_reason"]
-
-    # 3. Reconstructed request parity after structured tool edit.
+    # Reconstructed request parity after structured tool edit.
     req = {
         "model": "gpt-6.2-sol",
         "input": [

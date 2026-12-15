@@ -346,8 +346,11 @@ def _buffered_unknown_delta(buffered: dict, index: int) -> dict:
     }
 
 
-def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=None):
+def native_stream_to_agency(
+    raw_stream, *, metadata_block_index: int, on_error=None, strict_termination=False
+):
     """Translate raw Anthropic SSE (event_name, event_dict) pairs into Agency deltas."""
+    terminated = False
     usage_acc: dict = {}
     stop_reason = None
     tool_blocks: "dict[int, dict]" = {}
@@ -494,10 +497,17 @@ def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=N
             if isinstance(delta, dict) and delta.get("stop_reason") is not None:
                 stop_reason = delta["stop_reason"]
             metadata_events.append({"event": "message_delta", "data": event})
+        elif etype == "message_stop":
+            terminated = True
         elif etype == "error":
             if on_error is not None:
                 raise on_error(event)
             raise RuntimeError(f"Anthropic SSE stream error: {event}")
+
+    if strict_termination and not terminated:
+        from .agllm import StreamInterruptedError
+
+        raise StreamInterruptedError("Anthropic stream ended before message_stop")
 
     for index in sorted(tool_blocks):
         block = tool_blocks[index]

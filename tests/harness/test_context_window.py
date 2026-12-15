@@ -54,17 +54,6 @@ PROMPT, CACHE_READ, CACHE_WRITE, OUTPUT = 190_000, 185_000, 2_000, 500
 UNCACHED = PROMPT - CACHE_READ - CACHE_WRITE
 
 
-def _anthropic_usage():
-    return anthropic_llm._serialize_anthropic_usage(
-        SimpleNamespace(
-            input_tokens=UNCACHED,
-            output_tokens=OUTPUT,
-            cache_read_input_tokens=CACHE_READ,
-            cache_creation_input_tokens=CACHE_WRITE,
-        )
-    )
-
-
 def _bedrock_converse_usage():
     backend = object.__new__(bedrock_llm._BedrockConverseBackend)
     result = backend._format_context_backend_to_agency(
@@ -115,7 +104,7 @@ def _openai_responses_usage():
 # and Claude-on-Bedrock inherit the Anthropic serializer; Bedrock's
 # OpenAI-compatible (Mantle) route, Gemini and Z.ai inherit OpenAI's, and
 # Bedrock's Responses route the Responses serializer.
-def _native_anthropic_usage():
+def _anthropic_usage():
     return anthropic_translator_llm.native_result_to_agency(
         {
             "content": [{"type": "text", "text": "hi"}],
@@ -152,7 +141,7 @@ BACKEND_USAGE = {
     "_AnthropicBackend": _anthropic_usage,
     "_AnthropicBedrockBackend": _anthropic_usage,
     "_AnthropicAWSBackend": _anthropic_usage,
-    "_NativeAnthropicPassthroughBackend": _native_anthropic_usage,
+    "_NativeAnthropicPassthroughBackend": _anthropic_usage,
     "_BedrockConverseBackend": _bedrock_converse_usage,
     "_OpenAICompatibleBackend": _openai_usage,
     "_OpenAICompatibleBedrockBackend": _openai_usage,

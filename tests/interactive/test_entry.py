@@ -117,13 +117,6 @@ def test_explicit_native_provider_rejects_custom_backend_flags():
         )
 
 
-def test_explicit_native_provider_rejects_api_key_environment_variable(monkeypatch):
-    monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-secret")
-    with pytest.raises(entry.UsageError, match="--llmconfig.api_key"):
-        entry.build_config(entry.parse_arguments(["--llmconfig.provider=harness_default", "codex"]))
-    assert entry.API_KEY_ENVIRONMENT_VARIABLE not in os.environ
-
-
 def test_custom_backend_flag_preserves_none_provider_and_requires_model(monkeypatch):
     monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
     config = entry.build_config(
@@ -140,12 +133,6 @@ def test_explicit_provider_is_respected_and_requires_model(monkeypatch):
         entry.build_config(entry.parse_arguments(["--llmconfig.provider=anthropic", "claude"]))
 
 
-def test_api_key_env_without_model_does_not_default_to_native(monkeypatch):
-    monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-secret")
-    with pytest.raises(entry.UsageError, match="--llmconfig.model=NAME"):
-        entry.build_config(entry.parse_arguments(["claude"]))
-
-
 def test_native_preflight_rejects_claude_bedrock_env(capsys, monkeypatch):
     monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
     monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
@@ -155,13 +142,17 @@ def test_native_preflight_rejects_claude_bedrock_env(capsys, monkeypatch):
     assert "CLAUDE_CODE_USE_BEDROCK" in capsys.readouterr().err
 
 
-def test_native_preflight_rejects_codex_oss_flag(capsys, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "args,reason",
+    [(["--oss"], "--oss"), (["exec", "-c", "model_provider=openai"], "model_provider")],
+)
+def test_native_preflight_rejects_codex_provider_flags(capsys, monkeypatch, tmp_path, args, reason):
     monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
-    assert entry.main(["codex", "--oss"]) == 2
-    assert "--oss" in capsys.readouterr().err
+    assert entry.main(["codex", *args]) == 2
+    assert reason in capsys.readouterr().err
 
 
 def _api_key_after(monkeypatch, *arguments, environment_value=None):
@@ -286,14 +277,15 @@ def test_native_preflight_rejects_conflicting_codex_openai_base_url(capsys, monk
     assert "OPENAI_BASE_URL" in capsys.readouterr().err
 
 
-def test_agency_api_key_input_keeps_claude_and_codex_on_managed_path(monkeypatch):
-    for command in ("claude", "codex"):
-        monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-managed")
-        with pytest.raises(entry.UsageError, match="no model"):
-            entry.build_config(entry.parse_arguments([command]))
-
-        monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-managed")
-        with pytest.raises(entry.UsageError, match="--llmconfig.api_key"):
-            entry.build_config(
-                entry.parse_arguments(["--llmconfig.provider=harness_default", command])
-            )
+@pytest.mark.parametrize("command", ["claude", "codex"])
+@pytest.mark.parametrize(
+    "flags,reason",
+    [([], "no model"), (["--llmconfig.provider=harness_default"], "--llmconfig.api_key")],
+)
+def test_agency_api_key_input_keeps_claude_and_codex_on_managed_path(
+    monkeypatch, command, flags, reason
+):
+    monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-managed")
+    with pytest.raises(entry.UsageError, match=reason):
+        entry.build_config(entry.parse_arguments([*flags, command]))
+    assert entry.API_KEY_ENVIRONMENT_VARIABLE not in os.environ

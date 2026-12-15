@@ -10,10 +10,8 @@ from __future__ import annotations
 import json
 import os
 import tomllib
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
-from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from ..configs.agconfig import agconfig as agconfig_cls
@@ -40,7 +38,6 @@ MANAGED_BACKEND_FIELDS: "frozenset[str]" = frozenset(
 )
 
 CLAUDE_API_BASE_URL = "https://api.anthropic.com"
-CODEX_API_BASE_URL = "https://api.openai.com/v1"
 CODEX_CHATGPT_BASE_URL = "https://chatgpt.com/backend-api/codex"
 CODEX_NATIVE_PROVIDER_NAME = "agency_native"
 AGENCY_NATIVE_TOKEN_HEADER = "x-agency-token"
@@ -56,32 +53,25 @@ def _truthy_env(value: "str | None") -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def validate_native_upstream(base: str, *, allow_loopback: bool = False) -> str:
-    """Verify a native passthrough upstream URL is safe to send credentials to.
+def authenticate_request(request, router, *, native: bool, harness: str):
+    """Return the validated local token and request-scoped dispatch options."""
+    from .common import extract_bearer_token
+    from ..llm.message_store import extract_native_auth_headers
 
-    Requires HTTPS without embedded userinfo, query, or fragment; permits
-    loopback HTTP (127.0.0.1 / ::1 / localhost) only when explicitly enabled
-    for local test fixtures (allow_loopback=True).
-    """
-    if not isinstance(base, str) or not base:
-        raise ValueError("native auth upstream must be a URL string")
-    url = urlsplit(base)
-    is_loopback = url.scheme == "http" and url.hostname in {"127.0.0.1", "::1", "localhost"}
-    if (
-        not url.hostname
-        or url.username
-        or url.password
-        or url.query
-        or url.fragment
-        or not (url.scheme == "https" or (allow_loopback and is_loopback))
-    ):
-        raise ValueError(
-            "native auth upstream must be HTTPS without credentials"
-            + (" (or loopback HTTP)" if allow_loopback else "")
-        )
-    # Accessing port also rejects malformed or out-of-range authorities.
-    _ = url.port
-    return base
+    if not native:
+        token = extract_bearer_token(request)
+        return (token, {}) if token and router.validate_token(token) else (None, {})
+
+    token = request.headers.get(AGENCY_NATIVE_TOKEN_HEADER, "").strip()
+    if not token or not router.validate_token(token):
+        return None, {}
+    auth = extract_native_auth_headers(request.headers)
+    scheme, _, bearer = auth.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not bearer.strip() or any(c.isspace() for c in bearer):
+        return None, {}
+    if harness != "codex":
+        auth.pop("chatgpt-account-id", None)
+    return token, {"native_auth_headers": auth}
 
 
 def validate_llm_auth_config(config: "agconfig_cls", *, harness: "str | None" = None) -> None:
@@ -93,6 +83,10 @@ def validate_llm_auth_config(config: "agconfig_cls", *, harness: "str | None" = 
         raise ValueError(
             f"harness_default provider (llmconfig.provider='harness_default') is only supported for "
             f"{sorted(NATIVE_AUTH_HARNESSES)}, not {resolved_harness!r}"
+        )
+    if not config.agent.cli_mode:
+        raise ValueError(
+            "harness_default requires interactive CLI mode (agentconfig.cli_mode=True)"
         )
     conflicts = sorted(
         field_name
@@ -117,8 +111,7 @@ def resolve_claude_native_upstream(*, env: "Mapping[str, str] | None" = None) ->
             )
     base = current_env.get("ANTHROPIC_BASE_URL")
     if base:
-        normalized = validate_native_upstream(base).rstrip("/")
-        if normalized != CLAUDE_API_BASE_URL:
+        if base.rstrip("/") != CLAUDE_API_BASE_URL:
             raise ValueError(
                 f"native login mode pins Claude upstream to {CLAUDE_API_BASE_URL}; "
                 "unset ANTHROPIC_BASE_URL or use managed --llmconfig.provider"
@@ -126,32 +119,11 @@ def resolve_claude_native_upstream(*, env: "Mapping[str, str] | None" = None) ->
     return CLAUDE_API_BASE_URL
 
 
-@dataclass(frozen=True)
-class CodexNativeRouting:
-    """Fixed first-party ChatGPT Codex upstream; never selects API billing."""
-
-    chatgpt_base_url: str = CODEX_CHATGPT_BASE_URL
-    allow_loopback: bool = False
-
-    def __post_init__(self) -> None:
-        normalized = validate_native_upstream(
-            self.chatgpt_base_url, allow_loopback=self.allow_loopback
-        ).rstrip("/")
-        if not self.allow_loopback and normalized != CODEX_CHATGPT_BASE_URL:
-            raise ValueError(f"native login mode pins Codex upstream to {CODEX_CHATGPT_BASE_URL}")
-
-    def upstream(self, headers: Mapping[str, str], path: str, query: str = "") -> str:
-        # Missing optional ChatGPT-Account-Id must never fall back to api.openai.com.
-        del headers
-        clean_path = path.lstrip("/").removeprefix("v1/")
-        return self.chatgpt_base_url.rstrip("/") + "/" + clean_path + ("?" + query if query else "")
-
-
 def resolve_codex_native_routing(
     cli_args=(),
     *,
     env: "Mapping[str, str] | None" = None,
-) -> CodexNativeRouting:
+) -> str:
     """Resolve Codex native routing from config/profile/flags without reading auth.json."""
     current_env = os.environ if env is None else env
     home = Path(current_env.get("CODEX_HOME") or Path.home() / ".codex")
@@ -188,7 +160,7 @@ def resolve_codex_native_routing(
         elif arg.startswith("--config="):
             value = arg.split("=", 1)[1]
         elif arg.startswith("-c") and len(arg) > 2:
-            value = arg[2:]
+            value = arg[2:].removeprefix("=")
         elif arg in {"-p", "--profile"}:
             profile = next(args, "")
             continue
@@ -206,9 +178,13 @@ def resolve_codex_native_routing(
             except tomllib.TOMLDecodeError:
                 key, literal = value.split("=", 1)
                 parsed = tomllib.loads(key + "=" + json.dumps(literal))
-            merge(overrides, parsed)
         except (tomllib.TOMLDecodeError, ValueError) as exc:
             raise ValueError("native login mode requires valid TOML -c/--config overrides") from exc
+        # Caller -c flags follow our overlay. Even "openai" would replace
+        # the injected provider, unlike an existing default in config.toml.
+        if "model_provider" in parsed:
+            raise ValueError("native login mode owns model_provider; omit the CLI override")
+        merge(overrides, parsed)
 
     profile = overrides.get("profile", profile)
     merge(config, overrides)
@@ -247,4 +223,4 @@ def resolve_codex_native_routing(
             f"native login mode pins Codex upstream to {CODEX_CHATGPT_BASE_URL}; "
             "unset openai_base_url/OPENAI_BASE_URL or use managed --llmconfig.provider"
         )
-    return CodexNativeRouting()
+    return CODEX_CHATGPT_BASE_URL

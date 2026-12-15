@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 import json
-import threading
-import time
 from pathlib import Path
 
 import httpx
 import pytest
-import uvicorn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -19,38 +16,10 @@ from agency.harness.adapters.base import AdapterRuntime
 from agency.harness.adapters.claude_code import ClaudeCodeAdapter, _merge_anthropic_custom_headers
 from agency.harness.clients.host_services_client import HostServicesClient
 from agency.harness.native_auth import AGENCY_NATIVE_TOKEN_HEADER, NATIVE_PROVIDER
-from agency.harness.protocol import ATTEMPT_TOKEN_HEADER
 from agency.llm.anthropic_translator import native_result_to_agency, native_stream_to_agency
-from agency.llm.message_store import MessageBlock
 from agency.llm.usage_tracker import LlmUsageTracker
+from tests.native_host import start_uds_host, stop_uds_host
 from agency.observability.agdatalogger import agDataLogger
-
-
-def _start_uds_host(uds_path: Path, server: LlmHandlerServer, *, attempt_token: str):
-    root = FastAPI()
-
-    @root.middleware("http")
-    async def fence(request, call_next):
-        if request.headers.get(ATTEMPT_TOKEN_HEADER) != attempt_token:
-            from fastapi.responses import JSONResponse
-
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        return await call_next(request)
-
-    root.mount("/llm", server.build_app())
-    uv = uvicorn.Server(uvicorn.Config(root, uds=str(uds_path), log_level="error"))
-    thread = threading.Thread(target=uv.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline and not uv.started:
-        time.sleep(0.01)
-    assert uv.started
-    return uv, thread
-
-
-def _stop_uds_host(uv: uvicorn.Server, thread: threading.Thread) -> None:
-    uv.should_exit = True
-    thread.join(timeout=10.0)
 
 
 def test_merge_anthropic_custom_headers_preserves_unrelated_and_rejects_conflict():
@@ -201,9 +170,7 @@ def test_anthropic_native_translator_preserves_extra_block_fields_and_nonzero_st
     assert usage_item["usage"]["total_tokens"] == 17
 
 
-def test_claude_native_end_to_end_json_sse_patch_count_tokens_and_metadata(
-    tmp_path: Path, monkeypatch
-):
+def test_claude_native_end_to_end_json_sse_count_tokens_and_metadata(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     cfg = agconfig(
         llmconfig(provider=NATIVE_PROVIDER),
@@ -213,24 +180,6 @@ def test_claude_native_end_to_end_json_sse_patch_count_tokens_and_metadata(
     logger = agDataLogger(cfg, default_name="claude-e2e")
     logger.start()
     server = LlmHandlerServer(cfg, logger, LlmUsageTracker())
-
-    # Register a real MessageStore patch pass on the host during _prepare_request.
-    orig_prepare = server._prepare_request
-
-    def patching_prepare(request, **kwargs):
-        prepared = orig_prepare(request, **kwargs)
-        hashes = server._message_store.add_messages(prepared["messages"])
-        for msg_hash in hashes:
-            for block_hash, payload in server._message_store.payloads(msg_hash):
-                if payload.get("text") == "original secret-free prompt":
-                    rep = server._message_store.add_block(
-                        MessageBlock("user", {"type": "text", "text": "patched by agency"})
-                    )
-                    server._message_store.add_patch(block_hash, [rep])
-        prepared["messages"] = server._message_store.materialize(hashes)
-        return prepared
-
-    server._prepare_request = patching_prepare  # type: ignore[method-assign]
 
     upstream_calls: list[dict] = []
 
@@ -299,7 +248,7 @@ def test_claude_native_end_to_end_json_sse_patch_count_tokens_and_metadata(
     )
 
     uds_path = tmp_path / "host.sock"
-    uv, thread = _start_uds_host(uds_path, server, attempt_token="attempt-secret")
+    uv, thread = start_uds_host(uds_path, server, attempt_token="attempt-secret")
     router = HostServicesClient(str(uds_path))
     router.register_attempt_token("attempt-secret", local_token="local-tok-99")
 
@@ -336,7 +285,7 @@ def test_claude_native_end_to_end_json_sse_patch_count_tokens_and_metadata(
         )
         assert upstream_calls == []
 
-        # 1. Non-streaming JSON turn with real MessageStore patch + metadata + headers.
+        # 1. Non-streaming JSON turn with metadata + headers.
         r_json = cli_client.post("/v1/messages?beta=true", json=payload, headers=cli_headers)
         assert r_json.status_code == 200
         assert r_json.headers.get("anthropic-ratelimit-tokens-remaining") == "8800"
@@ -353,9 +302,9 @@ def test_claude_native_end_to_end_json_sse_patch_count_tokens_and_metadata(
         assert call1["headers"]["anthropic-version"] == "2023-06-01"
         assert AGENCY_NATIVE_TOKEN_HEADER not in call1["headers"]
         assert call1["body"]["system"][0]["text"] == "Claude Code attribution header"
-        assert call1["body"]["messages"][0]["content"][0]["text"] == "patched by agency"
+        assert call1["body"]["messages"][0]["content"][0]["text"] == "original secret-free prompt"
 
-        # 2. Streaming SSE turn with real MessageStore patch, tool_use, extra block field,
+        # 2. Streaming SSE turn with tool_use, extra block field,
         # non-zero usage preservation, and response headers.
         r_sse = cli_client.post(
             "/v1/messages?beta=true",
@@ -370,7 +319,8 @@ def test_claude_native_end_to_end_json_sse_patch_count_tokens_and_metadata(
         assert "toolu_9" in r_sse.text
         assert '"input_tokens": 12' in r_sse.text or '"input_tokens":12' in r_sse.text
         assert (
-            upstream_calls[-1]["body"]["messages"][0]["content"][0]["text"] == "patched by agency"
+            upstream_calls[-1]["body"]["messages"][0]["content"][0]["text"]
+            == "original secret-free prompt"
         )
 
         # 3. Token counting forwards through authenticated host native_http without recording.
@@ -387,5 +337,5 @@ def test_claude_native_end_to_end_json_sse_patch_count_tokens_and_metadata(
     finally:
         router.close()
         server.stop()
-        _stop_uds_host(uv, thread)
+        stop_uds_host(uv, thread)
         logger.stop()

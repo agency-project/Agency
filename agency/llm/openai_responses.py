@@ -22,11 +22,11 @@ import copy
 from . import portable_content
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
 from .openai import _OpenAICompatibleBackend, _serialize_sdk_object
+from .native_backend import ResponsesRawSseStream
 from .responses_translator import (
     NATIVE_REQUEST,
     NativeRequest,
     NativeResult,
-    NativeStream,
     native_result_to_agency,
     native_stream_to_agency,
     request_from_agency,
@@ -770,7 +770,8 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
                 owner = client.responses.with_streaming_response.create(
                     **backend_request, stream=True
                 )
-                raw_stream = NativeStream(owner.__enter__(), owner)
+                raw_stream = ResponsesRawSseStream(owner.__enter__(), owner, client)
+                return raw_stream, raw_stream
             else:
                 raw_stream = client.responses.create(**backend_request, stream=True)
         except BaseException:
@@ -779,7 +780,7 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         return raw_stream, client
 
     def _format_stream_to_agency(self, raw_stream):
-        if isinstance(raw_stream, NativeStream):
+        if isinstance(raw_stream, ResponsesRawSseStream):
             yield from native_stream_to_agency(raw_stream)
             return
         indexes = _StreamBlockIndexes()

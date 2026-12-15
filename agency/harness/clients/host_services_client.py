@@ -437,7 +437,7 @@ class HostServicesClient:
                     if item["type"] == "done":
                         return
 
-    def native_http(
+    async def native_http(
         self,
         token: str,
         method: str,
@@ -452,12 +452,17 @@ class HostServicesClient:
         """Forward one authenticated auxiliary native CLI request through the host."""
         outbound = auxiliary_headers(headers)
         outbound.update(self._dispatch_headers(token, native_auth_headers))
-        resp = self.client.post(
-            f"/{mount}/native_http",
-            params={"method": method, "path": path, "query": query},
-            content=content,
-            headers=outbound,
-        )
+        async with httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(uds=self._uds_path),
+            base_url="http://agency-host",
+            timeout=self._timeout_s,
+        ) as client:
+            resp = await client.post(
+                f"/{mount}/native_http",
+                params={"method": method, "path": path, "query": query},
+                content=content,
+                headers=outbound,
+            )
         return resp.status_code, dict(resp.headers), resp.content
 
     @asynccontextmanager

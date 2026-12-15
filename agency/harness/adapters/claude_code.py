@@ -23,18 +23,22 @@ from .base import AdapterRuntime, AttemptResult, HarnessAdapter, fetch_context_l
 from .. import agharness
 from ..pins import managed_binary
 from .pty.driver import PtyDriver, run_pty_attempt
-from .streaming import start_streaming_response, stream_response, upstream_error
+from .streaming import (
+    start_streaming_response,
+    stream_response,
+    provider_error_response,
+    auxiliary_response,
+    upstream_error,
+)
 from ...llm.anthropic_translator import (
     anthropic_wire_fields_from_agency_block,
     block_fields_from_anthropic_wire,
 )
 from ...llm.anthropic import ANTHROPIC_TOOL_CHOICE_FIELDS
-from ...llm.message_store import extract_native_auth_headers
-from ..native_auth import AGENCY_NATIVE_TOKEN_HEADER, NATIVE_PROVIDER
+from ..native_auth import AGENCY_NATIVE_TOKEN_HEADER, NATIVE_PROVIDER, authenticate_request
 from ...llm.message_store import with_tool_schema
 from ...llm.portable_content import block_remainder, remainder
 from ...native_harness.usage import prompt_tokens
-from ..common import extract_bearer_token
 from ..executable import HARNESS_PATH
 
 
@@ -63,17 +67,6 @@ def _anthropic_error_frame(exc: BaseException) -> str:
     message, status, _transient = upstream_error(exc)
     error = {"type": _ANTHROPIC_ERROR_TYPES.get(status, "api_error"), "message": message}
     return f"event: error\ndata: {json.dumps({'type': 'error', 'error': error})}\n\n"
-
-
-def _anthropic_error_response(exc: BaseException):
-    from fastapi.responses import JSONResponse
-    from ...engine.host_servers.llm_handler_server import _forwardable_headers
-
-    body = getattr(exc, "provider_error", None)
-    if isinstance(body, dict):
-        headers = _forwardable_headers(getattr(exc, "provider_headers", None))
-        return JSONResponse(body, status_code=upstream_error(exc)[1], headers=headers)
-    return None
 
 
 # How Claude Code 2.1.251 sizes auto-compaction (read from its bundle and
@@ -1105,7 +1098,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             raise
 
     def register(self, app, router) -> None:
-        from fastapi.responses import JSONResponse, Response, StreamingResponse
+        from fastapi.responses import JSONResponse, StreamingResponse
 
         native_mode = self.agconfig.llm.provider == NATIVE_PROVIDER
 
@@ -1121,23 +1114,11 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 status_code=401,
             )
 
-        def _authenticate(request: Request) -> "tuple[str | None, dict[str, str] | None]":
-            if native_mode:
-                local_token = (request.headers.get(AGENCY_NATIVE_TOKEN_HEADER) or "").strip()
-                if not local_token or not router.validate_token(local_token):
-                    return None, None
-                native_auth = extract_native_auth_headers(request.headers)
-                if not native_auth:
-                    return None, None
-                return local_token, native_auth
-            token = extract_bearer_token(request)
-            if not token or not router.validate_token(token):
-                return None, None
-            return token, None
-
         @app.post("/v1/messages")
         async def messages(request: Request):
-            token, native_auth = _authenticate(request)
+            token, dispatch_kwargs = authenticate_request(
+                request, router, native=native_mode, harness="claude_code"
+            )
             if token is None:
                 return _auth_error()
             body = await request.json()
@@ -1165,9 +1146,6 @@ class ClaudeCodeAdapter(HarnessAdapter):
             agency_context = self._format_context_harness_to_agency(
                 body, request.headers, request.query_params
             )
-            dispatch_kwargs = (
-                {"native_auth_headers": native_auth} if native_auth is not None else {}
-            )
             if body.get("stream"):
                 response_headers: "dict[str, str]" = {}
                 frames = stream_response(
@@ -1188,7 +1166,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 return await start_streaming_response(
                     request,
                     frames,
-                    error_response=_anthropic_error_response,
+                    error_response=provider_error_response,
                     response_headers=response_headers,
                 )
             from ..clients.host_services_client import HostDispatchError
@@ -1198,7 +1176,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                     lambda: router.dispatch(token, agency_context, **dispatch_kwargs)
                 )
             except HostDispatchError as exc:
-                response = _anthropic_error_response(exc)
+                response = provider_error_response(exc)
                 if response is not None:
                     return response
                 raise
@@ -1209,23 +1187,25 @@ class ClaudeCodeAdapter(HarnessAdapter):
 
         @app.post("/v1/messages/count_tokens")
         async def count_tokens(request: Request):
-            token, native_auth = _authenticate(request)
+            token, dispatch_kwargs = authenticate_request(
+                request, router, native=native_mode, harness="claude_code"
+            )
             if token is None:
                 return _auth_error()
             if native_mode:
                 raw_body = await request.body()
-                status, resp_headers, resp_body = await anyio.to_thread.run_sync(
-                    lambda: router.native_http(
+                return await auxiliary_response(
+                    request,
+                    router.native_http(
                         token,
                         "POST",
                         "/v1/messages/count_tokens",
                         query=str(request.url.query),
                         headers=request.headers,
                         content=raw_body,
-                        native_auth_headers=native_auth,
-                    )
+                        **dispatch_kwargs,
+                    ),
                 )
-                return Response(content=resp_body, status_code=status, headers=resp_headers)
             body = await request.json()
             approx_chars = len(str(body.get("system", ""))) + sum(
                 len(str(m.get("content", ""))) for m in body.get("messages", [])
@@ -1404,7 +1384,9 @@ class ClaudeCodeAdapter(HarnessAdapter):
         # replacing a field the wire itself defines.
         response = {**_whole_response_envelope(message), **response}
         # Every other field of the agency response rides under its own name.
-        response.update(remainder(agency_response, "message", "usage", "stop_reason"))
+        response.update(
+            remainder(agency_response, "message", "usage", "stop_reason", "provider_headers")
+        )
         return response
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str):
@@ -1430,7 +1412,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             envelope = {
                 **_provider_envelope(item.get("message") or {}),
                 **_foreign_block_fields_from_agency(item.get("message") or {}),
-                **remainder(item, "type", "message", "usage", "stop_reason"),
+                **remainder(item, "type", "message", "usage", "stop_reason", "provider_headers"),
             }
         yield _sse(
             "message_start",

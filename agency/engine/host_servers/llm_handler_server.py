@@ -36,6 +36,7 @@ from ...llm.response_check import (
 from ...llm.message_store import (
     MessageStore,
     extract_native_auth_headers,
+    safe_response_headers,
     replace_envelope_headers,
     split_request_envelope,
     split_tool_schema,
@@ -45,7 +46,6 @@ from ...llm.native_backend import (
     RESPONSES_NATIVE_REQUEST,
     NativeUpstreamError,
     native_auth_context,
-    safe_response_headers,
 )
 from ...llm.usage_tracker import LlmUsageTracker
 
@@ -268,37 +268,6 @@ def _response_ids_of(message: "dict | None") -> dict:
     return {}
 
 
-# Headers never forwarded with a provider error: credentials and
-# transport-internal hop headers. Everything else rides; a provider that
-# adds a diagnostic header keeps it.
-_CREDENTIAL_HEADERS = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "openai-organization",
-        "openai-project",
-        "anthropic-api-key",
-        "x-amz-security-token",
-        "x-amz-date",
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-    }
-)
-
-
-def _forwardable_headers(headers) -> dict:
-    return {
-        key: value
-        for key, value in (headers or {}).items()
-        if key.lower() not in _CREDENTIAL_HEADERS
-    }
-
-
 def _provider_error_fields(error: BaseException) -> dict:
     body = getattr(error, "provider_error", None)
     if body is None:
@@ -314,7 +283,7 @@ def _provider_error_fields(error: BaseException) -> dict:
     headers = getattr(error, "provider_headers", None)
     if headers is None:
         headers = getattr(getattr(error, "response", None), "headers", {})
-    safe = _forwardable_headers(headers)
+    safe = safe_response_headers(headers)
     if safe:
         fields["provider_headers"] = safe
     return fields

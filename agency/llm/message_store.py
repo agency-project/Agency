@@ -235,21 +235,9 @@ CREDENTIAL_HEADER_NAMES = frozenset(
 # Subset of credential/account headers that belong to the caller's upstream
 # provider session (never Agency/proxy hop credentials). Passed strictly in
 # memory during native-auth passthrough.
-NATIVE_UPSTREAM_AUTH_HEADER_NAMES = frozenset(
-    {
-        "authorization",
-        "x-api-key",
-        "api-key",
-        "anthropic-api-key",
-        "chatgpt-account-id",
-        "openai-organization",
-        "openai-project",
-        "cookie",
-    }
-)
+NATIVE_UPSTREAM_AUTH_HEADER_NAMES = frozenset({"authorization", "chatgpt-account-id"})
 
-# Credential and transport-internal hop headers: never stored, never replayed.
-_CREDENTIAL_HEADER_NAMES = CREDENTIAL_HEADER_NAMES | frozenset(
+_RESPONSE_EXCLUSIONS = CREDENTIAL_HEADER_NAMES | frozenset(
     {
         "host",
         "content-length",
@@ -260,6 +248,18 @@ _CREDENTIAL_HEADER_NAMES = CREDENTIAL_HEADER_NAMES | frozenset(
         "te",
         "trailer",
         "upgrade",
+        "content-encoding",
+    }
+)
+
+
+def safe_response_headers(headers) -> dict[str, str]:
+    """Exclude credentials and framing for the already-decoded upstream body."""
+    return {k: v for k, v in (headers or {}).items() if k.lower() not in _RESPONSE_EXCLUSIONS}
+
+
+_CREDENTIAL_HEADER_NAMES = _RESPONSE_EXCLUSIONS | frozenset(
+    {
         # Content framing describes the hop, not the payload: the backend's
         # own client sets it for its connection. Replaying an inbound
         # content-type alongside the client's merges into e.g.
@@ -267,7 +267,6 @@ _CREDENTIAL_HEADER_NAMES = CREDENTIAL_HEADER_NAMES | frozenset(
         # describes an already-decoded body, and an inbound accept-encoding
         # can advertise codecs (e.g. zstd) that httpx cannot decode.
         "content-type",
-        "content-encoding",
         "accept-encoding",
     }
 )
@@ -279,7 +278,7 @@ def extract_native_auth_headers(headers) -> "dict[str, str]":
         return {}
     items = headers.items() if hasattr(headers, "items") else headers
     return {
-        key: value
+        key.lower(): value
         for key, value in items
         if key.lower() in NATIVE_UPSTREAM_AUTH_HEADER_NAMES and value
     }

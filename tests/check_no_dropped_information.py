@@ -283,17 +283,7 @@ def check_falsy_skips(tree: ast.Module, path: Path) -> None:
                 break
 
 
-# Sites whose positive literal membership is structural dispatch, not
-# content selection: the same fields are carried wholesale by a companion
-# full-copy path, so nothing outside the literal is lost.
-_STRUCTURAL_DISPATCH_SITES = {
-    ("agency/llm/responses_translator.py", 131),
-    ("agency/llm/responses_translator.py", 186),
-}
-
-
 def check_key_subscripts(tree: ast.Module, path: Path) -> None:
-    root = Path(__file__).resolve().parent.parent
     """Comprehensions that filter a mapping by membership in a literal key
     set are the explicit "select these keys" pattern: keys added to the
     literal's source later never ride. (Translation constructors that build
@@ -314,9 +304,6 @@ def check_key_subscripts(tree: ast.Module, path: Path) -> None:
                         continue
                     comparator = sub.comparators[0] if sub.comparators else None
                     if isinstance(comparator, (ast.Tuple, ast.List, ast.Set)) and comparator.elts:
-                        relative = str(path).replace(str(root), "").lstrip("/")
-                        if (relative, node.lineno) in _STRUCTURAL_DISPATCH_SITES:
-                            continue
                         fail(
                             path,
                             node,

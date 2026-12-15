@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import json
-import threading
-import time
 from pathlib import Path
 
 import httpx
-import uvicorn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -22,36 +19,9 @@ from agency.harness.native_auth import (
     CODEX_NATIVE_PROVIDER_NAME,
     NATIVE_PROVIDER,
 )
-from agency.harness.protocol import ATTEMPT_TOKEN_HEADER
 from agency.llm.usage_tracker import LlmUsageTracker
+from tests.native_host import start_uds_host, stop_uds_host
 from agency.observability.agdatalogger import agDataLogger
-
-
-def _start_uds_host(uds_path: Path, server: LlmHandlerServer, *, attempt_token: str):
-    root = FastAPI()
-
-    @root.middleware("http")
-    async def fence(request, call_next):
-        if request.headers.get(ATTEMPT_TOKEN_HEADER) != attempt_token:
-            from fastapi.responses import JSONResponse
-
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        return await call_next(request)
-
-    root.mount("/llm", server.build_app())
-    uv = uvicorn.Server(uvicorn.Config(root, uds=str(uds_path), log_level="error"))
-    thread = threading.Thread(target=uv.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline and not uv.started:
-        time.sleep(0.01)
-    assert uv.started
-    return uv, thread
-
-
-def _stop_uds_host(uv: uvicorn.Server, thread: threading.Thread) -> None:
-    uv.should_exit = True
-    thread.join(timeout=10.0)
 
 
 def test_codex_native_cli_mode_overlay_uses_agency_native_without_model_or_catalog(
@@ -173,7 +143,7 @@ def test_codex_native_end_to_end_responses_http_sse_and_models_discovery(
     )
 
     uds_path = tmp_path / "host.sock"
-    uv, thread = _start_uds_host(uds_path, server, attempt_token="attempt-codex")
+    uv, thread = start_uds_host(uds_path, server, attempt_token="attempt-codex")
     router = HostServicesClient(str(uds_path))
     router.register_attempt_token("attempt-codex", local_token="local-codex-tok")
 
@@ -244,5 +214,5 @@ def test_codex_native_end_to_end_responses_http_sse_and_models_discovery(
     finally:
         router.close()
         server.stop()
-        _stop_uds_host(uv, thread)
+        stop_uds_host(uv, thread)
         logger.stop()

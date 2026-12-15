@@ -17,18 +17,22 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 
 from ..harness.native_auth import (
-    CodexNativeRouting,
     resolve_claude_native_upstream,
     resolve_codex_native_routing,
 )
-from .agllm import _METADATA_BLOCK_INDEX, agllm
+from .agllm import _METADATA_BLOCK_INDEX, StreamInterruptedError, agllm
 from .anthropic_translator import (
     NATIVE_REQUEST as ANTHROPIC_NATIVE_REQUEST,
     native_result_to_agency as anthropic_result_to_agency,
     native_stream_to_agency as anthropic_stream_to_agency,
     request_from_agency as anthropic_request_from_agency,
 )
-from .message_store import CREDENTIAL_HEADER_NAMES, auxiliary_headers, split_request_envelope
+from .message_store import (
+    CREDENTIAL_HEADER_NAMES,
+    auxiliary_headers,
+    safe_response_headers,
+    split_request_envelope,
+)
 from .responses_translator import NATIVE_REQUEST as RESPONSES_NATIVE_REQUEST
 from .responses_translator import (
     native_result_to_agency,
@@ -38,22 +42,6 @@ from .responses_translator import request_from_agency as responses_request_from_
 
 _NATIVE_AUTH_HEADERS: "contextvars.ContextVar[dict[str, str] | None]" = contextvars.ContextVar(
     "agency_native_auth_headers", default=None
-)
-
-_HOP_RESPONSE_HEADERS = frozenset(
-    {
-        "host",
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "content-length",
-        "content-encoding",
-    }
 )
 
 
@@ -84,12 +72,6 @@ class NativeUpstreamError(RuntimeError):
         self.provider_headers = dict(provider_headers) if provider_headers else {}
 
 
-def safe_response_headers(headers) -> "dict[str, str]":
-    excluded = CREDENTIAL_HEADER_NAMES | _HOP_RESPONSE_HEADERS
-    items = headers.items() if hasattr(headers, "items") else headers
-    return {k: v for k, v in (items or ()) if k.lower() not in excluded}
-
-
 def _reject_redirect(response: httpx.Response) -> None:
     if 300 <= response.status_code < 400:
         raise NativeUpstreamError(
@@ -105,7 +87,7 @@ def _reject_redirect(response: httpx.Response) -> None:
 
 def _upstream_error_from_response(response: httpx.Response) -> NativeUpstreamError:
     raw = response.read()
-    body = None
+    body = ""
     if raw:
         try:
             parsed = json.loads(raw)
@@ -192,12 +174,13 @@ class AnthropicRawSseStream(_ManagedRawSseStream):
             try:
                 parsed = json.loads(payload)
             except ValueError:
-                continue
-            if isinstance(parsed, dict):
-                yield event_name or parsed.get("type"), parsed
+                raise StreamInterruptedError("Malformed Anthropic SSE data") from None
+            if not isinstance(parsed, dict):
+                raise StreamInterruptedError("Invalid Anthropic SSE event")
+            yield event_name or parsed.get("type"), parsed
 
 
-class _ResponsesRawSseStream(_ManagedRawSseStream):
+class ResponsesRawSseStream(_ManagedRawSseStream):
     """Raw Responses SSE stream over httpx with shared framing and client cleanup."""
 
     def __iter__(self):
@@ -210,6 +193,16 @@ class _NativeHttpMixin:
 
     def fetch_context_limit(self):
         return None
+
+    def _url(self, path: str, query) -> str:
+        query_str = urlencode(query) if isinstance(query, Mapping) else str(query or "")
+        return self._api_base_url + path + ("?" + query_str if query_str else "")
+
+    def _url_and_headers(self, backend_request):
+        url = self._url(self._inference_path, backend_request.get("query"))
+        return url, _merge_outbound_headers(
+            backend_request.get("headers") or {}, _NATIVE_AUTH_HEADERS.get()
+        )
 
     def _client(self, url: str) -> httpx.Client:
         return httpx.Client(
@@ -241,7 +234,7 @@ class _NativeHttpMixin:
         outbound = _merge_outbound_headers(
             auxiliary_headers(headers), native_auth_headers, content_type=None
         )
-        url = self._aux_url(outbound, path, query)
+        url = self._url(self._aux_path, query)
         async with self._aux_client(url) as client:
             response = await client.request(method, url, headers=outbound, content=content)
             if 300 <= response.status_code < 400:
@@ -322,32 +315,17 @@ class _NativeAnthropicPassthroughBackend(_NativeHttpMixin, agllm):
             "query": kwargs.get("extra_query") or {},
         }
 
-    def _url(self, path: str, query) -> str:
-        query_str = urlencode(query) if isinstance(query, Mapping) else str(query or "")
-        return (
-            self._api_base_url.rstrip("/")
-            + "/"
-            + path.lstrip("/")
-            + ("?" + query_str if query_str else "")
-        )
-
+    _inference_path = "/v1/messages"
     _stream_type = AnthropicRawSseStream
     _aux_route = ("POST", "/v1/messages/count_tokens")
+    _aux_path = _aux_route[1]
     _translate = staticmethod(anthropic_result_to_agency)
-
-    def _aux_url(self, headers, path, query):
-        return self._url(path, query)
-
-    def _url_and_headers(self, backend_request):
-        url = self._url("/v1/messages", backend_request.get("query"))
-        return url, _merge_outbound_headers(
-            backend_request.get("headers") or {}, _NATIVE_AUTH_HEADERS.get()
-        )
 
     def _format_stream_to_agency(self, raw_stream):
         return anthropic_stream_to_agency(
             raw_stream,
             metadata_block_index=_METADATA_BLOCK_INDEX,
+            strict_termination=self.agconfig.llm.strict_stream_termination,
             on_error=lambda event: NativeUpstreamError(502, provider_error=event),
         )
 
@@ -357,15 +335,7 @@ class _NativeResponsesPassthroughBackend(_NativeHttpMixin, agllm):
 
     def _validate_config(self) -> None:
         super()._validate_config()
-        self._routing: CodexNativeRouting = resolve_codex_native_routing(
-            self.agconfig.agent.cli_arguments
-        )
-
-    def ws_upstream_target(self, headers: Mapping[str, str], path: str, query: str = "") -> str:
-        url = self._routing.upstream(headers, path, query)
-        parts = urlsplit(url)
-        ws_scheme = "wss" if parts.scheme == "https" else "ws"
-        return parts._replace(scheme=ws_scheme).geturl()
+        self._api_base_url = resolve_codex_native_routing(self.agconfig.agent.cli_arguments)
 
     def _format_context_agency_to_backend(self, request: dict) -> dict:
         messages, envelope = split_request_envelope(request["messages"])
@@ -390,20 +360,11 @@ class _NativeResponsesPassthroughBackend(_NativeHttpMixin, agllm):
             "query": kwargs.get("extra_query") or {},
         }
 
-    _stream_type = _ResponsesRawSseStream
+    _inference_path = "/responses"
+    _stream_type = ResponsesRawSseStream
     _aux_route = ("GET", "/v1/models")
+    _aux_path = "/models"
     _translate = staticmethod(native_result_to_agency)
-
-    def _aux_url(self, headers, path, query):
-        return self._routing.upstream(headers, path, query)
-
-    def _url_and_headers(self, backend_request: dict, path: str = "v1/responses"):
-        auth_headers = _NATIVE_AUTH_HEADERS.get()
-        headers = _merge_outbound_headers(backend_request.get("headers") or {}, auth_headers)
-        query = backend_request.get("query") or {}
-        query_str = urlencode(query) if isinstance(query, Mapping) else str(query)
-        url = self._routing.upstream(headers, path, query_str)
-        return url, headers
 
     def _format_stream_to_agency(self, raw_stream):
         return responses_stream_to_agency(raw_stream)

@@ -8,10 +8,14 @@ launch is covered with no edit here."""
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 
 from tests.cli_live.cli_table import COMMAND_OF_HARNESS
+
+from tests.product_space import CLI_MODE_HARNESSES
 
 from .helpers import (
     agency_command,
@@ -39,21 +43,36 @@ def session(tmp_path):
     home.mkdir()
     record = tmp_path / "launch.json"
 
-    def run(harness, *cli_args, extra=(), answer=b"hello\r", environment=None):
+    def run(
+        harness,
+        *cli_args,
+        extra=(),
+        answer=b"hello\r",
+        environment=None,
+        subscription=False,
+        terminate=False,
+    ):
         binary = write_fake_cli(tmp_path / f"fake-{harness}", harness)
         argv = agency_command(
             "--cwd",
             str(project),
             "--port",
             str(free_port()),
-            *_UNREACHABLE_MODEL_BACKEND,
+            *(() if subscription else _UNREACHABLE_MODEL_BACKEND),
             f"--harnessadapterconfig.binary_path={binary}",
             *extra,
             COMMAND_OF_HARNESS[harness],
             *cli_args,
         )
         env = agency_environment(home, FAKE_OUT=str(record), **(environment or {}))
-        shown, status = run_on_terminal(argv, cwd=project, env=env, answer=answer)
+        shown, status = run_on_terminal(
+            argv,
+            cwd=project,
+            env=env,
+            answer=answer,
+            terminate=terminate,
+            timeout=30 if terminate else 120,
+        )
         launched = json.loads(record.read_text()) if record.exists() else None
         return shown, status, launched
 
@@ -131,18 +150,23 @@ def test_the_cli_runs_in_the_project_and_agency_leaves_no_files_there(session, c
     assert any(runs.glob(f"*/logs/interactive-{command}-*.log"))
 
 
+@pytest.mark.parametrize("cli_harness", ["grok", "opencode", "kimi"])
 def test_a_session_with_no_model_is_refused_before_anything_starts(session, cli_harness):
     argv = agency_command("--cwd", str(session.project), COMMAND_OF_HARNESS[cli_harness])
     shown, status = run_on_terminal(
         argv, cwd=session.project, env=agency_environment(session.home), timeout=60
     )
     assert status == 2
-    assert b"--llmconfig.model" in shown
+    assert shown.startswith(b"agency: no model: pass --llmconfig.model")
     assert list(session.project.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    "cli_harness,subscription",
+    [(h, False) for h in CLI_MODE_HARNESSES] + [("claude_code", True), ("codex", True)],
+)
 def test_ctrl_z_stops_the_whole_job_and_continuing_it_returns_the_terminal_to_the_cli(
-    tmp_path, cli_harness
+    tmp_path, cli_harness, subscription
 ):
     """The shell only sees its own child stop, so the daemon must stop the
     launcher with it, and the CLI must be foreground again after `fg`."""
@@ -160,7 +184,7 @@ def test_ctrl_z_stops_the_whole_job_and_continuing_it_returns_the_terminal_to_th
         str(project),
         "--port",
         str(free_port()),
-        *_UNREACHABLE_MODEL_BACKEND,
+        *(() if subscription else _UNREACHABLE_MODEL_BACKEND),
         f"--harnessadapterconfig.binary_path={binary}",
         COMMAND_OF_HARNESS[cli_harness],
     )
@@ -170,3 +194,30 @@ def test_ctrl_z_stops_the_whole_job_and_continuing_it_returns_the_terminal_to_th
     assert stopped_signal == signal.SIGSTOP
     assert b"GOT:hello" in shown
     assert status == 7
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex"])
+def test_subscription_launch_uses_cli_credentials_and_default_model(session, harness):
+    shown, status, launched = session(harness, subscription=True)
+    assert status == 7
+    assert b"GOT:hello" in shown
+    if harness == "claude_code":
+        assert "ANTHROPIC_BASE_URL" in launched["env"]
+        assert "x-agency-token:" in launched["env"].get("ANTHROPIC_CUSTOM_HEADERS", "")
+        assert "ANTHROPIC_AUTH_TOKEN" not in launched["env"]
+        assert "--model" not in launched["argv"]
+    else:
+        assert "AGENCY_PROXY_TOKEN" in launched["env"]
+        assert "AGENCY_PROXY_API_KEY" not in launched["env"]
+        assert not any(a.startswith("model=") for a in launched["argv"])
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex"])
+def test_sigterm_cancels_subscription_session(session, harness):
+    shown, status, launched = session(harness, subscription=True, terminate=True)
+    assert b"FAKE-CLI-READY" in shown
+    assert status == 0  # sigterm_as_exit exits cleanly. A timeout sends SIGKILL.
+    for pid in (launched["pid"], launched["parent"]):
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    assert not Path(launched["env"]["AGPOLICY_STATE_DIR"]).exists()

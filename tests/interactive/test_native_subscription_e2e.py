@@ -7,21 +7,15 @@ from __future__ import annotations
 
 import http.server
 import json
-import os
-import pty
-import select
-import signal
 import socketserver
 import sqlite3
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
-import uvicorn
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from agency.configs.agconfig import agconfig, agentconfig, dataloggerconfig, llmconfig
@@ -32,50 +26,13 @@ from agency.harness.clients.host_services_client import HostServicesClient
 from agency.harness.native_auth import (
     AGENCY_NATIVE_TOKEN_HEADER,
     NATIVE_PROVIDER,
-    CodexNativeRouting,
 )
-from agency.harness.protocol import ATTEMPT_TOKEN_HEADER
 from agency.llm.message_store import MessageBlock
 from agency.llm.usage_tracker import LlmUsageTracker
-from agency.observability.agdatalogger import agDataLogger
-
-from .helpers import (
-    agency_command,
-    agency_environment,
-    free_port,
-    run_on_terminal,
-    run_with_keyboard_stop,
-    write_fake_cli,
-)
+from tests.native_host import start_uds_host, stop_uds_host
+from agency.observability.agdatalogger import agDataLogger, read_llm_exchanges
 
 pytestmark = pytest.mark.timeout(240)
-
-
-def _start_uds_host(uds_path: Path, server: LlmHandlerServer, *, attempt_token: str):
-    root = FastAPI()
-
-    @root.middleware("http")
-    async def fence(request, call_next):
-        if request.headers.get(ATTEMPT_TOKEN_HEADER) != attempt_token:
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        return await call_next(request)
-
-    root.mount("/llm", server.build_app())
-    uv = uvicorn.Server(uvicorn.Config(root, uds=str(uds_path), log_level="error"))
-    thread = threading.Thread(target=uv.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline:
-        if uds_path.exists():
-            time.sleep(0.05)
-            return uv, thread
-        time.sleep(0.02)
-    raise RuntimeError(f"UDS host did not start at {uds_path}")
-
-
-def _stop_uds_host(uv, thread):
-    uv.should_exit = True
-    thread.join(timeout=5.0)
 
 
 class _MockUpstreamServer:
@@ -205,27 +162,8 @@ def _responses_sse_payload(reply_text: str, *, model: str = "gpt-5.4") -> bytes:
     return "".join(f"data: {json.dumps(ev)}\n\n" for ev in events).encode("utf-8")
 
 
-def _dump_sqlite_text(db_path: Path) -> tuple[str, int]:
-    conn = sqlite3.connect(str(db_path))
-    try:
-        tables = [
-            row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        ]
-        chunks = []
-        llm_exchange_rows = 0
-        for table in tables:
-            rows = conn.execute(f'SELECT * FROM "{table}"').fetchall()
-            if table == "exchanges":
-                llm_exchange_rows = len(rows)
-            chunks.append(json.dumps(rows, default=str))
-        return "\n".join(chunks), llm_exchange_rows
-    finally:
-        conn.close()
-
-
 @pytest.mark.parametrize("harness", ["claude_code", "codex"])
-def test_subscription_paths_patch_usage_single_exchange_and_zero_credential_leak(
+def test_subscription_patch_usage_and_credential_isolation(
     harness: str, tmp_path: Path, monkeypatch
 ):
     """Exercise both default subscription paths end to end through the real
@@ -286,9 +224,7 @@ def test_subscription_paths_patch_usage_single_exchange_and_zero_credential_leak
     else:
         monkeypatch.setattr(
             "agency.llm.native_backend.resolve_codex_native_routing",
-            lambda cli_args=None: CodexNativeRouting(
-                chatgpt_base_url=upstream.base_url, allow_loopback=True
-            ),
+            lambda cli_args=None: upstream.base_url,
         )
 
     db_path = tmp_path / f"{harness}_e2e.db"
@@ -303,47 +239,8 @@ def test_subscription_paths_patch_usage_single_exchange_and_zero_credential_leak
     server = LlmHandlerServer(cfg, logger, usage_tracker=usage_tracker)
 
     patched_marker = f"PATCHED-PROMPT-{harness}"
-    seen_hashes: dict[str, list[str]] = {}
-    orig_prepare = server._prepare_request
-
-    def patching_prepare(request, **kwargs):
-        prepared = orig_prepare(request, **kwargs)
-        orig_hashes = server._message_store.add_messages(prepared["messages"])
-        seen_hashes["original"] = list(orig_hashes)
-        for msg_hash in orig_hashes:
-            for block_hash, payload in server._message_store.payloads(msg_hash):
-                if isinstance(payload.get("text"), str) and "ORIGINAL-PROMPT" in payload["text"]:
-                    rep = server._message_store.add_block(
-                        MessageBlock(
-                            "user",
-                            {
-                                **payload,
-                                "text": payload["text"].replace("ORIGINAL-PROMPT", patched_marker),
-                            },
-                        )
-                    )
-                    server._message_store.add_patch(block_hash, [rep])
-                elif payload.get(
-                    "type"
-                ) == "openai_responses_item" and "ORIGINAL-PROMPT" in json.dumps(
-                    payload.get("data", {})
-                ):
-                    patched_data = json.loads(
-                        json.dumps(payload["data"]).replace("ORIGINAL-PROMPT", patched_marker)
-                    )
-                    rep = server._message_store.add_block(
-                        MessageBlock("user", {**payload, "data": patched_data})
-                    )
-                    server._message_store.add_patch(block_hash, [rep])
-        materialized = server._message_store.materialize(orig_hashes)
-        seen_hashes["patched"] = server._message_store.add_messages(materialized)
-        prepared["messages"] = materialized
-        return prepared
-
-    server._prepare_request = patching_prepare  # type: ignore[method-assign]
-
     uds_path = tmp_path / f"{harness}.sock"
-    uv, thread = _start_uds_host(uds_path, server, attempt_token=attempt_token)
+    uv, thread = start_uds_host(uds_path, server, attempt_token=attempt_token)
     router = HostServicesClient(str(uds_path))
     router.register_attempt_token(attempt_token, local_token=local_token)
     adapter = ClaudeCodeAdapter(cfg) if harness == "claude_code" else CodexAdapter(cfg)
@@ -421,38 +318,53 @@ def test_subscription_paths_patch_usage_single_exchange_and_zero_credential_leak
             assert resp.headers.get("x-codex-turn-state") == "turn-state-e2e"
             assert reply_text in resp.text
 
-        # Verify patched payload & provider auth reached upstream (and local token did NOT).
+        store = server.message_store
+        ((block_hash, payload),) = [
+            (key, block)
+            for message in server.latest_request()["harness_message_hashes"]
+            for key, block in store.payloads(message)
+            if "ORIGINAL-PROMPT" in json.dumps(block)
+        ]
+        edited = json.loads(json.dumps(payload).replace("ORIGINAL-PROMPT", patched_marker))
+        store.add_patch(block_hash, [store.add_block(MessageBlock("user", edited))])
+        second = client.post(
+            resp.request.url.path, headers=resp.request.headers, content=resp.request.content
+        )
+        assert second.status_code == 200 and reply_text in second.text
+        assert block_hash in server.latest_request()["applied_patch_keys"]
+
         inference_reqs = [
             r
             for r in upstream.requests
             if r["method"] == "POST" and "count_tokens" not in r["path"]
         ]
-        assert len(inference_reqs) == 1
-        up = inference_reqs[0]
+        original, up = inference_reqs
+        assert "ORIGINAL-PROMPT" in json.dumps(original["body"])
         assert patched_marker in json.dumps(up["body"])
         assert "ORIGINAL-PROMPT" not in json.dumps(up["body"])
         assert up["headers"]["authorization"] == f"Bearer {bearer_secret}"
         assert AGENCY_NATIVE_TOKEN_HEADER not in up["headers"]
 
-        # Verify original vs patched hashes differ.
-        assert seen_hashes["original"] != seen_hashes["patched"]
-
-        # Flush data logger and verify exactly 1 recorded exchange, usage recorded,
-        # and zero credentials in DB.
         logger.stop()
-        db_blob, exchange_count = _dump_sqlite_text(db_path)
-        assert exchange_count == 1
-        assert (
-            ("14" in db_blob and "6" in db_blob)
-            if harness == "claude_code"
-            else ("18" in db_blob and "7" in db_blob)
-        )
-        for secret in (bearer_secret, local_token, attempt_token):
+        exchanges = read_llm_exchanges(str(db_path))
+        assert len(exchanges) == 2
+        expected = ("claude-sonnet-4-6", 14, 6) if harness == "claude_code" else ("gpt-5.4", 18, 7)
+        for exchange in exchanges:
+            (metadata,) = [b for b in exchange["response"] if b["type"] == "metadata"]
+            usage = metadata["usage"]
+            assert (
+                metadata["model"],
+                usage["prompt_tokens"],
+                usage["completion_tokens"],
+            ) == expected
+        with closing(sqlite3.connect(db_path)) as db:
+            db_blob = "\n".join(db.iterdump())
+        for secret in (bearer_secret, account_id, local_token, attempt_token):
             assert secret not in db_blob
     finally:
         logger.stop()
         router.close()
-        _stop_uds_host(uv, thread)
+        stop_uds_host(uv, thread)
         upstream.close()
 
 
@@ -490,9 +402,7 @@ def test_concurrent_mixed_subscription_and_managed_sessions_isolated(tmp_path: P
     )
     monkeypatch.setattr(
         "agency.llm.native_backend.resolve_codex_native_routing",
-        lambda cli_args=None: CodexNativeRouting(
-            chatgpt_base_url=up_codex.base_url, allow_loopback=True
-        ),
+        lambda cli_args=None: up_codex.base_url,
     )
 
     sessions = []
@@ -506,7 +416,7 @@ def test_concurrent_mixed_subscription_and_managed_sessions_isolated(tmp_path: P
         log_c = agDataLogger(cfg_c, default_name="c")
         log_c.start()
         srv_c = LlmHandlerServer(cfg_c, log_c, usage_tracker=LlmUsageTracker())
-        uv_c, th_c = _start_uds_host(tmp_path / "c.sock", srv_c, attempt_token="att-c")
+        uv_c, th_c = start_uds_host(tmp_path / "c.sock", srv_c, attempt_token="att-c")
         rtr_c = HostServicesClient(str(tmp_path / "c.sock"))
         rtr_c.register_attempt_token("att-c", local_token="tok-c")
         app_c = FastAPI()
@@ -522,7 +432,7 @@ def test_concurrent_mixed_subscription_and_managed_sessions_isolated(tmp_path: P
         log_x = agDataLogger(cfg_x, default_name="x")
         log_x.start()
         srv_x = LlmHandlerServer(cfg_x, log_x, usage_tracker=LlmUsageTracker())
-        uv_x, th_x = _start_uds_host(tmp_path / "x.sock", srv_x, attempt_token="att-x")
+        uv_x, th_x = start_uds_host(tmp_path / "x.sock", srv_x, attempt_token="att-x")
         rtr_x = HostServicesClient(str(tmp_path / "x.sock"))
         rtr_x.register_attempt_token("att-x", local_token="tok-x")
         app_x = FastAPI()
@@ -543,7 +453,7 @@ def test_concurrent_mixed_subscription_and_managed_sessions_isolated(tmp_path: P
         log_m = agDataLogger(cfg_m, default_name="m")
         log_m.start()
         srv_m = LlmHandlerServer(cfg_m, log_m, usage_tracker=LlmUsageTracker())
-        uv_m, th_m = _start_uds_host(tmp_path / "m.sock", srv_m, attempt_token="att-m")
+        uv_m, th_m = start_uds_host(tmp_path / "m.sock", srv_m, attempt_token="att-m")
         rtr_m = HostServicesClient(str(tmp_path / "m.sock"))
         rtr_m.register_attempt_token("att-m", local_token="tok-m")
         app_m = FastAPI()
@@ -623,105 +533,6 @@ def test_concurrent_mixed_subscription_and_managed_sessions_isolated(tmp_path: P
         for uv, th, rtr, lg in sessions:
             lg.stop()
             rtr.close()
-            _stop_uds_host(uv, th)
+            stop_uds_host(uv, th)
         up_claude.close()
         up_codex.close()
-
-
-@pytest.mark.parametrize("command,harness", [("claude", "claude_code"), ("codex", "codex")])
-def test_default_subscription_cli_mode_launch_ctrl_z_and_sigterm_cleanup(
-    command: str, harness: str, tmp_path: Path
-):
-    """Run `agency claude` / `agency codex` with NO --llmconfig.model (default
-    harness_default auth) on a real PTY: verify clean exit, Ctrl-Z/fg, and SIGTERM."""
-    project = tmp_path / "project"
-    project.mkdir()
-    home = tmp_path / "home"
-    home.mkdir()
-    record = tmp_path / "launch.json"
-    binary = write_fake_cli(tmp_path / f"fake-{harness}", harness)
-
-    # 1. Normal launch with default subscription auth (no --llmconfig.model)
-    argv = agency_command(
-        "--cwd",
-        str(project),
-        "--port",
-        str(free_port()),
-        f"--harnessadapterconfig.binary_path={binary}",
-        command,
-    )
-    shown, status = run_on_terminal(
-        argv,
-        cwd=project,
-        env=agency_environment(home, FAKE_OUT=str(record)),
-        timeout=60.0,
-    )
-    assert status == 7, f"unexpected status {status}, output={shown!r}"
-    assert b"GOT:hello" in shown
-    launched = json.loads(record.read_text())
-    if harness == "claude_code":
-        assert "ANTHROPIC_BASE_URL" in launched["env"]
-        assert "x-agency-token:" in launched["env"].get("ANTHROPIC_CUSTOM_HEADERS", "")
-        assert "ANTHROPIC_AUTH_TOKEN" not in launched["env"]
-        assert "--model" not in launched["argv"]
-    else:
-        assert "AGENCY_PROXY_TOKEN" in launched["env"]
-        assert "AGENCY_PROXY_API_KEY" not in launched["env"]
-        assert not any(a.startswith("model=") for a in launched["argv"])
-
-    # 2. Ctrl-Z stop and fg resume
-    shown_z, status_z, stopped_sig = run_with_keyboard_stop(
-        agency_command(
-            "--cwd",
-            str(project),
-            "--port",
-            str(free_port()),
-            f"--harnessadapterconfig.binary_path={binary}",
-            command,
-        ),
-        cwd=project,
-        env=agency_environment(home),
-        timeout=60.0,
-    )
-    assert stopped_sig == signal.SIGSTOP
-    assert b"GOT:hello" in shown_z
-    assert status_z == 7
-
-    # 3. SIGTERM clean shutdown
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(project)
-        os.execvpe(
-            argv[0],
-            agency_command(
-                "--cwd",
-                str(project),
-                "--port",
-                str(free_port()),
-                f"--harnessadapterconfig.binary_path={binary}",
-                command,
-            ),
-            agency_environment(home),
-        )
-    buf = b""
-    sent_term = False
-    deadline = time.monotonic() + 30.0
-    while time.monotonic() < deadline:
-        ready, _, _ = select.select([fd], [], [], 0.2)
-        if ready:
-            try:
-                chunk = os.read(fd, 4096)
-            except OSError:
-                break
-            if not chunk:
-                break
-            buf += chunk
-            if b"FAKE-CLI-READY" in buf and not sent_term:
-                os.kill(pid, signal.SIGTERM)
-                sent_term = True
-    else:
-        os.kill(pid, signal.SIGKILL)
-    _, wait_status = os.waitpid(pid, 0)
-    os.close(fd)
-    assert sent_term
-    assert os.waitstatus_to_exitcode(wait_status) != 0

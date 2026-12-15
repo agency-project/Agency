@@ -240,7 +240,12 @@ def main(argv: "list[str] | None" = None) -> int:
         ag = agent(arguments.command, agconfig=config)
         skill = agskill(name="cli_mode", prompt="", policy=policy)
         result = skill.run(ag, agdata())
-        result.wait()
+        try:
+            result.wait()
+        except (SystemExit, KeyboardInterrupt):
+            # The CLI may still be blocked on terminal input when the launcher exits.
+            ag.cancel(result)
+            raise
         outcome.update(object.__getattribute__(result, "_data"))
 
     port = arguments.port if arguments.port is not None else _free_dashboard_port()

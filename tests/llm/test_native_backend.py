@@ -61,9 +61,8 @@ def test_credential_hygiene_strips_secrets_and_extracts_upstream_auth():
 
     extracted = extract_native_auth_headers(raw)
     assert extracted == {
-        "Authorization": "Bearer sk-ant-oat01-secret",
-        "ChatGPT-Account-Id": "acct_secret",
-        "Cookie": "session=abc",
+        "authorization": "Bearer sk-ant-oat01-secret",
+        "chatgpt-account-id": "acct_secret",
     }
     assert "X-Agency-Token" not in extracted
     assert "X-Agency-Attempt-Token" not in extracted
@@ -170,6 +169,7 @@ async def test_claude_native_stream_and_error_and_passthrough_http(monkeypatch):
         'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
         'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
         'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n'
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n'
     ).encode()
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -243,7 +243,7 @@ async def test_claude_native_stream_and_error_and_passthrough_http(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_codex_native_dispatch_stream_routing_ws_and_passthrough(monkeypatch, tmp_path):
+async def test_codex_native_dispatch_stream_routing_and_passthrough(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     captured = []
@@ -299,16 +299,10 @@ async def test_codex_native_dispatch_stream_routing_ws_and_passthrough(monkeypat
     assert res["usage"]["total_tokens"] == 17
     assert any(i.get("type") == "usage" and i["usage"]["total_tokens"] == 17 for i in stream_items)
 
-    # ws_upstream_target switches https -> wss and honors account header.
-    assert (
-        backend.ws_upstream_target({"ChatGPT-Account-Id": "acct_1"}, "/v1/responses")
-        == "wss://chatgpt.com/backend-api/codex/responses"
-    )
-    # Missing ChatGPT-Account-Id still stays on ChatGPT Codex, never api.openai.com.
-    assert (
-        backend.ws_upstream_target({"Authorization": "Bearer oauth"}, "/v1/responses")
-        == "wss://chatgpt.com/backend-api/codex/responses"
-    )
+    with native_auth_context({"Authorization": "Bearer oauth"}):
+        backend.dispatch(req)
+    assert captured[-1][0] == "https://chatgpt.com/backend-api/codex/responses"
+    assert "chatgpt-account-id" not in captured[-1][1]
 
     # Auxiliary passthrough_http supports /v1/models and rejects unknown routes.
     status, _, body = await backend.passthrough_http(
@@ -401,7 +395,7 @@ class _CountingCloseClient:
 
 
 def test_raw_sse_streams_handle_multiline_eof_done_and_idempotent_close():
-    from agency.llm.native_backend import AnthropicRawSseStream, _ResponsesRawSseStream
+    from agency.llm.native_backend import AnthropicRawSseStream, ResponsesRawSseStream
 
     anthropic_lines = [
         "event: content_block_delta",
@@ -441,7 +435,7 @@ def test_raw_sse_streams_handle_multiline_eof_done_and_idempotent_close():
         'data: {"type": "response.output_text.delta", "delta": "tail"}',  # no trailing blank line
     ]
     owner_r, client_r = _CountingCloseOwner(), _CountingCloseClient()
-    stream_r = _ResponsesRawSseStream(_FakeLinesResponse(responses_lines), owner_r, client_r)
+    stream_r = ResponsesRawSseStream(_FakeLinesResponse(responses_lines), owner_r, client_r)
     assert list(stream_r) == [
         {
             "type": "response.completed",

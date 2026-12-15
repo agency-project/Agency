@@ -12,7 +12,7 @@ Captures sanitized route, header, and transport assertions for:
 - Codex (pinned 0.172.0): signed-out TUI and ``exec`` controls, separated
   ChatGPT bearer/account header and ``x-agency-token``, model discovery,
   streaming, multi-turn tool calls, ``/compact``, Esc interruption, ``resume``,
-  and ``supports_websockets=false`` vs ``true`` transport comparison.
+  and HTTP/SSE without WebSocket attempts.
 """
 
 from __future__ import annotations
@@ -39,7 +39,12 @@ import uvicorn
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from agency.harness.native_auth import AGENCY_NATIVE_TOKEN_HEADER, CODEX_NATIVE_PROVIDER_NAME
+from agency.configs.agconfig import agconfig, agentconfig, llmconfig
+from agency.harness.adapters.base import AdapterRuntime
+from agency.harness.adapters.claude_code import ClaudeCodeAdapter
+from agency.harness.adapters.codex import CodexAdapter
+from agency.harness.native_auth import AGENCY_NATIVE_TOKEN_HEADER, NATIVE_PROVIDER
+from tests.interactive.helpers import agency_environment
 from agency.harness.pins import harness_pins
 from tests.harness_installs import require_harness
 
@@ -732,7 +737,30 @@ def _codex_mock_app(expected_access_token: str) -> tuple[FastAPI, list[dict], di
     return app, records, state
 
 
-def test_claude_code_pinned_gateway_behavior(tmp_path: Path):
+def _gateway_overlay(harness, binary, work, server):
+    cfg = agconfig(llmconfig(provider=NATIVE_PROVIDER), agentconfig(harness=harness, cli_mode=True))
+    runtime = AdapterRuntime(
+        agconfig=cfg,
+        model="",
+        engine_name=harness,
+        harness_base_url=server.base_url,
+        token=_SYNTH_AGENCY_TOKEN,
+        syscall_policy=None,
+    )
+    adapter = CodexAdapter(cfg) if harness == "codex" else ClaudeCodeAdapter(cfg)
+    overlay = adapter.cli_mode_overlay(runtime, work, binary, None)
+    env = agency_environment(
+        work,
+        TERM="xterm-256color",
+        HTTPS_PROXY="http://127.0.0.1:1",
+        HTTP_PROXY="http://127.0.0.1:1",
+        NO_PROXY="127.0.0.1,localhost",
+    )
+    env.update(overlay.env)
+    return overlay.argv, env
+
+
+def test_claude_code_pinned_gateway_behavior(tmp_path: Path, monkeypatch):
     """Capture pinned Claude Code 2.1.311 routes, headers, tool loop, compact, interrupt, resume."""
     binary = str(require_harness("claude_code"))
     app, records, state = _claude_mock_app()
@@ -741,15 +769,9 @@ def test_claude_code_pinned_gateway_behavior(tmp_path: Path):
         work = tmp_path / "work"
         work.mkdir()
 
-        base_env = os.environ.copy()
-        base_env["TERM"] = "xterm-256color"
-        base_env["ANTHROPIC_BASE_URL"] = server.base_url
-        base_env["ANTHROPIC_CUSTOM_HEADERS"] = (
-            f"{AGENCY_NATIVE_TOKEN_HEADER}: {_SYNTH_AGENCY_TOKEN}"
-        )
-        base_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-        for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
-            base_env.pop(key, None)
+        monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
+        # The capture server implements the provider protocol only, without Agency tool hooks.
+        _, base_env = _gateway_overlay("claude_code", binary, work, server)
 
         # 1. Signed-out control: requests login, sends zero gateway requests.
         signed_out_home = tmp_path / "claude_signed_out"
@@ -847,8 +869,8 @@ def test_claude_code_pinned_gateway_behavior(tmp_path: Path):
         server.close()
 
 
-def test_codex_pinned_gateway_behavior_http_sse_and_ws_comparison(tmp_path: Path):
-    """Capture pinned Codex 0.172.0 routes, headers, TUI lifecycle, and WS vs HTTP/SSE."""
+def test_codex_pinned_gateway_behavior_http_sse(tmp_path: Path):
+    """Capture pinned Codex 0.172.0 routes, headers, TUI lifecycle, and HTTP/SSE transport."""
     binary = str(require_harness("codex"))
     codex_pin = harness_pins()["codex"]
     auth_doc, access_token = _make_codex_auth_json()
@@ -858,35 +880,21 @@ def test_codex_pinned_gateway_behavior_http_sse_and_ws_comparison(tmp_path: Path
         work = tmp_path / "work"
         work.mkdir()
 
-        def codex_provider_args(*, supports_websockets: bool | None) -> list[str]:
-            provider = f"model_providers.{CODEX_NATIVE_PROVIDER_NAME}"
-            args = [
-                "-c",
-                f"model_provider={json.dumps(CODEX_NATIVE_PROVIDER_NAME)}",
-                "-c",
-                f'{provider}.name="Agency Native"',
-                "-c",
-                f"{provider}.base_url={json.dumps(server.base_url + '/v1')}",
-                "-c",
-                f'{provider}.wire_api="responses"',
-                "-c",
-                f"{provider}.requires_openai_auth=true",
-                "-c",
-                f'{provider}.env_http_headers={{{json.dumps(AGENCY_NATIVE_TOKEN_HEADER)}="AGENCY_PROXY_TOKEN"}}',
-                "-c",
-                f"chatgpt_base_url={json.dumps(server.base_url + '/backend-api/')}",
-            ]
-            if supports_websockets is not None:
-                args += [
-                    "-c",
-                    f"{provider}.supports_websockets={str(supports_websockets).lower()}",
-                ]
-            return args
-
-        base_env = os.environ.copy()
-        base_env["TERM"] = "xterm-256color"
-        base_env["AGENCY_PROXY_TOKEN"] = _SYNTH_AGENCY_TOKEN
-        base_env.pop("OPENAI_API_KEY", None)
+        argv, base_env = _gateway_overlay("codex", binary, work, server)
+        # Keep the production routing flags. The mock has no policy hook service.
+        provider_args = []
+        args = iter(argv)
+        for arg in args:
+            if arg == "-c":
+                setting = next(args)
+                if not setting.startswith("hooks."):
+                    provider_args.extend([arg, setting])
+            else:
+                provider_args.append(arg)
+        # Also confine the CLI's own account requests to the mock.
+        provider_args.extend(
+            ["-c", f"chatgpt_base_url={json.dumps(server.base_url + '/backend-api/')}"]
+        )
 
         # 1. Signed-out interactive TUI shows login UI and sends zero gateway requests.
         out_codex_home = tmp_path / "codex_signed_out"
@@ -898,9 +906,8 @@ def test_codex_pinned_gateway_behavior_http_sse_and_ws_comparison(tmp_path: Path
         tui_out = _PtySession(
             [
                 binary,
-                "--no-daemon",
                 "--no-alt-screen",
-                *codex_provider_args(supports_websockets=False),
+                *provider_args,
             ],
             work,
             env_out,
@@ -917,10 +924,9 @@ def test_codex_pinned_gateway_behavior_http_sse_and_ws_comparison(tmp_path: Path
         proc_exec_out = subprocess.run(
             [
                 binary,
-                "--no-daemon",
+                *provider_args,
                 "exec",
                 "--skip-git-repo-check",
-                *codex_provider_args(supports_websockets=False),
                 "hello",
             ],
             cwd=work,
@@ -937,52 +943,28 @@ def test_codex_pinned_gateway_behavior_http_sse_and_ws_comparison(tmp_path: Path
         assert exec_out_reqs[0]["account_id"] is None
         assert exec_out_reqs[0]["agency_token_matches"] is True
 
-        # 2. Signed-in HTTP/SSE (`supports_websockets=false`) vs `supports_websockets=true`.
+        # Signed-in fixture with synthetic ChatGPT credentials.
         in_codex_home = tmp_path / "codex_signed_in"
         in_codex_home.mkdir()
         (in_codex_home / "auth.json").write_text(json.dumps(auth_doc), encoding="utf-8")
         (in_codex_home / "config.toml").write_text(
-            f'[projects."{work}"]\ntrust_level = "trusted"\n', encoding="utf-8"
+            f'model_provider = "openai"\n[projects."{work}"]\ntrust_level = "trusted"\n',
+            encoding="utf-8",
         )
         in_user_home = tmp_path / "user_in"
         in_user_home.mkdir()
         env_in = {**base_env, "CODEX_HOME": str(in_codex_home), "HOME": str(in_user_home)}
 
-        # `supports_websockets=true` attempts WS /v1/responses then falls back to HTTP/SSE.
-        records.clear()
-        proc_ws = subprocess.run(
-            [
-                binary,
-                "--no-daemon",
-                "exec",
-                "--skip-git-repo-check",
-                *codex_provider_args(supports_websockets=True),
-                "hello ws",
-            ],
-            cwd=work,
-            env=env_in,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        assert proc_ws.returncode == 0
-        ws_reqs = [r for r in records if r["transport"] == "websocket"]
-        assert len(ws_reqs) >= 1
-        assert ws_reqs[0]["path"] == "/v1/responses"
-        assert "responses_websockets" in ws_reqs[0]["openai_beta"]
-
-        # 3. Signed-in interactive TUI over pure HTTP/SSE (`supports_websockets=false`):
+        # 2. Signed-in interactive TUI over pure HTTP/SSE (`supports_websockets=false`):
         # model discovery, streaming, multi-turn tool call, /compact, interruption, and resume.
         records.clear()
         state["mode"] = "text"
         state["reply_tag"] = "CODEX_TUI_TURN"
         tui_cmd = [
             binary,
-            "--no-daemon",
             "--no-alt-screen",
             "--dangerously-bypass-approvals-and-sandbox",
-            *codex_provider_args(supports_websockets=False),
+            *provider_args,
         ]
         tui = _PtySession(tui_cmd, work, env_in)
         try:
@@ -1045,7 +1027,7 @@ def test_codex_pinned_gateway_behavior_http_sse_and_ws_comparison(tmp_path: Path
         finally:
             tui.close()
 
-        # 4. Resume (`codex resume --last`) over HTTP/SSE.
+        # 3. Resume (`codex resume --last`) over HTTP/SSE.
         records.clear()
         state["mode"] = "text"
         state["reply_tag"] = "CODEX_RESUMED_OK"

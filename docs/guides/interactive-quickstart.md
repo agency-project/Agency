@@ -14,13 +14,34 @@ line. Agency prints nothing to your terminal; its output goes to a log file.
   (or just the ones you use).
   Agency runs the pinned version, not the one on your `PATH`; point at another
   build with `--harnessadapterconfig.binary_path=/absolute/path`.
-- A model backend Agency can call, for example an OpenAI-compatible endpoint.
+- For Claude Code or Codex, sign in with the CLI first, or configure a managed
+  backend. Grok, Kimi and OpenCode require a managed backend.
 - A real terminal. Piped or redirected input is rejected.
 
 ## 1. Start a session
 
 Agency's options go before the command; everything after the command is the
 CLI's.
+
+### Use your CLI login
+
+With no managed backend settings, Claude Code and Codex use their own login
+and model selection. Start either session in your project.
+
+```sh
+unset AGENCY_API_KEY_INPUT
+uv run agency claude
+# Or
+uv run agency codex
+```
+
+This mode (`--llmconfig.provider=harness_default`) is available only in
+interactive CLI mode. It requires first-party routing. Unset custom base URLs
+and cloud-provider flags, and omit Codex provider overrides such as
+`-c model_provider=openai`. Agency supplies the gateway provider. If the CLI
+needs a new login, sign in through the CLI and retry.
+
+### Use a managed backend
 
 ```sh
 export AGENCY_API_KEY_INPUT="your-api-key"
@@ -42,7 +63,9 @@ field's type: numbers, `true`/`false`, `none`, and JSON for lists and objects.
 | `--policy FILE` | Python file exporting `policy = agpolicy(...)` |
 | `--NAMESPACE.FIELD=VALUE` | Any agconfig field |
 
-`--llmconfig.model` is required.
+Managed sessions require `--llmconfig.model`. Supplying a model, API key
+(including `AGENCY_API_KEY_INPUT`), or backend URL selects managed mode.
+Combining those settings with explicit `harness_default` is an error.
 
 Give the model API key in the `AGENCY_API_KEY_INPUT` environment variable, which
 keeps it out of your shell history and the process list. It is used when
@@ -55,7 +78,7 @@ never see it.
 The CLI behaves as usual: your settings, instruction files, MCP servers and
 conversation history apply, and its own approval prompts decide whether a tool
 runs. Agency adds the model gateway, a tool hook that reports each call, and
-the context window of the model you chose. Ctrl-C, Ctrl-Z and `fg` act on the
+a context window for managed models. Ctrl-C, Ctrl-Z and `fg` act on the
 CLI as they always do; the CLI's exit status is the command's.
 
 The dashboard is at `http://127.0.0.1:7860` (or the port you chose). The log

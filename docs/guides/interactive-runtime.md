@@ -29,9 +29,11 @@ agency (launching process)
 | Agency's MCP tools | Installed | Not installed |
 | Output | Terminal | Log file |
 
-The model calls are the same as in a managed run: the CLI is pointed at the
-harness daemon's gateway, which forwards to the model handler, so the backend,
-translation and request settings are Agency's. The CLI's own login is not used.
+The daemon forwards model calls to Agency's model handler. With a managed
+backend, Agency supplies the model and provider credentials. With
+`harness_default`, the CLI selects the model and sends its own bearer token
+alongside a separate local gateway token. The host uses the credentials for
+that request only. Agency does not read the CLI's credential store.
 
 ## CLI mode
 
@@ -45,12 +47,15 @@ Every harness shares that method; each adapter only supplies a
 `cli_mode_overlay`, the arguments and environment that point its model traffic
 and tool hook at Agency. A harness without one cannot run in CLI mode.
 
-- **Claude Code** gets `--model`, a `--settings` JSON with the tool hooks, the
-  context-window flags, and `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` for the
-  gateway. `ANTHROPIC_API_KEY` is removed from its environment. A `--settings` in
-  the CLI arguments, as JSON or a file, is merged with Agency's hook settings.
-- **Codex** keeps its own home. Provider, model, hooks and context window are
-  passed as `-c` overrides, with `--no-daemon` when the build has a shared
+- **Claude Code** receives `ANTHROPIC_BASE_URL` and tool hooks merged with
+  any CLI `--settings`. With native login the local token travels in
+  `ANTHROPIC_CUSTOM_HEADERS`. Agency removes `ANTHROPIC_API_KEY` and
+  `ANTHROPIC_AUTH_TOKEN` so Claude can use its login. Managed sessions instead
+  receive a local `ANTHROPIC_AUTH_TOKEN`, `--model` and context-window flags.
+- **Codex** keeps its own home. Agency adds provider and hook overrides with
+  `-c`. Native login uses ChatGPT authentication over HTTP/SSE and leaves model
+  discovery to Codex. Managed sessions receive the configured model and
+  context window. Agency passes `--no-daemon` when the build has a shared
   daemon. Interactive sessions rely on Codex's own hook trust review;
   non-interactive `codex exec` invocations pass `--dangerously-bypass-hook-trust`
   so Agency's hooks still run without an interactive prompt.

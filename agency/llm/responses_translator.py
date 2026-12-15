@@ -8,7 +8,6 @@ participates in the normal message store and its patch overlay.
 from __future__ import annotations
 
 import copy
-import json
 from .message_store import forwardable_headers, with_tool_schema
 from .portable_content import remainder
 
@@ -24,32 +23,8 @@ class NativeResult:
         self.value = value
 
 
-class NativeStream:
-    """Raw SDK HTTP stream; JSON types and aliased keys remain untouched."""
-
-    def __init__(self, response, owner):
-        self.response = response
-        self.owner = owner
-
-    def __iter__(self):
-        data = []
-        for line in self.response.iter_lines():
-            if not line:
-                if data:
-                    value = "\n".join(data)
-                    if value != "[DONE]":
-                        yield json.loads(value)
-                    data = []
-            elif line.startswith("data:"):
-                data.append(line[5:].removeprefix(" "))
-        if data and "\n".join(data) != "[DONE]":
-            yield json.loads("\n".join(data))
-
-    def close(self):
-        self.owner.__exit__(None, None, None)
-
-
 def native_result_to_agency(body, events=None):
+    from .agllm import _METADATA_BLOCK_INDEX
     from .openai_responses import _output_items_to_agency_blocks
 
     raw_usage = body.get("usage") or {}
@@ -82,7 +57,7 @@ def native_result_to_agency(body, events=None):
     blocks.append(
         {
             "type": "metadata",
-            "index": len(blocks),
+            "index": _METADATA_BLOCK_INDEX if events is not None else len(blocks),
             "data": {
                 "native_responses": (
                     {"events": events, "response": body}
@@ -363,12 +338,18 @@ def visible_blocks_unchanged(message: dict) -> bool:
                 break
     if not isinstance(orig_body, dict):
         return False
-    blocks = message.get("blocks", [])
-    current = [remainder(b, *_BLOCK_TRANSIENT_KEYS) for b in blocks if b.get("type") != "metadata"]
+    current = []
+    for block in message.get("blocks", []):
+        if block.get("type") == "metadata":
+            continue
+        visible = remainder(block, *_BLOCK_TRANSIENT_KEYS)
+        # The host accumulates a whole native item's data as one stream fragment.
+        data = visible.get("data")
+        if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+            visible["data"] = data[0]
+        current.append(visible)
     expected = [
         remainder(b, *_BLOCK_TRANSIENT_KEYS)
         for b in _output_items_to_agency_blocks(orig_body.get("output"))
     ]
-    if not current and expected and len(blocks) == 1 and blocks[0].get("index") == 0:
-        return True
     return current == expected
