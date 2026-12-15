@@ -487,3 +487,146 @@ def test_codex_replays_cached_response_only_when_visible_blocks_unchanged(provid
     assert "exact-replay" not in frames_mutated
     assert "edited stream reply" in frames_mutated
     assert "resp_orig_42" in frames_mutated
+
+
+def test_responses_sdk_and_raw_result_stream_and_edited_request_parity(monkeypatch, tmp_path):
+    """Compare OpenAIResponsesLLM (SDK) and _NativeResponsesPassthroughBackend (raw) on identical fixtures."""
+    from agency.configs.agconfig import agconfig, agentconfig, llmconfig
+    from agency.llm.message_store import MessageBlock, MessageStore
+    from agency.llm.native_backend import _NativeResponsesPassthroughBackend
+    from agency.llm.agllm import agllm
+    from agency.llm.responses_translator import NativeResult, NativeStream, request_to_agency
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    sdk_backend = agllm.for_config(
+        agconfig(
+            llmconfig(
+                provider="openai_responses",
+                model="gpt-6.2-sol",
+                api_key="sk-test",
+                base_url="https://api.openai.com/v1",
+            )
+        )
+    )
+    raw_backend = _NativeResponsesPassthroughBackend(
+        agconfig(llmconfig(provider="harness_default"), agentconfig(harness="codex"))
+    )
+
+    def _vis(msg: dict) -> list[dict]:
+        return [
+            {k: v for k, v in b.items() if k not in ("index", "ts_start", "ts_end")}
+            for b in msg.get("blocks", [])
+            if b.get("type") != "metadata"
+        ]
+
+    # 1. Non-streaming JSON parity (completed with tool call + text).
+    raw_body = {
+        "id": "resp_cmp_1",
+        "object": "response",
+        "model": "gpt-6.2-sol",
+        "status": "completed",
+        "output": [
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "running", "annotations": []}],
+            },
+            {
+                "id": "fc_1",
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "exec_command",
+                "arguments": '{"cmd":"ls"}',
+                "status": "completed",
+            },
+        ],
+        "usage": {
+            "input_tokens": 20,
+            "output_tokens": 9,
+            "total_tokens": 29,
+            "input_tokens_details": {"cached_tokens": 4},
+        },
+    }
+    sdk_res = sdk_backend._format_context_backend_to_agency(NativeResult(raw_body))
+    raw_res = raw_backend._format_context_backend_to_agency((raw_body, {}))
+    assert _vis(raw_res["message"]) == _vis(sdk_res["message"])
+    assert raw_res["usage"] == sdk_res["usage"]
+    assert raw_res["stop_reason"] == sdk_res["stop_reason"] == "tool_calls"
+
+    # 2. Streaming SSE parity (completed + failed).
+    for status, term_type in (("completed", "response.completed"), ("failed", "response.failed")):
+        term_body = {**raw_body, "status": status}
+        events = [
+            {"type": "response.created", "response": {"id": "resp_cmp_1", "status": "in_progress"}},
+            {"type": term_type, "response": term_body},
+        ]
+
+        class _FakeNativeStream(NativeStream):
+            def __init__(self, evs):
+                self._evs = evs
+                self.response = None
+
+            def __iter__(self):
+                return iter(self._evs)
+
+        sdk_stream = list(sdk_backend._format_stream_to_agency(_FakeNativeStream(events)))
+        raw_stream = list(raw_backend._format_stream_to_agency(_FakeNativeStream(events)))
+        # Both paths emit identical block deltas and usage/stop_reason (only raw may attach provider_headers).
+        assert [i for i in raw_stream if i["type"] == "block_delta"] == [
+            i for i in sdk_stream if i["type"] == "block_delta"
+        ]
+        sdk_u = next(i for i in sdk_stream if i["type"] == "usage")
+        raw_u = next(i for i in raw_stream if i["type"] == "usage")
+        assert raw_u["usage"] == sdk_u["usage"]
+        assert raw_u["stop_reason"] == sdk_u["stop_reason"]
+
+    # 3. Reconstructed request parity after structured tool edit.
+    req = {
+        "model": "gpt-6.2-sol",
+        "input": [
+            {
+                "id": "fc_1",
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "exec_command",
+                "arguments": '{"cmd":"ls"}',
+            },
+            {
+                "id": "fco_1",
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": [{"type": "input_text", "text": "raw structured"}],
+            },
+        ],
+    }
+    agency_req = request_to_agency(req, {"originator": "codex_cli_rs"})
+    store = MessageStore()
+    hashes = store.add_messages(agency_req["messages"])
+    for mh in hashes:
+        for bh, payload in store.payloads(mh):
+            if payload.get("type") == "tool_result":
+                rep = store.add_block(
+                    MessageBlock(
+                        "tool",
+                        {
+                            "type": "tool_result",
+                            "tool_call_id": "call_1",
+                            "responses_item_type": "function_call_output",
+                            "text": "edited output",
+                        },
+                    )
+                )
+                store.add_patch(bh, [rep])
+    patched = {"messages": store.materialize(hashes)}
+
+    sdk_out = sdk_backend._format_context_agency_to_backend(patched)
+    raw_out = raw_backend._format_context_agency_to_backend(patched)
+    # Intentional transport difference: SDK returns NativeRequest(model=..., extra_body=..., extra_headers=...),
+    # raw returns {"body": {"model": ..., ...}, "headers": ..., "query": ...}.
+    assert sdk_out["extra_body"]["input"] == raw_out["body"]["input"]
+    assert sdk_out["model"] == raw_out["body"]["model"] == "gpt-6.2-sol"
+    assert sdk_out["extra_headers"] == raw_out["headers"] == {"originator": "codex_cli_rs"}
