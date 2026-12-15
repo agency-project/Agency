@@ -9,7 +9,7 @@ import pytest
 
 from agency.configs.agconfig import agconfig, agentconfig, llmconfig
 from agency.llm.agllm import agllm
-from agency.llm.anthropic_native import request_to_agency as anthropic_request_to_agency
+from agency.llm.anthropic_translator import request_to_agency as anthropic_request_to_agency
 from agency.llm.message_store import (
     CREDENTIAL_HEADER_NAMES,
     MessageBlock,
@@ -23,7 +23,7 @@ from agency.llm.native_backend import (
     _NativeResponsesPassthroughBackend,
     native_auth_context,
 )
-from agency.llm.responses_native import request_to_agency as responses_request_to_agency
+from agency.llm.responses_translator import request_to_agency as responses_request_to_agency
 
 
 def _mock_client(handler):

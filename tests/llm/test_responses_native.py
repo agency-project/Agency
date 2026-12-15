@@ -7,7 +7,7 @@ import openai
 import pytest
 from agency.configs.agconfig import agconfig, llmconfig
 from agency.llm.agllm import agllm
-from agency.llm.responses_native import request_to_agency
+from agency.llm.responses_translator import request_to_agency
 from agency.harness.adapters.codex import CodexAdapter
 
 

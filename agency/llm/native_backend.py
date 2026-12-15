@@ -23,7 +23,7 @@ from ..harness.native_auth import (
     resolve_codex_native_routing,
 )
 from .agllm import _METADATA_BLOCK_INDEX, agllm
-from .anthropic_native import (
+from .anthropic_translator import (
     NATIVE_REQUEST as ANTHROPIC_NATIVE_REQUEST,
     AnthropicRawSseStream,
     native_result_to_agency as anthropic_result_to_agency,
@@ -31,9 +31,9 @@ from .anthropic_native import (
     request_from_agency as anthropic_request_from_agency,
 )
 from .message_store import CREDENTIAL_HEADER_NAMES, forwardable_headers, split_request_envelope
-from .responses_native import NATIVE_REQUEST as RESPONSES_NATIVE_REQUEST
-from .responses_native import NativeResult, NativeStream, native_result_to_agency
-from .responses_native import request_from_agency as responses_request_from_agency
+from .responses_translator import NATIVE_REQUEST as RESPONSES_NATIVE_REQUEST
+from .responses_translator import NativeResult, NativeStream, native_result_to_agency
+from .responses_translator import request_from_agency as responses_request_from_agency
 
 _NATIVE_AUTH_HEADERS: "contextvars.ContextVar[dict[str, str] | None]" = contextvars.ContextVar(
     "agency_native_auth_headers", default=None

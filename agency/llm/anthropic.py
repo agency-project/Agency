@@ -758,7 +758,7 @@ class _AnthropicBackend(agllm):
         info = _anthropic_model_info(model)
         messages, envelope = split_request_envelope(request["messages"])
         tools, tool_choice = envelope["tools"], envelope["tool_choice"]
-        from .anthropic_native import NATIVE_REQUEST, request_from_agency
+        from .anthropic_translator import NATIVE_REQUEST, request_from_agency
 
         if NATIVE_REQUEST in envelope["extra"]:
             return _NativeBackendRequest(

@@ -24,7 +24,7 @@ from .. import agharness
 from ..pins import managed_binary
 from .pty.driver import PtyDriver, run_pty_attempt
 from .streaming import start_streaming_response, stream_response, upstream_error
-from ...llm.anthropic_native import (
+from ...llm.anthropic_translator import (
     anthropic_wire_fields_from_agency_block,
     block_fields_from_anthropic_wire,
 )
@@ -1155,7 +1155,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         from ...llm.message_store import request_envelope_parts
 
         if self.agconfig.llm.provider == "anthropic":
-            from ...llm.anthropic_native import request_to_agency
+            from ...llm.anthropic_translator import request_to_agency
 
             return request_to_agency(raw_request, headers, query_params)
         messages: "list[dict]" = []

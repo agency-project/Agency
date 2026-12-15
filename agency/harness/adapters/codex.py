@@ -1038,7 +1038,7 @@ class CodexAdapter(HarnessAdapter):
         self, raw_request: dict, headers=None, query_params=None
     ) -> dict:
         if self.agconfig.llm.provider == "openai_responses":
-            from ...llm.responses_native import request_to_agency
+            from ...llm.responses_translator import request_to_agency
 
             return request_to_agency(raw_request, headers, query_params)
         from ...llm.message_store import request_envelope_parts
@@ -1188,7 +1188,7 @@ class CodexAdapter(HarnessAdapter):
     def _format_context_agency_to_harness(
         self, agency_response: dict, model: str, *, tool_routes=None
     ) -> dict:
-        from ...llm.responses_native import response_fields
+        from ...llm.responses_translator import response_fields
 
         native = response_fields(agency_response["message"])
         extras = {
@@ -1230,7 +1230,7 @@ class CodexAdapter(HarnessAdapter):
         return {**response, "status": "completed", "output": output}
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str, *, tool_routes=None):
-        from ...llm.responses_native import response_fields
+        from ...llm.responses_translator import response_fields
 
         request_id = f"resp_{uuid.uuid4().hex}"
         for item in agency_stream:
