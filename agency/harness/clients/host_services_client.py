@@ -12,10 +12,11 @@ import json
 import threading
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from typing import TYPE_CHECKING, AsyncIterator
+from typing import TYPE_CHECKING, AsyncIterator, Mapping
 
 import httpx
 
+from ...llm.message_store import extract_native_auth_headers
 from ...native_harness.guarded_call import guarded_call, may_be_repeated
 from ..protocol import ATTEMPT_TOKEN_HEADER
 
@@ -116,8 +117,17 @@ class HostServicesClient:
             raise RuntimeError("no active upstream attempt token")
         return {ATTEMPT_TOKEN_HEADER: upstream}
 
-    def _dispatch_headers(self, token: str) -> dict[str, str]:
-        return self._attempt_headers(token)
+    def _dispatch_headers(
+        self,
+        token: str,
+        native_auth_headers: "Mapping[str, str] | None" = None,
+    ) -> dict[str, str]:
+        # Keep the CLI local token, host attempt token, and provider credentials
+        # separate: validate the local token first, forward only provider auth
+        # headers over UDS outside JSON, and always own ATTEMPT_TOKEN_HEADER.
+        headers = dict(extract_native_auth_headers(native_auth_headers))
+        headers.update(self._attempt_headers(token))
+        return headers
 
     def _get_repeatable(self, token: str, path: str) -> httpx.Response:
         """A read-only host call, sent again after a dropped connection, timeout or 5xx answer."""
@@ -331,11 +341,18 @@ class HostServicesClient:
         )
         response.raise_for_status()
 
-    def dispatch(self, token: str, agency_context: dict, *, mount: str = "llm") -> dict:
+    def dispatch(
+        self,
+        token: str,
+        agency_context: dict,
+        *,
+        mount: str = "llm",
+        native_auth_headers: "Mapping[str, str] | None" = None,
+    ) -> dict:
         resp = self.client.post(
             f"/{mount}/dispatch",
             json=agency_context,
-            headers=self._dispatch_headers(token),
+            headers=self._dispatch_headers(token, native_auth_headers),
         )
         if resp.status_code != 200:
             try:
@@ -357,12 +374,19 @@ class HostServicesClient:
             )
         return resp.json()
 
-    def dispatch_stream(self, token: str, agency_context: dict, *, mount: str = "llm"):
+    def dispatch_stream(
+        self,
+        token: str,
+        agency_context: dict,
+        *,
+        mount: str = "llm",
+        native_auth_headers: "Mapping[str, str] | None" = None,
+    ):
         with self.client.stream(
             "POST",
             f"/{mount}/dispatch",
             json={**agency_context, "stream": True},
-            headers=self._dispatch_headers(token),
+            headers=self._dispatch_headers(token, native_auth_headers),
         ) as resp:
             if resp.status_code != 200:
                 resp.read()
@@ -377,7 +401,14 @@ class HostServicesClient:
                 if item["type"] == "done":
                     return
 
-    async def dispatch_stream_async(self, token: str, agency_context: dict, *, mount: str = "llm"):
+    async def dispatch_stream_async(
+        self,
+        token: str,
+        agency_context: dict,
+        *,
+        mount: str = "llm",
+        native_auth_headers: "Mapping[str, str] | None" = None,
+    ):
         async with httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(uds=self._uds_path),
             base_url="http://agency-host",
@@ -387,7 +418,7 @@ class HostServicesClient:
                 "POST",
                 f"/{mount}/dispatch",
                 json={**agency_context, "stream": True},
-                headers=self._dispatch_headers(token),
+                headers=self._dispatch_headers(token, native_auth_headers),
             ) as response:
                 if response.is_error:
                     await response.aread()

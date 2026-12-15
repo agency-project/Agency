@@ -11,7 +11,7 @@ import time
 import uuid
 from concurrent.futures import Future
 from contextlib import suppress
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Mapping
 
 import httpx
 from fastapi import FastAPI, Request
@@ -35,10 +35,12 @@ from ...llm.response_check import (
 )
 from ...llm.message_store import (
     MessageStore,
+    extract_native_auth_headers,
     replace_envelope_headers,
     split_request_envelope,
     split_tool_schema,
 )
+from ...llm.native_backend import native_auth_context
 from ...llm.usage_tracker import LlmUsageTracker
 
 if TYPE_CHECKING:
@@ -670,6 +672,7 @@ class LlmHandlerServer:
         request: dict,
         *,
         abort_event: "threading.Event | None" = None,
+        native_auth_headers: "Mapping[str, str] | None" = None,
     ) -> dict:
         from ...observability.profiler import agprof
 
@@ -750,10 +753,13 @@ class LlmHandlerServer:
                     )
                     t0 = time.perf_counter()
                     try:
-                        with dispatch_attempt(
-                            attempt=attempt,
-                            retry_reason=retries[-1]["reason"] if retries else None,
-                            call_label=call_label,
+                        with (
+                            dispatch_attempt(
+                                attempt=attempt,
+                                retry_reason=retries[-1]["reason"] if retries else None,
+                                call_label=call_label,
+                            ),
+                            native_auth_context(native_auth_headers),
                         ):
                             result = backend.dispatch(request)
                     except BaseException as error:
@@ -896,6 +902,7 @@ class LlmHandlerServer:
         *,
         abort_event: "threading.Event | None" = None,
         _handle: "_StreamHandle | None" = None,
+        native_auth_headers: "Mapping[str, str] | None" = None,
     ) -> "_StreamHandle":
         from ...observability.profiler import agprof
 
@@ -925,12 +932,14 @@ class LlmHandlerServer:
             call_label=call_label,
         )
         try:
+            spawn_kwargs = {"internal_kind": internal_kind, "daemon": True}
+            if native_auth_headers is not None:
+                spawn_kwargs["native_auth_headers"] = native_auth_headers
             thread = agprof.spawn_traced(
                 self._run_stream_producer,
                 request,
                 handle,
-                internal_kind=internal_kind,
-                daemon=True,
+                **spawn_kwargs,
             )
             with self._handles_lock:
                 if self._stopping:
@@ -1085,6 +1094,7 @@ class LlmHandlerServer:
         async def _dispatch(http_request: Request):
             server = http_request.app.state.llm_handler_server
             request = await http_request.json()
+            native_auth_headers = extract_native_auth_headers(http_request.headers) or None
             try:
                 if request.pop("stream", False):
                     abort_event = threading.Event()
@@ -1094,6 +1104,7 @@ class LlmHandlerServer:
                         request,
                         abort_event=abort_event,
                         _handle=handle,
+                        native_auth_headers=native_auth_headers,
                     )
                     disconnected = await server._wait_for_http_worker(
                         http_request,
@@ -1131,6 +1142,7 @@ class LlmHandlerServer:
                     server.dispatch,
                     request,
                     abort_event=abort_event,
+                    native_auth_headers=native_auth_headers,
                 )
                 disconnected = await server._wait_for_http_worker(
                     http_request,
@@ -1400,6 +1412,7 @@ class LlmHandlerServer:
         request: dict,
         handle: "_StreamHandle",
         internal_kind: "str | None" = None,
+        native_auth_headers: "Mapping[str, str] | None" = None,
     ) -> None:
         from ...observability.profiler import agprof
 
@@ -1488,10 +1501,11 @@ class LlmHandlerServer:
                 t0 = time.perf_counter()
                 output = None
                 try:
-                    stream_iter = iter(
-                        backend.dispatch_stream(request, on_client=handle._set_stream_ref)
-                    )
-                    first_item = next(stream_iter)
+                    with native_auth_context(native_auth_headers):
+                        stream_iter = iter(
+                            backend.dispatch_stream(request, on_client=handle._set_stream_ref)
+                        )
+                        first_item = next(stream_iter)
                 except StopIteration:
                     empty_message = {"role": "assistant", "blocks": []}
                     _annotate(attempt_span, **_response_profile_metadata(empty_message, None, None))
@@ -1550,23 +1564,24 @@ class LlmHandlerServer:
                     usage = None
                     stop_reason = None
                     try:
-                        for stream_item in itertools.chain([first_item], stream_iter):
-                            if handle._cancel_event.is_set():
-                                break
-                            self._data_logger.record_stream_delta(
-                                type="llm_stream_delta",
-                                payload=stream_item,
-                                call_label=handle.call_label,
-                            )
-                            if stream_item["type"] == "usage":
-                                if stream_item.get("usage") is not None:
-                                    usage = stream_item["usage"]
-                                if stream_item.get("stop_reason") is not None:
-                                    stop_reason = stream_item["stop_reason"]
-                                continue
-                            accumulate_stream_item_to_agency(stream_item, blocks, time.time())
-                            message = _blocks_to_agency_message(blocks)
-                            handle.register_stream_exchange(response=message)
+                        with native_auth_context(native_auth_headers):
+                            for stream_item in itertools.chain([first_item], stream_iter):
+                                if handle._cancel_event.is_set():
+                                    break
+                                self._data_logger.record_stream_delta(
+                                    type="llm_stream_delta",
+                                    payload=stream_item,
+                                    call_label=handle.call_label,
+                                )
+                                if stream_item["type"] == "usage":
+                                    if stream_item.get("usage") is not None:
+                                        usage = stream_item["usage"]
+                                    if stream_item.get("stop_reason") is not None:
+                                        stop_reason = stream_item["stop_reason"]
+                                    continue
+                                accumulate_stream_item_to_agency(stream_item, blocks, time.time())
+                                message = _blocks_to_agency_message(blocks)
+                                handle.register_stream_exchange(response=message)
                     except BaseException as e:
                         partial = _blocks_to_agency_message(blocks)
                         _annotate(
