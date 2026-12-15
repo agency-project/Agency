@@ -75,6 +75,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_claude_pty_live.py",
         "tests/harness/test_kimi_pty_live.py",
         "tests/harness/test_context_window_live.py",
+        "tests/harness/test_native_gateway_capture.py",
     ],
     # Everything else, in three parts by runtime profile. The executable tests
     # that start real containers take most of the time on their own; the next
