@@ -22,11 +22,10 @@ import copy
 from . import portable_content
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
 from .openai import _OpenAICompatibleBackend, _serialize_sdk_object
-from .native_backend import ResponsesRawSseStream
+from .native_backend import RawSseStream, open_sse_stream
 from .responses_translator import (
     NATIVE_REQUEST,
     NativeRequest,
-    NativeResult,
     native_result_to_agency,
     native_stream_to_agency,
     request_from_agency,
@@ -451,7 +450,7 @@ def _stop_reason(response: dict) -> "str | None":
     if status != "completed":
         return status
     for item in response.get("output") or []:
-        if item.get("type") == "function_call":
+        if item.get("type") in ("function_call", "custom_tool_call"):
             return "tool_calls"
     return "stop"
 
@@ -726,19 +725,18 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         client = self.make_client(self._client_timeout())
         try:
             if isinstance(backend_request, NativeRequest):
+                # The raw JSON body: the CLI owns retries and the exact wire.
                 client.max_retries = 0
-                return NativeResult(
-                    client.responses.with_raw_response.create(
-                        **backend_request
-                    ).http_response.json()
-                )
+                return client.responses.with_raw_response.create(
+                    **backend_request
+                ).http_response.json()
             return client.responses.create(**backend_request)
         finally:
             client.close()
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
-        if isinstance(raw_result, NativeResult):
-            return native_result_to_agency(raw_result.value)
+        if isinstance(raw_result, dict):
+            return native_result_to_agency(raw_result)
         result = _serialize_sdk_object(raw_result, exclude_none=True)
         if result.get("status") == "failed":
             raise _response_failure(result)
@@ -767,10 +765,10 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         try:
             if isinstance(backend_request, NativeRequest):
                 client.max_retries = 0
-                owner = client.responses.with_streaming_response.create(
-                    **backend_request, stream=True
+                raw_stream = open_sse_stream(
+                    client,
+                    client.responses.with_streaming_response.create(**backend_request, stream=True),
                 )
-                raw_stream = ResponsesRawSseStream(owner.__enter__(), owner, client)
                 return raw_stream, raw_stream
             else:
                 raw_stream = client.responses.create(**backend_request, stream=True)
@@ -780,7 +778,7 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         return raw_stream, client
 
     def _format_stream_to_agency(self, raw_stream):
-        if isinstance(raw_stream, ResponsesRawSseStream):
+        if isinstance(raw_stream, RawSseStream):
             yield from native_stream_to_agency(raw_stream)
             return
         indexes = _StreamBlockIndexes()

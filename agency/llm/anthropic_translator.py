@@ -171,7 +171,8 @@ def request_to_agency(body: dict, headers=None, query_params=None) -> dict:
     }
 
 
-def request_from_agency(messages, tools, tool_choice, native, config) -> dict:
+def request_body_from_agency(messages, tools, tool_choice, native, config):
+    """The native wire request: ``(json_body, headers, query)``."""
     body = copy.deepcopy(native["options"])
     body["messages"] = []
     previous_location = None
@@ -238,15 +239,25 @@ def request_from_agency(messages, tools, tool_choice, native, config) -> dict:
     if config.reasoning_effort is not None:
         body.setdefault("output_config", {})["effort"] = config.reasoning_effort
     body.update(copy.deepcopy(config.extra_body or {}))
+    return (
+        body,
+        copy.deepcopy(native.get("headers") or {}),
+        copy.deepcopy(native.get("query") or {}),
+    )
+
+
+def request_from_agency(messages, tools, tool_choice, native, config) -> dict:
+    """The native wire request as Anthropic SDK keyword arguments."""
+    body, headers, query = request_body_from_agency(messages, tools, tool_choice, native, config)
     # SDK versions differ in which beta fields they accept as named arguments.
     # extra_body preserves those wire fields without depending on SDK typing.
     kwargs = {key: body.pop(key) for key in ("model", "messages", "max_tokens")}
     if body:
         kwargs["extra_body"] = body
-    if native.get("headers"):
-        kwargs["extra_headers"] = copy.deepcopy(native["headers"])
-    if native.get("query"):
-        kwargs["extra_query"] = copy.deepcopy(native["query"])
+    if headers:
+        kwargs["extra_headers"] = headers
+    if query:
+        kwargs["extra_query"] = query
     return kwargs
 
 
@@ -346,6 +357,28 @@ def _buffered_unknown_delta(buffered: dict, index: int) -> dict:
     }
 
 
+# Streamed delta type -> (Agency block type, wire field, Agency field).
+_DELTA_FIELDS = {
+    "text_delta": ("text", "text", "text"),
+    "thinking_delta": ("thinking", "thinking", "text"),
+    "signature_delta": ("thinking", "signature", "signature"),
+    "citations_delta": ("text", "citation", "citations"),
+}
+
+
+def _tool_use_delta(block: dict, index: int, event_extra: "dict | None" = None) -> dict:
+    return {
+        **block["extra_fields"],
+        **(event_extra or {}),
+        "type": "block_delta",
+        "index": index,
+        "block_type": "tool_use",
+        # The tool call's own fields (id, name), whole.
+        **remainder(block, "extra_fields", "json_parts"),
+        "arguments": "".join(block["json_parts"]),
+    }
+
+
 def native_stream_to_agency(
     raw_stream, *, metadata_block_index: int, on_error=None, strict_termination=False
 ):
@@ -373,33 +406,23 @@ def native_stream_to_agency(
             index = int(event.get("index", 0))
             block = event.get("content_block") or {}
             btype = block.get("type") if isinstance(block, dict) else None
-            if btype == "text":
+            if btype in ("text", "thinking"):
+                consumed = ("text", "citations") if btype == "text" else ("thinking", "signature")
                 extra = {
                     **event_extra,
-                    **block_fields_from_anthropic_wire(block, (), "type", "text", "citations"),
+                    **block_fields_from_anthropic_wire(block, (), "type", *consumed),
                 }
                 if extra:
-                    yield {
+                    start = {
                         **extra,
                         "type": "block_delta",
                         "index": index,
-                        "block_type": "text",
-                        "text": block.get("text", ""),
+                        "block_type": btype,
+                        "text": block.get(btype, ""),
                     }
-            elif btype == "thinking":
-                extra = {
-                    **event_extra,
-                    **block_fields_from_anthropic_wire(block, (), "type", "thinking", "signature"),
-                }
-                if extra:
-                    yield {
-                        **extra,
-                        "type": "block_delta",
-                        "index": index,
-                        "block_type": "thinking",
-                        "text": block.get("thinking", ""),
-                        "signature": block.get("signature", ""),
-                    }
+                    if btype == "thinking":
+                        start["signature"] = block.get("signature", "")
+                    yield start
             elif btype == "tool_use":
                 tool_blocks[index] = {
                     "id": block.get("id", ""),
@@ -426,32 +449,19 @@ def native_stream_to_agency(
             if index in unknown_blocks:
                 unknown_blocks[index]["deltas"].append(dict(delta))
                 unknown_blocks[index]["extra_fields"].update(event_extra)
-            elif kind == "text_delta":
+            elif kind in _DELTA_FIELDS:
+                block_type, wire_key, agency_key = _DELTA_FIELDS[kind]
                 yield {
                     **event_extra,
-                    **remainder(delta, "type", "text"),
+                    **remainder(delta, "type", wire_key),
                     "type": "block_delta",
                     "index": index,
-                    "block_type": "text",
-                    "text": delta.get("text", ""),
-                }
-            elif kind == "thinking_delta":
-                yield {
-                    **event_extra,
-                    **remainder(delta, "type", "thinking"),
-                    "type": "block_delta",
-                    "index": index,
-                    "block_type": "thinking",
-                    "text": delta.get("thinking", ""),
-                }
-            elif kind == "signature_delta":
-                yield {
-                    **event_extra,
-                    **remainder(delta, "type", "signature"),
-                    "type": "block_delta",
-                    "index": index,
-                    "block_type": "thinking",
-                    "signature": delta.get("signature", ""),
+                    "block_type": block_type,
+                    agency_key: (
+                        [delta.get(wire_key)]
+                        if kind == "citations_delta"
+                        else delta.get(wire_key, "")
+                    ),
                 }
             elif kind == "input_json_delta":
                 block = tool_blocks.get(index)
@@ -461,31 +471,13 @@ def native_stream_to_agency(
                     block["extra_fields"].update(remainder(delta, "type", "partial_json"))
                 else:
                     metadata_events.append({"event": "content_block_delta", "data": event})
-            elif kind == "citations_delta":
-                yield {
-                    **event_extra,
-                    **remainder(delta, "type", "citation"),
-                    "type": "block_delta",
-                    "index": index,
-                    "block_type": "text",
-                    "citations": [delta.get("citation")],
-                }
             else:
                 metadata_events.append({"event": "content_block_delta", "data": event})
         elif etype == "content_block_stop":
             index = int(event.get("index", 0))
             block = tool_blocks.pop(index, None)
             if block is not None:
-                yield {
-                    **block["extra_fields"],
-                    **event_extra,
-                    "type": "block_delta",
-                    "index": index,
-                    "block_type": "tool_use",
-                    "id": block["id"],
-                    "name": block["name"],
-                    "arguments": "".join(block["json_parts"]),
-                }
+                yield _tool_use_delta(block, index, event_extra)
             unknown = unknown_blocks.pop(index, None)
             if unknown is not None:
                 unknown["extra_fields"].update(event_extra)
@@ -516,15 +508,7 @@ def native_stream_to_agency(
             f"(id={block['id']}) truncated mid-stream (likely hit max_tokens) "
             f"— flushing partial arguments instead of dropping the call"
         )
-        yield {
-            **block["extra_fields"],
-            "type": "block_delta",
-            "index": index,
-            "block_type": "tool_use",
-            "id": block["id"],
-            "name": block["name"],
-            "arguments": "".join(block["json_parts"]),
-        }
+        yield _tool_use_delta(block, index)
     for index in sorted(unknown_blocks):
         yield _buffered_unknown_delta(unknown_blocks[index], index)
 

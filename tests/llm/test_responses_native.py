@@ -518,7 +518,7 @@ def test_responses_sdk_and_raw_result_and_edited_request_parity(monkeypatch, tmp
     from agency.llm.message_store import MessageBlock, MessageStore
     from agency.llm.native_backend import _NativeResponsesPassthroughBackend
     from agency.llm.agllm import agllm
-    from agency.llm.responses_translator import NativeResult, request_to_agency
+    from agency.llm.responses_translator import request_to_agency
 
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
@@ -574,7 +574,7 @@ def test_responses_sdk_and_raw_result_and_edited_request_parity(monkeypatch, tmp
             "input_tokens_details": {"cached_tokens": 4},
         },
     }
-    sdk_res = sdk_backend._format_context_backend_to_agency(NativeResult(raw_body))
+    sdk_res = sdk_backend._format_context_backend_to_agency(raw_body)
     raw_res = raw_backend._format_context_backend_to_agency((raw_body, {}))
     assert _vis(raw_res["message"]) == _vis(sdk_res["message"])
     assert raw_res["usage"] == sdk_res["usage"]

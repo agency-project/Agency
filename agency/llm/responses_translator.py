@@ -18,41 +18,16 @@ class NativeRequest(dict):
     """One native CLI request; the CLI owns its retry policy."""
 
 
-class NativeResult:
-    def __init__(self, value):
-        self.value = value
-
-
 def native_result_to_agency(body, events=None):
     from .agllm import _METADATA_BLOCK_INDEX
-    from .openai_responses import _output_items_to_agency_blocks
+    from .openai_responses import (
+        _output_items_to_agency_blocks,
+        _serialize_responses_usage,
+        _stop_reason,
+    )
 
-    raw_usage = body.get("usage") or {}
-    counted = ("input_tokens", "output_tokens", "total_tokens")
-    usage = {k: v for k, v in raw_usage.items() if k not in counted}
-    usage["prompt_tokens"] = raw_usage.get("input_tokens", 0)
-    usage["completion_tokens"] = raw_usage.get("output_tokens", 0)
-    usage["total_tokens"] = raw_usage.get("total_tokens", 0)
-    for field, details, key in (
-        ("cached_tokens", "input_tokens_details", "cached_tokens"),
-        ("cache_write_tokens", "input_tokens_details", "cache_write_tokens"),
-        ("reasoning_tokens", "output_tokens_details", "reasoning_tokens"),
-    ):
-        value = (raw_usage.get(details) or {}).get(key)
-        if value is not None:
-            usage[field] = value
-    reason = body.get("status")
-    if reason == "completed":
-        reason = (
-            "tool_calls"
-            if any(
-                i.get("type") in {"function_call", "custom_tool_call"}
-                for i in body.get("output", [])
-            )
-            else "stop"
-        )
-    elif reason == "incomplete":
-        reason = (body.get("incomplete_details") or {}).get("reason", "length")
+    usage = _serialize_responses_usage(body.get("usage") or {})
+    reason = _stop_reason(body)
     blocks = _output_items_to_agency_blocks(body.get("output"))
     blocks.append(
         {
@@ -88,10 +63,11 @@ _TERMINAL_EVENT_TYPES = frozenset(
 
 
 def native_stream_to_agency(raw_stream):
-    """Translate raw Responses SSE event dicts into Agency block_delta and usage items."""
+    """Translate raw Responses SSE ``(event_name, data)`` frames into Agency
+    block_delta and usage items."""
     events = []
     body = {}
-    for data in raw_stream:
+    for _event_name, data in raw_stream:
         events.append(data)
         if isinstance(data, dict) and data.get("type") in _TERMINAL_EVENT_TYPES:
             response = data.get("response")
@@ -111,12 +87,89 @@ def native_stream_to_agency(raw_stream):
     yield {"type": "usage", **remainder(result, "message")}
 
 
+_CALL_TYPES = ("function_call", "custom_tool_call")
+_OUTPUT_TYPES = ("function_call_output", "custom_tool_call_output")
+
+
+def _arguments_key(item_type: str) -> str:
+    return "input" if item_type == "custom_tool_call" else "arguments"
+
+
+def _item_to_message(item, call_names: "dict[str, str]") -> dict:
+    """One native input item as one Agency message holding one block."""
+    itype = item.get("type") if isinstance(item, dict) else None
+    if itype in _CALL_TYPES:
+        arg_key = _arguments_key(itype)
+        role, consumed = "assistant", ("type", "call_id", "name", arg_key)
+        block = {
+            "type": "tool_use",
+            "id": item.get("call_id") or item.get("id") or "",
+            "name": item.get("name") or "",
+            "arguments": item.get(arg_key, ""),
+        }
+        if block["id"]:
+            call_names[block["id"]] = block["name"]
+    elif itype in _OUTPUT_TYPES:
+        role, consumed = "tool", ("type", "call_id", "output")
+        block = {"type": "tool_result", "tool_call_id": item.get("call_id") or ""}
+        if block["tool_call_id"] in call_names:
+            block["tool_name"] = call_names[block["tool_call_id"]]
+        output = item.get("output")
+        if isinstance(output, str):
+            block["text"] = output
+        elif output is not None:
+            block["raw_content"] = copy.deepcopy(output)
+    else:
+        # Native item boundaries and IDs are protocol state. Keeping the
+        # full item in a block also preserves future/unknown item types.
+        role = item.get("role", "assistant") if isinstance(item, dict) else "user"
+        return {
+            "role": role,
+            "blocks": [{"type": "openai_responses_item", "index": 0, "data": copy.deepcopy(item)}],
+        }
+    block.update(index=0, responses_item_type=itype)
+    extra = remainder(item, *consumed)
+    if extra:
+        block["responses_extra"] = copy.deepcopy(extra)
+    return {"role": role, "blocks": [block]}
+
+
+def _block_to_item(block: dict, location_is_string: bool, role: str):
+    """The native input item (or string piece) one Agency block becomes, if any."""
+    kind = block["type"]
+    if kind == "openai_responses_item":
+        return copy.deepcopy(block["data"])
+    if kind == "text":
+        return block["text"] if location_is_string else {"role": role, "content": block["text"]}
+    if location_is_string or kind not in ("tool_use", "tool_result"):
+        return None
+    if kind == "tool_use" and "responses_item_type" not in block:
+        # A call Agency produced (e.g. a patch), not one the CLI sent.
+        from .openai_responses import tool_use_block_to_function_call_item
+
+        return tool_use_block_to_function_call_item(block)
+    item = copy.deepcopy(block.get("responses_extra") or {})
+    if kind == "tool_use":
+        item_type = block["responses_item_type"]
+        item.update(type=item_type, call_id=block["id"], name=block["name"])
+        item[_arguments_key(item_type)] = block.get("arguments", "")
+    else:
+        item.update(
+            type=block.get("responses_item_type") or "function_call_output",
+            call_id=block.get("tool_call_id", ""),
+        )
+        if "raw_content" in block:
+            item["output"] = copy.deepcopy(block["raw_content"])
+        elif "text" in block:
+            item["output"] = block["text"]
+    return item
+
+
 def request_to_agency(body, headers=None, query_params=None):
     messages = []
+    consumed_locations = []
     for location in ("instructions", "input"):
-        if location not in body:
-            continue
-        value = body[location]
+        value = body.get(location)
         if isinstance(value, str):
             messages.append(
                 {
@@ -129,95 +182,17 @@ def request_to_agency(body, headers=None, query_params=None):
         elif isinstance(value, list):
             call_names: "dict[str, str]" = {}
             for item in value:
-                itype = item.get("type") if isinstance(item, dict) else None
-                if itype in ("function_call", "custom_tool_call"):
-                    is_custom = itype == "custom_tool_call"
-                    arg_key = "input" if is_custom else "arguments"
-                    call_id = item.get("call_id") or item.get("id") or ""
-                    name = item.get("name") or ""
-                    if call_id:
-                        call_names[call_id] = name
-                    extra = copy.deepcopy(
-                        {
-                            k: v
-                            for k, v in item.items()
-                            if k not in ("type", "call_id", "name", arg_key)
-                        }
-                    )
-                    block = {
-                        "type": "tool_use",
-                        "index": 0,
-                        "id": call_id,
-                        "name": name,
-                        "arguments": item.get(arg_key, ""),
-                        "responses_item_type": itype,
-                    }
-                    if extra:
-                        block["responses_extra"] = extra
-                    messages.append(
-                        {
-                            "role": "assistant",
-                            "responses_location": location,
-                            "blocks": [block],
-                        }
-                    )
-                elif itype in ("function_call_output", "custom_tool_call_output"):
-                    call_id = item.get("call_id") or ""
-                    output = item.get("output")
-                    extra = copy.deepcopy(
-                        {k: v for k, v in item.items() if k not in ("type", "call_id", "output")}
-                    )
-                    block = {
-                        "type": "tool_result",
-                        "index": 0,
-                        "tool_call_id": call_id,
-                        "responses_item_type": itype,
-                    }
-                    if call_id in call_names:
-                        block["tool_name"] = call_names[call_id]
-                    if isinstance(output, str):
-                        block["text"] = output
-                    elif output is not None:
-                        block["raw_content"] = copy.deepcopy(output)
-                    if extra:
-                        block["responses_extra"] = extra
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "responses_location": location,
-                            "blocks": [block],
-                        }
-                    )
-                else:
-                    # Native item boundaries and IDs are protocol state. Keeping the
-                    # full item in a block also preserves future/unknown item types.
-                    messages.append(
-                        {
-                            "role": item.get("role", "assistant")
-                            if isinstance(item, dict)
-                            else "user",
-                            "responses_location": location,
-                            "blocks": [
-                                {
-                                    "type": "openai_responses_item",
-                                    "index": 0,
-                                    "data": copy.deepcopy(item),
-                                }
-                            ],
-                        }
-                    )
-    consumed_locations = tuple(
-        k for k in ("instructions", "input") if isinstance(body.get(k), (str, list))
-    )
+                messages.append(
+                    {**_item_to_message(item, call_names), "responses_location": location}
+                )
+        else:
+            continue
+        consumed_locations.append(location)
     native = {
         "options": copy.deepcopy(
             remainder(body, "tools", "tool_choice", "stream", *consumed_locations)
         ),
-        "present": [
-            k
-            for k in ("instructions", "input", "tools", "tool_choice")
-            if k in body and (k not in ("instructions", "input") or k in consumed_locations)
-        ],
+        "present": [*consumed_locations, *(k for k in ("tools", "tool_choice") if k in body)],
         "strings": [k for k in ("instructions", "input") if isinstance(body.get(k), str)],
         # Everything except credentials and transport-internal hop headers;
         # no session identifiers or SDK telemetry beyond what the CLI sent.
@@ -234,11 +209,11 @@ def request_to_agency(body, headers=None, query_params=None):
     }
 
 
-def request_from_agency(messages, tools, tool_choice, native, config):
-    from .openai_responses import tool_use_block_to_function_call_item
-
+def request_body_from_agency(messages, tools, tool_choice, native, config):
+    """The native wire request: ``(json_body, headers, query)``."""
     body = copy.deepcopy(native["options"])
-    body.setdefault("model", config.model or "")
+    if config.model:
+        body.setdefault("model", config.model)
     locations = {key: [] for key in ("instructions", "input") if key in native["present"]}
     strings = set(native.get("strings", []))
     for message in messages:
@@ -247,36 +222,9 @@ def request_from_agency(messages, tools, tool_choice, native, config):
         if message.get("responses_string"):
             strings.add(location)
         for block in message.get("blocks", []):
-            if block["type"] == "openai_responses_item":
-                values.append(copy.deepcopy(block["data"]))
-            elif block["type"] == "tool_use" and location not in strings:
-                if "responses_item_type" in block:
-                    item_type = block["responses_item_type"]
-                    item = copy.deepcopy(block.get("responses_extra") or {})
-                    item["type"] = item_type
-                    item["call_id"] = block["id"]
-                    item["name"] = block["name"]
-                    arg_key = "input" if item_type == "custom_tool_call" else "arguments"
-                    item[arg_key] = block.get("arguments", "")
-                    values.append(item)
-                else:
-                    values.append(tool_use_block_to_function_call_item(block))
-            elif block["type"] == "tool_result" and location not in strings:
-                item_type = block.get("responses_item_type") or "function_call_output"
-                item = copy.deepcopy(block.get("responses_extra") or {})
-                item["type"] = item_type
-                item["call_id"] = block.get("tool_call_id", "")
-                if "raw_content" in block:
-                    item["output"] = copy.deepcopy(block["raw_content"])
-                elif "text" in block:
-                    item["output"] = block["text"]
+            item = _block_to_item(block, location in strings, message["role"])
+            if item is not None:
                 values.append(item)
-            elif block["type"] == "text":
-                values.append(
-                    block["text"]
-                    if location in strings
-                    else {"role": message["role"], "content": block["text"]}
-                )
     for location, values in locations.items():
         body[location] = "".join(values) if location in strings else values
     if tools is not None or "tools" in native["present"]:
@@ -301,11 +249,21 @@ def request_from_agency(messages, tools, tool_choice, native, config):
         if value is not None:
             body.setdefault("reasoning", {})[option] = value
     body.update(copy.deepcopy(config.extra_body or {}))
-    kwargs = NativeRequest(model=body.pop("model"), extra_body=body)
-    if native.get("headers"):
-        kwargs["extra_headers"] = copy.deepcopy(native["headers"])
-    if native.get("query"):
-        kwargs["extra_query"] = copy.deepcopy(native["query"])
+    return (
+        body,
+        copy.deepcopy(native.get("headers") or {}),
+        copy.deepcopy(native.get("query") or {}),
+    )
+
+
+def request_from_agency(messages, tools, tool_choice, native, config):
+    """The native wire request as OpenAI SDK keyword arguments."""
+    body, headers, query = request_body_from_agency(messages, tools, tool_choice, native, config)
+    kwargs = NativeRequest(model=body.pop("model", ""), extra_body=body)
+    if headers:
+        kwargs["extra_headers"] = headers
+    if query:
+        kwargs["extra_query"] = query
     return kwargs
 
 
@@ -331,11 +289,6 @@ def visible_blocks_unchanged(message: dict) -> bool:
     if not isinstance(native, dict):
         return False
     orig_body = native.get("response")
-    if not isinstance(orig_body, dict):
-        for event in reversed(native.get("events") or []):
-            if isinstance(event, dict) and isinstance(event.get("response"), dict):
-                orig_body = event["response"]
-                break
     if not isinstance(orig_body, dict):
         return False
     current = []
