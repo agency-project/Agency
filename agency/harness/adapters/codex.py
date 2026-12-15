@@ -1273,7 +1273,7 @@ class CodexAdapter(HarnessAdapter):
     def _format_context_agency_to_harness(
         self, agency_response: dict, model: str, *, tool_routes=None
     ) -> dict:
-        from ...llm.responses_translator import response_fields
+        from ...llm.responses_translator import response_fields, visible_blocks_unchanged
 
         native = response_fields(agency_response["message"])
         extras = {
@@ -1282,8 +1282,11 @@ class CodexAdapter(HarnessAdapter):
             if key not in ("message", "usage", "stop_reason", "structured_output_complete")
         }
         if native is not None and "response" in native:
-            # The provider's own response, plus every field Agency added to it.
-            return {**extras, **native["response"]}
+            if visible_blocks_unchanged(agency_response["message"]):
+                # The provider's own response, plus every field Agency added to it.
+                return {**extras, **native["response"]}
+            rebuilt_output = _output_items_from_agency(agency_response["message"], tool_routes)
+            return {**extras, **native["response"], "output": rebuilt_output}
         response = {
             "id": f"resp_{uuid.uuid4().hex}",
             "object": "response",
@@ -1315,7 +1318,7 @@ class CodexAdapter(HarnessAdapter):
         return {**response, "status": "completed", "output": output}
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str, *, tool_routes=None):
-        from ...llm.responses_translator import response_fields
+        from ...llm.responses_translator import response_fields, visible_blocks_unchanged
 
         request_id = f"resp_{uuid.uuid4().hex}"
         for item in agency_stream:
@@ -1325,7 +1328,11 @@ class CodexAdapter(HarnessAdapter):
                 continue
 
             native = response_fields(item["message"])
-            if native is not None and "events" in native:
+            if (
+                native is not None
+                and "events" in native
+                and visible_blocks_unchanged(item["message"])
+            ):
                 if not native["events"]:
                     # Commit the original HTTP 200, then close the empty stream.
                     # Otherwise first-frame validation synthesizes an HTTP 502.
@@ -1333,6 +1340,12 @@ class CodexAdapter(HarnessAdapter):
                 for event in native["events"]:
                     yield _sse(event.get("type", "message"), event)
                 return
+            if isinstance(native, dict) and isinstance(native.get("response"), dict):
+                orig_resp = native["response"]
+                if isinstance(orig_resp.get("id"), str) and orig_resp["id"]:
+                    request_id = orig_resp["id"]
+                if isinstance(orig_resp.get("model"), str) and orig_resp["model"]:
+                    model = orig_resp["model"]
             reason = _incomplete_reason(item.get("stop_reason"))
             # Built before the first frame: anything that cannot be sent to
             # Codex raises here, where it still becomes an HTTP error.
@@ -1349,7 +1362,11 @@ class CodexAdapter(HarnessAdapter):
                         and item.get("stop_reason") == "stop"
                     ),
                 )
-            provider_envelope = _provider_envelope(item["message"])
+            provider_envelope = {
+                k: v
+                for k, v in _provider_envelope(item["message"]).items()
+                if k != "native_responses"
+            }
             envelope = {"id": request_id, "object": "response", "model": model}
             yield _sse(
                 "response.created",

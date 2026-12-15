@@ -82,7 +82,11 @@ def native_result_to_agency(body, events=None):
             "type": "metadata",
             "index": len(blocks),
             "data": {
-                "native_responses": {"events": events} if events is not None else {"response": body}
+                "native_responses": (
+                    {"events": events, "response": body}
+                    if events is not None
+                    else {"response": body}
+                )
             },
             "usage": usage,
             "stop_reason": reason,
@@ -111,22 +115,85 @@ def request_to_agency(body, headers=None, query_params=None):
                 }
             )
         elif isinstance(value, list):
+            call_names: "dict[str, str]" = {}
             for item in value:
-                # Native item boundaries and IDs are protocol state. Keeping the
-                # full item in a block also preserves future/unknown item types.
-                messages.append(
-                    {
-                        "role": item.get("role", "assistant"),
-                        "responses_location": location,
-                        "blocks": [
-                            {
-                                "type": "openai_responses_item",
-                                "index": 0,
-                                "data": copy.deepcopy(item),
-                            }
-                        ],
+                itype = item.get("type") if isinstance(item, dict) else None
+                if itype in ("function_call", "custom_tool_call"):
+                    is_custom = itype == "custom_tool_call"
+                    arg_key = "input" if is_custom else "arguments"
+                    call_id = item.get("call_id") or item.get("id") or ""
+                    name = item.get("name") or ""
+                    if call_id:
+                        call_names[call_id] = name
+                    extra = copy.deepcopy(
+                        {
+                            k: v
+                            for k, v in item.items()
+                            if k not in ("type", "call_id", "name", arg_key)
+                        }
+                    )
+                    block = {
+                        "type": "tool_use",
+                        "index": 0,
+                        "id": call_id,
+                        "name": name,
+                        "arguments": item.get(arg_key, ""),
+                        "responses_item_type": itype,
                     }
-                )
+                    if extra:
+                        block["responses_extra"] = extra
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "responses_location": location,
+                            "blocks": [block],
+                        }
+                    )
+                elif itype in ("function_call_output", "custom_tool_call_output"):
+                    call_id = item.get("call_id") or ""
+                    output = item.get("output")
+                    extra = copy.deepcopy(
+                        {k: v for k, v in item.items() if k not in ("type", "call_id", "output")}
+                    )
+                    block = {
+                        "type": "tool_result",
+                        "index": 0,
+                        "tool_call_id": call_id,
+                        "responses_item_type": itype,
+                    }
+                    if call_id in call_names:
+                        block["tool_name"] = call_names[call_id]
+                    if isinstance(output, str):
+                        block["text"] = output
+                    elif output is not None:
+                        block["raw_content"] = copy.deepcopy(output)
+                    if extra:
+                        block["responses_extra"] = extra
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "responses_location": location,
+                            "blocks": [block],
+                        }
+                    )
+                else:
+                    # Native item boundaries and IDs are protocol state. Keeping the
+                    # full item in a block also preserves future/unknown item types.
+                    messages.append(
+                        {
+                            "role": item.get("role", "assistant")
+                            if isinstance(item, dict)
+                            else "user",
+                            "responses_location": location,
+                            "blocks": [
+                                {
+                                    "type": "openai_responses_item",
+                                    "index": 0,
+                                    "data": copy.deepcopy(item),
+                                }
+                            ],
+                        }
+                    )
     native = {
         "options": {
             k: copy.deepcopy(v)
@@ -172,7 +239,27 @@ def request_from_agency(messages, tools, tool_choice, native, config):
             if block["type"] == "openai_responses_item":
                 values.append(copy.deepcopy(block["data"]))
             elif block["type"] == "tool_use" and location not in strings:
-                values.append(tool_use_block_to_function_call_item(block))
+                if "responses_item_type" in block:
+                    item_type = block["responses_item_type"]
+                    item = copy.deepcopy(block.get("responses_extra") or {})
+                    item["type"] = item_type
+                    item["call_id"] = block["id"]
+                    item["name"] = block["name"]
+                    arg_key = "input" if item_type == "custom_tool_call" else "arguments"
+                    item[arg_key] = block.get("arguments", "")
+                    values.append(item)
+                else:
+                    values.append(tool_use_block_to_function_call_item(block))
+            elif block["type"] == "tool_result" and location not in strings:
+                item_type = block.get("responses_item_type") or "function_call_output"
+                item = copy.deepcopy(block.get("responses_extra") or {})
+                item["type"] = item_type
+                item["call_id"] = block.get("tool_call_id", "")
+                if "raw_content" in block:
+                    item["output"] = copy.deepcopy(block["raw_content"])
+                elif "text" in block:
+                    item["output"] = block["text"]
+                values.append(item)
             elif block["type"] == "text":
                 values.append(
                     block["text"]
@@ -220,3 +307,35 @@ def response_fields(message):
             if isinstance(fragment, dict) and "native_responses" in fragment:
                 return fragment["native_responses"]
     return None
+
+
+_BLOCK_TRANSIENT_KEYS = frozenset({"index", "ts_start", "ts_end"})
+
+
+def _normalize_visible_block(block: dict) -> dict:
+    return {k: v for k, v in block.items() if k not in _BLOCK_TRANSIENT_KEYS}
+
+
+def visible_blocks_unchanged(message: dict) -> bool:
+    """Whether *message*'s non-metadata blocks still match the cached native response."""
+    from .openai_responses import _output_items_to_agency_blocks
+
+    native = response_fields(message)
+    if not isinstance(native, dict):
+        return False
+    orig_body = native.get("response")
+    if not isinstance(orig_body, dict):
+        for event in reversed(native.get("events") or []):
+            if isinstance(event, dict) and isinstance(event.get("response"), dict):
+                orig_body = event["response"]
+                break
+    if not isinstance(orig_body, dict):
+        return False
+    blocks = message.get("blocks", [])
+    current = [_normalize_visible_block(b) for b in blocks if b.get("type") != "metadata"]
+    expected = [
+        _normalize_visible_block(b) for b in _output_items_to_agency_blocks(orig_body.get("output"))
+    ]
+    if not current and expected and len(blocks) == 1 and blocks[0].get("index") == 0:
+        return True
+    return current == expected
