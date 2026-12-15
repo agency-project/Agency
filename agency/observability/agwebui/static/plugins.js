@@ -1,7 +1,7 @@
 import {escapeHTML as esc} from './event-details.js';
 import {
-  SCOPES, addBody, agentOption, canControl, controlServerNotice, formatTimestamp, logDetails, logLabel,
-  logPatches, logSummary, optionHint, parseOptions, pluginRows, removeBody, whereOn,
+  LOG_COLUMNS, SCOPES, addBody, agentOption, canControl, controlServerNotice, formatTimestamp, logCells,
+  logDetails, logDiffs, optionHint, parseOptions, pluginRows, removeBody, whereOn,
 } from './plugins-model.js';
 
 const $ = id => document.getElementById(id);
@@ -11,9 +11,13 @@ const state = {
   agents: [], agname: params.get('agent') || '', view: VIEWS.includes(params.get('view')) ? params.get('view') : 'Plugins',
   scope: 'agent', agentState: null, rows: [], optionText: {}, rowErrors: {}, busy: false,
   logs: {entries: [], next_before: null, plugins: []}, logPlugin: params.get('plugin') || '', loaded: false,
+  openLogs: new Set(), arrivedLogs: new Set(),
 };
 let generation = 0;
 let logGeneration = 0;
+// How often the shown log asks for rows newer than the newest one it has.
+const LIVE_REFRESH_MS = 1500;
+let liveRefreshBusy = false;
 
 const agentURL = suffix => `/api/plugins/agents/${encodeURIComponent(state.agname)}${suffix}`;
 async function request(url, init) {
@@ -84,20 +88,57 @@ function pluginsMarkup() {
   }).join('')}</ul>`;
 }
 
-function patchesMarkup(entry) {
-  const patches = logPatches(entry);
-  if (!patches) return '';
-  const omitted = patches.omitted ? ` · ${patches.omitted} more not shown` : '';
-  return `<div><strong>Patches</strong> (${esc(patches.count)}${esc(omitted)})</div><pre>${esc(JSON.stringify(patches.patches, null, 2))}</pre>`;
+const openAttribute = key => (state.openLogs.has(key) ? ' open' : '');
+
+function markedText(text, marks) {
+  if (!marks?.length) return esc(text);
+  let html = '';
+  let at = 0;
+  for (const [start, end] of marks) {
+    html += `${esc(text.slice(at, start))}<mark>${esc(text.slice(start, end))}</mark>`;
+    at = end;
+  }
+  return html + esc(text.slice(at));
+}
+
+const SIGNS = {add: '+', remove: '-', context: ''};
+
+function diffLineMarkup(line) {
+  return `<tr class="diff-line ${esc(line.kind)}"><td class="diff-number">${esc(line.old ?? '')}</td>`
+    + `<td class="diff-number">${esc(line.new ?? '')}</td><td class="diff-sign">${SIGNS[line.kind] ?? ''}</td>`
+    + `<td class="diff-code">${markedText(line.text, line.marks) || '&nbsp;'}</td></tr>`;
+}
+
+function diffMarkup(diff) {
+  const title = [diff.block_type, diff.role].filter(Boolean).map(esc).join(' · ') || 'Block';
+  const stats = diff.unavailable ? '' : `<span class="diff-stat"><b class="added">+${esc(diff.added ?? 0)}</b> <b class="removed">-${esc(diff.removed ?? 0)}</b></span>`;
+  let body;
+  if (diff.unavailable) body = `<p class="diff-note">${esc(diff.unavailable)}</p>`;
+  else if (diff.unchanged) body = '<p class="diff-note">The text of this block is unchanged.</p>';
+  else {
+    const hunks = diff.hunks.map(hunk => `<tr class="diff-hunk"><td colspan="4">${esc(hunk.header)}</td></tr>${hunk.lines.map(diffLineMarkup).join('')}`).join('');
+    const omitted = diff.omitted_lines ? `<p class="diff-note">${esc(diff.omitted_lines)} more changed lines are not shown.</p>` : '';
+    body = `<table class="diff-table"><colgroup><col class="diff-number-column"><col class="diff-number-column"><col class="diff-sign-column"><col></colgroup><tbody>${hunks}</tbody></table>${omitted}`;
+  }
+  return `<div class="diff"><div class="diff-head"><span>${title}</span>${stats}</div>${body}</div>`;
+}
+
+function logDetailMarkup(entry) {
+  const details = logDetails(entry);
+  const facts = Object.keys(details).length ? `<pre>${esc(JSON.stringify(details, null, 2))}</pre>` : '';
+  const diffs = logDiffs(entry).map(diffMarkup).join('');
+  const record = `<details data-log="${esc(entry.id)}:record"${openAttribute(`${entry.id}:record`)}><summary>Whole record</summary><pre>${esc(JSON.stringify(entry.payload, null, 2))}</pre></details>`;
+  return `<tr class="log-detail"><td colspan="${LOG_COLUMNS.length}"><div class="log-body">${facts}${diffs}${record}</div></td></tr>`;
 }
 
 function logEntryMarkup(entry) {
-  const details = logDetails(entry);
-  const body = Object.keys(details).length ? `<pre>${esc(JSON.stringify(details, null, 2))}</pre>` : '';
-  return `<details class="log-entry ${entry.type === 'plugin_error' ? 'error' : ''}"><summary>
-      <span class="log-time">${esc(formatTimestamp(entry.timestamp))}</span><span>${esc(entry.plugin ?? '')}</span>
-      <span>${esc(logLabel(entry))}</span><span class="log-summary">${esc(logSummary(entry))}</span></summary>
-      <div class="log-body">${body}${patchesMarkup(entry)}<details><summary>Whole record</summary><pre>${esc(JSON.stringify(entry.payload, null, 2))}</pre></details></div></details>`;
+  const opened = state.openLogs.has(entry.id);
+  const classes = `log-row${entry.type === 'plugin_error' ? ' error' : ''}${state.arrivedLogs.has(entry.id) ? ' arrived' : ''}`;
+  const cells = logCells(entry);
+  const first = `<button class="log-toggle" aria-expanded="${opened}" aria-label="${opened ? 'Hide' : 'Show'} what this entry did">${opened ? '▾' : '▸'}</button>${esc(cells[0])}`;
+  const row = `<tr class="${classes}" data-log-row="${esc(entry.id)}"><td title="${esc(formatTimestamp(entry.timestamp))}">${first}</td>`
+    + cells.slice(1).map(cell => `<td title="${esc(cell)}">${esc(cell)}</td>`).join('') + '</tr>';
+  return row + (opened ? logDetailMarkup(entry) : '');
 }
 
 function logsMarkup() {
@@ -105,9 +146,11 @@ function logsMarkup() {
   const filter = `<div class="log-toolbar"><label>Plugin<select id="log-plugin"><option value="">All plugins</option>${names.map(name =>
     `<option value="${esc(name)}"${name === state.logPlugin ? ' selected' : ''}>${esc(name)}</option>`).join('')}</select></label></div>`;
   const entries = state.logs.entries;
-  const rows = entries.length ? entries.map(logEntryMarkup).join('') : '<p class="plugins-empty">No plugin activity is recorded for this selection.</p>';
-  const pager = `<div class="log-pager"><span>${entries.length} shown, newest first</span>${state.logs.next_before ? '<button id="log-older">Older</button>' : ''}</div>`;
-  return filter + rows + pager;
+  const table = entries.length
+    ? `<table class="log-table"><thead><tr>${LOG_COLUMNS.map(name => `<th scope="col">${esc(name)}</th>`).join('')}</tr></thead><tbody>${entries.map(logEntryMarkup).join('')}</tbody></table>`
+    : '<p class="plugins-empty">No plugin activity is recorded for this selection.</p>';
+  const pager = `<div class="log-pager"><span>${entries.length} shown, newest first, updating live</span>${state.logs.next_before ? '<button id="log-older">Older</button>' : ''}</div>`;
+  return filter + table + pager;
 }
 
 function render() {
@@ -142,12 +185,60 @@ async function loadLogs(older = false) {
   render();
 }
 
+function newestLogParameters() {
+  const query = new URLSearchParams({limit: '50', after: state.logs.entries[0].id});
+  if (state.logPlugin) query.set('plugin', state.logPlugin);
+  return query;
+}
+
+// Brings the shown log up to date without a click. Rows already shown stay as they are, so an
+// entry the reader has opened stays open.
+async function refreshLogs() {
+  if (!state.agname || !state.agentState || liveRefreshBusy || document.hidden) return;
+  if (!state.logs.entries.length) {
+    await loadLogs();
+    return;
+  }
+  liveRefreshBusy = true;
+  const mine = logGeneration;
+  try {
+    const result = await request(agentURL(`/logs?${newestLogParameters()}`));
+    if (mine !== logGeneration || !result.ok) return;
+    if (result.data.next_before) {
+      await loadLogs();
+      return;
+    }
+    const shown = new Set(state.logs.entries.map(entry => entry.id));
+    const fresh = result.data.entries.filter(entry => !shown.has(entry.id));
+    const namesChanged = result.data.plugins.join('\n') !== state.logs.plugins.join('\n');
+    if (!fresh.length && !namesChanged) return;
+    state.arrivedLogs = new Set(fresh.map(entry => entry.id));
+    state.logs = {...state.logs, entries: [...fresh, ...state.logs.entries], plugins: result.data.plugins};
+    if (state.view === 'Logs') render();
+  } finally {
+    liveRefreshBusy = false;
+  }
+}
+
+function scheduleLogRefresh() {
+  setTimeout(async () => {
+    try {
+      await refreshLogs();
+    } catch (error) {
+      // The next round asks again.
+    }
+    scheduleLogRefresh();
+  }, LIVE_REFRESH_MS);
+}
+
 async function loadAgent() {
   const mine = ++generation;
   ++logGeneration;
   state.agentState = null;
   state.rows = [];
   state.logs = {entries: [], next_before: null, plugins: []};
+  state.openLogs = new Set();
+  state.arrivedLogs = new Set();
   render();
   if (!state.agname) return;
   setStatus('Reading plugins…');
@@ -223,16 +314,31 @@ $('plugins-content').addEventListener('click', event => {
   const switchButton = event.target.closest('.plugin-switch');
   if (switchButton) toggle(Number(switchButton.dataset.index));
   if (event.target.closest('#log-older')) loadLogs(true);
+  const logRow = event.target.closest('tr[data-log-row]');
+  if (logRow) {
+    const key = logRow.dataset.logRow;
+    if (state.openLogs.has(key)) state.openLogs.delete(key);
+    else state.openLogs.add(key);
+    render();
+  }
 });
 $('plugins-content').addEventListener('input', event => {
   const area = event.target.closest('textarea[data-options]');
   if (area && state.rows[Number(area.dataset.options)]) state.optionText[state.rows[Number(area.dataset.options)].key] = area.value;
 });
+// A toggle event does not bubble, so the page listens for it while it travels down.
+$('plugins-content').addEventListener('toggle', event => {
+  const key = event.target?.dataset?.log;
+  if (!key) return;
+  if (event.target.open) state.openLogs.add(key);
+  else state.openLogs.delete(key);
+}, true);
 $('plugins-content').addEventListener('change', event => {
   if (event.target.id === 'log-plugin') {
     state.logPlugin = event.target.value;
     updateURL();
     state.logs = {entries: [], next_before: null, plugins: state.logs.plugins};
+    state.arrivedLogs = new Set();
     loadLogs();
   }
 });
@@ -256,3 +362,4 @@ $('refresh').addEventListener('click', loadAgents);
 
 render();
 loadAgents();
+scheduleLogRefresh();

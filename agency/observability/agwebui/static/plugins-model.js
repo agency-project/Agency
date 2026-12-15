@@ -3,13 +3,8 @@ export const SCOPES = [
   ['agent', 'This run and later runs'],
   ['run', 'This run only'],
 ];
-export const LOG_TYPE_LABELS = {
-  plugin_applied: 'Applied',
-  plugin_error: 'Error',
-  plugin_added: 'Added',
-  plugin_removed: 'Removed',
-  plugin_replaced: 'Replaced',
-};
+export const LOG_COLUMNS = ['Time', 'Plugin', 'Action', 'Inject location', 'Event', 'Time taken'];
+export const NOT_RECORDED = '—';
 export const CONTROL_SERVER_LABELS = {
   available: 'Plugin control server reachable',
   not_enabled: 'Plugin control server not enabled',
@@ -104,56 +99,63 @@ export function optionHint(option) {
   return `${option.name} (${option.annotation}) — default ${fallback}${option.description ? ` — ${option.description}` : ''}`;
 }
 
-export function logLabel(entry) {
-  return LOG_TYPE_LABELS[entry.type] ?? entry.type;
+// The handler a row names, without the plugin's name in front of it.
+function handlerOf(who) {
+  if (typeof who !== 'string' || !who) return null;
+  const dot = who.lastIndexOf('.');
+  return dot >= 0 ? who.slice(dot + 1) : who;
 }
 
-const text = value => (typeof value === 'string' ? value : JSON.stringify(value));
-
-// A one-line account of a log row, from whichever fields it carries.
-export function logSummary(entry) {
+// What the plugin did in a row: the handler that ran or failed. Rows about adding, removing or
+// replacing a plugin run no handler.
+export function logAction(entry) {
   const payload = entry.payload ?? {};
-  switch (entry.type) {
-    case 'plugin_applied': {
-      const count = payload.patch_count ?? (Array.isArray(payload.patches) ? payload.patches.length : null);
-      const parts = [payload.point, payload.handler].filter(Boolean);
-      if (count != null) parts.push(`${count} patch${count === 1 ? '' : 'es'}`);
-      if (typeof payload.duration_s === 'number') parts.push(`${payload.duration_s}s`);
-      return parts.join(' · ') || 'Changed something';
-    }
-    case 'plugin_error':
-      return [payload.point, payload.error].filter(Boolean).map(text).join(' · ') || 'Raised an error';
-    case 'plugin_added':
-      return ['Added to the run', payload.plugin_type, payload.position != null ? `position ${payload.position}` : null]
-        .filter(Boolean).join(' · ');
-    case 'plugin_removed':
-      return `Removed from the run${payload.withdrawn_patches != null ? ` · ${payload.withdrawn_patches} patches withdrawn` : ''}`;
-    case 'plugin_replaced':
-      return ['Replaced by another plugin', payload.plugin_type].filter(Boolean).join(' · ');
-    default:
-      return entry.type;
-  }
+  if (entry.type === 'plugin_applied') return handlerOf(payload.handler) ?? NOT_RECORDED;
+  if (entry.type === 'plugin_error') return handlerOf(payload.plugin) ?? NOT_RECORDED;
+  return NOT_RECORDED;
 }
 
-// The fields of a row worth a reader's time, apart from the ones the summary already says.
+// Where in the run the plugin acted: the hook point it ran at.
+export function logInjectLocation(entry) {
+  const point = entry.payload?.point;
+  return typeof point === 'string' && point ? point : NOT_RECORDED;
+}
+
+export function formatDuration(seconds) {
+  if (!Number.isFinite(seconds)) return NOT_RECORDED;
+  return seconds < 1 ? `${(seconds * 1000).toFixed(1)} ms` : `${seconds.toFixed(2)} s`;
+}
+
+export const logTimeTaken = entry => formatDuration(entry.payload?.duration_s);
+
+// The cells of a row, in the order of LOG_COLUMNS.
+export function logCells(entry) {
+  return [
+    formatClock(entry.timestamp), entry.plugin ?? NOT_RECORDED, logAction(entry),
+    logInjectLocation(entry), entry.type, logTimeTaken(entry),
+  ];
+}
+
+// The fields of a row worth a reader's time that no column carries.
 export function logDetails(entry) {
   const payload = entry.payload ?? {};
   const shown = {details: payload.details, trigger: payload.trigger};
   return Object.fromEntries(Object.entries(shown).filter(([, value]) => value !== undefined && value !== null));
 }
 
-export function logPatches(entry) {
-  const payload = entry.payload ?? {};
-  if (!Array.isArray(payload.patches)) return null;
-  return {
-    patches: payload.patches,
-    omitted: Number.isFinite(payload.patches_omitted) ? payload.patches_omitted : 0,
-    count: payload.patch_count ?? payload.patches.length,
-  };
-}
+export const logDiffs = entry => (Array.isArray(entry.diffs) ? entry.diffs : []);
 
 export function formatTimestamp(seconds) {
   return Number.isFinite(seconds) ? new Date(seconds * 1000).toISOString().replace('T', ' ').replace('Z', ' UTC') : '';
+}
+
+const two = value => String(value).padStart(2, '0');
+
+// The clock time of a row in the reader's time zone; the full date is in the row's tooltip.
+export function formatClock(seconds) {
+  if (!Number.isFinite(seconds)) return '';
+  const moment = new Date(seconds * 1000);
+  return `${two(moment.getHours())}:${two(moment.getMinutes())}:${two(moment.getSeconds())}.${String(moment.getMilliseconds()).padStart(3, '0')}`;
 }
 
 export function agentOption(agent) {

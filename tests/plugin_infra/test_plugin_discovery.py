@@ -80,7 +80,7 @@ def plugins_directory(tmp_path):
     root = tmp_path / "plugins"
     write(root, "__init__.py", "")
     write(root, "group/__init__.py", "")
-    write(root, "group/example.py", PLUGIN_SOURCE)
+    write(root, "group/plugin_example.py", PLUGIN_SOURCE)
     return root
 
 
@@ -106,20 +106,20 @@ def test_private_classes_a_class_with_no_name_and_non_plugins_are_not_listed(plu
 
 def test_a_plugin_comes_with_the_references_that_load_it(plugins_directory):
     plugin = by_name(discover_plugins(plugins_directory))["example"]
-    file = (plugins_directory / "group" / "example.py").resolve()
+    file = (plugins_directory / "group" / "plugin_example.py").resolve()
     assert plugin.file == str(file)
     assert plugin.reference == f"{file}:Example"
-    assert plugin.import_reference == "plugins.group.example:Example"
+    assert plugin.import_reference == "plugins.group.plugin_example:Example"
 
 
 def test_the_import_reference_is_missing_when_a_directory_is_not_a_package(tmp_path):
     root = tmp_path / "plugins"
-    write(root, "loose/example.py", PLUGIN_SOURCE)
+    write(root, "loose/plugin_example.py", PLUGIN_SOURCE)
     assert discover_plugins(root)[0].import_reference is None
     write(root, "__init__.py", "")
     assert discover_plugins(root)[0].import_reference is None
     write(root, "loose/__init__.py", "")
-    assert discover_plugins(root)[0].import_reference == "plugins.loose.example:Example"
+    assert discover_plugins(root)[0].import_reference == "plugins.loose.plugin_example:Example"
 
 
 def test_the_summary_is_the_first_paragraph_of_the_class_then_of_the_module(plugins_directory):
@@ -159,13 +159,45 @@ def test_a_plugin_without_an_options_type_has_no_options(plugins_directory):
 
 def test_private_modules_and_directories_and_broken_files_are_skipped(tmp_path):
     root = tmp_path / "plugins"
-    write(root, "_helper.py", PLUGIN_SOURCE)
-    write(root, "_private/example.py", PLUGIN_SOURCE)
-    write(root, "broken.py", "class Broken(Plugin:\n")
-    write(root, "unreadable.py", "")
-    (root / "unreadable.py").write_bytes(b"\xff\xfe\x00bad")
-    write(root, "good.py", PLUGIN_SOURCE.replace('name = "example"', 'name = "good"', 1))
+    write(root, "_plugin_helper.py", PLUGIN_SOURCE)
+    write(root, "_private/plugin_example.py", PLUGIN_SOURCE)
+    write(root, "plugin_broken.py", "class Broken(Plugin:\n")
+    write(root, "plugin_unreadable.py", "")
+    (root / "plugin_unreadable.py").write_bytes(b"\xff\xfe\x00bad")
+    write(root, "plugin_good.py", PLUGIN_SOURCE.replace('name = "example"', 'name = "good"', 1))
     assert {plugin.name for plugin in discover_plugins(root)} == {"good", "named_variant"}
+
+
+def test_only_files_whose_names_start_with_plugin_are_read(tmp_path):
+    root = tmp_path / "plugins"
+    write(root, "plugin_listed.py", PLUGIN_SOURCE.replace('name = "example"', 'name = "listed"', 1))
+    write(
+        root, "unprefixed.py", PLUGIN_SOURCE.replace('name = "example"', 'name = "unprefixed"', 1)
+    )
+    write(
+        root, "test_plugin_like.py", PLUGIN_SOURCE.replace('name = "example"', 'name = "tested"', 1)
+    )
+    write(root, "tests/helper.py", PLUGIN_SOURCE.replace('name = "example"', 'name = "helper"', 1))
+    write(root, "pluginish.py", PLUGIN_SOURCE.replace('name = "example"', 'name = "pluginish"', 1))
+    names = {plugin.name for plugin in discover_plugins(root)}
+    assert "listed" in names
+    assert names.isdisjoint({"unprefixed", "tested", "helper", "pluginish"})
+
+
+def test_a_prefixed_file_in_a_subdirectory_is_read(tmp_path):
+    root = tmp_path / "plugins"
+    write(
+        root,
+        "group/inner/plugin_deep.py",
+        PLUGIN_SOURCE.replace('name = "example"', 'name = "deep"', 1),
+    )
+    assert "deep" in {plugin.name for plugin in discover_plugins(root)}
+
+
+def test_the_test_helpers_of_the_repository_are_not_listed_as_plugins():
+    names = {plugin.name for plugin in discover_plugins()}
+    assert names.isdisjoint({"code_tree_at_engine_start", "shorten_checks"})
+    assert all(Path(plugin.file).name.startswith("plugin_") for plugin in discover_plugins())
 
 
 def test_discovery_does_not_import_what_it_reads(tmp_path):
@@ -173,12 +205,12 @@ def test_discovery_does_not_import_what_it_reads(tmp_path):
     marker = tmp_path / "imported"
     write(
         root,
-        "side_effect.py",
+        "plugin_side_effect.py",
         f"from pathlib import Path\nPath({str(marker)!r}).write_text('x')\n" + PLUGIN_SOURCE,
     )
     discover_plugins(root)
     assert not marker.exists()
-    assert "side_effect" not in sys.modules
+    assert "plugin_side_effect" not in sys.modules
 
 
 def test_a_missing_directory_has_no_plugins(tmp_path):
@@ -207,7 +239,7 @@ def test_the_repository_plugins_are_all_found_with_their_options():
     level = {o.name: o for o in found["tool_output_compaction"].options}["level"]
     assert level.default == "heavy"
     assert found["subtask_compaction"].import_reference == (
-        "plugins.cost_optimization.subtask_compaction:SubtaskCompaction"
+        "plugins.cost_optimization.plugin_subtask_compaction:SubtaskCompaction"
     )
 
 

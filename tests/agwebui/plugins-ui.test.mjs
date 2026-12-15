@@ -61,8 +61,13 @@ const settle = async () => {
 async function open({routes, location = ''}) {
   const page = fakePage(location);
   const server = fakeServer(routes);
+  // The page schedules its log refresh with setTimeout; the tests run the scheduled rounds
+  // themselves, so no clock is involved.
+  const timers = [];
+  const document = {getElementById: page.node, hidden: false};
   const globals = {
-    document: {getElementById: page.node}, location: page.location, fetch: server.fetch,
+    document, location: page.location, fetch: server.fetch,
+    setTimeout: callback => {timers.push(callback); return timers.length;},
     history: {replaceState(_state, _title, url) {page.location.href = String(url);}},
   };
   // The page code reads these globals whenever it runs, so they stay in place until the file's
@@ -78,9 +83,14 @@ async function open({routes, location = ''}) {
     page.node(id).handlers.click({target: {closest: selector => targets[selector] ?? null}});
     await settle();
   };
-  return {page, server, click, content: () => page.node('plugins-content').innerHTML, node: page.node};
+  const tick = async () => {
+    for (const callback of timers.splice(0)) callback();
+    await settle();
+  };
+  return {page, server, click, tick, timers, document, content: () => page.node('plugins-content').innerHTML, node: page.node};
 }
 
+const openRow = (ui, id) => ui.click('plugins-content', {'tr[data-log-row]': {dataset: {logRow: id}}});
 const get = (pattern, data, status = 200) => ({method: 'GET', match: url => pattern.test(url), answer: () => ({status, data})});
 const agentsRoute = (agents = [{agname: 'worker', control_server: 'available'}]) => get(/\/api\/plugins\/agents$/, {agents});
 const stateRoute = (state = stateOf()) => get(/\/api\/plugins\/agents\/[^/]+$/, state);
@@ -181,21 +191,29 @@ test('no agents and a failing server are said plainly', async () => {
 
 test('every name a log or an agent carries is escaped before it is put in the page', async () => {
   const hostile = '<img src=x onerror=alert(1)>';
-  const entry = {id: '2', type: 'plugin_applied', timestamp: 1, plugin: hostile, payload: {point: hostile, details: {note: hostile}, patches: [{original: hostile}]}};
+  const diff = {
+    block_type: hostile, role: hostile, added: 1, removed: 1, unchanged: false, omitted_lines: 0,
+    hunks: [{header: hostile, lines: [
+      {kind: 'remove', old: 1, new: null, text: hostile, marks: [[0, 4]]},
+      {kind: 'add', old: null, new: 1, text: hostile},
+    ]}],
+  };
+  const entry = {id: '2', type: 'plugin_applied', timestamp: 1, plugin: hostile, diffs: [diff, {unavailable: hostile}], payload: {point: hostile, handler: `${hostile}.${hostile}`, details: {note: hostile}, patches: [{original: hostile}]}};
   const ui = await open({
     routes: [agentsRoute([{agname: hostile, control_server: 'available'}]),
       stateRoute(stateOf({available: [plugin(hostile)]})), logsRoute({entries: [entry], next_before: null, plugins: [hostile]})],
     location: '?view=Logs',
   });
+  await openRow(ui, '2');
   const everything = ui.content() + ui.node('plugins-agent').innerHTML + ui.node('plugins-notice').innerHTML;
   assert.equal(everything.includes('<img'), false);
   assert.match(everything, /&lt;img src=x onerror=alert\(1\)&gt;/);
 });
 
-test('the log view lists rows, filters by plugin and pages to older rows', async () => {
+test('the log view is a table with one row per entry, filters by plugin and pages to older rows', async () => {
   const first = {entries: [
-    {id: '3', type: 'plugin_error', timestamp: 3, plugin: 'alpha', payload: {point: 'llm_egress', error: 'boom'}},
-    {id: '2', type: 'plugin_applied', timestamp: 2, plugin: 'beta', payload: {point: 'tool_output', patch_count: 1, patches: [{original: 'o'}], details: {chars_before: 9}}},
+    {id: '3', type: 'plugin_error', timestamp: 3, plugin: 'alpha', payload: {plugin: 'alpha.on_request', point: 'llm_egress', error: 'boom'}},
+    {id: '2', type: 'plugin_applied', timestamp: 2, plugin: 'beta', payload: {point: 'tool_output', handler: 'beta.shrink', duration_s: 0.0038, patch_count: 1, patches: [{original: 'o'}], details: {chars_before: 9}}},
   ], next_before: '2', plugins: ['alpha', 'beta']};
   const older = {entries: [{id: '1', type: 'plugin_added', timestamp: 1, plugin: 'beta', payload: {plugin_type: 'T'}}], next_before: null, plugins: ['alpha', 'beta']};
   const ui = await open({
@@ -203,20 +221,74 @@ test('the log view lists rows, filters by plugin and pages to older rows', async
     location: '?view=Logs',
   });
   let html = ui.content();
-  assert.match(html, /log-entry error/);
-  assert.match(html, /tool_output · 1 patch/);
-  assert.match(html, /<strong>Patches<\/strong> \(1\)/);
+  assert.deepEqual([...html.matchAll(/<th scope="col">([^<]+)<\/th>/g)].map(match => match[1]),
+    ['Time', 'Plugin', 'Action', 'Inject location', 'Event', 'Time taken']);
+  assert.match(html, /<tr class="log-row error" data-log-row="3">/);
+  assert.match(html, /<td title="shrink">shrink<\/td><td title="tool_output">tool_output<\/td><td title="plugin_applied">plugin_applied<\/td><td title="3.8 ms">3.8 ms<\/td>/);
+  assert.match(html, /<td title="on_request">on_request<\/td>/);
+  assert.doesNotMatch(html, /class="log-detail"/);
   assert.match(html, /id="log-older"/);
   assert.match(html, /<option value="alpha">alpha<\/option><option value="beta">beta<\/option>/);
   await ui.click('plugins-content', {'#log-older': {}});
   html = ui.content();
-  assert.equal([...html.matchAll(/<details class="log-entry/g)].length, 3);
+  assert.equal([...html.matchAll(/<tr class="log-row/g)].length, 3);
   assert.doesNotMatch(html, /id="log-older"/);
   ui.node('plugins-content').handlers.change({target: {id: 'log-plugin', value: 'beta'}});
   await settle();
   const filtered = ui.server.calls.filter(call => /\/logs\?/.test(call.url)).at(-1);
   assert.match(filtered.url, /plugin=beta/);
   assert.match(ui.page.location.href, /plugin=beta/);
+});
+
+test('a row opens to its details and diffs and closes again when it is clicked again', async () => {
+  const entry = {id: '2', type: 'plugin_applied', timestamp: 2, plugin: 'beta', payload: {point: 'tool_output', handler: 'beta.shrink', trigger: 'always', details: {chars_before: 9}}};
+  const ui = await open({routes: [agentsRoute(), stateRoute(), logsRoute({entries: [entry], next_before: null, plugins: ['beta']})], location: '?view=Logs'});
+  assert.match(ui.content(), /aria-expanded="false"/);
+  await openRow(ui, '2');
+  assert.match(ui.content(), /aria-expanded="true"/);
+  assert.match(ui.content(), /<tr class="log-detail">/);
+  assert.match(ui.content(), /&quot;chars_before&quot;: 9|"chars_before": 9/);
+  assert.match(ui.content(), /Whole record/);
+  await openRow(ui, '2');
+  assert.doesNotMatch(ui.content(), /class="log-detail"/);
+});
+
+const diffOf = (overrides = {}) => ({
+  block_type: 'tool_result', role: 'tool', added: 1, removed: 1, unchanged: false, omitted_lines: 0,
+  hunks: [{header: '@@ -3,3 +3,3 @@', lines: [
+    {kind: 'context', old: 3, new: 3, text: 'same line'},
+    {kind: 'remove', old: 4, new: null, text: 'total: 10  ', marks: [[9, 11]]},
+    {kind: 'add', old: null, new: 4, text: 'total: 10'},
+  ]}],
+  ...overrides,
+});
+
+test('a context edit is drawn as a diff with line numbers, signs, added and removed lines and marked characters', async () => {
+  const entry = {id: '2', type: 'plugin_applied', timestamp: 2, plugin: 'beta', diffs: [diffOf()], payload: {point: 'tool_output', handler: 'beta.shrink'}};
+  const ui = await open({routes: [agentsRoute(), stateRoute(), logsRoute({entries: [entry], next_before: null, plugins: ['beta']})], location: '?view=Logs'});
+  await openRow(ui, '2');
+  const html = ui.content();
+  assert.match(html, /<div class="diff-head"><span>tool_result · tool<\/span><span class="diff-stat"><b class="added">\+1<\/b> <b class="removed">-1<\/b><\/span><\/div>/);
+  assert.match(html, /<tr class="diff-hunk"><td colspan="4">@@ -3,3 \+3,3 @@<\/td><\/tr>/);
+  assert.match(html, /<tr class="diff-line context"><td class="diff-number">3<\/td><td class="diff-number">3<\/td><td class="diff-sign"><\/td><td class="diff-code">same line<\/td><\/tr>/);
+  assert.match(html, /<tr class="diff-line remove"><td class="diff-number">4<\/td><td class="diff-number"><\/td><td class="diff-sign">-<\/td><td class="diff-code">total: 10<mark>  <\/mark><\/td><\/tr>/);
+  assert.match(html, /<tr class="diff-line add"><td class="diff-number"><\/td><td class="diff-number">4<\/td><td class="diff-sign">\+<\/td><td class="diff-code">total: 10<\/td><\/tr>/);
+});
+
+test('a patch with no readable blocks, no text change or lines left out says so', async () => {
+  const diffs = [
+    {unavailable: 'the blocks of this patch are not in the data log'},
+    {block_type: 'text', role: 'user', unchanged: true, added: 0, removed: 0, hunks: [], omitted_lines: 0},
+    diffOf({omitted_lines: 41}),
+  ];
+  const entry = {id: '2', type: 'plugin_applied', timestamp: 2, plugin: 'beta', diffs, payload: {point: 'llm_egress'}};
+  const ui = await open({routes: [agentsRoute(), stateRoute(), logsRoute({entries: [entry], next_before: null, plugins: ['beta']})], location: '?view=Logs'});
+  await openRow(ui, '2');
+  const html = ui.content();
+  assert.match(html, /<p class="diff-note">the blocks of this patch are not in the data log<\/p>/);
+  assert.match(html, /<p class="diff-note">The text of this block is unchanged\.<\/p>/);
+  assert.match(html, /<p class="diff-note">41 more changed lines are not shown\.<\/p>/);
+  assert.equal([...html.matchAll(/class="diff-head"/g)].length, 3);
 });
 
 test('the view tabs switch between the plugins and their log', async () => {
@@ -226,4 +298,107 @@ test('the view tabs switch between the plugins and their log', async () => {
   assert.match(ui.node('plugins-views').innerHTML, /data-view="Logs" class="active"/);
   assert.match(ui.content(), /log-toolbar/);
   assert.match(ui.page.location.href, /view=Logs/);
+});
+
+const logRow = (id, extra = {}) => ({id, type: 'plugin_applied', timestamp: Number(id), plugin: 'alpha', payload: {point: 'llm_egress', patch_count: 1, patches: [{original: 'o'}]}, ...extra});
+const afterUrl = url => /[?&]after=/.test(url);
+
+// A log route whose first page is `initial` and whose later rounds (the ones that ask for rows
+// after the newest) answer with whatever `later` holds at that moment.
+function growingLog(initial, later) {
+  return {method: 'GET', match: url => /\/logs\?/.test(url), answer: ({url}) => ({
+    status: afterUrl(url) ? (later.status ?? 200) : 200,
+    data: afterUrl(url)
+      ? {entries: later.entries, next_before: later.next_before ?? null, plugins: ['alpha', 'beta']}
+      : {entries: initial, next_before: null, plugins: ['alpha', 'beta']},
+  })};
+}
+const shownLogIds = html => [...html.matchAll(/<tr class="log-row[^"]*" data-log-row="([^"]+)"/g)].map(match => match[1]);
+
+test('the shown log asks for rows after its newest row on a timer and puts new rows first without a click', async () => {
+  const later = {entries: []};
+  const ui = await open({routes: [agentsRoute(), stateRoute(), growingLog([logRow('2'), logRow('1')], later)], location: '?view=Logs'});
+  assert.equal(ui.timers.length, 1);
+  assert.deepEqual(shownLogIds(ui.content()), ['2', '1']);
+  await ui.tick();
+  const asked = ui.server.calls.filter(call => afterUrl(call.url));
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].url, /after=2/);
+  assert.deepEqual(shownLogIds(ui.content()), ['2', '1']);
+  later.entries = [logRow('4'), logRow('3')];
+  await ui.tick();
+  assert.deepEqual(shownLogIds(ui.content()), ['4', '3', '2', '1']);
+  assert.match(ui.content(), /<tr class="log-row arrived" data-log-row="4"/);
+  assert.doesNotMatch(ui.content(), /<tr class="log-row arrived" data-log-row="2"/);
+  assert.match(ui.content(), /4 shown, newest first, updating live/);
+  assert.equal(ui.timers.length, 1);
+  await ui.tick();
+  assert.match(ui.server.calls.filter(call => afterUrl(call.url)).at(-1).url, /after=4/);
+});
+
+test('a row the reader opened stays open when new rows arrive', async () => {
+  const later = {entries: []};
+  const ui = await open({routes: [agentsRoute(), stateRoute(), growingLog([logRow('2')], later)], location: '?view=Logs'});
+  await openRow(ui, '2');
+  ui.node('plugins-content').handlers.toggle({target: {dataset: {log: '2:record'}, open: true}});
+  later.entries = [logRow('3')];
+  await ui.tick();
+  assert.deepEqual(shownLogIds(ui.content()), ['3', '2']);
+  assert.equal([...ui.content().matchAll(/<tr class="log-detail">/g)].length, 1);
+  assert.match(ui.content(), /data-log-row="2"><td[^>]*><button class="log-toggle" aria-expanded="true"/);
+  assert.match(ui.content(), /data-log="2:record" open>/);
+  await openRow(ui, '2');
+  later.entries = [logRow('4')];
+  await ui.tick();
+  assert.doesNotMatch(ui.content(), /class="log-detail"/);
+});
+
+test('a log that is not on screen is kept up to date and shown when its tab opens', async () => {
+  const later = {entries: []};
+  const ui = await open({routes: [agentsRoute(), stateRoute(), growingLog([logRow('2')], later)]});
+  const before = ui.content();
+  later.entries = [logRow('3')];
+  await ui.tick();
+  assert.equal(ui.content(), before);
+  ui.node('plugins-views').handlers.click({target: {closest: () => ({dataset: {view: 'Logs'}})}});
+  assert.deepEqual(shownLogIds(ui.content()), ['3', '2']);
+});
+
+test('a hidden page asks for nothing and keeps its schedule', async () => {
+  const ui = await open({routes: [agentsRoute(), stateRoute(), growingLog([logRow('2')], {entries: []})], location: '?view=Logs'});
+  ui.document.hidden = true;
+  await ui.tick();
+  assert.equal(ui.server.calls.some(call => afterUrl(call.url)), false);
+  assert.equal(ui.timers.length, 1);
+  ui.document.hidden = false;
+  await ui.tick();
+  assert.equal(ui.server.calls.some(call => afterUrl(call.url)), true);
+});
+
+test('more new rows than a page hold reload the log from its newest rows', async () => {
+  const later = {entries: [logRow('9')], next_before: '9'};
+  const ui = await open({routes: [agentsRoute(), stateRoute(), growingLog([logRow('2')], later)], location: '?view=Logs'});
+  await ui.tick();
+  const logCalls = ui.server.calls.filter(call => /\/logs\?/.test(call.url));
+  assert.equal(afterUrl(logCalls.at(-2).url), true);
+  assert.equal(afterUrl(logCalls.at(-1).url), false);
+});
+
+test('a refused or failing refresh leaves the log as it was and tries again on the next round', async () => {
+  const later = {entries: [], status: 500};
+  const ui = await open({routes: [agentsRoute(), stateRoute(), growingLog([logRow('2')], later)], location: '?view=Logs'});
+  const before = ui.content();
+  await ui.tick();
+  assert.equal(ui.content(), before);
+  assert.equal(ui.timers.length, 1);
+  later.status = 200;
+  later.entries = [logRow('3')];
+  await ui.tick();
+  assert.deepEqual(shownLogIds(ui.content()), ['3', '2']);
+});
+
+test('the plugin filter applies to the rounds that ask for new rows', async () => {
+  const ui = await open({routes: [agentsRoute(), stateRoute(), growingLog([logRow('2')], {entries: []})], location: '?view=Logs&plugin=alpha'});
+  await ui.tick();
+  assert.match(ui.server.calls.filter(call => afterUrl(call.url)).at(-1).url, /plugin=alpha/);
 });

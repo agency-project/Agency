@@ -18,8 +18,8 @@ from agency.configs.agconfig import agconfig
 from agency.llm.message_store import split_request_envelope
 from agency.plugin_infra import PluginRegistry, PluginRuntime
 from plugins.cost_optimization import _filesystem_metadata_index_builder as builder
-from plugins.cost_optimization import filesystem_metadata_index as plugin_module
-from plugins.cost_optimization.filesystem_metadata_index import (
+from plugins.cost_optimization import plugin_filesystem_metadata_index as plugin_module
+from plugins.cost_optimization.plugin_filesystem_metadata_index import (
     QUERY_TOOL_NAME,
     FilesystemMetadataIndex,
     FilesystemMetadataIndexOptions,

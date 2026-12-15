@@ -9,16 +9,16 @@ import json
 
 from agency.llm.message_store import split_request_envelope
 from agency.plugin_infra import PluginRegistry, PluginRuntime
-from plugins.cost_optimization.batched_tool_calls import CALLING_RULES, BatchedToolCalls
-from plugins.cost_optimization.mechanical_compaction import (
+from plugins.cost_optimization.plugin_batched_tool_calls import CALLING_RULES, BatchedToolCalls
+from plugins.cost_optimization.plugin_mechanical_compaction import (
     MechanicalCompaction,
     MechanicalCompactionOptions,
 )
-from plugins.cost_optimization.subtask_compaction import (
+from plugins.cost_optimization.plugin_subtask_compaction import (
     SUBTASK_COMPACTION_EVENT,
     SubtaskCompaction,
 )
-from plugins.cost_optimization.tool_output_compaction import ToolOutputCompaction
+from plugins.cost_optimization.plugin_tool_output_compaction import ToolOutputCompaction
 from tests.engine.host_servers_tests.test_llm_handler_unusable_responses import (
     GOOD_TOOL,
     server_with,

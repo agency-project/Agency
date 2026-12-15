@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {loadModule} from './module-loader.mjs';
 const {
-  addBody, agentOption, canControl, controlServerNotice, formatTimestamp, logDetails, logLabel, logPatches,
-  logSummary, optionHint, parseOptions, pluginRows, removeBody, whereOn,
+  LOG_COLUMNS, addBody, agentOption, canControl, controlServerNotice, formatClock, formatDuration,
+  formatTimestamp, logAction, logCells, logDetails, logDiffs, logInjectLocation, optionHint,
+  parseOptions, pluginRows, removeBody, whereOn,
 } = await loadModule('plugins-model.js');
 
 const available = (name, extra = {}) => ({
@@ -78,33 +79,55 @@ test('option hints say the type, the default and the description', () => {
   assert.match(optionHint({...base, has_default: false, default: null}), /default required/);
 });
 
-test('a log row is summarized from whichever fields it has', () => {
-  const applied = {type: 'plugin_applied', payload: {point: 'llm_egress', handler: 'x.handle', patch_count: 2, duration_s: 0.01}};
-  assert.equal(logLabel(applied), 'Applied');
-  assert.equal(logSummary(applied), 'llm_egress · x.handle · 2 patches · 0.01s');
-  assert.equal(logSummary({type: 'plugin_applied', payload: {patches: [1]}}), '1 patch');
-  assert.equal(logSummary({type: 'plugin_applied', payload: {}}), 'Changed something');
-  assert.equal(logSummary({type: 'plugin_error', payload: {point: 'tool_output', error: 'ValueError: no'}}), 'tool_output · ValueError: no');
-  assert.equal(logSummary({type: 'plugin_added', payload: {plugin_type: 'T', position: 1}}), 'Added to the run · T · position 1');
-  assert.match(logSummary({type: 'plugin_removed', payload: {withdrawn_patches: 3}}), /3 patches withdrawn/);
-  assert.match(logSummary({type: 'plugin_replaced', payload: {plugin_type: 'T'}}), /Replaced/);
-  assert.equal(logSummary({type: 'something_else', payload: {}}), 'something_else');
-  assert.equal(logSummary({type: 'plugin_applied'}), 'Changed something');
-  assert.equal(logLabel({type: 'other'}), 'other');
+test('the log table has the six columns in the order a reader scans a row', () => {
+  assert.deepEqual(LOG_COLUMNS, ['Time', 'Plugin', 'Action', 'Inject location', 'Event', 'Time taken']);
 });
 
-test('details and patches are read only when the row carries them', () => {
+test('an applied row names its handler, its hook point, its event and how long it took', () => {
+  const applied = {
+    id: '1', type: 'plugin_applied', timestamp: 100, plugin: 'batched_tool_calls',
+    payload: {point: 'llm_egress', handler: 'batched_tool_calls.add_calling_rules', duration_s: 0.001852},
+  };
+  assert.equal(logAction(applied), 'add_calling_rules');
+  assert.equal(logInjectLocation(applied), 'llm_egress');
+  const cells = logCells(applied);
+  assert.equal(cells.length, LOG_COLUMNS.length);
+  assert.match(cells[0], /^\d\d:\d\d:\d\d\.\d{3}$/);
+  assert.deepEqual(cells.slice(1), ['batched_tool_calls', 'add_calling_rules', 'llm_egress', 'plugin_applied', '1.9 ms']);
+});
+
+test('an error row names the handler that failed and a row about the plugin set runs no handler', () => {
+  const failed = {type: 'plugin_error', plugin: 'alpha', payload: {plugin: 'alpha.on_request', point: 'llm_egress', error: 'boom'}};
+  assert.deepEqual(logCells(failed).slice(1), ['alpha', 'on_request', 'llm_egress', 'plugin_error', '—']);
+  const added = {type: 'plugin_added', plugin: 'alpha', payload: {plugin: 'alpha', plugin_type: 'T', position: 1}};
+  assert.deepEqual(logCells(added).slice(1), ['alpha', '—', '—', 'plugin_added', '—']);
+  assert.equal(logCells({type: 'plugin_applied'})[1], '—');
+  assert.equal(logAction({type: 'plugin_applied', payload: {handler: 'bare'}}), 'bare');
+});
+
+test('durations are in milliseconds below one second and in seconds from there', () => {
+  assert.equal(formatDuration(0.0038), '3.8 ms');
+  assert.equal(formatDuration(0), '0.0 ms');
+  assert.equal(formatDuration(1), '1.00 s');
+  assert.equal(formatDuration(12.5), '12.50 s');
+  assert.equal(formatDuration(undefined), '—');
+  assert.equal(formatDuration('0.1'), '—');
+});
+
+test('details are read only when the row carries them and diffs only when the server sent them', () => {
   assert.deepEqual(logDetails({payload: {details: {a: 1}, trigger: 'always', other: 5}}), {details: {a: 1}, trigger: 'always'});
   assert.deepEqual(logDetails({payload: {}}), {});
   assert.deepEqual(logDetails({}), {});
-  assert.equal(logPatches({payload: {}}), null);
-  assert.deepEqual(logPatches({payload: {patches: [{a: 1}], patch_count: 9, patches_omitted: 8}}), {patches: [{a: 1}], omitted: 8, count: 9});
-  assert.deepEqual(logPatches({payload: {patches: [1, 2]}}), {patches: [1, 2], omitted: 0, count: 2});
+  assert.deepEqual(logDiffs({diffs: [{added: 1}]}), [{added: 1}]);
+  assert.deepEqual(logDiffs({}), []);
+  assert.deepEqual(logDiffs({diffs: 'no'}), []);
 });
 
 test('times and agents are shown plainly', () => {
   assert.equal(formatTimestamp(0), '1970-01-01 00:00:00.000 UTC');
   assert.equal(formatTimestamp(null), '');
+  assert.equal(formatClock(null), '');
+  assert.match(formatClock(1797167738.081), /^\d\d:\d\d:\d\d\.\d{3}$/);
   assert.equal(agentOption({agname: 'a', control_server: 'available'}), 'a — control server on');
   assert.equal(agentOption({agname: 'a', control_server: 'not_enabled'}), 'a — no control server');
   assert.equal(agentOption({agname: 'a', control_server: 'stopped'}), 'a — control server unavailable');
