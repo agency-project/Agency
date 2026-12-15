@@ -447,6 +447,21 @@ class ToolInputAdmissionContext(PluginContext):
         self.modified = True
 
 
+class SyscallAdmissionContext(PluginContext):
+    """A syscall that the permission policy allowed and the handler named. A handler may deny it."""
+
+    def __init__(self, run: RunHandle, plugin: "Plugin", syscall: Any) -> None:
+        super().__init__(run, plugin)
+        self.syscall = syscall
+        self.denied = False
+        self.reason: "str | None" = None
+
+    def deny(self, reason: str) -> None:
+        self.denied = True
+        self.reason = reason
+        self.modified = True
+
+
 # -- Sandbox environment --------------------------------------------------------------
 
 
@@ -554,6 +569,7 @@ __all__ = [
     "RunHandle",
     "SandboxEngineStartContext",
     "SandboxExecContext",
+    "SyscallAdmissionContext",
     "ToolInputAdmissionContext",
     "ToolInputRewriteContext",
     "ToolOutputContext",

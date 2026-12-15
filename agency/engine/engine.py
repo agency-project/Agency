@@ -681,11 +681,10 @@ class AgentEngine:
                             f"sandbox MCP setup failed during serialization ({type(exc).__name__})"
                         ),
                     )
-            hooked_syscall_names = (
-                sorted(policy.syscall_hooks)
-                if policy is not None and policy.syscall_hooks
-                else None
-            )
+            hooked_syscalls = set(policy.syscall_hooks or ()) if policy is not None else set()
+            if runtime is not None:
+                hooked_syscalls.update(runtime.admission_syscall_names())
+            hooked_syscall_names = sorted(hooked_syscalls) or None
             request = HarnessAttemptRequest(
                 prompt=prompt,
                 harness=self._agent.harness,

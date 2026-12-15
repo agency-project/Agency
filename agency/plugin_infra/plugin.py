@@ -42,6 +42,7 @@ class HookDeclaration:
     include_internal: bool
     event_name: "str | None"
     arrival_only: bool = True
+    syscalls: "tuple[str, ...]" = ()
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ class Hook:
     event_name: "str | None" = None
     declaration_order: int = 0
     arrival_only: bool = True
+    syscalls: "tuple[str, ...]" = ()
 
     @property
     def label(self) -> str:
@@ -72,9 +74,10 @@ def _declare(
     include_internal: bool,
     event_name: "str | None" = None,
     arrival_only: bool = True,
+    syscalls: "tuple[str, ...]" = (),
 ):
     declaration = HookDeclaration(
-        point, when, priority, tuple(after), include_internal, event_name, arrival_only
+        point, when, priority, tuple(after), include_internal, event_name, arrival_only, syscalls
     )
 
     def decorator(function):
@@ -118,6 +121,28 @@ def tool_input_admission(
     when: "Trigger | None" = None, *, priority: int = 0, after: "tuple[str, ...]" = ()
 ):
     return _declare(HookPoint.TOOL_INPUT_ADMISSION, when, priority, after, False)
+
+
+def _syscall_names(syscalls) -> "tuple[str, ...]":
+    names = (syscalls,) if isinstance(syscalls, str) else tuple(syscalls)
+    if not names or not all(isinstance(name, str) and name for name in names):
+        raise ValueError(
+            "a syscall admission hook names at least one syscall, as non-empty strings"
+        )
+    return names
+
+
+def syscall_admission(
+    syscalls: "str | tuple[str, ...]",
+    when: "Trigger | None" = None,
+    *,
+    priority: int = 0,
+    after: "tuple[str, ...]" = (),
+):
+    """The handler runs for each admitted syscall named in *syscalls* and may deny it."""
+    return _declare(
+        HookPoint.SYSCALL_ADMISSION, when, priority, after, False, syscalls=_syscall_names(syscalls)
+    )
 
 
 def tool_output(
@@ -245,10 +270,13 @@ class Plugin:
         include_internal: bool = False,
         event_name: "str | None" = None,
         arrival_only: bool = True,
+        syscalls: "str | tuple[str, ...]" = (),
     ) -> None:
         """Bind a handler at run time, typically from ``attach``."""
         if point is HookPoint.EVENT and not event_name:
             raise ValueError("an EVENT hook needs an event_name")
+        if point is HookPoint.SYSCALL_ADMISSION:
+            syscalls = _syscall_names(syscalls)
         self._bound.append(
             Hook(
                 self,
@@ -261,6 +289,7 @@ class Plugin:
                 event_name,
                 declaration_order=1_000_000 + len(self._bound),
                 arrival_only=arrival_only,
+                syscalls=tuple(syscalls),
             )
         )
 

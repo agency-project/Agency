@@ -64,6 +64,29 @@ TOOL_CALL_COMPLETED = EventKind(
     "An admitted tool call finished.",
     ("tool_name", "call_id", "outcome"),
 )
+SYSCALL_CALL_ADMITTED = EventKind(
+    "syscall_call_admitted",
+    "A syscall of a process in the sandbox passed admission.",
+    ("syscall", "call_id", "pid", "path", "argv", "program", "address", "port"),
+)
+SYSCALL_CALL_COMPLETED = EventKind(
+    "syscall_call_completed",
+    "An admitted syscall finished. The outcome is success, failure or unknown, and unknown means "
+    "the syscall's return value was not reported.",
+    (
+        "syscall",
+        "call_id",
+        "outcome",
+        "return_value",
+        "error",
+        "pid",
+        "path",
+        "argv",
+        "program",
+        "address",
+        "port",
+    ),
+)
 METRICS_SAMPLE = EventKind(
     "metrics_sample",
     "The run's metrics were updated from the usage of a finished turn.",
@@ -120,6 +143,8 @@ BUILTIN_EVENT_KINDS: "tuple[EventKind, ...]" = (
     TURN_END,
     TOOL_CALL_ADMITTED,
     TOOL_CALL_COMPLETED,
+    SYSCALL_CALL_ADMITTED,
+    SYSCALL_CALL_COMPLETED,
     METRICS_SAMPLE,
     PLUGIN_APPLIED,
     PLUGIN_ERROR,
