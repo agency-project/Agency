@@ -9,6 +9,7 @@ import shlex
 from dataclasses import dataclass, field
 
 from agency.llm.message_store import split_request_envelope
+from agency.plugin_infra import Plugin, sandbox_engine_start
 from tests.plugins.end_to_end.real_run import (
     FINAL_ANSWER,
     ScriptedModel,
@@ -111,6 +112,37 @@ def file_creation_command(path: str, content: str) -> str:
     return f"mkdir -p {shlex.quote(directory)} && printf %s {shlex.quote(content)} > {shlex.quote(path)}"
 
 
+def shown_view(messages: "list[dict]") -> "list[tuple]":
+    """The messages as the model reads them: role and, per block, its type, ids and text. Cache
+    markers and other fields a harness adds to the last block of a request are left out."""
+    return [
+        (
+            message["role"],
+            tuple(
+                (
+                    block.get("type"),
+                    block.get("id"),
+                    block.get("tool_call_id"),
+                    block.get("name"),
+                    block.get("arguments"),
+                    block.get("text"),
+                )
+                for block in message.get("blocks", [])
+            ),
+        )
+        for message in messages
+    ]
+
+
+def first_difference(before: "list[tuple]", after: "list[tuple]") -> "int | None":
+    """The index of the first message of *before* that *after* does not start with, or None when
+    *after* starts with all of *before*."""
+    for index, message in enumerate(before):
+        if index >= len(after) or after[index] != message:
+            return index
+    return None
+
+
 MODULE_GENERATOR_SCRIPT = '''
 import os
 import pathlib
@@ -191,6 +223,25 @@ def workspace_setup_steps(modules: int):
         bash_step(f"python3 {GENERATOR_PATH} {SOURCE_DIRECTORY} {modules}"),
         write_step(TEST_RUN_PATH, TEST_RUN_SCRIPT),
     ]
+
+
+def coding_session_steps(cycles: int, modules: int):
+    """A coding session of *cycles* rounds of read, search, edit and test over *modules* source
+    files, after the workspace setup."""
+    steps = workspace_setup_steps(modules)
+    for cycle in range(cycles):
+        number = cycle % modules
+        steps += [
+            read_step(module_path(number)),
+            bash_step(f"grep -rn 'compute_total' {SOURCE_DIRECTORY}/module_{number}.py"),
+            edit_step(
+                module_path(number),
+                f'VERSION = "module-{number}-0"',
+                f'VERSION = "module-{number}-1"',
+            ),
+            bash_step(f"python3 {TEST_RUN_PATH} {cycle}"),
+        ]
+    return steps
 
 
 @dataclass
@@ -319,3 +370,25 @@ def results_carrying_a_second_text(request: dict) -> "list[str]":
         if any(text != block.get("text") for text in texts):
             found.append(block["tool_call_id"])
     return found
+
+
+INDEXED_ROOT = "/workspace/orders"
+INDEXED_MODULES = 40
+INDEXED_FUNCTIONS_PER_MODULE = 20
+
+
+class CodeTreeAtEngineStart(Plugin):
+    """Creates a tree of Python modules in the sandbox before the harness launches, so a plugin
+    that reads the sandbox's files at engine start has files to read whatever the sandbox's image
+    holds. Put it before that plugin in the plugin list."""
+
+    name = "code_tree_at_engine_start"
+
+    @sandbox_engine_start()
+    def create_tree(self, context):
+        context.write_file(GENERATOR_PATH, MODULE_GENERATOR_SCRIPT)
+        output, return_code = context.run_command(
+            f"python3 {GENERATOR_PATH} {INDEXED_ROOT} {INDEXED_MODULES}", workdir="/", timeout=120
+        )
+        if return_code != 0:
+            raise RuntimeError(f"creating the code tree failed with status {return_code}: {output}")
