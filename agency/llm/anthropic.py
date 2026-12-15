@@ -180,6 +180,14 @@ def _sdk_to_wire(obj, *, exclude_unset: bool = False):
     }
 
 
+def _sdk_items_from_anthropic(raw_result):
+    try:
+        items = vars(raw_result).get("content")
+    except TypeError:
+        return None
+    return [_serialize_sdk_object(item) for item in items] if isinstance(items, list) else None
+
+
 def _serialize_anthropic_usage(usage) -> dict:
     """Normalize an SDK usage object to a dict via the shared Anthropic usage helper."""
     raw = _sdk_to_wire(usage) if usage is not None else {}
@@ -826,20 +834,11 @@ class _AnthropicBackend(agllm):
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
         raw = _sdk_to_wire(raw_result, exclude_unset=True)
-        result = native_result_to_agency(
+        return native_result_to_agency(
             raw if isinstance(raw, dict) else {},
             metadata_data=_serialize_sdk_object(raw_result, exclude_unset=True),
+            raw_content=_sdk_items_from_anthropic(raw_result),
         )
-        raw_content = getattr(raw_result, "content", None)
-        if isinstance(raw_content, list):
-            for block in result["message"]["blocks"]:
-                if (
-                    isinstance(block.get("type"), str)
-                    and block["type"].startswith(_ANTHROPIC_TYPE_PREFIX)
-                    and 0 <= block.get("index", -1) < len(raw_content)
-                ):
-                    block["data"] = _serialize_sdk_object(raw_content[block["index"]])
-        return result
 
     def _call_backend_stream(self, backend_request: dict, on_client=None):
         client = self.make_client(self._client_timeout())

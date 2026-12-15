@@ -24,7 +24,6 @@ from ..harness.native_auth import (
 from .agllm import _METADATA_BLOCK_INDEX, agllm
 from .anthropic_translator import (
     NATIVE_REQUEST as ANTHROPIC_NATIVE_REQUEST,
-    AnthropicRawSseStream,
     native_result_to_agency as anthropic_result_to_agency,
     native_stream_to_agency as anthropic_stream_to_agency,
     request_from_agency as anthropic_request_from_agency,
@@ -32,7 +31,6 @@ from .anthropic_translator import (
 from .message_store import CREDENTIAL_HEADER_NAMES, auxiliary_headers, split_request_envelope
 from .responses_translator import NATIVE_REQUEST as RESPONSES_NATIVE_REQUEST
 from .responses_translator import (
-    NativeStream,
     native_result_to_agency,
     native_stream_to_agency as responses_stream_to_agency,
 )
@@ -143,11 +141,37 @@ def _merge_outbound_headers(
     return merged
 
 
-class _ResponsesRawSseStream(NativeStream):
+def _iter_sse_frames(lines):
+    """Yield ``(event_name, payload)`` for each non-empty, non-[DONE] SSE frame."""
+    event_name: str | None = None
+    data_lines: list[str] = []
+    for line in lines:
+        if not line:
+            if data_lines:
+                payload = "\n".join(data_lines)
+                data_lines = []
+                name = event_name
+                event_name = None
+                if payload != "[DONE]":
+                    yield name, payload
+            else:
+                event_name = None
+        elif line.startswith("event:"):
+            event_name = line[6:].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].removeprefix(" "))
+    if data_lines:
+        payload = "\n".join(data_lines)
+        if payload != "[DONE]":
+            yield event_name, payload
+
+
+class _ManagedRawSseStream:
     """Idempotently close both the streaming response context and its httpx client."""
 
     def __init__(self, response: httpx.Response, owner, client: httpx.Client) -> None:
-        super().__init__(response, owner)
+        self.response = response
+        self._owner = owner
         self._client = client
         self._closed = False
 
@@ -155,9 +179,30 @@ class _ResponsesRawSseStream(NativeStream):
         if not self._closed:
             self._closed = True
             try:
-                super().close()
+                self._owner.__exit__(None, None, None)
             finally:
                 self._client.close()
+
+
+class AnthropicRawSseStream(_ManagedRawSseStream):
+    """Raw Anthropic SSE stream over httpx without SDK retries or auth mutation."""
+
+    def __iter__(self):
+        for event_name, payload in _iter_sse_frames(self.response.iter_lines()):
+            try:
+                parsed = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                yield event_name or parsed.get("type"), parsed
+
+
+class _ResponsesRawSseStream(_ManagedRawSseStream):
+    """Raw Responses SSE stream over httpx with shared framing and client cleanup."""
+
+    def __iter__(self):
+        for _event_name, payload in _iter_sse_frames(self.response.iter_lines()):
+            yield json.loads(payload)
 
 
 class _NativeHttpMixin:

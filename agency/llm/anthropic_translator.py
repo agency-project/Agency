@@ -270,58 +270,7 @@ def _merge_anthropic_usage(target: dict, update: dict) -> None:
             target[key] = value
 
 
-class AnthropicRawSseStream:
-    """Raw Anthropic SSE stream over httpx without SDK retries or auth mutation."""
-
-    def __init__(self, response, owner, client) -> None:
-        self.response = response
-        self._owner = owner
-        self._client = client
-        self._closed = False
-
-    def __iter__(self):
-        event_name: "str | None" = None
-        data_lines: "list[str]" = []
-        for line in self.response.iter_lines():
-            if not line:
-                if data_lines:
-                    payload = "\n".join(data_lines)
-                    data_lines = []
-                    name = event_name
-                    event_name = None
-                    if payload != "[DONE]":
-                        try:
-                            parsed = json.loads(payload)
-                        except ValueError:
-                            continue
-                        if isinstance(parsed, dict):
-                            yield name or parsed.get("type"), parsed
-                else:
-                    event_name = None
-            elif line.startswith("event:"):
-                event_name = line[6:].strip()
-            elif line.startswith("data:"):
-                data_lines.append(line[5:].removeprefix(" "))
-        if data_lines:
-            payload = "\n".join(data_lines)
-            if payload != "[DONE]":
-                try:
-                    parsed = json.loads(payload)
-                except ValueError:
-                    return
-                if isinstance(parsed, dict):
-                    yield event_name or parsed.get("type"), parsed
-
-    def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            try:
-                self._owner.__exit__(None, None, None)
-            finally:
-                self._client.close()
-
-
-def native_result_to_agency(raw_result: dict, *, metadata_data=None) -> dict:
+def native_result_to_agency(raw_result: dict, *, metadata_data=None, raw_content=None) -> dict:
     """Convert a raw Anthropic Messages JSON response into Agency blocks."""
     blocks: "list[dict]" = []
     for idx, block in enumerate(raw_result.get("content") or []):
@@ -362,7 +311,12 @@ def native_result_to_agency(raw_result: dict, *, metadata_data=None) -> dict:
                 }
             )
         elif btype:
-            blocks.append({"type": f"anthropic_{btype}", "index": idx, "data": dict(block)})
+            raw_item = (
+                raw_content[idx]
+                if raw_content is not None and idx < len(raw_content)
+                else dict(block)
+            )
+            blocks.append({"type": f"anthropic_{btype}", "index": idx, "data": raw_item})
     usage = _anthropic_usage_from_raw(raw_result.get("usage"))
     stop_reason = raw_result.get("stop_reason")
     blocks.append(

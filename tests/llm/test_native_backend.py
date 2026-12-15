@@ -374,3 +374,82 @@ async def test_native_backends_reject_upstream_redirects(monkeypatch, tmp_path):
     pt_status, pt_headers, _ = await codex.passthrough_http("GET", "/v1/models")
     assert pt_status == 502
     assert "location" not in pt_headers
+
+
+class _FakeLinesResponse:
+    def __init__(self, lines):
+        self._lines = list(lines)
+
+    def iter_lines(self):
+        return iter(self._lines)
+
+
+class _CountingCloseOwner:
+    def __init__(self):
+        self.exits = 0
+
+    def __exit__(self, exc_type, exc, tb):
+        self.exits += 1
+
+
+class _CountingCloseClient:
+    def __init__(self):
+        self.closes = 0
+
+    def close(self):
+        self.closes += 1
+
+
+def test_raw_sse_streams_handle_multiline_eof_done_and_idempotent_close():
+    from agency.llm.native_backend import AnthropicRawSseStream, _ResponsesRawSseStream
+
+    anthropic_lines = [
+        "event: content_block_delta",
+        'data: {"type": "content_block_delta",',
+        'data:  "index": 0, "delta": {"type": "text_delta", "text": "hi"}}',
+        "",
+        "data: [DONE]",
+        "",
+        "event: message_stop",
+        'data: {"type": "message_stop"}',  # final frame without trailing blank line
+    ]
+    owner_a, client_a = _CountingCloseOwner(), _CountingCloseClient()
+    stream_a = AnthropicRawSseStream(_FakeLinesResponse(anthropic_lines), owner_a, client_a)
+    assert list(stream_a) == [
+        (
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "hi"},
+            },
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    stream_a.close()
+    stream_a.close()
+    assert owner_a.exits == 1
+    assert client_a.closes == 1
+
+    responses_lines = [
+        "event: response.completed",
+        'data: {"type": "response.completed",',
+        'data:  "response": {"id": "resp_1", "status": "completed", "output": []}}',
+        "",
+        "data: [DONE]",
+        "",
+        'data: {"type": "response.output_text.delta", "delta": "tail"}',  # no trailing blank line
+    ]
+    owner_r, client_r = _CountingCloseOwner(), _CountingCloseClient()
+    stream_r = _ResponsesRawSseStream(_FakeLinesResponse(responses_lines), owner_r, client_r)
+    assert list(stream_r) == [
+        {
+            "type": "response.completed",
+            "response": {"id": "resp_1", "status": "completed", "output": []},
+        },
+        {"type": "response.output_text.delta", "delta": "tail"},
+    ]
+    stream_r.close()
+    stream_r.close()
+    assert owner_r.exits == 1
+    assert client_r.closes == 1
