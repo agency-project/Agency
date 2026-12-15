@@ -73,6 +73,7 @@ async def stream_response(
     keepalive_s: float = 0,
     error_frame=None,
     wait_for_upstream: bool = False,
+    response_headers: "dict[str, str] | None" = None,
     **dispatch_kwargs,
 ):
     """A TUI interrupt must close the upstream request, not just its HTTP socket.
@@ -95,6 +96,10 @@ async def stream_response(
             else:
                 upstream_started = True
                 if item.get("type") == "done":
+                    if response_headers is not None and isinstance(
+                        item.get("provider_headers"), dict
+                    ):
+                        response_headers.update(item["provider_headers"])
                     for frame in formatter([item], model):
                         sent_frame = True
                         yield frame
@@ -142,7 +147,9 @@ def upstream_error_body(exc: BaseException) -> "tuple[dict, int]":
     return {"error": error}, status
 
 
-async def start_streaming_response(request, frames, *, error_response=None):
+async def start_streaming_response(
+    request, frames, *, error_response=None, response_headers: "dict[str, str] | None" = None
+):
     """Return a StreamingResponse only once `frames` has produced its first frame.
 
     Starlette commits HTTP 200 as soon as it starts a StreamingResponse, so an
@@ -204,4 +211,8 @@ async def start_streaming_response(request, frames, *, error_response=None):
         finally:
             await frames.aclose()
 
-    return StreamingResponse(response_frames(), media_type="text/event-stream")
+    return StreamingResponse(
+        response_frames(),
+        media_type="text/event-stream",
+        headers=response_headers or None,
+    )

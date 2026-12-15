@@ -264,8 +264,9 @@ def _anthropic_usage_from_raw(raw_usage: "dict | None") -> dict:
 
 
 def _merge_anthropic_usage(target: dict, update: dict) -> None:
+    """Merge streaming usage updates without letting a later zero clobber an earlier real count."""
     for key, value in update.items():
-        if value is not None:
+        if value is not None and (value or key not in target):
             target[key] = value
 
 
@@ -328,13 +329,19 @@ def native_result_to_agency(raw_result: dict) -> dict:
             continue
         btype = block.get("type")
         if btype == "text":
-            entry = {"type": "text", "index": idx, "text": block.get("text", "")}
+            entry = {
+                **block_fields_from_anthropic_wire(block, (), "type", "text", "citations"),
+                "type": "text",
+                "index": idx,
+                "text": block.get("text", ""),
+            }
             if block.get("citations"):
                 entry["citations"] = block["citations"]
             blocks.append(entry)
         elif btype == "thinking":
             blocks.append(
                 {
+                    **block_fields_from_anthropic_wire(block, (), "type", "thinking", "signature"),
                     "type": "thinking",
                     "index": idx,
                     "text": block.get("thinking", ""),
@@ -344,6 +351,9 @@ def native_result_to_agency(raw_result: dict) -> dict:
         elif btype == "tool_use":
             blocks.append(
                 {
+                    **block_fields_from_anthropic_wire(
+                        block, _TOOL_USE_BLOCK_SLOTS, "type", "id", "name", "input"
+                    ),
                     "type": "tool_use",
                     "index": idx,
                     "id": block.get("id", ""),
@@ -390,13 +400,29 @@ def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=N
             index = int(event.get("index", 0))
             block = event.get("content_block") or {}
             btype = block.get("type")
-            if btype == "tool_use":
+            if btype == "text":
+                extra = block_fields_from_anthropic_wire(block, (), "type", "text", "citations")
+                if extra:
+                    yield {"type": "block_delta", "index": index, "block_type": "text", **extra}
+            elif btype == "thinking":
+                extra = block_fields_from_anthropic_wire(block, (), "type", "thinking", "signature")
+                if extra:
+                    yield {
+                        "type": "block_delta",
+                        "index": index,
+                        "block_type": "thinking",
+                        **extra,
+                    }
+            elif btype == "tool_use":
                 tool_blocks[index] = {
                     "id": block.get("id", ""),
                     "name": block.get("name", ""),
                     "json_parts": [],
+                    "extra": block_fields_from_anthropic_wire(
+                        block, _TOOL_USE_BLOCK_SLOTS, "type", "id", "name", "input"
+                    ),
                 }
-            elif btype and btype not in ("text", "thinking"):
+            elif btype:
                 unknown_blocks[index] = {
                     "native_type": btype,
                     "start": dict(block),
@@ -445,6 +471,7 @@ def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=N
             block = tool_blocks.pop(index, None)
             if block is not None:
                 yield {
+                    **block.get("extra", {}),
                     "type": "block_delta",
                     "index": index,
                     "block_type": "tool_use",
@@ -475,6 +502,7 @@ def native_stream_to_agency(raw_stream, *, metadata_block_index: int, on_error=N
     for index in sorted(tool_blocks):
         block = tool_blocks[index]
         yield {
+            **block.get("extra", {}),
             "type": "block_delta",
             "index": index,
             "block_type": "tool_use",

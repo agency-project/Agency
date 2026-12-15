@@ -29,6 +29,8 @@ from ...llm.anthropic_translator import (
     block_fields_from_anthropic_wire,
 )
 from ...llm.anthropic import ANTHROPIC_TOOL_CHOICE_FIELDS
+from ...llm.message_store import extract_native_auth_headers
+from ..native_auth import AGENCY_NATIVE_TOKEN_HEADER, NATIVE_PROVIDER
 from ...llm.message_store import with_tool_schema
 from ...llm.portable_content import block_remainder, remainder
 from ...native_harness.usage import prompt_tokens
@@ -834,6 +836,31 @@ def _extract_cli_settings(
     return remaining, settings_val
 
 
+def _merge_anthropic_custom_headers(existing: "str | None", local_token: str) -> str:
+    """Add x-agency-token to ANTHROPIC_CUSTOM_HEADERS while preserving
+    unrelated caller headers and rejecting a conflicting local-token value."""
+    lines: "list[str]" = []
+    seen = False
+    for raw_line in (existing or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        name, sep, value = line.partition(":")
+        if sep and name.strip().lower() == AGENCY_NATIVE_TOKEN_HEADER:
+            if value.strip() != local_token:
+                raise ValueError(
+                    f"conflicting {AGENCY_NATIVE_TOKEN_HEADER} value in ANTHROPIC_CUSTOM_HEADERS"
+                )
+            if not seen:
+                lines.append(f"{AGENCY_NATIVE_TOKEN_HEADER}: {local_token}")
+                seen = True
+            continue
+        lines.append(line)
+    if not seen:
+        lines.append(f"{AGENCY_NATIVE_TOKEN_HEADER}: {local_token}")
+    return "\n".join(lines)
+
+
 def _load_claude_settings(raw: str, workspace_dir: str) -> dict:
     """Load a Claude Code ``--settings`` value (inline JSON object or file path)."""
     stripped = raw.strip()
@@ -922,6 +949,20 @@ class ClaudeCodeAdapter(HarnessAdapter):
         settings = json.dumps(
             {"hooks": tool_hooks(("PreToolUse", "PostToolUse", "PostToolUseFailure"))}
         )
+        if self.agconfig.llm.provider == NATIVE_PROVIDER:
+            custom_headers = _merge_anthropic_custom_headers(
+                os.environ.get("ANTHROPIC_CUSTOM_HEADERS"), runtime.token
+            )
+            return CliModeOverlay(
+                argv=["--settings", settings],
+                env={
+                    "ANTHROPIC_BASE_URL": runtime.harness_base_url,
+                    "ANTHROPIC_CUSTOM_HEADERS": custom_headers,
+                    "DISABLE_AUTOUPDATER": "1",
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                },
+                removed_env=("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
+            )
         model = runtime.model
         argv_extra: "list[str]" = []
         env = {
@@ -1064,7 +1105,9 @@ class ClaudeCodeAdapter(HarnessAdapter):
             raise
 
     def register(self, app, router) -> None:
-        from fastapi.responses import JSONResponse, StreamingResponse
+        from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+        native_mode = self.agconfig.llm.provider == NATIVE_PROVIDER
 
         def _auth_error():
             return JSONResponse(
@@ -1078,14 +1121,28 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 status_code=401,
             )
 
-        @app.post("/v1/messages")
-        async def messages(request: Request):
+        def _authenticate(request: Request) -> "tuple[str | None, dict[str, str] | None]":
+            if native_mode:
+                local_token = (request.headers.get(AGENCY_NATIVE_TOKEN_HEADER) or "").strip()
+                if not local_token or not router.validate_token(local_token):
+                    return None, None
+                native_auth = extract_native_auth_headers(request.headers)
+                if not native_auth:
+                    return None, None
+                return local_token, native_auth
             token = extract_bearer_token(request)
             if not token or not router.validate_token(token):
+                return None, None
+            return token, None
+
+        @app.post("/v1/messages")
+        async def messages(request: Request):
+            token, native_auth = _authenticate(request)
+            if token is None:
                 return _auth_error()
             body = await request.json()
-            model = router.resolve_model(token)
-            if _is_session_title_request(body):
+            model = router.resolve_model(token) or str(body.get("model") or "")
+            if not native_mode and _is_session_title_request(body):
                 title_text = '{"title":"Agency session"}'
                 title_response = {
                     "type": "done",
@@ -1108,7 +1165,11 @@ class ClaudeCodeAdapter(HarnessAdapter):
             agency_context = self._format_context_harness_to_agency(
                 body, request.headers, request.query_params
             )
+            dispatch_kwargs = (
+                {"native_auth_headers": native_auth} if native_auth is not None else {}
+            )
             if body.get("stream"):
+                response_headers: "dict[str, str]" = {}
                 frames = stream_response(
                     router,
                     token,
@@ -1118,31 +1179,53 @@ class ClaudeCodeAdapter(HarnessAdapter):
                     keepalive_frame=_KEEPALIVE_FRAME,
                     keepalive_s=self.agconfig.harness_adapter.stream_keepalive_s,
                     error_frame=_anthropic_error_frame,
-                    wait_for_upstream=self.agconfig.llm.provider == "anthropic",
+                    wait_for_upstream=self.agconfig.llm.provider in ("anthropic", NATIVE_PROVIDER),
+                    response_headers=response_headers,
+                    **dispatch_kwargs,
                 )
                 # Only the finalized message is published; see
                 # start_streaming_response for why the first frame comes first.
                 return await start_streaming_response(
-                    request, frames, error_response=_anthropic_error_response
+                    request,
+                    frames,
+                    error_response=_anthropic_error_response,
+                    response_headers=response_headers,
                 )
             from ..clients.host_services_client import HostDispatchError
 
             try:
                 agency_response = await anyio.to_thread.run_sync(
-                    router.dispatch, token, agency_context
+                    lambda: router.dispatch(token, agency_context, **dispatch_kwargs)
                 )
             except HostDispatchError as exc:
                 response = _anthropic_error_response(exc)
                 if response is not None:
                     return response
                 raise
-            return JSONResponse(self._format_context_agency_to_harness(agency_response, model))
+            return JSONResponse(
+                self._format_context_agency_to_harness(agency_response, model),
+                headers=agency_response.get("provider_headers") or None,
+            )
 
         @app.post("/v1/messages/count_tokens")
         async def count_tokens(request: Request):
-            token = extract_bearer_token(request)
-            if not token or not router.validate_token(token):
+            token, native_auth = _authenticate(request)
+            if token is None:
                 return _auth_error()
+            if native_mode:
+                raw_body = await request.body()
+                status, resp_headers, resp_body = await anyio.to_thread.run_sync(
+                    lambda: router.native_http(
+                        token,
+                        "POST",
+                        "/v1/messages/count_tokens",
+                        query=str(request.url.query),
+                        headers=request.headers,
+                        content=raw_body,
+                        native_auth_headers=native_auth,
+                    )
+                )
+                return Response(content=resp_body, status_code=status, headers=resp_headers)
             body = await request.json()
             approx_chars = len(str(body.get("system", ""))) + sum(
                 len(str(m.get("content", ""))) for m in body.get("messages", [])
@@ -1154,7 +1237,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
     ) -> dict:
         from ...llm.message_store import request_envelope_parts
 
-        if self.agconfig.llm.provider == "anthropic":
+        if self.agconfig.llm.provider in ("anthropic", NATIVE_PROVIDER):
             from ...llm.anthropic_translator import request_to_agency
 
             return request_to_agency(raw_request, headers, query_params)
