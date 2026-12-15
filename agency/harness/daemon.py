@@ -135,6 +135,7 @@ class _HostSyscallPolicy:
     ) -> None:
         self._host_services = host_services
         self._attempt_token = attempt_token
+        self._stale_outcome_warned = False
         self._default_to_deny = default_to_deny
         self._hooked_syscalls = hooked_syscalls or frozenset()
         # call id -> the background admission whose completion the tracer has not reported yet.
@@ -151,6 +152,30 @@ class _HostSyscallPolicy:
     def _record_connection_outcome_best_effort(self, payload) -> None:
         try:
             self._host_services.record_connection_outcome(self._attempt_token, payload)
+        except RuntimeError as error:
+            # A stale attempt token is EXPECTED for outcome reports: the traced
+            # process's getsockopt observations are queued on the background
+            # pool and drained after the attempt ended (its token cleared), so
+            # a cancel-time burst re-raises this per queued report — 262k
+            # tracebacks across one fleet's daemon logs, the bulk of their
+            # lines. The event is genuinely unrecordable then (the host has
+            # retired the attempt too), so say so once per token at debug
+            # level and skip the traceback.
+            if "bearer token" in str(error) or "active upstream" in str(error):
+                logger = logging.getLogger(__name__)
+                if self._stale_outcome_warned:
+                    logger.debug("connection outcome dropped (attempt token retired)")
+                else:
+                    self._stale_outcome_warned = True
+                    logger.warning(
+                        "connection outcomes dropped from here: the attempt token is retired "
+                        "(queued reports drained after the attempt ended); further drops are "
+                        "debug-level"
+                    )
+            else:
+                logging.getLogger(__name__).warning(
+                    "recording a connection outcome failed", exc_info=True
+                )
         except Exception:
             logging.getLogger(__name__).warning(
                 "recording a connection outcome failed", exc_info=True
