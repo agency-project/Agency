@@ -56,28 +56,28 @@ def _truthy_env(value: "str | None") -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def validate_native_upstream(base: str) -> str:
+def validate_native_upstream(base: str, *, allow_loopback: bool = False) -> str:
     """Verify a native passthrough upstream URL is safe to send credentials to.
 
     Requires HTTPS without embedded userinfo, query, or fragment; permits
-    loopback HTTP (127.0.0.1 / ::1 / localhost) for local test fixtures.
+    loopback HTTP (127.0.0.1 / ::1 / localhost) only when explicitly enabled
+    for local test fixtures (allow_loopback=True).
     """
     if not isinstance(base, str) or not base:
         raise ValueError("native auth upstream must be a URL string")
     url = urlsplit(base)
+    is_loopback = url.scheme == "http" and url.hostname in {"127.0.0.1", "::1", "localhost"}
     if (
         not url.hostname
         or url.username
         or url.password
         or url.query
         or url.fragment
-        or not (
-            url.scheme == "https"
-            or (url.scheme == "http" and url.hostname in {"127.0.0.1", "::1", "localhost"})
-        )
+        or not (url.scheme == "https" or (allow_loopback and is_loopback))
     ):
         raise ValueError(
-            "native auth upstream must be HTTPS without credentials (or loopback HTTP)"
+            "native auth upstream must be HTTPS without credentials"
+            + (" (or loopback HTTP)" if allow_loopback else "")
         )
     # Accessing port also rejects malformed or out-of-range authorities.
     _ = url.port
@@ -107,7 +107,7 @@ def validate_llm_auth_config(config: "agconfig_cls", *, harness: "str | None" = 
 
 
 def resolve_claude_native_upstream(*, env: "Mapping[str, str] | None" = None) -> str:
-    """Resolve the upstream base URL for Claude Code native login mode."""
+    """Resolve the pinned first-party Anthropic upstream for Claude Code native login."""
     current_env = os.environ if env is None else env
     for name in _CLAUDE_CLOUD_PROVIDER_ENV_VARS:
         if _truthy_env(current_env.get(name)):
@@ -117,30 +117,34 @@ def resolve_claude_native_upstream(*, env: "Mapping[str, str] | None" = None) ->
             )
     base = current_env.get("ANTHROPIC_BASE_URL")
     if base:
-        return validate_native_upstream(base).rstrip("/")
+        normalized = validate_native_upstream(base).rstrip("/")
+        if normalized != CLAUDE_API_BASE_URL:
+            raise ValueError(
+                f"native login mode pins Claude upstream to {CLAUDE_API_BASE_URL}; "
+                "unset ANTHROPIC_BASE_URL or use managed --llmconfig.provider"
+            )
     return CLAUDE_API_BASE_URL
 
 
 @dataclass(frozen=True)
 class CodexNativeRouting:
-    """Fixed native upstreams selected by Codex's account header, never by request URL."""
+    """Fixed first-party ChatGPT Codex upstream; never selects API billing."""
 
-    api_base_url: str = CODEX_API_BASE_URL
     chatgpt_base_url: str = CODEX_CHATGPT_BASE_URL
+    allow_loopback: bool = False
 
     def __post_init__(self) -> None:
-        validate_native_upstream(self.api_base_url)
-        validate_native_upstream(self.chatgpt_base_url)
+        normalized = validate_native_upstream(
+            self.chatgpt_base_url, allow_loopback=self.allow_loopback
+        ).rstrip("/")
+        if not self.allow_loopback and normalized != CODEX_CHATGPT_BASE_URL:
+            raise ValueError(f"native login mode pins Codex upstream to {CODEX_CHATGPT_BASE_URL}")
 
     def upstream(self, headers: Mapping[str, str], path: str, query: str = "") -> str:
-        account_id = None
-        for key, value in headers.items():
-            if key.lower() == "chatgpt-account-id" and value:
-                account_id = value
-                break
-        base = self.chatgpt_base_url if account_id else self.api_base_url
+        # Missing optional ChatGPT-Account-Id must never fall back to api.openai.com.
+        del headers
         clean_path = path.lstrip("/").removeprefix("v1/")
-        return base.rstrip("/") + "/" + clean_path + ("?" + query if query else "")
+        return self.chatgpt_base_url.rstrip("/") + "/" + clean_path + ("?" + query if query else "")
 
 
 def resolve_codex_native_routing(
@@ -223,8 +227,14 @@ def resolve_codex_native_routing(
             f"(got {config.get('model_provider')!r})"
         )
     providers = config.get("model_providers")
-    if isinstance(providers, dict) and CODEX_NATIVE_PROVIDER_NAME in providers:
-        raise ValueError(f"{CODEX_NATIVE_PROVIDER_NAME!r} is reserved for Agency native login")
+    if isinstance(providers, dict):
+        if CODEX_NATIVE_PROVIDER_NAME in providers:
+            raise ValueError(f"{CODEX_NATIVE_PROVIDER_NAME!r} is reserved for Agency native login")
+        openai_provider = providers.get("openai")
+        if isinstance(openai_provider, dict) and openai_provider.get("base_url"):
+            raise ValueError(
+                "native login mode does not support custom model_providers.openai.base_url routing"
+            )
     chatgpt_base = str(config.get("chatgpt_base_url") or "https://chatgpt.com/backend-api/").rstrip(
         "/"
     )
@@ -233,5 +243,8 @@ def resolve_codex_native_routing(
 
     base = config.get("openai_base_url") or current_env.get("OPENAI_BASE_URL")
     if base:
-        return CodexNativeRouting(api_base_url=str(base), chatgpt_base_url=str(base))
+        raise ValueError(
+            f"native login mode pins Codex upstream to {CODEX_CHATGPT_BASE_URL}; "
+            "unset openai_base_url/OPENAI_BASE_URL or use managed --llmconfig.provider"
+        )
     return CodexNativeRouting()

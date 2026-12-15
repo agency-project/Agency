@@ -265,3 +265,35 @@ def test_exit_status_of_a_signalled_cli_follows_shell_convention():
     assert entry._exit_status(0) == 0
     assert entry._exit_status(7) == 7
     assert entry._exit_status(-9) == 137
+
+
+def test_native_preflight_rejects_conflicting_anthropic_base_url(capsys, monkeypatch):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://proxy.example.com")
+    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
+    assert entry.main(["claude"]) == 2
+    assert "ANTHROPIC_BASE_URL" in capsys.readouterr().err
+
+
+def test_native_preflight_rejects_conflicting_codex_openai_base_url(capsys, monkeypatch, tmp_path):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.com/v1")
+    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
+    assert entry.main(["codex"]) == 2
+    assert "OPENAI_BASE_URL" in capsys.readouterr().err
+
+
+def test_agency_api_key_input_keeps_claude_and_codex_on_managed_path(monkeypatch):
+    for command in ("claude", "codex"):
+        monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-managed")
+        with pytest.raises(entry.UsageError, match="no model"):
+            entry.build_config(entry.parse_arguments([command]))
+
+        monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-managed")
+        with pytest.raises(entry.UsageError, match="--llmconfig.api_key"):
+            entry.build_config(
+                entry.parse_arguments(["--llmconfig.provider=harness_default", command])
+            )

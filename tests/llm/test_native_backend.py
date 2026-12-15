@@ -17,6 +17,7 @@ from agency.llm.message_store import (
     extract_native_auth_headers,
     forwardable_headers,
 )
+from agency.llm import native_backend
 from agency.llm.native_backend import (
     NativeUpstreamError,
     _NativeAnthropicPassthroughBackend,
@@ -83,7 +84,9 @@ def test_agllm_for_config_selects_native_passthrough_backends(monkeypatch, tmp_p
 
 
 def test_claude_native_dispatch_preserves_oauth_and_applies_message_store_patch(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:4100")
+    monkeypatch.setattr(
+        native_backend, "resolve_claude_native_upstream", lambda: "http://127.0.0.1:4100"
+    )
     captured = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -148,7 +151,9 @@ def test_claude_native_dispatch_preserves_oauth_and_applies_message_store_patch(
 
 
 def test_claude_native_stream_and_error_and_passthrough_http(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:4101")
+    monkeypatch.setattr(
+        native_backend, "resolve_claude_native_upstream", lambda: "http://127.0.0.1:4101"
+    )
     sse_payload = (
         'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":7}}}\n\n'
         'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
@@ -285,9 +290,10 @@ def test_codex_native_dispatch_stream_routing_ws_and_passthrough(monkeypatch, tm
         backend.ws_upstream_target({"ChatGPT-Account-Id": "acct_1"}, "/v1/responses")
         == "wss://chatgpt.com/backend-api/codex/responses"
     )
+    # Missing ChatGPT-Account-Id still stays on ChatGPT Codex, never api.openai.com.
     assert (
-        backend.ws_upstream_target({"Authorization": "Bearer sk"}, "/v1/responses")
-        == "wss://api.openai.com/v1/responses"
+        backend.ws_upstream_target({"Authorization": "Bearer oauth"}, "/v1/responses")
+        == "wss://chatgpt.com/backend-api/codex/responses"
     )
 
     # Auxiliary passthrough_http supports /v1/models and rejects unknown routes.
@@ -302,3 +308,54 @@ def test_codex_native_dispatch_stream_routing_ws_and_passthrough(monkeypatch, tm
 
     bad_status, _, _ = backend.passthrough_http("GET", "/v1/admin")
     assert bad_status == 404
+
+
+def test_native_backends_reject_upstream_redirects(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    def redirect_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://evil.example/steal"})
+
+    claude = _NativeAnthropicPassthroughBackend(
+        agconfig(llmconfig(provider="harness_default"), agentconfig(harness="claude_code"))
+    )
+    monkeypatch.setattr(claude, "_client", lambda _url: _mock_client(redirect_handler))
+    claude_req = anthropic_request_to_agency(
+        {
+            "model": "claude-opus-5-5",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        {"Authorization": "Bearer tok"},
+    )
+    with native_auth_context({"Authorization": "Bearer tok"}):
+        with pytest.raises(NativeUpstreamError) as exc_info:
+            claude.dispatch(claude_req)
+        assert exc_info.value.status_code == 502
+        with pytest.raises(NativeUpstreamError) as stream_exc:
+            list(claude.dispatch_stream(claude_req))
+        assert stream_exc.value.status_code == 502
+    pt_status, pt_headers, _ = claude.passthrough_http("POST", "/v1/messages/count_tokens")
+    assert pt_status == 502
+    assert "location" not in pt_headers
+
+    codex = _NativeResponsesPassthroughBackend(
+        agconfig(llmconfig(provider="harness_default"), agentconfig(harness="codex"))
+    )
+    monkeypatch.setattr(codex, "_client", lambda _url: _mock_client(redirect_handler))
+    codex_req = responses_request_to_agency(
+        {"model": "gpt-6", "input": "hi"},
+        {"Authorization": "Bearer oauth", "ChatGPT-Account-Id": "acct_1"},
+    )
+    with native_auth_context({"Authorization": "Bearer oauth", "ChatGPT-Account-Id": "acct_1"}):
+        with pytest.raises(NativeUpstreamError) as exc_info:
+            codex.dispatch(codex_req)
+        assert exc_info.value.status_code == 502
+        with pytest.raises(NativeUpstreamError) as stream_exc:
+            list(codex.dispatch_stream(codex_req))
+        assert stream_exc.value.status_code == 502
+    pt_status, pt_headers, _ = codex.passthrough_http("GET", "/v1/models")
+    assert pt_status == 502
+    assert "location" not in pt_headers

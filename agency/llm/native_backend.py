@@ -96,6 +96,19 @@ def _safe_response_headers(headers) -> "dict[str, str]":
     return {k: v for k, v in (items or ()) if k.lower() not in excluded}
 
 
+def _reject_redirect(response: httpx.Response) -> None:
+    if 300 <= response.status_code < 400:
+        raise NativeUpstreamError(
+            502,
+            provider_error={
+                "error": {
+                    "type": "upstream_redirect_rejected",
+                    "message": "native auth upstream redirects are not allowed",
+                }
+            },
+        )
+
+
 def _upstream_error_from_response(response: httpx.Response) -> NativeUpstreamError:
     raw = response.read()
     body = None
@@ -207,6 +220,7 @@ class _NativeAnthropicPassthroughBackend(agllm):
         )
         with self._client(url) as client:
             response = client.post(url, json=backend_request["body"], headers=headers)
+            _reject_redirect(response)
             if response.status_code >= 400:
                 raise _upstream_error_from_response(response)
             return response.json()
@@ -227,6 +241,7 @@ class _NativeAnthropicPassthroughBackend(agllm):
         owner = client.stream("POST", url, json=body, headers=headers)
         try:
             response = owner.__enter__()
+            _reject_redirect(response)
             if response.status_code >= 400:
                 error = _upstream_error_from_response(response)
                 owner.__exit__(None, None, None)
@@ -273,6 +288,12 @@ class _NativeAnthropicPassthroughBackend(agllm):
         )
         with self._client(url) as client:
             response = client.request(method, url, headers=outbound, content=content)
+            if 300 <= response.status_code < 400:
+                return (
+                    502,
+                    {"content-type": "application/json"},
+                    b'{"error":"native auth upstream redirects are not allowed"}',
+                )
             return response.status_code, _safe_response_headers(response.headers), response.content
 
 
@@ -336,6 +357,7 @@ class _NativeResponsesPassthroughBackend(agllm):
         url, headers = self._url_and_headers(backend_request)
         with self._client(url) as client:
             response = client.post(url, json=backend_request["body"], headers=headers)
+            _reject_redirect(response)
             if response.status_code >= 400:
                 raise _upstream_error_from_response(response)
             return NativeResult(response.json())
@@ -352,6 +374,7 @@ class _NativeResponsesPassthroughBackend(agllm):
         owner = client.stream("POST", url, json=body, headers=headers)
         try:
             response = owner.__enter__()
+            _reject_redirect(response)
             if response.status_code >= 400:
                 error = _upstream_error_from_response(response)
                 owner.__exit__(None, None, None)
@@ -414,4 +437,10 @@ class _NativeResponsesPassthroughBackend(agllm):
         url = self._routing.upstream(outbound, path, query)
         with self._client(url) as client:
             response = client.request(method, url, headers=outbound, content=content)
+            if 300 <= response.status_code < 400:
+                return (
+                    502,
+                    {"content-type": "application/json"},
+                    b'{"error":"native auth upstream redirects are not allowed"}',
+                )
             return response.status_code, _safe_response_headers(response.headers), response.content
