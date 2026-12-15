@@ -13,6 +13,7 @@ from agency.harness.native_auth import (
     resolve_codex_native_routing,
     validate_llm_auth_config,
 )
+from tests.product_space import HARNESSES, SUBSCRIPTION_HARNESSES
 
 
 def test_python_default_llm_provider_remains_none():
@@ -20,14 +21,17 @@ def test_python_default_llm_provider_remains_none():
 
 
 def test_validate_llm_auth_config_allows_native_for_claude_and_codex():
-    for harness in ("claude_code", "codex"):
+    assert {"claude_code", "codex"} <= set(SUBSCRIPTION_HARNESSES)
+    for harness in SUBSCRIPTION_HARNESSES:
         cfg = agconfig(
             llmconfig(provider="harness_default"), agentconfig(harness=harness, cli_mode=True)
         )
         validate_llm_auth_config(cfg)
 
 
-@pytest.mark.parametrize("harness", ["native", "grok", "kimi", "opencode", "antigravity"])
+@pytest.mark.parametrize(
+    "harness", [name for name in HARNESSES if name not in SUBSCRIPTION_HARNESSES]
+)
 def test_validate_llm_auth_config_rejects_unsupported_harnesses(harness):
     bad_harness = agconfig(llmconfig(provider="harness_default"), agentconfig(harness=harness))
     with pytest.raises(ValueError, match="only supported for"):
@@ -43,7 +47,7 @@ def test_validate_llm_auth_config_rejects_managed_field_conflicts():
         validate_llm_auth_config(conflict)
 
 
-@pytest.mark.parametrize("harness", ["codex", "claude_code"])
+@pytest.mark.parametrize("harness", SUBSCRIPTION_HARNESSES)
 def test_agent_rejects_subscription_outside_cli_mode(harness):
     cfg = agconfig(llmconfig(provider="harness_default"), agentconfig(harness=harness))
     with pytest.raises(ValueError, match="cli_mode"):

@@ -14,8 +14,11 @@ from pathlib import Path
 import pytest
 
 from tests.cli_live.cli_table import COMMAND_OF_HARNESS
-
-from tests.product_space import CLI_MODE_HARNESSES
+from tests.product_space import (
+    CLI_MODE_HARNESSES,
+    MANAGED_ONLY_CLI_HARNESSES,
+    SUBSCRIPTION_HARNESSES,
+)
 
 from .helpers import (
     agency_command,
@@ -150,7 +153,7 @@ def test_the_cli_runs_in_the_project_and_agency_leaves_no_files_there(session, c
     assert any(runs.glob(f"*/logs/interactive-{command}-*.log"))
 
 
-@pytest.mark.parametrize("cli_harness", ["grok", "opencode", "kimi"])
+@pytest.mark.parametrize("cli_harness", MANAGED_ONLY_CLI_HARNESSES)
 def test_a_session_with_no_model_is_refused_before_anything_starts(session, cli_harness):
     argv = agency_command("--cwd", str(session.project), COMMAND_OF_HARNESS[cli_harness])
     shown, status = run_on_terminal(
@@ -163,7 +166,7 @@ def test_a_session_with_no_model_is_refused_before_anything_starts(session, cli_
 
 @pytest.mark.parametrize(
     "cli_harness,subscription",
-    [(h, False) for h in CLI_MODE_HARNESSES] + [("claude_code", True), ("codex", True)],
+    [(h, False) for h in CLI_MODE_HARNESSES] + [(h, True) for h in SUBSCRIPTION_HARNESSES],
 )
 def test_ctrl_z_stops_the_whole_job_and_continuing_it_returns_the_terminal_to_the_cli(
     tmp_path, cli_harness, subscription
@@ -196,7 +199,7 @@ def test_ctrl_z_stops_the_whole_job_and_continuing_it_returns_the_terminal_to_th
     assert status == 7
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex"])
+@pytest.mark.parametrize("harness", SUBSCRIPTION_HARNESSES)
 def test_subscription_launch_uses_cli_credentials_and_default_model(session, harness):
     shown, status, launched = session(harness, subscription=True)
     assert status == 7
@@ -212,7 +215,7 @@ def test_subscription_launch_uses_cli_credentials_and_default_model(session, har
         assert not any(a.startswith("model=") for a in launched["argv"])
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex"])
+@pytest.mark.parametrize("harness", SUBSCRIPTION_HARNESSES)
 def test_sigterm_cancels_subscription_session(session, harness):
     shown, status, launched = session(harness, subscription=True, terminate=True)
     assert b"FAKE-CLI-READY" in shown

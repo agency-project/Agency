@@ -22,6 +22,7 @@ from agency.harness.native_auth import (
     NATIVE_PROVIDER,
 )
 from agency.llm.message_store import MessageBlock
+from tests.product_space import SUBSCRIPTION_HARNESSES
 from tests.native_host import native_stack
 from agency.observability.agdatalogger import read_llm_exchanges
 
@@ -164,7 +165,7 @@ def _send_sse(handler, payload: bytes, **headers) -> None:
     handler.wfile.write(payload)
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex"])
+@pytest.mark.parametrize("harness", SUBSCRIPTION_HARNESSES)
 def test_subscription_patch_usage_and_credential_isolation(
     harness: str, tmp_path: Path, monkeypatch
 ):

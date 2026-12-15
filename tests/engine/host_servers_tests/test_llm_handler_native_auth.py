@@ -24,6 +24,7 @@ from agency.harness.protocol import ATTEMPT_TOKEN_HEADER
 from agency.llm.anthropic_translator import request_to_agency as anthropic_request_to_agency
 from agency.llm.native_backend import _NATIVE_AUTH_HEADERS
 from agency.llm.usage_tracker import LlmUsageTracker
+from tests.product_space import SUBSCRIPTION_HARNESSES
 from tests.native_host import native_stack, start_uds_host, stop_uds_host
 from agency.observability.agdatalogger import agDataLogger
 from agency.observability.profiler import agprof
@@ -672,7 +673,7 @@ def test_native_partial_stream_disconnect_surfaces_without_duplicate_call(native
     assert calls == 1
 
 
-@pytest.mark.parametrize("native_host", ["claude_code", "codex"], indirect=True)
+@pytest.mark.parametrize("native_host", SUBSCRIPTION_HARNESSES, indirect=True)
 @pytest.mark.anyio
 async def test_auxiliary_routes_are_unrecorded(native_host):
     server, client, install = native_host
@@ -727,7 +728,7 @@ async def test_auxiliary_routes_are_unrecorded(native_host):
     assert not server.message_store.message_block_lookup
 
 
-@pytest.mark.parametrize("native_host", ["claude_code", "codex"], indirect=True)
+@pytest.mark.parametrize("native_host", SUBSCRIPTION_HARNESSES, indirect=True)
 @pytest.mark.anyio
 async def test_aux_disconnect_cancels_upstream(native_host):
     server, client, install = native_host
@@ -779,7 +780,7 @@ async def test_aux_disconnect_cancels_upstream(native_host):
     assert await asyncio.to_thread(closed.wait, 3)
 
 
-@pytest.mark.parametrize("native_host", ["claude_code", "codex"], indirect=True)
+@pytest.mark.parametrize("native_host", SUBSCRIPTION_HARNESSES, indirect=True)
 def test_cli_requires_bearer_and_preserves_plain_provider_errors(native_host):
     server, client, install = native_host
     calls = []

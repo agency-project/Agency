@@ -9,6 +9,8 @@ import pytest
 from agency import cli
 from agency.interactive import entry
 from agency.utils import agutil
+from tests.cli_live.cli_table import COMMAND_OF_HARNESS
+from tests.product_space import MANAGED_ONLY_CLI_HARNESSES, SUBSCRIPTION_HARNESSES
 
 
 def test_options_before_the_command_are_agencys_and_the_rest_is_the_clis():
@@ -77,14 +79,16 @@ def test_the_cli_arguments_reach_the_config_unchanged():
     assert config.agent.cli_arguments == ["exec", "--flag", "value"]
 
 
-@pytest.mark.parametrize("command", ["grok", "kimi", "opencode"])
-def test_a_model_is_required_for_non_native_harnesses(command):
+@pytest.mark.parametrize("harness", MANAGED_ONLY_CLI_HARNESSES)
+def test_a_model_is_required_for_non_native_harnesses(harness):
+    command = COMMAND_OF_HARNESS[harness]
     with pytest.raises(entry.UsageError, match="--llmconfig.model"):
         entry.build_config(entry.parse_arguments([command]))
 
 
-@pytest.mark.parametrize(("command", "harness"), [("claude", "claude_code"), ("codex", "codex")])
-def test_claude_and_codex_default_to_native_provider(monkeypatch, command, harness):
+@pytest.mark.parametrize("harness", SUBSCRIPTION_HARNESSES)
+def test_subscription_harnesses_default_to_native_provider(monkeypatch, harness):
+    command = COMMAND_OF_HARNESS[harness]
     monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
     config = entry.build_config(entry.parse_arguments([command]))
     assert config.agent.harness == harness
