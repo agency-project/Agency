@@ -710,3 +710,25 @@ def test_stop_without_session_id_does_not_sweep_session_tagged_calls(monkeypatch
     assert _run_hook(monkeypatch, tmp_path, {"hook_event_name": "Stop"}, fail) == 0
     assert capsys.readouterr().out == ""
     assert (tmp_path / ".agpolicy_call_tool-1.json").exists()
+
+
+def test_session_start_and_pre_tool_use_report_session_id(monkeypatch, capsys, tmp_path):
+    seen = []
+
+    def urlopen(request, timeout):
+        seen.append((request.full_url, json.loads(request.data)))
+        if request.full_url.endswith("/agpolicy/check_tool"):
+            return _Response({"decision": "allow", "call_id": "call-1"})
+        return _Response({"ok": True})
+
+    start = {"hook_event_name": "SessionStart", "session_id": "sess-abc"}
+    tool = {**_payload("PreToolUse", "tool-1"), "session_id": "sess-abc"}
+    assert _run_hook(monkeypatch, tmp_path, start, urlopen) == 0
+    assert capsys.readouterr().out == ""
+    assert _run_hook(monkeypatch, tmp_path, tool, urlopen) == 0
+    assert seen[0] == (
+        "http://gateway/agpolicy/bind_session",
+        {"session_id": "sess-abc", "source": "SessionStart"},
+    )
+    assert seen[1][0] == "http://gateway/agpolicy/check_tool"
+    assert seen[1][1]["session_id"] == "sess-abc"
