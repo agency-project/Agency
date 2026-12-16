@@ -28,6 +28,7 @@ import openai
 
 from . import portable_content, prompt_cache
 from .agllm import _warn_once, agllm
+from ..native_harness.usage import normalize_prompt_usage
 from .openai_responses import ENCRYPTED_REASONING_TAG, _OpenAIResponsesBackend
 from .openai import _OpenAICompatibleBackend
 from .anthropic import (
@@ -292,9 +293,9 @@ def _converse_usage_and_stop_reason(raw_result: dict) -> "tuple[dict, object]":
     usage_dict = dict(usage)
     usage_dict["prompt_tokens"] = input_tokens
     usage_dict["completion_tokens"] = output_tokens
-    usage_dict["total_tokens"] = usage.get("totalTokens") or (input_tokens + output_tokens)
-    usage_dict["cache_read_tokens"] = usage.get("cacheReadInputTokens", 0) or 0
-    usage_dict["cache_write_tokens"] = usage.get("cacheWriteInputTokens", 0) or 0
+    # Converse's inputTokens excludes cache reads/writes; the prompt is all three.
+    normalize_prompt_usage(usage_dict)
+    usage_dict["total_tokens"] = usage_dict["prompt_tokens"] + output_tokens
     return usage_dict, raw_result.get("stopReason")
 
 
@@ -1136,9 +1137,8 @@ class _BedrockConverseBackend(agllm):
         usage_dict = dict(usage_acc)
         usage_dict["prompt_tokens"] = input_tokens
         usage_dict["completion_tokens"] = output_tokens
-        usage_dict["total_tokens"] = usage_acc.get("totalTokens") or (input_tokens + output_tokens)
-        usage_dict["cache_read_tokens"] = usage_acc.get("cacheReadInputTokens") or 0
-        usage_dict["cache_write_tokens"] = usage_acc.get("cacheWriteInputTokens") or 0
+        normalize_prompt_usage(usage_dict)
+        usage_dict["total_tokens"] = usage_dict["prompt_tokens"] + output_tokens
         yield {
             "type": "block_delta",
             "index": _CONVERSE_METADATA_BLOCK_INDEX,
