@@ -233,6 +233,11 @@ _CREDENTIAL_HEADER_NAMES = frozenset(
         # "application/json, application/json" and the provider 400s.
         "content-type",
         "content-encoding",
+        # The backend's HTTP client negotiates and decodes its own response
+        # encoding. Replaying the harness's (e.g. br/zstd) asks the provider
+        # for an encoding that client may not decode, so a provider error
+        # surfaces as undecodable bytes instead of its message.
+        "accept-encoding",
     }
 )
 
