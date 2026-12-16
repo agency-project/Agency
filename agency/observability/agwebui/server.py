@@ -34,6 +34,7 @@ _TZ_OFFSET: int = -(
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from ...native_harness.usage import prompt_tokens
 
 _STATIC = Path(__file__).parent / "static"
 
@@ -562,7 +563,7 @@ def _known_agents(global_path: Path) -> "dict[str, str]":
 # llm_stream_error/llm_stream_cancelled exchanges (the only LLM-exchange
 # types that ever carry a term_message -- see _finalize_terminal) now live
 # in `exchanges`, not `events` (see the content-addressable transcript
-# schema notes above _TOKEN_TOTALS_SQL). Both tables share one monotonic
+# schema notes above _TOKEN_ROWS_SQL). Both tables share one monotonic
 # `id` sequence per agDataLogger instance (one `_next_id_locked()` counter
 # backs every table it writes), so a plain UNION ALL merges back into the
 # same single chronological order the old all-in-`events` model gave for
@@ -760,9 +761,10 @@ def _json_object(value: str) -> dict:
 # older model did. The metadata block for an exchange is its own chain
 # entry, kind='response', with its own $.type=='metadata' inside the
 # joined blocks.payload; new_prompt_tokens is top-level (llm_handler_server.
-# _tag_metadata_block) but completion_tokens stays nested under $.usage
-# (anthropic.py/openai.py's usage_dict). Only those two numbers are ever
-# pulled out here.
+# _tag_metadata_block); the usage dict stays nested under $.usage
+# (anthropic.py/openai.py's usage_dict). "input" is what the provider bills:
+# each call's whole prompt, cached parts included, read by prompt_tokens()
+# so runs recorded before the backends normalized prompt_tokens count right.
 #
 # Deliberately NOT deduplicated by hash here (unlike _fetch_finalized_llm_
 # block_rows below): `exchange_chain` has exactly one response-chain row
@@ -771,11 +773,9 @@ def _json_object(value: str) -> dict:
 # zero-token calls with the same stop_reason) -- summing over every
 # exchange_chain row, not every distinct block, is what makes each
 # exchange's own tokens count exactly once.
-_TOKEN_TOTALS_SQL = (
-    "SELECT SUM(json_extract(b.payload, '$.new_prompt_tokens')), "
-    "SUM(json_extract(b.payload, '$.usage.completion_tokens')), "
-    "SUM(json_extract(b.payload, '$.usage.cache_read_tokens')), "
-    "SUM(json_extract(b.payload, '$.usage.cache_write_tokens')) "
+_TOKEN_ROWS_SQL = (
+    "SELECT json_extract(b.payload, '$.new_prompt_tokens'), "
+    "json_extract(b.payload, '$.usage') "
     "FROM exchange_chain ec "
     "JOIN exchanges e ON e.call_label = ec.call_label "
     "JOIN message_block_lookup b ON b.hash = ec.hash "
@@ -868,28 +868,35 @@ def _fetch_agent_detail(global_path: Path, agname: str) -> dict:
             )
         }
         messages = _compute_agent_messages(con)
-        token_row = con.execute(_TOKEN_TOTALS_SQL).fetchone()
+        tokens = _token_totals(con.execute(_TOKEN_ROWS_SQL).fetchall())
     except Exception as exc:
         return {"error": f"agent database read failed: {exc}", "agname": agname}
     finally:
         if con is not None:
             con.close()
 
-    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens = (
-        token_row if token_row is not None else (None, None, None, None)
-    )
     return {
         "agname": agname,
         "messages": messages,
         "state": latest.get("agent_state", {}),
         "config": latest.get("agent_config", {}),
-        "tokens": {
-            "input": input_tokens or 0,
-            "output": output_tokens or 0,
-            "cache_read": cache_read_tokens or 0,
-            "cache_write": cache_write_tokens or 0,
-        },
+        "tokens": tokens,
     }
+
+
+def _token_totals(rows) -> dict:
+    """Billed input (whole prompt per call), new input (conversation growth
+    per call, see LlmUsageTracker), output and the cached parts of input."""
+    totals = {"input": 0, "new_input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+    for new_input, usage_json in rows:
+        usage = json.loads(usage_json) if usage_json else {}
+        prompt = prompt_tokens(usage)
+        totals["input"] += prompt.total
+        totals["new_input"] += new_input or 0
+        totals["output"] += usage.get("completion_tokens") or 0
+        totals["cache_read"] += prompt.cache_read
+        totals["cache_write"] += prompt.cache_write
+    return totals
 
 
 def _reconstruct_in_progress_messages(rows: "list[tuple[str, str, str, float]]") -> "list[dict]":

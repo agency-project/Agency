@@ -14,6 +14,7 @@ import re
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
+from ...native_harness.usage import reported_prompt_tokens
 
 ROOT = Path(__file__).resolve().parents[3]
 EPISODE_TITLES = {
@@ -848,7 +849,7 @@ def normalize_native_events(path, entry):
             usage = event.get("response", {}).get("usage") or {}
             attrs.update(
                 {
-                    "input_tokens": usage.get("prompt_tokens"),
+                    "input_tokens": reported_prompt_tokens(usage),
                     "output_tokens": usage.get("completion_tokens"),
                     "llm.response": json.dumps(event.get("response", {}).get("message", {})),
                 }
