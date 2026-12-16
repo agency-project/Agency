@@ -539,12 +539,15 @@ def test_content_type_header_is_transport_not_content():
         {
             "Content-Type": "application/json",
             "content-encoding": "gzip",
+            "Accept-Encoding": "br, zstd",
             "x-session-affinity": "key-1",
             "anthropic-beta": "b",
         }
     )
     assert "content-type" not in forwarded
     assert "content-encoding" not in forwarded
+    # The backend client negotiates its own response encoding.
+    assert "accept-encoding" not in forwarded
     assert forwarded["x-session-affinity"] == "key-1"
     assert forwarded["anthropic-beta"] == "b"
 
