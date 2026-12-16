@@ -134,30 +134,18 @@ small,.muted {
 .brand {
   display:flex;
   align-items:center;
-  gap:12px;
+  gap:var(--space-1);
   color:var(--text);
-  font-size:var(--font-size-page);
+  font-size:var(--font-size-brand);
   font-weight:var(--font-weight-semibold);
   padding:0 9px 33px
 }
 
-.brand-mark {
-  font-size:var(--font-size-brand);
-  font-weight:var(--font-weight-medium);
-  color:var(--blue);
-  border:1px solid var(--control-border);
-  border-radius:10px;
-  height:43px;
-  width:43px;
-  text-align:center;
-  line-height:38px;
-  font-family:var(--mono)
-}
-
-.brand-caption {
+.brand-logo {
   display:block;
-  color:var(--muted);
-  font:var(--font-weight-regular) var(--font-size-meta)/var(--line-height-ui) var(--font);font-variant-numeric:tabular-nums;
+  flex-shrink:0;
+  height:32px;
+  width:auto
 }
 
 .side-caption {
@@ -1131,18 +1119,12 @@ small,.muted {
     grid-template-columns:150px minmax(0,1fr)
   }
   .brand {
-    font-size:var(--font-size-page);
+    font-size:var(--font-size-brand);
     padding-left:3px;
-    gap:8px
+    gap:var(--space-1)
   }
-  .brand-mark {
-    width:33px;
-    height:35px;
-    line-height:30px;
-    font-size:var(--font-size-brand)
-  }
-  .brand-caption {
-    font-size:var(--font-size-meta)
+  .brand-logo {
+    height:28px
   }
   #views button {
     font-size:var(--font-size-ui);
@@ -1629,9 +1611,7 @@ button:disabled {cursor:default}
 .sr-only {position:absolute!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px!important;overflow:hidden!important;clip:rect(0,0,0,0)!important;white-space:nowrap!important;border:0!important}
 #workspace {grid-template-columns:160px minmax(0,1fr)}
 .sidebar {padding:var(--space-4) var(--space-3);background:var(--bg)}
-.brand {padding:0 var(--space-1) var(--space-6);font-size:var(--font-size-page);gap:var(--space-2)}
-.brand-mark {background:none;border:0;color:var(--blue)}
-.brand-caption {font-size:var(--font-size-meta)}
+.brand {padding:0 var(--space-1) var(--space-6);font-size:var(--font-size-brand);gap:var(--space-1)}
 #views button {padding:var(--space-2);border-radius:var(--radius-control)}
 #views button.active {border-color:transparent;box-shadow:none;background:var(--panel2)}
 .side-bottom {padding:var(--space-4) var(--space-1) 0}

@@ -1,0 +1,165 @@
+// What the plugins view shows and sends, as plain functions with no page in them.
+export const SCOPES = [
+  ['agent', 'This run and later runs'],
+  ['run', 'This run only'],
+];
+export const LOG_COLUMNS = ['Time', 'Plugin', 'Action', 'Inject location', 'Event', 'Time taken'];
+export const NOT_RECORDED = '—';
+export const CONTROL_SERVER_LABELS = {
+  available: 'Plugin control server reachable',
+  not_enabled: 'Plugin control server not enabled',
+  stopped: 'Plugin control server stopped',
+  untrusted: 'Plugin control server not trusted',
+  unreachable: 'Plugin control server not answering',
+  refused: 'Plugin control server refused the request',
+};
+
+export const canControl = agentState => agentState?.control_server?.state === 'available';
+
+export function controlServerNotice(agentState) {
+  const server = agentState?.control_server;
+  if (!server || server.state === 'available') return null;
+  return {
+    state: server.state,
+    title: CONTROL_SERVER_LABELS[server.state] ?? 'Plugin control server unavailable',
+    message: server.message || '',
+  };
+}
+
+// One row per available plugin, plus the instances on that no available plugin explains.
+export function pluginRows(agentState) {
+  const control = canControl(agentState);
+  const rows = (agentState?.available ?? []).map(plugin => ({
+    kind: 'available',
+    key: plugin.reference,
+    name: plugin.name,
+    summary: plugin.summary || '',
+    options: plugin.options ?? [],
+    enabled: Boolean(plugin.enabled),
+    inRun: Boolean(plugin.enabled_in_run),
+    inConfiguration: Boolean(plugin.enabled_in_configuration),
+    instances: plugin.instances ?? [],
+    canToggle: control,
+  }));
+  const explained = new Set(rows.flatMap(row => row.instances));
+  const others = [...new Set([...(agentState?.active ?? []), ...(agentState?.configured ?? [])])]
+    .filter(name => !explained.has(name))
+    .map(name => ({
+      kind: 'other',
+      key: name,
+      name,
+      summary: 'Not one of the plugins in the plugins directory.',
+      options: [],
+      enabled: true,
+      inRun: (agentState.active ?? []).includes(name),
+      inConfiguration: (agentState.configured ?? []).includes(name),
+      instances: [name],
+      canToggle: control,
+    }));
+  return [...rows, ...others];
+}
+
+export function whereOn(row) {
+  if (row.inRun && row.inConfiguration) return 'In the running run and in the agent configuration';
+  if (row.inRun) return 'In the running run only';
+  if (row.inConfiguration) return 'In the agent configuration, for the next run';
+  return 'Off';
+}
+
+// Options typed as JSON: empty means none, anything else must be one JSON object.
+export function parseOptions(text) {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed) return {ok: true, value: {}};
+  let value;
+  try {
+    value = JSON.parse(trimmed);
+  } catch (error) {
+    return {ok: false, error: `Options are not valid JSON: ${error.message}`};
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return {ok: false, error: 'Options must be one JSON object, such as {"level": "light"}.'};
+  }
+  return {ok: true, value};
+}
+
+const scopeOf = scope => (scope === 'run' ? 'run' : 'agent');
+export const addBody = (plugin, options, scope) => ({plugin, options, scope: scopeOf(scope)});
+export const removeBody = (instanceName, scope, withdrawPatches = false) => ({
+  instance_name: instanceName,
+  scope: scopeOf(scope),
+  withdraw_patches: Boolean(withdrawPatches),
+});
+
+export function optionHint(option) {
+  const fallback = option.default_is_expression
+    ? `computed: ${option.default}`
+    : option.has_default
+      ? JSON.stringify(option.default)
+      : 'required';
+  return `${option.name} (${option.annotation}) — default ${fallback}${option.description ? ` — ${option.description}` : ''}`;
+}
+
+// The handler a row names, without the plugin's name in front of it.
+function handlerOf(who) {
+  if (typeof who !== 'string' || !who) return null;
+  const dot = who.lastIndexOf('.');
+  return dot >= 0 ? who.slice(dot + 1) : who;
+}
+
+// What the plugin did in a row: the handler that ran or failed. Rows about adding, removing or
+// replacing a plugin run no handler.
+export function logAction(entry) {
+  const payload = entry.payload ?? {};
+  if (entry.type === 'plugin_applied') return handlerOf(payload.handler) ?? NOT_RECORDED;
+  if (entry.type === 'plugin_error') return handlerOf(payload.plugin) ?? NOT_RECORDED;
+  return NOT_RECORDED;
+}
+
+// Where in the run the plugin acted: the hook point it ran at.
+export function logInjectLocation(entry) {
+  const point = entry.payload?.point;
+  return typeof point === 'string' && point ? point : NOT_RECORDED;
+}
+
+export function formatDuration(seconds) {
+  if (!Number.isFinite(seconds)) return NOT_RECORDED;
+  return seconds < 1 ? `${(seconds * 1000).toFixed(1)} ms` : `${seconds.toFixed(2)} s`;
+}
+
+export const logTimeTaken = entry => formatDuration(entry.payload?.duration_s);
+
+// The cells of a row, in the order of LOG_COLUMNS.
+export function logCells(entry) {
+  return [
+    formatClock(entry.timestamp), entry.plugin ?? NOT_RECORDED, logAction(entry),
+    logInjectLocation(entry), entry.type, logTimeTaken(entry),
+  ];
+}
+
+// The fields of a row worth a reader's time that no column carries.
+export function logDetails(entry) {
+  const payload = entry.payload ?? {};
+  const shown = {details: payload.details, trigger: payload.trigger};
+  return Object.fromEntries(Object.entries(shown).filter(([, value]) => value !== undefined && value !== null));
+}
+
+export const logDiffs = entry => (Array.isArray(entry.diffs) ? entry.diffs : []);
+
+export function formatTimestamp(seconds) {
+  return Number.isFinite(seconds) ? new Date(seconds * 1000).toISOString().replace('T', ' ').replace('Z', ' UTC') : '';
+}
+
+const two = value => String(value).padStart(2, '0');
+
+// The clock time of a row in the reader's time zone; the full date is in the row's tooltip.
+export function formatClock(seconds) {
+  if (!Number.isFinite(seconds)) return '';
+  const moment = new Date(seconds * 1000);
+  return `${two(moment.getHours())}:${two(moment.getMinutes())}:${two(moment.getSeconds())}.${String(moment.getMilliseconds()).padStart(3, '0')}`;
+}
+
+export function agentOption(agent) {
+  const server = {available: 'control server on', not_enabled: 'no control server'}[agent.control_server]
+    ?? 'control server unavailable';
+  return `${agent.agname} — ${server}`;
+}

@@ -107,5 +107,7 @@ def test_harness_attempt_result_round_trips_through_json():
         "session_blob_b64": "c2Vzc2lvbiBzdGF0ZQ==",
         "error_message": "",
         "exit_code": None,
+        "leftover_processes_killed": None,
+        "launch_files_removed": None,
     }
     assert HarnessAttemptResult(**decoded) == result

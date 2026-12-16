@@ -39,6 +39,12 @@ Environment:
 """
 
 
+STARTUP_NOTICE_SECONDS = 5
+# Resource samples per second for the profiler in a CLI session, unless the
+# profiler's own environment variable already holds a rate.
+CLI_MODE_PROFILE_SAMPLE_HZ = 1
+
+
 class UsageError(ValueError):
     pass
 
@@ -97,6 +103,8 @@ def build_config(arguments: Arguments):
     from ..configs.agconfig import agconfig
 
     config = agconfig()
+    # Set before the overrides, so an explicit --plugin.server_enabled=false wins.
+    config.plugin.server_enabled = True
     for override in arguments.overrides:
         apply_override(config, override)
     # Consumed here, so no child process (daemon, dashboard, the CLI and its
@@ -154,6 +162,54 @@ def _move_output_to_log(command: str) -> Path:
     return path
 
 
+def startup_notice(arguments: Arguments, config, port: int, log_path: Path) -> str:
+    """What the terminal shows before the CLI takes it over."""
+    label = HARNESSES[arguments.command][1]
+    backend = config.llm.provider or "default OpenAI-compatible"
+    if config.llm.base_url:
+        backend = f"{backend} at {config.llm.base_url}"
+    lines = [
+        f"Agency session for {label}",
+        f"  Model:        {config.llm.model}",
+        f"  Backend:      {backend}",
+        f"  Web UI:       http://localhost:{port}",
+        f"  Session log:  {log_path}",
+        f"  Working dir:  {Path.cwd()}",
+        "",
+        f"Starting {label} in {STARTUP_NOTICE_SECONDS} seconds...",
+    ]
+    return "\n".join(lines)
+
+
+def default_profile_sample_rate() -> None:
+    """Sample resources once per second in a CLI session unless the caller chose a rate."""
+    from ..observability.profiler.agprof import PROFILE_SAMPLE_HZ_ENV
+
+    os.environ.setdefault(PROFILE_SAMPLE_HZ_ENV, str(CLI_MODE_PROFILE_SAMPLE_HZ))
+
+
+def shutdown_notice_printer():
+    """The sink for shutdown status lines: the terminal, under one heading, and the log."""
+    started = False
+
+    def show(component: str, status: str) -> None:
+        nonlocal started
+        if not started:
+            started = True
+            print("\nAgency shutdown", file=sys.__stdout__, flush=True)
+        print(f"  {component + ':':<22}{status}", file=sys.__stdout__, flush=True)
+        print(f"[shutdown] {component}: {status}", flush=True)
+
+    return show
+
+
+def dashboard_shutdown_status(port: int) -> str:
+    """Whether the dashboard has stopped serving, checked rather than assumed."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        released = probe.connect_ex(("127.0.0.1", port)) != 0
+    return f"stopped, port {port} released" if released else f"still serving on port {port}"
+
+
 def _exit_status(exit_code: int) -> int:
     # A CLI killed by a signal reports a negative status; shells use 128+signal.
     return 128 - exit_code if exit_code < 0 else exit_code
@@ -187,7 +243,7 @@ def main(argv: "list[str] | None" = None) -> int:
         return 2
 
     os.chdir(cwd)
-    _move_output_to_log(arguments.command)
+    log_path = _move_output_to_log(arguments.command)
     # Children (the harness daemon, the dashboard) import Agency too, and
     # must keep their run state out of the project as well.
     from ..utils.agutil import agency_runs_dir
@@ -198,18 +254,26 @@ def main(argv: "list[str] | None" = None) -> int:
     from ..agent import agent
     from ..observability.agwebui import agwebui
     from ..agskill import agskill
+    from .shutdown_notices import announce_shutdown, set_shutdown_notice_sink
 
     outcome: "dict[str, object]" = {}
 
+    port = arguments.port if arguments.port is not None else _free_dashboard_port()
+
     def session() -> None:
+        # The dashboard is already serving; the real stdout is still the terminal.
+        print(startup_notice(arguments, config, port, log_path), file=sys.__stdout__, flush=True)
+        time.sleep(STARTUP_NOTICE_SECONDS)
         ag = agent(arguments.command, agconfig=config)
         skill = agskill(name="cli_mode", prompt="", policy=policy)
         result = skill.run(ag, agdata())
         result.wait()
         outcome.update(object.__getattribute__(result, "_data"))
 
-    port = arguments.port if arguments.port is not None else _free_dashboard_port()
+    set_shutdown_notice_sink(shutdown_notice_printer())
+    default_profile_sample_rate()
     agwebui.run(session, port=port, host="127.0.0.1", linger=False)
+    announce_shutdown("Dashboard", dashboard_shutdown_status(port))
     if "error" in outcome:
         print(f"agency: {outcome['error']}", file=sys.__stderr__)
         return 1

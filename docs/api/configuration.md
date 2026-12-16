@@ -65,6 +65,7 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 - ptrace: traced syscall names, opt-in file-access metadata, native sandbox switch, and harness time control (`time_control`, on by default, and opt-in `time_realtime`); profiler field is reserved and has no current heavyweight-profiler effect.
 - data_logger: per-object SQLite path/batching.
 - host_server: per-agent UDS path and service startup/shutdown deadlines.
+- plugin: the plugins every skill run of the agent uses, whether runs take plugin changes while in progress, and the plugin control server (see [Plugin infrastructure](../architecture/plugin_infra.md)). `server_token` is left out of snapshots.
 
 ### llmconfig
 
@@ -148,6 +149,8 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 | `flags` | `list[str]` | `fresh list()` |
 | `gpu_passthrough` | `bool` | `True` |
 | `harness_python_path` | `str &#124; None` | `None` |
+| `daemon_exec_enabled` | `bool` | `True` |
+| `exec_report_output_max_bytes` | `int` | `8192` |
 | `backend` | `str` | `'auto'` |
 | `chroot_copy_filesystem_template` | `bool` | `False` |
 | `chroot_pin_cpus_without_cgroup` | `bool` | `True` |
@@ -273,6 +276,18 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 | `uds_path` | `str &#124; None` | `None` |
 | `startup_timeout_s` | `float` | `10.0` |
 | `shutdown_timeout_s` | `float` | `10.0` |
+
+### pluginconfig
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `specs` | `list` | `[]` |
+| `dynamic_updates` | `bool` | `False` |
+| `server_enabled` | `bool` | `False` |
+| `server_uds_path` | `str &#124; None` | `None` |
+| `server_token` | `str &#124; None` | `None` |
+| `server_startup_timeout_s` | `float` | `10.0` |
+| `server_shutdown_timeout_s` | `float` | `10.0` |
 
 
 Process helper constants in the configuration module (e.g. Docker semaphore and minimum CPU/memory floors) are implementation constants, not configuration namespaces or tunable per-agent fields.

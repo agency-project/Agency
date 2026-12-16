@@ -274,6 +274,7 @@ class agent:
             self.sandbox.change_config(self.agconfig)
         if self.engine is not None:
             self.engine.change_config(self.agconfig)
+        self._sync_plugin_server()
         self.data_logger.record_event(
             type="agent_config",
             payload=self.agconfig.safe_snapshot(),
@@ -283,6 +284,60 @@ class agent:
     def get_config_copy(self) -> "agconfig_cls":
         """Return an independent clone of this agent's current agconfig"""
         return self.agconfig.clone()
+
+    # ------------------------------------------------------------------
+    # Plugins
+    # ------------------------------------------------------------------
+    @property
+    def plugins(self):
+        """Add, remove, replace and list this agent's plugins, including during a run
+        (``PluginController``; see docs/architecture/plugin_infra.md)."""
+        controller = getattr(self, "_plugin_controller", None)
+        if controller is None:
+            from .engine.plugin_server import PluginController
+
+            controller = PluginController(self)
+            self._plugin_controller = controller
+        return controller
+
+    @property
+    def plugin_server(self):
+        """The running plugin control server (``HostPluginServer``), or None. Its
+        ``uds_path`` and ``token`` are what a client needs."""
+        return getattr(self, "_plugin_server", None)
+
+    def _sync_plugin_server(self) -> None:
+        """Start, restart or stop the plugin control server to match ``agconfig.plugin``."""
+        settings = self.agconfig.plugin
+        server = getattr(self, "_plugin_server", None)
+        if server is not None:
+            changed = (
+                not server.running
+                or (settings.server_uds_path and settings.server_uds_path != server.uds_path)
+                or (settings.server_token and settings.server_token != server.token)
+            )
+            if settings.server_enabled and not changed:
+                return
+            server.stop()
+            self._plugin_server = None
+        if not settings.server_enabled:
+            return
+        from .engine.plugin_server import HostPluginServer
+
+        server = HostPluginServer(
+            self.plugins,
+            uds_path=settings.server_uds_path,
+            token=settings.server_token,
+            startup_timeout_s=settings.server_startup_timeout_s,
+            shutdown_timeout_s=settings.server_shutdown_timeout_s,
+        )
+        uds_path = server.start()
+        self._plugin_server = server
+        self.data_logger.record_event(
+            type="plugin_server_started",
+            payload={"uds_path": uds_path, "token_file": f"{uds_path}.token"},
+            flush=True,
+        )
 
     def record_state(
         self, state: str, skill: "str | None" = None, tool: "str | None" = None
@@ -646,6 +701,12 @@ class agent:
         """Best-effort: log destruction. The sandbox (if any) cleans itself up
         via agSandbox.__del__ once this agent's reference to it is gone."""
         _live_agents.discard(self)
+        server = getattr(self, "_plugin_server", None)
+        if server is not None:
+            try:
+                server.stop()
+            except Exception as _e:
+                print(f"[agent] WARNING: plugin server stop failed: {_e}")
         try:
             self.data_logger.record_event(
                 type="agent_state",
@@ -696,6 +757,9 @@ class agent:
         # Cloned so the fork's own agconfig is independent of src's -- see
         # the matching comment in __init__.
         ag.agconfig = src.agconfig.clone()
+        # The fork serves its own plugin socket under its own token, not src's.
+        ag.agconfig.plugin.server_uds_path = None
+        ag.agconfig.plugin.server_token = None
         ag.harness = src.harness
         ag.engine = None
         with src._resolved_snapshot() as (source_context, source_sandbox):

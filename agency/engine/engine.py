@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable
 
 import cloudpickle
 
+from ..harness.daemon_exec import SANDBOX_EXEC_EVENT_TYPE
 from ..harness.protocol import (
     HarnessAttemptRequest,
     HarnessAttemptResult,
@@ -14,6 +15,7 @@ from ..harness.protocol import (
 )
 from ..observability.profiler import agprof
 from ..sandbox.agsandbox import agSandbox
+from ..interactive.shutdown_notices import announce_shutdown, describe_process_exit
 from .harness_daemon_launcher import ensure_harness_daemon
 from .host_servers.host_server_manager import HostServerManager
 
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
     from ..agent import agent
     from ..agpolicy import agpolicy
     from ..orchestrator.agresources import agResourcePool
+    from ..plugin_infra import PluginRuntime
     from ..agskill import agskill
     from ..agtool import agtool
     from .clients import HarnessInteractionClient
@@ -32,6 +35,21 @@ if TYPE_CHECKING:
 _HEALTH_CHECK_INTERVAL_S = 30.0
 _HEALTH_CHECK_TIMEOUT_S = 10.0
 _HEALTH_CHECK_FAILURE_LIMIT = 3
+
+_agent_plugin_state_lock = threading.Lock()
+
+
+def _agent_plugin_state(agent):
+    """What plugins keep across the runs of *agent*. Each run has an engine of its own, so it
+    lives on the agent."""
+    from ..plugin_infra import AgentLifetimeState
+
+    with _agent_plugin_state_lock:
+        state = getattr(agent, "_plugin_agent_state", None)
+        if state is None:
+            state = AgentLifetimeState()
+            agent._plugin_agent_state = state
+        return state
 
 
 class AgentEngine:
@@ -55,6 +73,8 @@ class AgentEngine:
         # message_store; becomes ``message_hash_list`` once the run has committed.
         self._pending_message_hash_list: "list[str] | None" = None
         self._agtype_cleanup_paths: set[str] = set()
+        # The plugin runtime of the skill run in progress; None when the run has no plugins.
+        self._plugin_runtime: "PluginRuntime | None" = None
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
         self.agconfig = agconfig.clone() if agconfig is not None else agconfig_cls()
@@ -189,8 +209,10 @@ class AgentEngine:
                         if not pending:
                             try:
                                 sandbox.stop()
+                                announce_shutdown("Harness daemon", "stopped")
                             except Exception as exc:
                                 hibernation = "failed"
+                                announce_shutdown("Harness daemon", f"failed to stop: {exc}")
                                 # DATACOLLECTOR: append -- ad-hoc print, uncaptured by any structured channel today.
                                 print(
                                     f"[engine] WARNING: post-commit hibernate failed "
@@ -217,6 +239,7 @@ class AgentEngine:
                     self._pending_session_update = None
                     with agprof.span("teardown:discard"):
                         sandbox.rm_container()
+                    announce_shutdown("Harness daemon", "stopped")
         finally:
             try:
                 sandbox_lock.release()
@@ -232,6 +255,34 @@ class AgentEngine:
 
         return agcanceled()
 
+    def _build_plugin_runtime(
+        self, skill: "agskill", sandbox: agSandbox, request_id: "str | None"
+    ) -> "PluginRuntime | None":
+        """The runtime of this skill run's plugins (the agent's, then the skill's), or None when
+        there are none and the agent does not take plugins added during a run: a run without
+        a runtime publishes no plugin events."""
+        config = self.agconfig.plugin
+        plugins = [*config.specs, *getattr(skill, "plugins", ())]
+        if not plugins and not (config.dynamic_updates or config.server_enabled):
+            return None
+        from ..plugin_infra import PluginRuntime
+
+        return PluginRuntime(
+            plugins,
+            agent_name=str(self._agent.agname),
+            request_id=request_id,
+            harness=str(self._agent.harness),
+            model=self.agconfig.llm.model,
+            skill_name=skill.name,
+            agent_state=_agent_plugin_state(self._agent),
+            agent=self._agent,
+            engine=self,
+            sandbox=sandbox,
+            skill=skill,
+            agconfig=self.agconfig,
+            data_logger=self._agent.data_logger,
+        )
+
     def _execute_harness(
         self,
         context: "agcontext",
@@ -243,6 +294,66 @@ class AgentEngine:
         *,
         is_cancelled: "Callable[[], bool]" = lambda: False,
         request_id: "str | None" = None,
+    ) -> "agdata":
+        """Run the skill's plugins around host services and the sandbox-side harness.
+
+        The plugins attach once the host services exist and detach after they are closed."""
+        from ..agdata import agcanceled, agerror
+
+        runtime = self._build_plugin_runtime(skill, sandbox, request_id)
+        self._plugin_runtime = runtime
+        outcome = "error"
+        set_recorder = getattr(sandbox, "set_exec_recorder", None)
+        if set_recorder is not None:
+            set_recorder(self._record_sandbox_exec)
+        try:
+            result = self._execute_harness_with_services(
+                context,
+                skill,
+                skill_input,
+                resource_pool,
+                sandbox,
+                max_turns,
+                is_cancelled=is_cancelled,
+                request_id=request_id,
+                plugin_runtime=runtime,
+            )
+            if isinstance(result, agcanceled):
+                outcome = "cancelled"
+            elif not isinstance(result, agerror):
+                outcome = "ok"
+            return result
+        finally:
+            self._plugin_runtime = None
+            if set_recorder is not None:
+                set_recorder(None)
+            if runtime is not None:
+                try:
+                    runtime.detach()
+                finally:
+                    runtime.agent_end(outcome)
+
+    def _record_sandbox_exec(self, record: dict) -> None:
+        """Write the record of a command run in the sandbox that the harness daemon did not
+        report itself (the commands before the daemon exists and the ones that fell back)."""
+        self._agent.data_logger.record_event(
+            type=SANDBOX_EXEC_EVENT_TYPE,
+            payload={**record, **({"request_id": self._request_id} if self._request_id else {})},
+            print_to_terminal=False,
+        )
+
+    def _execute_harness_with_services(
+        self,
+        context: "agcontext",
+        skill: "agskill",
+        skill_input: "agdata",
+        resource_pool: "agResourcePool",
+        sandbox: agSandbox,
+        max_turns: "int | None" = None,
+        *,
+        is_cancelled: "Callable[[], bool]" = lambda: False,
+        request_id: "str | None" = None,
+        plugin_runtime: "PluginRuntime | None" = None,
     ) -> "agdata":
         """Run host services and the sandbox-side harness while locked."""
 
@@ -268,11 +379,17 @@ class AgentEngine:
             is_cancelled=is_cancelled,
             request_id=request_id,
             context=context,
+            **({"plugin_runtime": plugin_runtime} if plugin_runtime is not None else {}),
         )
         with self._services_lock:
             self._host_server_manager = manager
             self._services_closed = False
         try:
+            if plugin_runtime is not None:
+                plugin_runtime.attach()
+                plugin_runtime.agent_start()
+                # The sandbox exists and is idle; the harness daemon is not launched yet.
+                plugin_runtime.apply_sandbox_engine_start(sandbox, self.agconfig, skill)
             input_schema = getattr(skill, "input_schema", None)
             if input_schema is not None:
                 prepared_paths, _offloaded = input_schema.prepare_inputs_in_sandbox(
@@ -417,7 +534,12 @@ class AgentEngine:
         finally:
             try:
                 with agprof.span("agency:services_close"):
-                    self.close()
+                    try:
+                        self.close()
+                    except BaseException as exc:
+                        announce_shutdown("Host services", f"failed to stop: {exc}")
+                        raise
+                    announce_shutdown("Host services", "stopped")
             finally:
                 if self._agtype_cleanup_paths:
                     sandbox.remove_files(sorted(self._agtype_cleanup_paths))
@@ -441,6 +563,19 @@ class AgentEngine:
         )
         if attempt.exit_code is None:
             return agerror(attempt.error_message or "CLI mode session did not start")
+        announce_shutdown("CLI", describe_process_exit(attempt.exit_code))
+        killed = attempt.leftover_processes_killed
+        if killed is not None:
+            announce_shutdown(
+                "Left-over processes", f"{killed} killed" if killed else "none left running"
+            )
+        if attempt.launch_files_removed is not None:
+            announce_shutdown(
+                "Session files",
+                "CLI launch files removed"
+                if attempt.launch_files_removed
+                else "CLI launch files could not be removed",
+            )
         return agdata(exit_code=attempt.exit_code)
 
     def _build_prompt_payload(
@@ -518,8 +653,15 @@ class AgentEngine:
             if self._cancel_force is not None:
                 return HarnessAttemptResult(ok=False, error_message="agent invocation cancelled")
 
+        runtime = self._plugin_runtime
+        attempt_ok = False
         attempt_token = uuid.uuid4().hex
         manager.bind_attempt_token(attempt_token)
+        step_index = (
+            runtime.step_start(max_turns=max_turns, resumed=resume_session_id is not None)
+            if runtime is not None
+            else None
+        )
         try:
             sandbox_mcp_tools_b64 = None
             if sandbox_mcp_tools:
@@ -535,11 +677,10 @@ class AgentEngine:
                             f"sandbox MCP setup failed during serialization ({type(exc).__name__})"
                         ),
                     )
-            hooked_syscall_names = (
-                sorted(policy.syscall_hooks)
-                if policy is not None and policy.syscall_hooks
-                else None
-            )
+            hooked_syscalls = set(policy.syscall_hooks or ()) if policy is not None else set()
+            if runtime is not None:
+                hooked_syscalls.update(runtime.admission_syscall_names())
+            hooked_syscall_names = sorted(hooked_syscalls) or None
             request = HarnessAttemptRequest(
                 prompt=prompt,
                 harness=self._agent.harness,
@@ -554,9 +695,13 @@ class AgentEngine:
                 else False,
                 syscall_hooked_names=hooked_syscall_names,
             )
-            return self._run_attempt_with_watchdog(client, request)
+            result = self._run_attempt_with_watchdog(client, request)
+            attempt_ok = result.ok
+            return result
         finally:
             manager.clear_attempt_token(attempt_token)
+            if runtime is not None:
+                runtime.step_end(step_index, attempt_ok)
 
     def _run_attempt_with_watchdog(
         self, client: "HarnessInteractionClient", request: HarnessAttemptRequest
