@@ -7,6 +7,7 @@ from typing import Generator
 import httpx
 import openai  # noqa: F401 — unused directly; tests patch agency.agllm.openai.OpenAI
 from . import portable_content
+from .message_store import safe_response_headers
 from ..configs.agconfig import agconfig as agconfig_cls
 
 try:
@@ -74,28 +75,6 @@ _VLLM_EXTRA_GEN_FIELDS = frozenset(
 
 
 _METADATA_BLOCK_INDEX = 2**31 - 1  # reserved index, sorts after any real content-block index
-
-# Headers never attached to response metadata: credentials and
-# transport-internal hop headers. Everything else rides, so a provider's
-# future diagnostic headers are traceable too.
-_NON_METADATA_HEADERS = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "anthropic-api-key",
-        "openai-organization",
-        "openai-project",
-        "x-amz-security-token",
-        "x-amz-date",
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-    }
-)
 
 
 class UnusableResponseError(RuntimeError):
@@ -269,6 +248,20 @@ class agllm:
 
         provider = agconfig.llm.provider
         model = agconfig.llm.model or ""
+        if provider == "harness_default":
+            from .harness_default import (
+                _NativeAnthropicPassthroughBackend,
+                _NativeResponsesPassthroughBackend,
+            )
+
+            harness = agconfig.agent.harness
+            if harness == "claude_code":
+                return _NativeAnthropicPassthroughBackend(agconfig)
+            if harness == "codex":
+                return _NativeResponsesPassthroughBackend(agconfig)
+            raise ValueError(
+                f"harness_default provider is only supported for claude_code and codex, not {harness!r}"
+            )
         if provider == "mock":
             from .mock import _MockBackend
 
@@ -483,14 +476,7 @@ class agllm:
         result or stream), for tracing an unusable response in the
         provider's logs. {} for a backend that exposes none."""
         headers = getattr(getattr(raw_result, "response", None), "headers", None)
-        get = getattr(headers, "get", None)
-        if get is None:
-            return {}
-        return {
-            name: value
-            for name, value in headers.items()
-            if name.lower() not in _NON_METADATA_HEADERS
-        }
+        return safe_response_headers(headers)
 
     def output_token_cap(self) -> int:
         """The output-token limit this backend sends with every request."""

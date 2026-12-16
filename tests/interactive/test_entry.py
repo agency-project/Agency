@@ -9,6 +9,8 @@ import pytest
 from agency import cli
 from agency.interactive import entry
 from agency.utils import agutil
+from tests.cli_live.cli_table import COMMAND_OF_HARNESS
+from tests.product_space import MANAGED_ONLY_CLI_HARNESSES, SUBSCRIPTION_HARNESSES
 
 
 def test_options_before_the_command_are_agencys_and_the_rest_is_the_clis():
@@ -77,9 +79,84 @@ def test_the_cli_arguments_reach_the_config_unchanged():
     assert config.agent.cli_arguments == ["exec", "--flag", "value"]
 
 
-def test_a_model_is_required():
+@pytest.mark.parametrize("harness", MANAGED_ONLY_CLI_HARNESSES)
+def test_a_model_is_required_for_non_native_harnesses(harness):
+    command = COMMAND_OF_HARNESS[harness]
     with pytest.raises(entry.UsageError, match="--llmconfig.model"):
-        entry.build_config(entry.parse_arguments(["claude"]))
+        entry.build_config(entry.parse_arguments([command]))
+
+
+@pytest.mark.parametrize("harness", SUBSCRIPTION_HARNESSES)
+def test_subscription_harnesses_default_to_native_provider(monkeypatch, harness):
+    command = COMMAND_OF_HARNESS[harness]
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    config = entry.build_config(entry.parse_arguments([command]))
+    assert config.agent.harness == harness
+    assert config.llm.provider == "harness_default"
+    assert config.llm.model == ""
+    assert config.llm.api_key is None
+
+
+def test_explicit_native_provider_accepts_claude_and_codex(monkeypatch):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    config = entry.build_config(
+        entry.parse_arguments(["--llmconfig.provider=harness_default", "claude"])
+    )
+    assert config.llm.provider == "harness_default"
+
+
+def test_explicit_native_provider_rejects_unsupported_harness():
+    with pytest.raises(entry.UsageError, match="only supported for"):
+        entry.build_config(entry.parse_arguments(["--llmconfig.provider=harness_default", "grok"]))
+
+
+def test_explicit_native_provider_rejects_custom_backend_flags():
+    with pytest.raises(
+        entry.UsageError, match="cannot combine llmconfig.provider='harness_default'"
+    ):
+        entry.build_config(
+            entry.parse_arguments(
+                ["--llmconfig.provider=harness_default", "--llmconfig.model=m", "claude"]
+            )
+        )
+
+
+def test_custom_backend_flag_preserves_none_provider_and_requires_model(monkeypatch):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    config = entry.build_config(
+        entry.parse_arguments(["--llmconfig.model=m", "--llmconfig.base_url=http://h/v1", "claude"])
+    )
+    assert config.llm.provider is None
+    with pytest.raises(entry.UsageError, match="--llmconfig.model=NAME"):
+        entry.build_config(entry.parse_arguments(["--llmconfig.base_url=http://h/v1", "claude"]))
+
+
+def test_explicit_provider_is_respected_and_requires_model(monkeypatch):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    with pytest.raises(entry.UsageError, match="--llmconfig.model=NAME"):
+        entry.build_config(entry.parse_arguments(["--llmconfig.provider=anthropic", "claude"]))
+
+
+def test_native_preflight_rejects_claude_bedrock_env(capsys, monkeypatch):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
+    assert entry.main(["claude"]) == 2
+    assert "CLAUDE_CODE_USE_BEDROCK" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "args,reason",
+    [(["--oss"], "--oss"), (["exec", "-c", "model_provider=openai"], "model_provider")],
+)
+def test_native_preflight_rejects_codex_provider_flags(capsys, monkeypatch, tmp_path, args, reason):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
+    assert entry.main(["codex", *args]) == 2
+    assert reason in capsys.readouterr().err
 
 
 def _api_key_after(monkeypatch, *arguments, environment_value=None):
@@ -183,3 +260,36 @@ def test_exit_status_of_a_signalled_cli_follows_shell_convention():
     assert entry._exit_status(0) == 0
     assert entry._exit_status(7) == 7
     assert entry._exit_status(-9) == 137
+
+
+def test_native_preflight_rejects_conflicting_anthropic_base_url(capsys, monkeypatch):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://proxy.example.com")
+    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
+    assert entry.main(["claude"]) == 2
+    assert "ANTHROPIC_BASE_URL" in capsys.readouterr().err
+
+
+def test_native_preflight_rejects_conflicting_codex_openai_base_url(capsys, monkeypatch, tmp_path):
+    monkeypatch.delenv(entry.API_KEY_ENVIRONMENT_VARIABLE, raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.com/v1")
+    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
+    assert entry.main(["codex"]) == 2
+    assert "OPENAI_BASE_URL" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["claude", "codex"])
+@pytest.mark.parametrize(
+    "flags,reason",
+    [([], "no model"), (["--llmconfig.provider=harness_default"], "--llmconfig.api_key")],
+)
+def test_agency_api_key_input_keeps_claude_and_codex_on_managed_path(
+    monkeypatch, command, flags, reason
+):
+    monkeypatch.setenv(entry.API_KEY_ENVIRONMENT_VARIABLE, "sk-managed")
+    with pytest.raises(entry.UsageError, match=reason):
+        entry.build_config(entry.parse_arguments([*flags, command]))
+    assert entry.API_KEY_ENVIRONMENT_VARIABLE not in os.environ

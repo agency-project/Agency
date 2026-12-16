@@ -965,7 +965,7 @@ def test_route_answers_an_empty_response_with_a_retryable_http_error_not_a_200()
 
 @pytest.mark.parametrize("events", [[], [{"error": {"message": "native server error"}}]])
 def test_route_keeps_native_nonterminal_stream_http_200_and_original_events(events):
-    from agency.llm.responses_native import native_result_to_agency
+    from agency.llm.responses_translator import native_result_to_agency
 
     client, _ = _route_client({"type": "done", **native_result_to_agency({}, events)})
     with client:

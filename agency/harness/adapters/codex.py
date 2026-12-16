@@ -24,11 +24,21 @@ from ...llm.portable_content import (
 )
 from ...native_harness.usage import prompt_tokens
 from .. import agharness
+from ..native_auth import (
+    AGENCY_NATIVE_TOKEN_HEADER,
+    authenticate_request,
+    CODEX_NATIVE_PROVIDER_NAME,
+    NATIVE_PROVIDER,
+)
 from .base import AdapterRuntime, AttemptResult, HarnessAdapter, fetch_context_limit
 from ..pins import managed_binary
-from ..common import extract_bearer_token
 from .pty.driver import _HookPtyDriver, run_pty_attempt
-from .streaming import start_streaming_response, stream_response, upstream_error
+from .streaming import (
+    start_streaming_response,
+    stream_response,
+    provider_error_response,
+    auxiliary_response,
+)
 
 
 def _supports_no_daemon(binary: str) -> bool:
@@ -632,19 +642,6 @@ def is_title_request(raw_request: dict, headers) -> bool:
     return _last_user_text(raw_request).startswith(_TITLE_PROMPT_MARKER)
 
 
-def _provider_error_response(exc):
-    from fastapi.responses import JSONResponse, Response
-
-    body = getattr(exc, "provider_error", None)
-    _message, status, _transient = upstream_error(exc)
-    headers = getattr(exc, "provider_headers", None)
-    if isinstance(body, str):
-        return Response(body, status_code=status, headers=headers)
-    if isinstance(body, dict):
-        return JSONResponse(body, status_code=status, headers=headers)
-    return None
-
-
 # Where, under its home, Codex is told to write its own log file.
 CODEX_LOG_DIRECTORY = "log"
 
@@ -783,6 +780,7 @@ class CodexAdapter(HarnessAdapter):
     _PTY_DRIVER = CodexDriver
     _PROVIDER_NAME = "agency-proxy"
     _ENV_KEY_NAME = "AGENCY_PROXY_API_KEY"
+    _NATIVE_TOKEN_ENV_NAME = "AGENCY_PROXY_TOKEN"
 
     def run_daemon_attempt(
         self,
@@ -811,41 +809,60 @@ class CodexAdapter(HarnessAdapter):
         """
         from .pty.cli_mode import CliModeOverlay, permission_hook_command
 
-        model = runtime.model or "default"
-        provider = f"model_providers.{self._PROVIDER_NAME}"
-        settings: "list[tuple[str, object]]" = [
-            ("model", model),
-            ("model_provider", self._PROVIDER_NAME),
-            (f"{provider}.name", "Agency Proxy"),
-            (f"{provider}.base_url", f"{runtime.harness_base_url}/v1"),
-            (f"{provider}.env_key", self._ENV_KEY_NAME),
-            (f"{provider}.wire_api", "responses"),
-        ]
-        for config_name, field in (
-            ("model_reasoning_effort", "reasoning_effort"),
-            ("model_reasoning_summary", "reasoning_summary"),
-        ):
-            value = getattr(self.agconfig.llm, field, None)
-            if value is not None:
-                settings.append((config_name, value))
-        for name in ("request_max_retries", "stream_max_retries"):
-            value = getattr(self.agconfig.llm, "codex_" + name, None)
-            if value is not None:
-                settings.append((f"{provider}.{name}", int(value)))
-        if context_limit is not None:
-            settings.append(("model_context_window", int(context_limit)))
-        # Custom providers like `agency-proxy` have no built-in Codex catalog,
-        # so Codex emits a missing-metadata warning unless a catalog entry is
-        # supplied for the configured model slug.
-        catalog_window = (
-            int(context_limit) if context_limit is not None else CODEX_UNKNOWN_MODEL_MAX_WINDOW
-        )
-        catalog = state_dir / "model_catalog.json"
-        catalog.write_text(json.dumps(codex_model_catalog(model, catalog_window)))
-        settings.append(("model_catalog_json", str(catalog)))
+        if self.agconfig.llm.provider == NATIVE_PROVIDER:
+            provider = f"model_providers.{CODEX_NATIVE_PROVIDER_NAME}"
+            settings: "list[tuple[str, object]]" = [
+                ("model_provider", CODEX_NATIVE_PROVIDER_NAME),
+                (f"{provider}.name", "Agency Native"),
+                (f"{provider}.base_url", f"{runtime.harness_base_url}/v1"),
+                (f"{provider}.wire_api", "responses"),
+                (f"{provider}.requires_openai_auth", True),
+                (f"{provider}.supports_websockets", False),
+            ]
+            token_env = self._NATIVE_TOKEN_ENV_NAME
+        else:
+            model = runtime.model or "default"
+            provider = f"model_providers.{self._PROVIDER_NAME}"
+            settings = [
+                ("model", model),
+                ("model_provider", self._PROVIDER_NAME),
+                (f"{provider}.name", "Agency Proxy"),
+                (f"{provider}.base_url", f"{runtime.harness_base_url}/v1"),
+                (f"{provider}.env_key", self._ENV_KEY_NAME),
+                (f"{provider}.wire_api", "responses"),
+            ]
+            for config_name, field in (
+                ("model_reasoning_effort", "reasoning_effort"),
+                ("model_reasoning_summary", "reasoning_summary"),
+            ):
+                value = getattr(self.agconfig.llm, field, None)
+                if value is not None:
+                    settings.append((config_name, value))
+            for name in ("request_max_retries", "stream_max_retries"):
+                value = getattr(self.agconfig.llm, "codex_" + name, None)
+                if value is not None:
+                    settings.append((f"{provider}.{name}", int(value)))
+            if context_limit is not None:
+                settings.append(("model_context_window", int(context_limit)))
+            # Custom providers like `agency-proxy` have no built-in Codex catalog,
+            # so Codex emits a missing-metadata warning unless a catalog entry is
+            # supplied for the configured model slug.
+            catalog_window = (
+                int(context_limit) if context_limit is not None else CODEX_UNKNOWN_MODEL_MAX_WINDOW
+            )
+            catalog = state_dir / "model_catalog.json"
+            catalog.write_text(json.dumps(codex_model_catalog(model, catalog_window)))
+            settings.append(("model_catalog_json", str(catalog)))
+            token_env = self._ENV_KEY_NAME
         overrides: "list[str]" = []
         for key, value in settings:
             overrides += ["-c", f"{key}={json.dumps(value)}"]
+        if self.agconfig.llm.provider == NATIVE_PROVIDER:
+            overrides += [
+                "-c",
+                f"{provider}.env_http_headers="
+                f"{{{json.dumps(AGENCY_NATIVE_TOKEN_HEADER)}={json.dumps(token_env)}}}",
+            ]
         command = json.dumps(permission_hook_command())
         for event in ("PreToolUse", "PostToolUse", "Stop", "Interrupt"):
             overrides += [
@@ -859,7 +876,7 @@ class CodexAdapter(HarnessAdapter):
                 *(["--dangerously-bypass-hook-trust"] if _is_codex_exec(cli_args) else []),
                 *overrides,
             ],
-            env={self._ENV_KEY_NAME: runtime.token},
+            env={token_env: runtime.token},
         )
 
     def _write_codex_config(
@@ -931,6 +948,8 @@ class CodexAdapter(HarnessAdapter):
     def register(self, app, router) -> None:
         from fastapi.responses import JSONResponse
 
+        native_mode = self.agconfig.llm.provider == NATIVE_PROVIDER
+
         def _auth_error():
             return JSONResponse(
                 {"error": {"message": "unknown or missing bearer token"}}, status_code=401
@@ -938,15 +957,17 @@ class CodexAdapter(HarnessAdapter):
 
         @app.post("/v1/responses")
         async def responses(request: Request):
-            token = extract_bearer_token(request)
-            if not token or not router.validate_token(token):
+            token, dispatch_kwargs = authenticate_request(
+                request, router, native=native_mode, harness="codex"
+            )
+            if token is None:
                 return _auth_error()
             body = await request.json()
-            model = router.resolve_model(token)
-            if is_title_request(body, request.headers):
+            model = router.resolve_model(token) or str(body.get("model") or "")
+            if not native_mode and is_title_request(body, request.headers):
                 # Agency owns session titles, so Codex's title request never reaches the model.
                 return self._title_response(body, model)
-            native = self.agconfig.llm.provider == "openai_responses"
+            native = self.agconfig.llm.provider in ("openai_responses", NATIVE_PROVIDER)
             if not native:
                 await self._report_untranslated_fields(router, token, body)
             agency_context = self._format_context_harness_to_agency(
@@ -955,6 +976,7 @@ class CodexAdapter(HarnessAdapter):
             # Keep routing request-local: one adapter serves multiple tokens.
             tool_routes = _responses_tool_routes(body)
             if body.get("stream"):
+                response_headers: "dict[str, str]" = {}
                 frames = stream_response(
                     router,
                     token,
@@ -963,18 +985,23 @@ class CodexAdapter(HarnessAdapter):
                     partial(self._format_agency_stream_to_harness, tool_routes=tool_routes),
                     keepalive_frame=None,
                     keepalive_s=0,
+                    response_headers=response_headers,
+                    **dispatch_kwargs,
                 )
                 # This adapter already buffers through `done`; see
                 # start_streaming_response for why the first frame comes first.
                 return await start_streaming_response(
-                    request, frames, error_response=_provider_error_response
+                    request,
+                    frames,
+                    error_response=provider_error_response,
+                    response_headers=response_headers,
                 )
             try:
                 agency_response = await anyio.to_thread.run_sync(
-                    router.dispatch, token, agency_context
+                    lambda: router.dispatch(token, agency_context, **dispatch_kwargs)
                 )
             except Exception as exc:
-                response = _provider_error_response(exc)
+                response = provider_error_response(exc)
                 if response is not None:
                     return response
                 raise
@@ -987,7 +1014,28 @@ class CodexAdapter(HarnessAdapter):
                     {"error": {"message": str(exc), "type": "upstream_error", "transient": True}},
                     status_code=502,
                 )
-            return JSONResponse(payload)
+            return JSONResponse(payload, headers=agency_response.get("provider_headers") or None)
+
+        @app.get("/v1/models")
+        async def models(request: Request):
+            if not native_mode:
+                return JSONResponse({"error": {"message": "unsupported endpoint"}}, status_code=404)
+            token, dispatch_kwargs = authenticate_request(
+                request, router, native=native_mode, harness="codex"
+            )
+            if token is None:
+                return _auth_error()
+            return await auxiliary_response(
+                request,
+                router.native_http(
+                    token,
+                    "GET",
+                    "/v1/models",
+                    query=str(request.url.query),
+                    headers=request.headers,
+                    **dispatch_kwargs,
+                ),
+            )
 
     def _title_response(self, body: dict, model: str):
         from fastapi.responses import JSONResponse, StreamingResponse
@@ -1037,8 +1085,8 @@ class CodexAdapter(HarnessAdapter):
     def _format_context_harness_to_agency(
         self, raw_request: dict, headers=None, query_params=None
     ) -> dict:
-        if self.agconfig.llm.provider == "openai_responses":
-            from ...llm.responses_native import request_to_agency
+        if self.agconfig.llm.provider in ("openai_responses", NATIVE_PROVIDER):
+            from ...llm.responses_translator import request_to_agency
 
             return request_to_agency(raw_request, headers, query_params)
         from ...llm.message_store import request_envelope_parts
@@ -1188,17 +1236,31 @@ class CodexAdapter(HarnessAdapter):
     def _format_context_agency_to_harness(
         self, agency_response: dict, model: str, *, tool_routes=None
     ) -> dict:
-        from ...llm.responses_native import response_fields
+        from ...llm.responses_translator import response_fields, visible_blocks_unchanged
 
         native = response_fields(agency_response["message"])
         extras = {
             key: value
             for key, value in agency_response.items()
-            if key not in ("message", "usage", "stop_reason", "structured_output_complete")
+            if key
+            not in (
+                "message",
+                "usage",
+                "stop_reason",
+                "structured_output_complete",
+                "provider_headers",
+            )
         }
         if native is not None and "response" in native:
-            # The provider's own response, plus every field Agency added to it.
-            return {**extras, **native["response"]}
+            if visible_blocks_unchanged(agency_response["message"]):
+                # The provider's own response, plus every field Agency added to it.
+                return {**extras, **native["response"]}
+            rebuilt_output = (
+                _output_items_from_agency(agency_response["message"], tool_routes)
+                if native["response"].get("status") == "completed"
+                else []
+            )
+            return {**extras, **native["response"], "output": rebuilt_output}
         response = {
             "id": f"resp_{uuid.uuid4().hex}",
             "object": "response",
@@ -1230,7 +1292,7 @@ class CodexAdapter(HarnessAdapter):
         return {**response, "status": "completed", "output": output}
 
     def _format_agency_stream_to_harness(self, agency_stream, model: str, *, tool_routes=None):
-        from ...llm.responses_native import response_fields
+        from ...llm.responses_translator import response_fields, visible_blocks_unchanged
 
         request_id = f"resp_{uuid.uuid4().hex}"
         for item in agency_stream:
@@ -1240,7 +1302,11 @@ class CodexAdapter(HarnessAdapter):
                 continue
 
             native = response_fields(item["message"])
-            if native is not None and "events" in native:
+            if (
+                native is not None
+                and "events" in native
+                and visible_blocks_unchanged(item["message"])
+            ):
                 if not native["events"]:
                     # Commit the original HTTP 200, then close the empty stream.
                     # Otherwise first-frame validation synthesizes an HTTP 502.
@@ -1248,6 +1314,19 @@ class CodexAdapter(HarnessAdapter):
                 for event in native["events"]:
                     yield _sse(event.get("type", "message"), event)
                 return
+            # Rebuild edited native output from the final blocks only. The host
+            # metadata also contains the original events and transport headers.
+            if native is not None:
+                original = native.get("response") or {}
+                status = original.get("status")
+                if status in ("failed", "cancelled", "incomplete"):
+                    event = f"response.{status}"
+                    yield _sse(event, {"type": event, "response": {**original, "output": []}})
+                    return
+                if status != "completed":
+                    raise ValueError("cannot reconstruct a nonterminal Responses stream")
+                request_id = original.get("id") or request_id
+                model = original.get("model") or model
             reason = _incomplete_reason(item.get("stop_reason"))
             # Built before the first frame: anything that cannot be sent to
             # Codex raises here, where it still becomes an HTTP error.
@@ -1264,7 +1343,11 @@ class CodexAdapter(HarnessAdapter):
                         and item.get("stop_reason") == "stop"
                     ),
                 )
-            provider_envelope = _provider_envelope(item["message"])
+            provider_envelope = (
+                remainder(original, "output", "status", "usage")
+                if native is not None
+                else _provider_envelope(item["message"])
+            )
             envelope = {"id": request_id, "object": "response", "model": model}
             yield _sse(
                 "response.created",
@@ -1309,7 +1392,9 @@ class CodexAdapter(HarnessAdapter):
                         "item": output_item,
                     },
                 )
-            usage = _responses_usage(item.get("usage"))
+            usage = (original.get("usage") if native is not None else None) or _responses_usage(
+                item.get("usage")
+            )
             if reason is not None:
                 # Codex treats this as a failed model response and applies its
                 # own retry policy; it never sees a partial tool call.
@@ -1335,6 +1420,7 @@ class CodexAdapter(HarnessAdapter):
                         **provider_envelope,
                         **envelope,
                         "status": "completed",
+                        **({"output": output} if native is not None else {}),
                         "usage": usage,
                     },
                 },

@@ -73,6 +73,7 @@ async def stream_response(
     keepalive_s: float = 0,
     error_frame=None,
     wait_for_upstream: bool = False,
+    response_headers: "dict[str, str] | None" = None,
     **dispatch_kwargs,
 ):
     """A TUI interrupt must close the upstream request, not just its HTTP socket.
@@ -95,6 +96,10 @@ async def stream_response(
             else:
                 upstream_started = True
                 if item.get("type") == "done":
+                    if response_headers is not None and isinstance(
+                        item.get("provider_headers"), dict
+                    ):
+                        response_headers.update(item["provider_headers"])
                     for frame in formatter([item], model):
                         sent_frame = True
                         yield frame
@@ -142,7 +147,53 @@ def upstream_error_body(exc: BaseException) -> "tuple[dict, int]":
     return {"error": error}, status
 
 
-async def start_streaming_response(request, frames, *, error_response=None):
+def provider_error_response(exc):
+    """Preserve the provider's status, retry headers and body on both CLI protocols."""
+    from fastapi.responses import JSONResponse, Response
+    from ...llm.message_store import safe_response_headers
+
+    body = getattr(exc, "provider_error", None)
+    if not isinstance(body, (str, dict)):
+        return None
+    headers = safe_response_headers(getattr(exc, "provider_headers", None))
+    response = JSONResponse if isinstance(body, dict) else Response
+    return response(body, status_code=upstream_error(exc)[1], headers=headers)
+
+
+async def run_until_disconnect(request, operation):
+    """Cancel the host request when its CLI disconnects before the first byte."""
+    import asyncio
+    import anyio
+
+    async def wait_for_disconnect():
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    worker = asyncio.create_task(operation)
+    disconnect = asyncio.create_task(wait_for_disconnect())
+    try:
+        done, _ = await asyncio.wait({worker, disconnect}, return_when=asyncio.FIRST_COMPLETED)
+        return None if disconnect in done else worker.result()
+    finally:
+        with anyio.CancelScope(shield=True):
+            worker.cancel()
+            disconnect.cancel()
+            await asyncio.gather(worker, disconnect, return_exceptions=True)
+
+
+async def auxiliary_response(request, operation):
+    from fastapi.responses import Response
+
+    result = await run_until_disconnect(request, operation)
+    if result is None:
+        return Response(status_code=499)
+    status, headers, body = result
+    return Response(content=body, status_code=status, headers=headers)
+
+
+async def start_streaming_response(
+    request, frames, *, error_response=None, response_headers: "dict[str, str] | None" = None
+):
     """Return a StreamingResponse only once `frames` has produced its first frame.
 
     Starlette commits HTTP 200 as soon as it starts a StreamingResponse, so an
@@ -150,27 +201,16 @@ async def start_streaming_response(request, frames, *, error_response=None):
     body ("incomplete chunked read") instead of the provider's error. Pulling
     the first frame first lets a pre-stream failure become a real HTTP error.
     """
-    import asyncio
-
     import anyio
     from fastapi.responses import JSONResponse, StreamingResponse
 
     from ..clients.host_services_client import HostDispatchError
 
-    async def wait_for_disconnect():
-        while (await request.receive())["type"] != "http.disconnect":
-            pass
-
-    first_task = asyncio.create_task(anext(frames))
-    disconnect_task = asyncio.create_task(wait_for_disconnect())
     first_received = False
     try:
-        done, _ = await asyncio.wait(
-            {first_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED
-        )
-        if disconnect_task in done:
+        first = await run_until_disconnect(request, anext(frames))
+        if first is None:
             return JSONResponse({"error": "client disconnected"}, status_code=499)
-        first = first_task.result()
         first_received = True
     except HostDispatchError as exc:
         if error_response is not None:
@@ -187,13 +227,8 @@ async def start_streaming_response(request, frames, *, error_response=None):
             status_code=502,
         )
     finally:
-        # A disconnect before HTTP headers must cancel the blocked model read
-        # just as a later StreamingResponse disconnect does.
-        with anyio.CancelScope(shield=True):
-            first_task.cancel()
-            disconnect_task.cancel()
-            await asyncio.gather(first_task, disconnect_task, return_exceptions=True)
-            if not first_received:
+        if not first_received:
+            with anyio.CancelScope(shield=True):
                 await frames.aclose()
 
     async def response_frames():
@@ -204,4 +239,8 @@ async def start_streaming_response(request, frames, *, error_response=None):
         finally:
             await frames.aclose()
 
-    return StreamingResponse(response_frames(), media_type="text/event-stream")
+    return StreamingResponse(
+        response_frames(),
+        media_type="text/event-stream",
+        headers=response_headers or None,
+    )

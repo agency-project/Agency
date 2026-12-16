@@ -45,8 +45,8 @@ MESSAGE_FILES = (
     "agency/llm/openai_responses.py",
     "agency/llm/bedrock.py",
     "agency/llm/portable_content.py",
-    "agency/llm/anthropic_native.py",
-    "agency/llm/responses_native.py",
+    "agency/llm/anthropic_translator.py",
+    "agency/llm/responses_translator.py",
     "agency/llm/message_store.py",
     "agency/llm/response_check.py",
     "agency/engine/host_servers/llm_handler_server.py",
@@ -179,9 +179,17 @@ ALLOWED_NAMED_READS: "dict[tuple[str, str], str]" = {
         "_stop_reason",
     ): "status, incomplete_details and the output item types are consumed into Agency's stop_reason; the response rides whole on the metadata block and its output items become blocks",
     (
-        "agency/llm/responses_native.py",
+        "agency/llm/responses_translator.py",
         "native_result_to_agency",
     ): "usage, status and incomplete_details are consumed into Agency's usage and stop_reason, output becomes the blocks, and the whole body rides as native_responses",
+    (
+        "agency/llm/anthropic_translator.py",
+        "native_result_to_agency",
+    ): "content becomes the blocks, usage and stop_reason are consumed into Agency's own fields, and the whole raw_result rides on the metadata block",
+    (
+        "agency/llm/anthropic_translator.py",
+        "native_stream_to_agency",
+    ): "message usage is accumulated while raw message_start/message_delta events ride whole in metadata_events, and unknown_blocks buffers are Agency's own dicts consumed in full",
 }
 
 VIOLATIONS: list[str] = []
@@ -275,17 +283,7 @@ def check_falsy_skips(tree: ast.Module, path: Path) -> None:
                 break
 
 
-# Sites whose positive literal membership is structural dispatch, not
-# content selection: the same fields are carried wholesale by a companion
-# full-copy path, so nothing outside the literal is lost.
-_STRUCTURAL_DISPATCH_SITES = {
-    ("agency/llm/responses_native.py", 131),
-    ("agency/llm/responses_native.py", 186),
-}
-
-
 def check_key_subscripts(tree: ast.Module, path: Path) -> None:
-    root = Path(__file__).resolve().parent.parent
     """Comprehensions that filter a mapping by membership in a literal key
     set are the explicit "select these keys" pattern: keys added to the
     literal's source later never ride. (Translation constructors that build
@@ -306,9 +304,6 @@ def check_key_subscripts(tree: ast.Module, path: Path) -> None:
                         continue
                     comparator = sub.comparators[0] if sub.comparators else None
                     if isinstance(comparator, (ast.Tuple, ast.List, ast.Set)) and comparator.elts:
-                        relative = str(path).replace(str(root), "").lstrip("/")
-                        if (relative, node.lineno) in _STRUCTURAL_DISPATCH_SITES:
-                            continue
                         fail(
                             path,
                             node,
