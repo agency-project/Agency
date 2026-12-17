@@ -40,7 +40,10 @@ permission checks still key off the unprivileged host uid the mapped
 where a cgroup mechanism is usable (per-jail cgroup v2/systemd/v1, probed once
 -- see `_chroot_cgroup.py`; where none can enforce a CPU limit it is applied as a cap
 on the number of CPUs instead, by pinning the harness daemon's traced processes -- see
-`_chroot_cpu_pinning.py`; memory limits are then not enforced), and only GPU device scoping by device-node
+`_chroot_cpu_pinning.py`; where none can enforce a memory limit it is applied as a
+per-task RLIMIT_AS cap the tracer injects at each exec -- see `harness/ptrace/memory_cap.py`:
+per-task, not a jail-wide total, so it stops a single runaway allocation but not a
+fork bomb), and only GPU device scoping by device-node
 visibility (see `gpu_scope.py`): a jail binds only the per-GPU nodes of the GPUs leased to
 it, plus the shared control devices every GPU needs, so processes inside enumerate exactly
 those GPUs. A long-lived daemon's jail binds every GPU's nodes, since one lease does not
@@ -216,7 +219,7 @@ from ..utils.agutil import (
     agency_run_dir_name,
     agency_tmp_dir,
 )
-from ._chroot_cgroup import CgroupDriver, select_cgroup_factory
+from ._chroot_cgroup import CgroupDriver, parse_memory_bytes, select_cgroup_factory
 from ._chroot_cpu_pinning import cpu_pin_planner, parse_cpu_list
 from .base import (
     AgSandboxBackendFields,
@@ -756,6 +759,12 @@ class _ChrootBackend(agsandbox_backend):
         self._cpu_pin_sink = None
         self._cpu_pin_delivered: "object" = _NOTHING_DELIVERED
         self._cpu_pin_lock = threading.Lock()
+        # Where no cgroup memory controller exists the memory limit is applied as a
+        # per-task RLIMIT_AS cap in the traced trees (see set_memory_cap_sink()).
+        self._memory_limit: "str | None" = None
+        self._memory_limit_requested = False
+        self._memory_cap_sink: "Callable[[int | None], None] | None" = None
+        self._memory_cap_delivered: "int | None | object" = _NOTHING_DELIVERED
         self._checkpoint_image: str | None = checkpoint_image
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
         self._validate_config(self._agconfig)
@@ -790,12 +799,16 @@ class _ChrootBackend(agsandbox_backend):
         state.pop("_cpu_pin_lock", None)
         state["_cpu_pin_sink"] = None
         state["_cpu_pin_delivered"] = _NOTHING_DELIVERED
+        state["_memory_cap_sink"] = None
+        state["_memory_cap_delivered"] = _NOTHING_DELIVERED
         return state
 
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
         self._cgroup_lock = threading.Lock()
         self._cpu_pin_lock = threading.Lock()
+        self._memory_cap_sink = None
+        self._memory_cap_delivered = _NOTHING_DELIVERED
 
     def _cgroup_driver(self) -> "CgroupDriver | None":
         """This jail's cgroup, created (with the idle limits the container
@@ -1810,6 +1823,9 @@ class _ChrootBackend(agsandbox_backend):
         if cpus is not None:
             self._cpu_limit, self._cpu_limit_requested = cpus, True
             self._deliver_cpu_pin()
+        if memory is not None:
+            self._memory_limit, self._memory_limit_requested = memory, True
+            self._deliver_memory_cap()
 
     def cpu_pinning_is_fallback(self) -> bool:
         """Whether this jail's CPU limit is applied by pinning because no cgroup CPU
@@ -1818,6 +1834,52 @@ class _ChrootBackend(agsandbox_backend):
             return False
         cgroup = self._cgroup_driver()
         return cgroup is None or "cpu" not in cgroup.enforces
+
+    def memory_cap_is_fallback(self) -> bool:
+        """Whether this jail's memory limit is applied as a per-task RLIMIT_AS cap
+        because no cgroup memory controller can enforce it."""
+        if not self._agconfig.sandbox.chroot_cap_memory_without_cgroup:
+            return False
+        cgroup = self._cgroup_driver()
+        return cgroup is None or "memory" not in cgroup.enforces
+
+    def set_memory_cap_sink(self, sink: "Callable[[int | None], None] | None" = None) -> None:
+        """Register where the per-task memory cap is delivered (None to stop), and
+        deliver the current one. The sink is called again whenever the limit changes."""
+        with self._cpu_pin_lock:
+            self._memory_cap_sink = sink
+            self._memory_cap_delivered: "int | None | object" = _NOTHING_DELIVERED
+        if sink is not None:
+            self._deliver_memory_cap()
+
+    def _memory_cap_limit_bytes(self) -> "int | None":
+        """The jail's memory limit in bytes for the per-task cap, or None for none."""
+        limit = (
+            self._memory_limit
+            if getattr(self, "_memory_limit_requested", False)
+            else self._agconfig.resources.idle_memory
+        )
+        if limit is None:
+            return None
+        return parse_memory_bytes(limit)
+
+    def _deliver_memory_cap(self) -> None:
+        with self._cpu_pin_lock:
+            sink = self._memory_cap_sink
+            if sink is None or not self.memory_cap_is_fallback():
+                return
+            limit_bytes = self._memory_cap_limit_bytes()
+            if limit_bytes == self._memory_cap_delivered:
+                return
+            try:
+                sink(limit_bytes)
+            except Exception as e:
+                print(
+                    f"[agsandbox_backend] WARNING: could not deliver the memory cap of "
+                    f"{self._name}: {e}"
+                )
+                return
+            self._memory_cap_delivered = limit_bytes
 
     def set_cpu_pin_sink(self, sink: "Callable[[list[int] | None], None] | None") -> None:
         """Register where the pinned CPUs are delivered (None to stop), and deliver the
@@ -1902,6 +1964,7 @@ class _ChrootBackend(agsandbox_backend):
         self._watched_pids = {}
         self._invocation_pgids = set()
         self.set_cpu_pin_sink(None)
+        self.set_memory_cap_sink(None)
 
     def rm_container(self) -> None:
         """Discard the jail's current workspace outright -- kill tracked
