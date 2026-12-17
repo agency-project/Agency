@@ -1682,7 +1682,12 @@ def test_stream_logger_records_every_provider_item_in_order_before_finalize():
 # ---------------------------------------------------------------------------
 
 
-def test_handle_relay_stays_in_handles_on_completion():
+def test_handle_relay_retires_handle_on_completion():
+    """After the relay completes, the producer has exited, so the handle is retired:
+    its exchange moved into _transcript, the handle removed from _handles, and the
+    client graph (_stream_ref) released. get_all_transcripts must still return the
+    exchange -- from _transcript now, not from the handle."""
+
     def create(**kwargs):
         return iter([_FakeChunk([_FakeChoice(delta=_FakeDelta(content="hi"))])])
 
@@ -1695,7 +1700,11 @@ def test_handle_relay_stays_in_handles_on_completion():
             pass
 
     asyncio.run(consume())
-    assert handle in server._handles
+    assert handle not in server._handles
+    assert handle._stream_ref is None
+    transcripts = server.get_all_transcripts()
+    assert len(transcripts) == 1
+    assert transcripts[0].get("response") is not None
 
 
 def test_cancel_sets_event_and_closes_stream_ref_once():
@@ -2238,3 +2247,30 @@ def test_native_preserves_actual_provider_http_status_and_full_error_body(status
     assert error["provider_error"] == body
     assert error["provider_headers"]["retry-after"] == "7"
     assert len(calls) == 1
+
+
+def test_completed_streams_do_not_accumulate_handles():
+    """Regression for the _handles leak: every completed stream used to leave its
+    handle in _handles forever, pinning the backend client and the full
+    request/response transcript for the engine's lifetime (measured at ~35 MiB/min
+    on a 40-agent fleet). After the fix, handles return to zero and the client
+    graph is released once each stream ends."""
+
+    def create(**kwargs):
+        return iter(
+            [
+                _FakeChunk([_FakeChoice(delta=_FakeDelta(content="reply"))]),
+                _FakeChunk([_FakeChoice(delta=_FakeDelta(content=None))], usage=_FakeUsage(1, 2)),
+            ]
+        )
+
+    server, client = _make_server(create_fn=create)
+    request = {"messages": [{"role": "user", "content": "hello"}]}
+    for _ in range(20):
+        handle = server.start_stream(request)
+        _drain(handle)
+        handle._thread.join(timeout=5.0)
+    assert len(server._handles) == 0
+    assert client.closed is True
+    # The exchanges remain available through the transcript (moved off the handles).
+    assert len(server.get_all_transcripts()) == 20
