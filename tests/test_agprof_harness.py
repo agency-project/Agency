@@ -89,6 +89,13 @@ _BARE_POPEN_ALLOWLIST = {
         1,
         "harness daemon child of a CLI mode session",
     ),
+    # Opt-in unsupervised CLI mode (`--ptrace.enabled=false` or `auto` fallback):
+    # launches the CLI directly in its own process group on the caller's terminal
+    # without ptrace/cgroup supervision.
+    ("agency/harness/adapters/pty/cli_mode.py", "_UnsupervisedCliHandle.launch"): (
+        1,
+        "opt-in unsupervised interactive CLI session on the caller's terminal",
+    ),
     # The chroot uid-map supervisor: a short-lived `unshare` helper whose only
     # purpose is to hold a fresh user namespace while root writes the full
     # uid/gid maps into it, then it is killed and reaped. Not agent work.

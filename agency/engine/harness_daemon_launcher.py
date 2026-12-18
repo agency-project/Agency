@@ -41,6 +41,7 @@ from ..utils.agutil import (
     AGENCY_PACKAGE_CONTAINER_MOUNT,
     validate_uds_path,
 )
+from ..harness._native_hooks import resolve_supervision_mode
 from ..harness.daemon import _REQUIRED_HARNESS_PACKAGES
 from ..harness.executable import HARNESS_PATH, resolve_harness_binary
 from .clients import HarnessInteractionClient
@@ -99,6 +100,7 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
     # inside the detached daemon where the error would only reach its log.
     agconfig.sandbox.validate_env_vars()
     agconfig.sandbox.validate_harness_api_ports()
+    resolve_supervision_mode(agconfig)
     # The daemon needs harness/ptrace knobs, not host credentials or live
     # Python objects. Keeping this allow-list narrow also keeps secrets out
     # of the detached process command line.
@@ -106,6 +108,7 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
         "llm_provider": agconfig.llm.provider,
         "harness_adapter": agconfig.harness_adapter.safe_snapshot(),
         "ptrace": {
+            "enabled": agconfig.ptrace.enabled,
             "syscalls": list(agconfig.ptrace.syscalls),
             "file_access": agconfig.ptrace.file_access,
             "profiler": agconfig.ptrace.profiler,
@@ -324,7 +327,7 @@ def _register_daemon(sandbox, handle):
             identity = client.daemon_identity()
         if identity is not None:
             sandbox._register_harness_pid(*identity)
-        else:
+        elif getattr(getattr(sandbox, "_backend", None), "IMAGE_KIND", None) != "host":
             print(
                 "[engine] WARNING: harness daemon did not report its PID; hibernation may be deferred"
             )

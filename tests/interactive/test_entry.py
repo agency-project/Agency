@@ -183,3 +183,124 @@ def test_exit_status_of_a_signalled_cli_follows_shell_convention():
     assert entry._exit_status(0) == 0
     assert entry._exit_status(7) == 7
     assert entry._exit_status(-9) == 137
+
+
+def test_darwin_requires_opt_in_unsupervised_mode(capsys, monkeypatch):
+    monkeypatch.setattr(entry.sys, "platform", "darwin")
+    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
+    assert entry.main(["--llmconfig.model=m", "claude"]) == 2
+    assert "--ptrace.enabled=false" in capsys.readouterr().err
+
+
+def test_non_unix_platform_is_rejected(capsys, monkeypatch):
+    monkeypatch.setattr(entry.sys, "platform", "win32")
+    assert entry.main(["--llmconfig.model=m", "claude"]) == 2
+    assert "Linux or macOS only" in capsys.readouterr().err
+
+
+def test_unsupervised_mode_rejects_syscall_hooks_and_time_control(capsys, monkeypatch, tmp_path):
+    monkeypatch.setattr(entry.sys, "platform", "darwin")
+    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
+
+    policy_file = tmp_path / "policy.py"
+    policy_file.write_text(
+        "from agency.agpolicy import agpolicy\npolicy = agpolicy(syscall_hooks={'execve': lambda _e: True})\n"
+    )
+    assert (
+        entry.main(
+            [
+                "--cwd",
+                str(tmp_path),
+                "--policy",
+                str(policy_file),
+                "--llmconfig.model=m",
+                "--ptrace.enabled=false",
+                "claude",
+            ]
+        )
+        == 2
+    )
+    assert "syscall_hooks" in capsys.readouterr().err
+
+    assert (
+        entry.main(
+            [
+                "--cwd",
+                str(tmp_path),
+                "--llmconfig.model=m",
+                "--ptrace.enabled=false",
+                "--ptrace.time_control=true",
+                "claude",
+            ]
+        )
+        == 2
+    )
+    assert "ptrace.time_control" in capsys.readouterr().err
+
+
+def test_unsupervised_entry_allows_darwin_and_disables_cgroup_profiling(monkeypatch, tmp_path):
+    from agency.observability.agwebui import agwebui
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(entry.sys, "platform", "darwin")
+    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AGENCY_PROFILE", raising=False)
+    # Ensure monkeypatch records AGENCY_RUNS_ROOT even if unset before entry.main() sets it.
+    monkeypatch.setenv("AGENCY_RUNS_ROOT", "")
+    os.environ.pop("AGENCY_RUNS_ROOT", None)
+
+    binary = tmp_path / "fake-claude"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+
+    seen = {}
+    monkeypatch.setattr(entry, "_move_output_to_log", lambda _cmd: tmp_path / "interactive.log")
+
+    def fake_webui_run(_fn, **_kwargs):
+        seen["agency_profile"] = os.environ.get("AGENCY_PROFILE")
+
+    monkeypatch.setattr(agwebui, "run", fake_webui_run)
+    rc = entry.main(
+        [
+            "--cwd",
+            str(tmp_path),
+            "--port",
+            "17860",
+            "--llmconfig.model=m",
+            "--ptrace.enabled=false",
+            f"--harnessadapterconfig.binary_path={binary}",
+            "claude",
+        ]
+    )
+    assert rc == 0
+    assert seen["agency_profile"] == "0"
+
+
+def test_agprof_and_memory_detection_tolerate_non_linux_and_missing_proc(monkeypatch, tmp_path):
+    from agency.observability.profiler import agprof
+    from agency.utils import agutil
+
+    monkeypatch.setattr(agprof.sys, "platform", "darwin")
+    monkeypatch.setenv("AGENCY_PROFILE", "1")
+    monkeypatch.delenv("AGENCY_PROFILE_SCOPE", raising=False)
+    with agprof.workload(out_dir=tmp_path / "prof") as prof:
+        assert prof is None
+
+    orig_open = open
+
+    def fake_open(path, *args, **kwargs):
+        if str(path) == "/proc/meminfo":
+            raise FileNotFoundError("no /proc on macOS")
+        return orig_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    monkeypatch.setattr(
+        agutil.subprocess,
+        "run",
+        lambda *a, **kw: type("R", (), {"returncode": 0, "stdout": str(8 * 1024 * 1024 * 1024)})(),
+    )
+    assert agutil.detect_memory_mb() == 8192

@@ -53,9 +53,21 @@ class HarnessInteractionClient:
         except (ValueError, TypeError):
             return {}
 
+    def _raise_for_control_status(self, response) -> None:
+        if response.status_code == 501:
+            message = None
+            try:
+                payload = response.json()
+                if isinstance(payload, dict):
+                    message = payload.get("error")
+            except (ValueError, TypeError):
+                pass
+            raise NotImplementedError(message or "control action is unsupported")
+        response.raise_for_status()
+
     def _remember_control(self, response) -> None:
         self._last_control_observation = None
-        response.raise_for_status()
+        self._raise_for_control_status(response)
         try:
             payload = response.json()
         except (ValueError, TypeError):
@@ -89,7 +101,7 @@ class HarnessInteractionClient:
     def set_cpu_affinity(self, cpus: "list[int] | None") -> None:
         """Cap the harness's processes to *cpus*; None lifts the cap."""
         response = self._client.post("/control/cpu_affinity", json={"cpus": cpus}, timeout=10)
-        response.raise_for_status()
+        self._raise_for_control_status(response)
 
     def is_ready(self) -> bool:
         response = self._client.get("/health")

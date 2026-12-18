@@ -26,7 +26,7 @@ dependencies = [
     { name = "opentelemetry-exporter-otlp" },
     { name = "opentelemetry-sdk" },
     { name = "podman" },
-    { name = "pyseccomp" },
+    { name = "pyseccomp", marker = "sys_platform == 'linux'" },
     { name = "pyte" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -58,7 +58,7 @@ requires-dist = [
     { name = "opentelemetry-sdk" },
     { name = "podman", specifier = ">=5.8.0" },
     { name = "pre-commit", marker = "extra == 'dev'" },
-    { name = "pyseccomp" },
+    { name = "pyseccomp", marker = "sys_platform == 'linux'" },
     { name = "pyte", specifier = ">=0.8.2" },
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "pytest-mock", marker = "extra == 'dev'" },

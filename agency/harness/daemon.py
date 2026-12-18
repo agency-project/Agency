@@ -43,16 +43,19 @@ from ..configs.agconfig import (
 )
 from . import interaction_router, mcp_proxy, sandbox_mcp
 from .mcp_tool_listing import McpRequestObserver, tool_listings
+from ._native_hooks import resolve_supervision_mode
 from .adapters.base import AdapterRuntime, AttemptResult, HarnessAdapter
 from .clients.host_services_client import HostServicesClient
 from .common import extract_bearer_token
 from .control_observation import ControlObservations
-from .ptrace.cpu_affinity import cpu_affinity_cap
 from .executable import prepare_harness_executable_local
 from .protocol import HarnessAttemptRequest, HarnessAttemptResult
 from .servers import HarnessInteractionServer
 
 _HARNESS_API_PORT = DEFAULT_HARNESS_API_PORT
+# Lazily populated on first ptrace CPU-affinity use so importing this module
+# never pulls in ptrace/pyseccomp; tests may still monkeypatch this attribute.
+cpu_affinity_cap = None
 
 # How long a redirect for the running attempt waits for that attempt to accept
 # redirects (its CLI acknowledged the prompt) before falling back to the queue.
@@ -629,6 +632,7 @@ class HarnessManager:
         harness_api_ports: "list[int] | None" = None,
     ) -> None:
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
+        self._unsupervised = resolve_supervision_mode(self._agconfig) == "native_hooks"
         self._host_uds_path = host_uds_path
         self._engine_name = engine_name
         self._harness = harness
@@ -690,6 +694,7 @@ class HarnessManager:
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
         self._agconfig = agconfig
+        self._unsupervised = resolve_supervision_mode(self._agconfig) == "native_hooks"
         self._harness_api.change_config(self._agconfig)
 
     def _register_control_handle(self, handle: object) -> None:
@@ -787,9 +792,22 @@ class HarnessManager:
 
         ``pause`` with a ``wait_timeout_s`` is synchronous: it returns only
         once the harness is actually stopped, as ``{"parked": bool}``."""
+        unsupervised = getattr(self, "_unsupervised", False)
         if action == "cpu_affinity":
-            cpu_affinity_cap.set_allowed(cpus)
+            if unsupervised:
+                raise NotImplementedError(
+                    "CPU pinning is unavailable when ptrace supervision is disabled"
+                )
+            cap = cpu_affinity_cap
+            if cap is None:
+                from .ptrace.cpu_affinity import cpu_affinity_cap as cap
+
+            cap.set_allowed(cpus)
             return None
+        if unsupervised and action in ("pause", "resume"):
+            raise NotImplementedError(
+                f"process-tree {action} is unavailable when ptrace supervision is disabled"
+            )
         with self._control_lock:
             if action == "cancel" and (
                 request_id is None or request_id != self._current_request_id
@@ -895,6 +913,11 @@ class HarnessManager:
         token = self._current_attempt_token
         if token is None or request.attempt_token != token:
             return HarnessAttemptResult(ok=False, error_message="no active harness attempt token")
+        if getattr(self, "_unsupervised", False) and request.syscall_hooked_names:
+            return HarnessAttemptResult(
+                ok=False,
+                error_message="agpolicy.syscall_hooks cannot be enforced without ptrace supervision",
+            )
         try:
             if not self._bootstrapped:
                 # Runs once, on the first real attempt, so a failure here is
