@@ -1,17 +1,15 @@
 """Harness-native hook fallback with reduced coverage: `agproxy_ptrace` is the default
 mediation path everywhere it's usable (Linux with a working ptrace), and
-this module exists only for the case it explicitly isn't (non-Linux, or a
-sandboxed environment where `ptrace_available()` genuinely returns False).
+this module handles the case where ptrace supervision is unavailable or disabled
+(interactive CLI mode on non-Linux, non-x86_64, Rosetta, or explicit
+`--ptrace.enabled=false`).
 
 Scope deliberately narrow: this provides the hook-JSON <-> `agsyscallevent`/
 allow-or-deny translation (the part worth writing once, correctly, since
 Claude Code's and Codex's PreToolUse/PostToolUse hook payload shapes are
-near-identical), and `resolve_mediation_mode()` to decide which path a
-launch should take. It is NOT wired into `claude_code.py`/`opencode.py`/
-`codex.py`'s `execute()` methods as an actual alternate code path -- doing
-that for all three, plus standing up each harness's own hook-registration
-config, is a real second implementation of Component 3 mediation, which is
-out of scope for what this phase calls a "reduced-coverage fallback."
+near-identical), `resolve_mediation_mode()`, and `resolve_supervision_mode()`
+to decide and validate which supervision path a launch takes. Non-CLI
+managed/container/chroot execution still requires `agproxy_ptrace`.
 
 **Lives at the `harness` top level, not inside
 `adapters/`**: `agprof_ingest.py`/`agmanager_host/profiler_ingest.py` (both
@@ -32,6 +30,15 @@ from __future__ import annotations
 from ._syscall_event import agsyscallevent
 
 
+def supervision_request(enabled: "bool | str") -> str:
+    """Translate ``ptraceconfig.enabled`` (True, False, or 'auto') into a mediation request."""
+    if isinstance(enabled, bool):
+        return "ptrace" if enabled else "native_hooks"
+    if enabled == "auto":
+        return "auto"
+    raise ValueError(f"ptrace.enabled must be true, false, or 'auto', got {enabled!r}")
+
+
 def resolve_mediation_mode(mediation_mode: str) -> str:
     """Resolve "auto" to a concrete mode; "ptrace"/"native_hooks" pass
     through unchanged (an explicit request is never silently overridden)."""
@@ -40,6 +47,48 @@ def resolve_mediation_mode(mediation_mode: str) -> str:
     from .ptrace.supervisor import ptrace_available
 
     return "ptrace" if ptrace_available() else "native_hooks"
+
+
+def _validate_unsupervised_config(config, policy=None) -> None:
+    if not config.agent.cli_mode:
+        raise ValueError(
+            "Unsupervised mode (ptrace.enabled=false or auto fallback) is only supported for "
+            "interactive CLI mode (agent.cli_mode=True); container, chroot, and managed "
+            "workflows require ptrace supervision"
+        )
+    if policy is not None and getattr(policy, "syscall_hooks", None):
+        raise ValueError("agpolicy.syscall_hooks cannot be enforced without ptrace supervision")
+    for field in ("file_access", "time_control", "time_realtime", "cpu_pinning"):
+        if getattr(config.ptrace, field, False):
+            raise ValueError(f"ptrace.{field} requires ptrace supervision")
+    if getattr(config.ptrace, "profiler", None) is not None:
+        raise ValueError("ptrace.profiler requires ptrace supervision")
+
+
+def resolve_supervision_mode(
+    config,
+    policy=None,
+    *,
+    check_ptrace_available: bool = False,
+) -> str:
+    """Validate and resolve the supervision mode ('ptrace' or 'native_hooks') for *config*."""
+    mode = resolve_mediation_mode(supervision_request(config.ptrace.enabled))
+    if mode == "ptrace":
+        if check_ptrace_available:
+            from .ptrace.supervisor import ptrace_available
+
+            if not ptrace_available():
+                raise RuntimeError(
+                    "ptrace supervision is unavailable on this host (requires Linux x86-64 with "
+                    "working ptrace and pyseccomp); pass --ptrace.enabled=false or "
+                    "--ptrace.enabled=auto to run without ptrace/cgroup supervision "
+                    "(reduced enforcement and telemetry)"
+                )
+        return "ptrace"
+    if mode == "native_hooks":
+        _validate_unsupervised_config(config, policy)
+        return "native_hooks"
+    raise ValueError(f"unsupported supervision mode {mode!r}")
 
 
 def hook_payload_to_syscallevent(payload: dict):
@@ -83,7 +132,9 @@ def decision_to_hook_response(decision: "bool | tuple[bool, str]") -> dict:
 
 
 __all__ = [
+    "supervision_request",
     "resolve_mediation_mode",
+    "resolve_supervision_mode",
     "hook_payload_to_syscallevent",
     "decision_to_hook_response",
 ]

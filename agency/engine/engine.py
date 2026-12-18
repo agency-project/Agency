@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable
 
 import cloudpickle
 
+from ..harness._native_hooks import resolve_supervision_mode
 from ..harness.protocol import (
     HarnessAttemptRequest,
     HarnessAttemptResult,
@@ -245,6 +246,7 @@ class AgentEngine:
         request_id: "str | None" = None,
     ) -> "agdata":
         """Run host services and the sandbox-side harness while locked."""
+        supervision_mode = resolve_supervision_mode(self.agconfig, skill.policy)
 
         self._request_id = request_id
         self._agtype_cleanup_paths = set()
@@ -308,18 +310,25 @@ class AgentEngine:
             # SAME daemon directly whenever one already exists). No
             # blocking wait, no Event -- the daemon is what stays paused.
             with self._agent._control_lock:
-                try:
-                    with handle.client(timeout_s=10) as client:
-                        if self._agent.is_paused():
-                            # No harness process exists yet, so this returns at
-                            # once.
-                            client.pause_harness(wait_timeout_s=10)
-                        else:
-                            client.resume_harness()
-                except Exception as exc:
-                    print(
-                        f"[engine] WARNING: pause state sync failed for {self._agent.agname}: {exc}"
-                    )
+                if supervision_mode == "native_hooks":
+                    if self._agent.is_paused():
+                        print(
+                            f"[engine] WARNING: pause is unavailable when ptrace supervision is "
+                            f"disabled for {self._agent.agname}"
+                        )
+                else:
+                    try:
+                        with handle.client(timeout_s=10) as client:
+                            if self._agent.is_paused():
+                                # No harness process exists yet, so this returns at
+                                # once.
+                                client.pause_harness(wait_timeout_s=10)
+                            else:
+                                client.resume_harness()
+                    except Exception as exc:
+                        print(
+                            f"[engine] WARNING: pause state sync failed for {self._agent.agname}: {exc}"
+                        )
 
             # Obtain Host -> Sandbox handle
             with self._services_lock:

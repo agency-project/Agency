@@ -32,6 +32,8 @@ Options before the command are Agency's; everything after it goes to the CLI.
   --policy FILE             Python file exporting policy = agpolicy(...)
   --NAMESPACE.FIELD=VALUE   agconfig override, e.g. --llmconfig.model=gpt-6-luna
                             --llmconfig.base_url=https://router.example/v1
+  --ptrace.enabled=MODE     true (default, Linux x86-64 ptrace), false (native tool
+                            hooks without ptrace/cgroups), or auto (ptrace if usable)
 
 Environment:
   AGENCY_API_KEY_INPUT      model API key, used when --llmconfig.api_key is not given;
@@ -95,10 +97,19 @@ def build_config(arguments: Arguments):
     """The agconfig for this session: the caller's overrides with CLI mode on,
     which brings the host sandbox with it."""
     from ..configs.agconfig import agconfig
+    from ..harness._native_hooks import supervision_request
 
     config = agconfig()
+    # Pausing freezes clocks only when asked to; CLI mode never pays for
+    # trapping every clock read in the CLI. Set before overrides so an
+    # explicit --ptrace.time_control=true is preserved and validated.
+    config.ptrace.time_control = False
     for override in arguments.overrides:
         apply_override(config, override)
+    try:
+        supervision_request(config.ptrace.enabled)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from None
     # Consumed here, so no child process (daemon, dashboard, the CLI and its
     # tools) inherits the key. An explicit --llmconfig.api_key takes precedence.
     key_from_environment = os.environ.pop(API_KEY_ENVIRONMENT_VARIABLE, None)
@@ -107,9 +118,6 @@ def build_config(arguments: Arguments):
     config.agent.harness = HARNESSES[arguments.command][0]
     config.agent.cli_mode = True
     config.agent.cli_arguments = list(arguments.cli_args)
-    # Pausing freezes clocks only when asked to; CLI mode never pays for
-    # trapping every clock read in the CLI.
-    config.ptrace.time_control = False
     if not config.llm.model:
         raise UsageError(
             "no model: pass --llmconfig.model=NAME (and --llmconfig.base_url, "
@@ -165,8 +173,8 @@ def main(argv: "list[str] | None" = None) -> int:
         print(USAGE)
         return 0
     try:
-        if not sys.platform.startswith("linux"):
-            raise UsageError("Linux only")
+        if not (sys.platform.startswith("linux") or sys.platform == "darwin"):
+            raise UsageError("Linux or macOS only")
         arguments = parse_arguments(argv)
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise UsageError("this needs your terminal on stdin and stdout")
@@ -175,9 +183,14 @@ def main(argv: "list[str] | None" = None) -> int:
             raise UsageError(f"{cwd} is not a directory")
         config = build_config(arguments)
         policy = _load_policy(arguments.policy)
+        from ..harness._native_hooks import resolve_supervision_mode
         from ..harness.executable import external_binary
         from ..harness.pins import HarnessNotInstalled
 
+        try:
+            supervision_mode = resolve_supervision_mode(config, policy, check_ptrace_available=True)
+        except (ValueError, RuntimeError) as exc:
+            raise UsageError(str(exc)) from None
         try:
             external_binary(config.agent.harness, config)
         except HarnessNotInstalled as exc:
@@ -188,6 +201,13 @@ def main(argv: "list[str] | None" = None) -> int:
 
     os.chdir(cwd)
     _move_output_to_log(arguments.command)
+    if supervision_mode == "native_hooks":
+        os.environ.setdefault("AGENCY_PROFILE", "0")
+        print(
+            "[agency] unsupervised CLI mode active (ptrace/cgroup supervision disabled): "
+            "native tool hooks remain active; syscall policy, process-tree pause/resume, "
+            "time control, CPU pinning, and cgroup metrics are unavailable."
+        )
     # Children (the harness daemon, the dashboard) import Agency too, and
     # must keep their run state out of the project as well.
     from ..utils.agutil import agency_runs_dir

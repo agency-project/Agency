@@ -51,6 +51,35 @@ class HarnessInteractionServer:
         self._server: "uvicorn.Server | None" = None
         self._server_thread: "threading.Thread | None" = None
 
+    def _dispatch_control_action(self, action: str, payload: dict) -> dict:
+        if action == "cancel":
+            request_id = payload.get("request_id")
+            if not isinstance(request_id, str) or not request_id:
+                raise ValueError("missing request_id")
+            force = payload.get("force", True)
+            if not isinstance(force, bool):
+                raise ValueError("force must be a boolean")
+            observation = self._control_handler(action, request_id=request_id, force=force)
+        else:
+            wait_timeout_s = payload.get("wait_timeout_s") if action == "pause" else None
+            if wait_timeout_s is not None:
+                # Synchronous pause: reply only once the harness is stopped.
+                result = self._control_handler(action, wait_timeout_s=float(wait_timeout_s))
+                if isinstance(result, dict) and "parked" in result:
+                    observation = result.get("observation")
+                    return {
+                        "ok": True,
+                        "parked": result["parked"],
+                        **({"observation": observation} if isinstance(observation, dict) else {}),
+                    }
+                observation = result
+            else:
+                observation = self._control_handler(action)
+        return {
+            "ok": True,
+            **({"observation": observation} if isinstance(observation, dict) else {}),
+        }
+
     def build_app(self) -> FastAPI:
         app = FastAPI()
 
@@ -111,7 +140,10 @@ class HarnessInteractionServer:
                     {"error": "cpus must be null or a non-empty list of CPU numbers"},
                     status_code=400,
                 )
-            self._control_handler("cpu_affinity", cpus=cpus)
+            try:
+                self._control_handler("cpu_affinity", cpus=cpus)
+            except NotImplementedError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=501)
             return JSONResponse({"ok": True})
 
         @app.post("/control/{action}")
@@ -124,43 +156,13 @@ class HarnessInteractionServer:
                 return JSONResponse({"error": "no control handler configured"}, status_code=501)
             if action not in ("pause", "resume", "cancel"):
                 return JSONResponse({"error": f"unknown action {action!r}"}, status_code=404)
-            if action == "cancel":
-                request_id = (payload or {}).get("request_id")
-                if not isinstance(request_id, str) or not request_id:
-                    return JSONResponse({"error": "missing request_id"}, status_code=400)
-                force = (payload or {}).get("force", True)
-                if not isinstance(force, bool):
-                    return JSONResponse({"error": "force must be a boolean"}, status_code=400)
-                observation = self._control_handler(action, request_id=request_id, force=force)
-            else:
-                wait_timeout_s = (
-                    (payload or {}).get("wait_timeout_s") if action == "pause" else None
-                )
-                if wait_timeout_s is not None:
-                    # Synchronous pause: reply only once the harness is stopped.
-                    result = self._control_handler(action, wait_timeout_s=float(wait_timeout_s))
-                    if isinstance(result, dict) and "parked" in result:
-                        observation = result.get("observation")
-                        return JSONResponse(
-                            {
-                                "ok": True,
-                                "parked": result["parked"],
-                                **(
-                                    {"observation": observation}
-                                    if isinstance(observation, dict)
-                                    else {}
-                                ),
-                            }
-                        )
-                    observation = result
-                else:
-                    observation = self._control_handler(action)
-            return JSONResponse(
-                {
-                    "ok": True,
-                    **({"observation": observation} if isinstance(observation, dict) else {}),
-                }
-            )
+            try:
+                body = self._dispatch_control_action(action, payload or {})
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            except NotImplementedError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=501)
+            return JSONResponse(body)
 
         @app.post("/shutdown")
         def _shutdown() -> JSONResponse:
