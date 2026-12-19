@@ -46,6 +46,8 @@ from ..terminal import InheritedTerminal
 from ._exec_environment import apply_environment_overrides
 from ._gpu_scope import hide_devices_in_task
 from .cpu_affinity import cpu_affinity_cap
+from . import memory_cap as memory_cap_module
+from .memory_cap import MemoryCapError, memory_cap
 from .time_ctrl import ScratchMappingError, TimeController
 
 
@@ -284,6 +286,12 @@ class TracerLoop:
         self._cpu_pin_failure_logged = False
         if cpu_pinning:
             self._cpu_cap.register(self)
+        # Each task's address space is capped at its exec event (memory_cap.py):
+        # without a cgroup memory controller this is the only enforcement channel
+        # a chroot jail has, and exec is the documented-safe injection point.
+        self._mem_cap = memory_cap
+        self._mem_cap_failure_logged = False
+        self._mem_cap.register(self)
         # An exec that needs GPUs waits parked while a worker thread asks the host, with the tree frozen.
         self._gpu_wait_hook = gpu_wait_hook
         self._gpu_exit_hook = gpu_exit_hook
@@ -424,6 +432,38 @@ class TracerLoop:
             pids = list(self._known_pids)
         for pid in pids:
             self._pin_task(pid)
+
+    def apply_memory_cap(self) -> None:
+        """Called when the cap arrives or changes. No per-task action is taken here:
+        injecting into a task parked at an arbitrary stop (a group stop from pause(),
+        for instance) is riskier than waiting -- every task in the tree is capped
+        deterministically at its next exec event, which is the one stop where the
+        injector is documented-safe (no user instruction has run yet). The exec hook
+        (_apply_memory_cap) picks the new value up with no further coordination."""
+        return
+
+    def _log_mem_cap_failure(self, pid: int, exc: Exception) -> None:
+        if self._mem_cap_failure_logged:
+            return
+        self._mem_cap_failure_logged = True
+        logging.getLogger(__name__).warning(
+            "could not set RLIMIT_AS on pid %d: %r (will retry at its next exec)", pid, exc
+        )
+
+    def _apply_memory_cap(self, pid: int) -> None:
+        """Cap one fresh image's address space at its exec event; never raises.
+
+        A failed injection is logged once and left to the next wake-up of the cap
+        (apply_memory_cap, or the task's own next exec): the alternative -- killing
+        the task like a failed GPU scope does -- would turn a monitoring limitation
+        into a fleet-wide crash, the opposite of what the cap is for."""
+        limit = self._mem_cap.limit_bytes()
+        if limit is None:
+            return
+        try:
+            memory_cap_module.apply_to_task(pid, limit)
+        except (OSError, MemoryCapError) as exc:
+            self._log_mem_cap_failure(pid, exc)
 
     def _keep_affinity_request_inside_cap(self, pid: int, regs: "pt.UserRegsStruct") -> None:
         """Rewrite a task's own sched_setaffinity mask, in its memory, to the allowed CPUs.
@@ -1147,6 +1187,7 @@ class TracerLoop:
                     elif sig == signal.SIGTRAP and event == pt.PTRACE_EVENT_EXEC:
                         self._commit_exec(pid)
                         self._vfork_blocked_parents.pop(pid, None)
+                        self._apply_memory_cap(pid)
                         if (
                             self._apply_exec_environment(pid)
                             and self._apply_gpu_scope(pid)

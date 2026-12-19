@@ -48,6 +48,7 @@ from .clients.host_services_client import HostServicesClient
 from .common import extract_bearer_token
 from .control_observation import ControlObservations
 from .ptrace.cpu_affinity import cpu_affinity_cap
+from .ptrace.memory_cap import memory_cap
 from .executable import prepare_harness_executable_local
 from .protocol import HarnessAttemptRequest, HarnessAttemptResult
 from .servers import HarnessInteractionServer
@@ -777,6 +778,7 @@ class HarnessManager:
         force: bool = True,
         wait_timeout_s: "float | None" = None,
         cpus: "list[int] | None" = None,
+        limit_bytes: "int | None" = None,
     ) -> "dict | None":
         """Backs HarnessInteractionServer's /control/{action} route.
         No-op (not an error) when nothing is currently registered -- see
@@ -785,10 +787,16 @@ class HarnessManager:
         ``cpu_affinity`` caps the traced process trees to *cpus* (None lifts the cap);
         it also applies to trees launched later.
 
+        ``memory_cap`` caps each traced task's address space to *limit_bytes* (None
+        lifts the cap); tasks already running get it at their next exec.
+
         ``pause`` with a ``wait_timeout_s`` is synchronous: it returns only
         once the harness is actually stopped, as ``{"parked": bool}``."""
         if action == "cpu_affinity":
             cpu_affinity_cap.set_allowed(cpus)
+            return None
+        if action == "memory_cap":
+            memory_cap.set_limit(limit_bytes)
             return None
         with self._control_lock:
             if action == "cancel" and (

@@ -151,6 +151,7 @@ SYSCALL_NUMBERS: dict[str, int] = {
     "prctl": 157,
     "unshare": 272,
     "sched_setaffinity": 203,
+    "setrlimit": 160,
     "restart_syscall": 219,
     "timer_settime": 223,
     "clock_gettime": 228,
