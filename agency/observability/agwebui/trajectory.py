@@ -23,6 +23,7 @@ from pathlib import Path
 
 from . import measurement
 from .investigator import classify, object_value
+from ...native_harness.usage import reported_prompt_tokens
 
 EVENT_TYPES = (
     "resource_sample",
@@ -1432,7 +1433,7 @@ class LiveSource:
             else "cancelled"
             if kind == "llm_stream_cancelled"
             else "success",
-            "tokens": metadata.get("usage", {}).get("prompt_tokens"),
+            "tokens": reported_prompt_tokens(metadata.get("usage")),
             "output_tokens": metadata.get("usage", {}).get("completion_tokens"),
             "tool_call_ids": [
                 b["id"] for b in chains["response"] if b.get("type") == "tool_use" and b.get("id")

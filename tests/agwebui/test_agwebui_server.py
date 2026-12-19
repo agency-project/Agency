@@ -970,7 +970,13 @@ def test_agent_detail_endpoint_reads_selected_agent_database(server):
         },
     ]
     assert detail["state"] == {}
-    assert detail["tokens"] == {"input": 15, "output": 5, "cache_read": 0, "cache_write": 0}
+    assert detail["tokens"] == {
+        "input": 0,
+        "new_input": 15,
+        "output": 5,
+        "cache_read": 0,
+        "cache_write": 0,
+    }
 
 
 def test_agent_detail_endpoint_sums_tokens_across_multiple_exchanges(server):
@@ -1005,7 +1011,51 @@ def test_agent_detail_endpoint_sums_tokens_across_multiple_exchanges(server):
     global_logger.stop()
 
     detail = client.get("/api/agents/Multi").json()
-    assert detail["tokens"] == {"input": 13, "output": 6, "cache_read": 0, "cache_write": 0}
+    assert detail["tokens"] == {
+        "input": 0,
+        "new_input": 13,
+        "output": 6,
+        "cache_read": 0,
+        "cache_write": 0,
+    }
+
+
+def test_agent_detail_input_is_billed_prompt_with_cache(server):
+    """A cached Claude run: input is what Anthropic bills (uncached + cache
+    read + cache write per call), also for usage recorded before the fix."""
+    client, run_dir, _srv = server
+    agent_path = run_dir / "Claude_data.sqlite3"
+    agent_logger = _make_data_logger(agent_path)
+    for label, read in (("call_1", 0), ("call_2", 1000)):
+        usage = {
+            "prompt_tokens": 2,  # pre-fix: Anthropic's input_tokens alone
+            "completion_tokens": 7,
+            "input_tokens": 2,
+            "cache_read_input_tokens": read,
+            "cache_creation_input_tokens": 1000 - read,
+        }
+        _seed_llm_exchange(
+            agent_logger, label, response_blocks=[{"type": "metadata", "usage": usage}]
+        )
+    agent_logger.stop()
+    global_logger = _make_data_logger(run_dir / "global_data.sqlite3")
+    global_logger.record_event(
+        "agent_registered",
+        {"db_path": str(agent_path), "team": None},
+        name="Claude",
+        object="agent",
+        update_latest_snapshot=True,
+    )
+    global_logger.stop()
+
+    tokens = client.get("/api/agents/Claude").json()["tokens"]
+    assert tokens == {
+        "input": 2004,
+        "new_input": 0,
+        "output": 14,
+        "cache_read": 1000,
+        "cache_write": 1000,
+    }
 
 
 def test_agent_detail_endpoint_ignores_orchestrator_skill_call_and_live_messages_events(server):

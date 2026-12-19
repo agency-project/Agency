@@ -143,6 +143,34 @@ def test_prompt_tokens_is_the_whole_prompt_for_every_backend(backend):
     usage = BACKEND_USAGE[backend]()
     assert prompt_tokens(usage) == (PROMPT, CACHE_READ, CACHE_WRITE)
     assert prompt_tokens(usage).uncached == UNCACHED
+    # The stored field itself is the whole (billed) prompt, whichever provider:
+    # the dashboard and the per-call delta read it.
+    assert usage["prompt_tokens"] == PROMPT
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        # Claude, recorded before the backends normalized prompt_tokens.
+        {
+            "prompt_tokens": UNCACHED,
+            "input_tokens": UNCACHED,
+            "cache_read_input_tokens": CACHE_READ,
+            "cache_creation_input_tokens": CACHE_WRITE,
+            "cache_read_tokens": CACHE_READ,
+            "cache_write_tokens": CACHE_WRITE,
+        },
+        # Kimi: input_tokens already whole, cache counts parts of it.
+        {
+            "input_tokens": PROMPT,
+            "cache_read_tokens": CACHE_READ,
+            "cache_write_tokens": CACHE_WRITE,
+        },
+    ],
+    ids=["claude-recorded-before-fix", "kimi"],
+)
+def test_prompt_tokens_reads_other_usage_shapes(usage):
+    assert prompt_tokens(usage) == (PROMPT, CACHE_READ, CACHE_WRITE)
 
 
 # -- What each harness counts, from what its adapter forwards ----------------
