@@ -796,6 +796,94 @@ def test_canonical_producer_flushes_start_and_result_while_logger_is_open(tmp_pa
         global_log.stop()
 
 
+def test_model_calls_carry_cached_and_uncached_prompt_tokens_live_and_replayed(tmp_path):
+    from agency.configs.agconfig import agconfig
+    from agency.observability.agdatalogger import agDataLogger
+
+    def logger(path, actor):
+        config = agconfig()
+        config.data_logger.db_path = str(path)
+        log = agDataLogger(config, default_name=actor)
+        log.start()
+        return log
+
+    # Usage as the Anthropic backend stores it since the input fix, and as a
+    # backend that reports no cache counts at all stores it.
+    cached = {
+        "input_tokens": 4,
+        "cache_read_input_tokens": 16000,
+        "cache_creation_input_tokens": 78,
+        "output_tokens": 9,
+        "prompt_tokens": 16082,
+        "cache_read_tokens": 16000,
+        "cache_write_tokens": 78,
+        "completion_tokens": 9,
+        "total_tokens": 16091,
+    }
+    unreported = {"prompt_tokens": 29891, "completion_tokens": 112, "total_tokens": 30003}
+
+    global_log = logger(tmp_path / "global_data.sqlite3", "workflow")
+    actor_log = logger(tmp_path / "worker.sqlite3", "worker")
+    try:
+        global_log.record_event("workload_started", {"task": "Check usage"}, flush=True)
+        global_log.record_event(
+            "agent_registered", {"db_path": actor_log.db_path}, name="worker", flush=True
+        )
+        source = LiveSource(tmp_path)
+        source.refresh(force=True)
+        for label, usage in (("cached", cached), ("unreported", unreported)):
+            actor_log.record_event(
+                "agent_state", {"state": "waiting_llm"}, call_label=label, flush=True
+            )
+            source.refresh(force=True)
+            store = MessageStore()
+            with store:
+                prompt = store.add_messages(
+                    [{"role": "user", "blocks": [{"type": "text", "text": "Check it"}]}]
+                )
+                response = [
+                    store.add_message(
+                        {
+                            "role": "assistant",
+                            "blocks": [
+                                {"type": "text", "text": "Done"},
+                                {"type": "metadata", "usage": usage},
+                            ],
+                        }
+                    )
+                ]
+            actor_log.record_llm_exchange(
+                label,
+                exchange_type="llm_block",
+                message_store=store,
+                harness_message_hashes=prompt,
+                patched_message_hashes=prompt,
+                response_message_hashes=response,
+            )
+        source.refresh(force=True)
+
+        def prompt_fields(record):
+            return tuple(
+                record[key]
+                for key in ("tokens", "cache_read_tokens", "cache_write_tokens", "uncached_tokens")
+            )
+
+        live = source.model.actions
+        assert prompt_fields(live["worker:model:cached"]) == (16082, 16000, 78, 4)
+        assert prompt_fields(live["worker:model:unreported"]) == (29891, None, None, None)
+
+        replayed = {
+            e["call_label"]: e["payload"]
+            for e in replay_events(source.model.snapshot())
+            if e["type"] == "model_result"
+        }
+        assert prompt_fields(replayed["worker:model:cached"]) == (16082, 16000, 78, 4)
+        assert prompt_fields(replayed["worker:model:unreported"]) == (29891, None, None, None)
+    finally:
+        actor_log.stop()
+        global_log.stop()
+
+
 def test_optional_suggestion_preserves_original_label_and_primary_membership(monkeypatch):
     from agency.observability.agwebui.trajectory_semantics import SemanticRefiner
 

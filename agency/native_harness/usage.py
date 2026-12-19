@@ -82,4 +82,41 @@ def normalize_prompt_usage(usage: dict) -> dict:
     return usage
 
 
-__all__ = ["PromptTokens", "normalize_prompt_usage", "prompt_tokens", "reported_prompt_tokens"]
+# Any of these on a usage dict means the backend reported its cache counts.
+_CACHE_KEYS = frozenset(
+    {"cache_read_tokens", "cache_write_tokens", "cached_tokens"}
+    | {key for _, read, write in _BESIDE_INPUT for key in (read, write)}
+)
+# The prompt fields trajectory.py puts on every model call.
+PER_CALL_PROMPT_FIELDS = ("tokens", "cache_read_tokens", "cache_write_tokens", "uncached_tokens")
+
+
+def per_call_prompt_fields(usage):
+    """
+    One model call's prompt, for the dashboard: the whole prompt in `tokens`,
+    and its cache read / cache write / uncached parts.
+
+    The parts are None when the backend reported no cache count at all: the
+    dashboard shows them as unreported, not as a cache miss."""
+
+    fields = dict.fromkeys(PER_CALL_PROMPT_FIELDS)
+    total = reported_prompt_tokens(usage)
+    if total is None:
+        return fields
+    fields["tokens"] = total
+    if any(key in usage for key in _CACHE_KEYS):
+        prompt = prompt_tokens(usage)
+        fields["cache_read_tokens"] = prompt.cache_read
+        fields["cache_write_tokens"] = prompt.cache_write
+        fields["uncached_tokens"] = prompt.uncached
+    return fields
+
+
+__all__ = [
+    "PER_CALL_PROMPT_FIELDS",
+    "per_call_prompt_fields"
+    "PromptTokens",
+    "normalize_prompt_usage",
+    "prompt_tokens",
+    "reported_prompt_tokens",
+]
