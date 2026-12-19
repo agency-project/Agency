@@ -114,7 +114,7 @@ def per_call_prompt_fields(usage):
 
 __all__ = [
     "PER_CALL_PROMPT_FIELDS",
-    "per_call_prompt_fields"
+    "per_call_prompt_fields",
     "PromptTokens",
     "normalize_prompt_usage",
     "prompt_tokens",
