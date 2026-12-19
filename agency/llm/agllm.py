@@ -270,9 +270,12 @@ class agllm:
         provider = agconfig.llm.provider
         model = agconfig.llm.model or ""
         if provider == "mock":
-            from .mock import _MockBackend
+            from .mock import _MockBackend, _ReplayHandoffBackend
 
-            output = _MockBackend(agconfig)
+            if agconfig.llm.replay_handoff is not None:
+                output = _ReplayHandoffBackend(agconfig)
+            else:
+                output = _MockBackend(agconfig)
         elif provider == "bedrock":
             if _is_anthropic_bedrock_model(model):
                 output = _AnthropicBedrockBackend(agconfig)

@@ -398,3 +398,451 @@ class TestLlmHandlerServerIntegration:
         assert items[-1]["usage"] == {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
         assert items[-1]["stop_reason"] == "stop"
         server_logger.stop()
+
+
+# ---------------------------------------------------------------------------
+# Replay handoff: replay the first replay_turns recorded turns, then answer
+# with the backend built from replay_handoff.
+# ---------------------------------------------------------------------------
+
+_HANDOFF_EXCHANGE = [
+    {
+        "type": "text",
+        "index": 0,
+        "text": "Answered by the handoff backend.",
+        "ts_start": 300.0,
+        "ts_end": 300.1,
+    },
+    {
+        "type": "metadata",
+        "index": 2**31 - 1,
+        "usage": {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11},
+        "stop_reason": "stop",
+        "ttft_ms": 50.0,
+        "data": [],
+    },
+]
+
+_FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "bug_localization"
+
+
+def _recording(db_path: Path, *exchanges: "list[dict]") -> Path:
+    logger = _make_source_db(db_path)
+    for position, exchange in enumerate(exchanges):
+        _seed_exchange(logger, f"call{position}", "llm_block", exchange)
+    logger.stop()
+    return db_path
+
+
+def _handoff_config(replay_db: Path, handoff_db: Path, **fields) -> agconfig:
+    return agconfig(
+        llmconfig(
+            provider="mock",
+            model="recorded-model",
+            replay_db_path=str(replay_db),
+            timing_mode="instant",
+            replay_handoff=llmconfig(
+                provider="mock",
+                model="handoff-model",
+                replay_db_path=str(handoff_db),
+                timing_mode="instant",
+            ),
+            **fields,
+        )
+    )
+
+
+def _handoff_backend(replay_db: Path, handoff_db: Path, **fields):
+    from agency.llm.agllm import agllm
+
+    return agllm.for_config(_handoff_config(replay_db, handoff_db, **fields))
+
+
+def _content(result: dict) -> "list[dict]":
+    return [b for b in result["message"]["blocks"] if b["type"] != "metadata"]
+
+
+def _metadata(blocks: "list[dict]") -> dict:
+    """The metadata block among *blocks*. A block recorded from a replayed
+    `dispatch` keeps its role, so the data logger stores it nested."""
+    blocks = [b.get("agency_nested_block", b) for b in blocks]
+    return next(b for b in blocks if b["type"] == "metadata")
+
+
+def _replay_tags(blocks: "list[dict]") -> "list[dict]":
+    """The replay fragments in the metadata block among *blocks*."""
+    metadata = _metadata(blocks)
+    return [
+        f["replay"] for f in metadata.get("data") or [] if isinstance(f, dict) and "replay" in f
+    ]
+
+
+class _FakeHandoff:
+    """A handoff backend that records how it was called."""
+
+    model = "fake-handoff"
+
+    def __init__(self, stream_items=(), error=None):
+        self.stream_items = list(stream_items)
+        self.error = error
+        self.on_clients = []
+        self.closed = False
+
+    def dispatch(self, request):
+        if self.error is not None:
+            raise self.error
+        return {
+            "message": {"role": "assistant", "blocks": []},
+            "usage": None,
+            "stop_reason": "stop",
+        }
+
+    def dispatch_stream(self, request, on_client=None):
+        self.on_clients.append(on_client)
+        try:
+            yield from self.stream_items
+        finally:
+            self.closed = True
+
+    def fetch_context_limit(self):
+        return 123_000
+
+
+class TestReplayHandoff:
+    def test_handoff_config_selects_the_handoff_backend(self, tmp_path):
+        from agency.llm.mock import _MockBackend, _ReplayHandoffBackend
+
+        backend = _handoff_backend(tmp_path / "a.sqlite3", tmp_path / "b.sqlite3", replay_turns=1)
+        assert isinstance(backend, _ReplayHandoffBackend)
+        assert isinstance(backend._handoff, _MockBackend)
+        assert backend._handoff.model == "handoff-model"
+
+    def test_replays_the_first_turns_then_hands_off(self, tmp_path):
+        replay_db = _recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE, _TOOL_EXCHANGE)
+        handoff_db = _recording(tmp_path / "b.sqlite3", _HANDOFF_EXCHANGE, _TOOL_EXCHANGE)
+        backend = _handoff_backend(replay_db, handoff_db, replay_turns=1)
+
+        first = backend.dispatch({"messages": []})
+        second = backend.dispatch({"messages": []})
+        third = backend.dispatch({"messages": []})
+
+        assert _content(first) == _replayed(_TEXT_EXCHANGE[:1])
+        # The recording's second turn is never served: the handoff answers from turn 1 on.
+        assert _content(second) == _replayed(_HANDOFF_EXCHANGE[:1])
+        assert _content(third) == _replayed(_TOOL_EXCHANGE[:1])
+        assert _replay_tags(first["message"]["blocks"]) == [{"source": "recording", "turn": 0}]
+        handoff_tag = {"source": "handoff", "model": "handoff-model"}
+        assert _replay_tags(second["message"]["blocks"]) == [handoff_tag]
+        assert _replay_tags(third["message"]["blocks"]) == [handoff_tag]
+        assert second["usage"] == _HANDOFF_EXCHANGE[1]["usage"]
+
+    def test_replay_turns_none_replays_the_whole_recording_first(self, tmp_path):
+        replay_db = _recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE, _TOOL_EXCHANGE)
+        handoff_db = _recording(tmp_path / "b.sqlite3", _HANDOFF_EXCHANGE)
+        backend = _handoff_backend(replay_db, handoff_db)
+
+        results = [backend.dispatch({"messages": []}) for _ in range(3)]
+
+        assert [_content(r)[0]["type"] for r in results] == ["text", "tool_use", "text"]
+        assert _content(results[2]) == _replayed(_HANDOFF_EXCHANGE[:1])
+        assert [_replay_tags(r["message"]["blocks"])[0]["source"] for r in results] == [
+            "recording",
+            "recording",
+            "handoff",
+        ]
+
+    def test_zero_replay_turns_never_reads_the_recording(self, tmp_path):
+        handoff_db = _recording(tmp_path / "b.sqlite3", _HANDOFF_EXCHANGE)
+        backend = _handoff_backend(tmp_path / "missing.sqlite3", handoff_db, replay_turns=0)
+
+        assert backend.model == "handoff-model"
+        result = backend.dispatch({"messages": []})
+        assert _content(result) == _replayed(_HANDOFF_EXCHANGE[:1])
+
+    def test_more_replay_turns_than_recorded_is_a_clear_error(self, tmp_path):
+        replay_db = _recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE)
+        handoff_db = _recording(tmp_path / "b.sqlite3", _HANDOFF_EXCHANGE)
+        backend = _handoff_backend(replay_db, handoff_db, replay_turns=2)
+
+        with pytest.raises(ValueError, match=r"replay_turns=2 but .* holds 1 recorded turn"):
+            backend.dispatch({"messages": []})
+
+    def test_replay_turns_without_handoff_is_rejected(self, tmp_path):
+        with pytest.raises(ValueError, match="replay_turns needs replay_handoff"):
+            _mock_backend(tmp_path / "a.sqlite3", replay_turns=1)
+
+    @pytest.mark.parametrize("turns", [-1, True, 1.5, "2"])
+    def test_invalid_replay_turns_are_rejected(self, tmp_path, turns):
+        with pytest.raises(ValueError, match="replay_turns is None or an int >= 0"):
+            _handoff_backend(tmp_path / "a.sqlite3", tmp_path / "b.sqlite3", replay_turns=turns)
+
+    def test_handoff_must_be_an_llmconfig(self, tmp_path):
+        from agency.llm.agllm import agllm
+
+        cfg = agconfig(
+            llmconfig(
+                provider="mock",
+                replay_db_path=str(tmp_path / "a.sqlite3"),
+                replay_handoff={"provider": "mock"},
+            )
+        )
+        with pytest.raises(TypeError, match="replay_handoff is an llmconfig, not dict"):
+            agllm.for_config(cfg)
+
+    def test_model_is_the_recorded_one_until_the_handoff(self, tmp_path):
+        replay_db = _recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE)
+        handoff_db = _recording(tmp_path / "b.sqlite3", _HANDOFF_EXCHANGE)
+        backend = _handoff_backend(replay_db, handoff_db, replay_turns=1)
+
+        assert backend.model == "recorded-model"
+        backend.dispatch({"messages": []})
+        assert backend.model == "handoff-model"
+
+    def test_context_limit_is_the_replay_configs_or_else_the_handoffs(self, tmp_path):
+        backend = _handoff_backend(
+            tmp_path / "a.sqlite3", tmp_path / "b.sqlite3", replay_turns=0, context_limit=64_000
+        )
+        assert backend.fetch_context_limit() == 64_000
+
+        backend = _handoff_backend(tmp_path / "a.sqlite3", tmp_path / "b.sqlite3", replay_turns=0)
+        backend._handoff = _FakeHandoff()
+        assert backend.fetch_context_limit() == 123_000
+
+    def test_streams_are_tagged_with_their_first_item(self, tmp_path):
+        replay_db = _recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE)
+        handoff_db = _recording(tmp_path / "b.sqlite3", _HANDOFF_EXCHANGE)
+        backend = _handoff_backend(replay_db, handoff_db, replay_turns=1)
+
+        replayed = list(backend.dispatch_stream({"messages": []}))
+        handed_off = list(backend.dispatch_stream({"messages": []}))
+
+        for items, tag, text in (
+            (replayed, {"source": "recording", "turn": 0}, _TEXT_EXCHANGE[0]["text"]),
+            (
+                handed_off,
+                {"source": "handoff", "model": "handoff-model"},
+                _HANDOFF_EXCHANGE[0]["text"],
+            ),
+        ):
+            assert items[0] == {
+                "type": "block_delta",
+                "index": 2**31 - 1,
+                "block_type": "metadata",
+                "data": {"replay": tag},
+            }
+            assert items[1]["block_type"] == "text"
+            assert "".join(i.get("text", "") for i in items[1:]) == text
+            assert items[-1]["type"] == "usage"
+
+    def test_handoff_stream_gets_on_client_and_is_closed_with_its_reader(self, tmp_path):
+        backend = _handoff_backend(tmp_path / "a.sqlite3", tmp_path / "b.sqlite3", replay_turns=0)
+        fake = _FakeHandoff(
+            stream_items=[{"type": "block_delta", "index": 0, "block_type": "text", "text": "a"}]
+            * 3
+        )
+        backend._handoff = fake
+
+        def on_client(client):
+            pass
+
+        stream = backend.dispatch_stream({"messages": []}, on_client=on_client)
+        next(stream)
+        next(stream)
+        stream.close()
+
+        assert fake.on_clients == [on_client]
+        assert fake.closed
+
+    def test_an_empty_handoff_stream_stays_empty(self, tmp_path):
+        """No tag without an item: the host must still see the empty stream as empty."""
+        backend = _handoff_backend(tmp_path / "a.sqlite3", tmp_path / "b.sqlite3", replay_turns=0)
+        backend._handoff = _FakeHandoff(stream_items=[])
+
+        assert list(backend.dispatch_stream({"messages": []})) == []
+
+    def test_a_failed_handoff_call_raises_and_consumes_nothing(self, tmp_path):
+        replay_db = _recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE)
+        backend = _handoff_backend(replay_db, tmp_path / "b.sqlite3", replay_turns=1)
+        backend.dispatch({"messages": []})
+        backend._handoff = _FakeHandoff(error=ConnectionError("provider down"))
+
+        with pytest.raises(ConnectionError, match="provider down"):
+            backend.dispatch({"messages": []})
+        backend._handoff.error = None
+        assert _replay_tags(backend.dispatch({"messages": []})["message"]["blocks"]) == [
+            {"source": "handoff", "model": "fake-handoff"}
+        ]
+
+    def test_a_tag_left_by_an_earlier_handoff_run_is_replaced(self, tmp_path):
+        """A recording made by a handoff run carries its own tags; replaying it
+        must not leave two of them on one exchange."""
+        tagged = [
+            _TEXT_EXCHANGE[0],
+            {**_TEXT_EXCHANGE[1], "data": [{"replay": {"source": "handoff", "model": "old"}}]},
+        ]
+        replay_db = _recording(tmp_path / "a.sqlite3", tagged)
+        backend = _handoff_backend(replay_db, tmp_path / "b.sqlite3", replay_turns=1)
+
+        result = backend.dispatch({"messages": []})
+        assert _replay_tags(result["message"]["blocks"]) == [{"source": "recording", "turn": 0}]
+
+    def test_concurrent_calls_replay_exactly_replay_turns(self, tmp_path):
+        replay_db = _recording(tmp_path / "a.sqlite3", *([_TEXT_EXCHANGE] * 5))
+        handoff_db = _recording(tmp_path / "b.sqlite3", *([_HANDOFF_EXCHANGE] * 20))
+        backend = _handoff_backend(replay_db, handoff_db, replay_turns=5)
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            results = list(executor.map(lambda _: backend.dispatch({"messages": []}), range(20)))
+
+        tags = [_replay_tags(r["message"]["blocks"])[0] for r in results]
+        assert sorted(t["turn"] for t in tags if t["source"] == "recording") == [0, 1, 2, 3, 4]
+        assert sum(t["source"] == "handoff" for t in tags) == 15
+
+    def test_output_cap_copies_share_the_replay_position(self, tmp_path):
+        replay_db = _recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE)
+        cfg = agconfig(
+            llmconfig(
+                provider="mock",
+                replay_db_path=str(replay_db),
+                replay_turns=1,
+                replay_handoff=llmconfig(
+                    provider="openai",
+                    model="handoff-model",
+                    base_url="http://127.0.0.1:9/v1",
+                    api_key="unused",
+                    max_completion_tokens=1000,
+                ),
+            )
+        )
+        from agency.llm.agllm import agllm
+
+        backend = agllm.for_config(cfg)
+        assert backend.output_token_cap() == 1000
+
+        raised = backend.with_output_token_cap(4000)
+        assert raised.output_token_cap() == 4000
+        assert backend.output_token_cap() == 1000
+        raised.dispatch({"messages": []})  # replays the only recorded turn...
+        assert backend.model == "handoff-model"  # ...for both of them
+
+    def test_handoff_config_is_cloned_but_never_snapshotted(self, tmp_path):
+        cfg = agconfig(
+            llmconfig(
+                provider="mock",
+                replay_db_path=str(tmp_path / "a.sqlite3"),
+                replay_turns=3,
+                replay_handoff=llmconfig(provider="anthropic", api_key="sk-secret"),
+            )
+        )
+        snapshot = cfg.safe_snapshot()["llm"]
+        assert snapshot["replay_turns"] == 3
+        assert "replay_handoff" not in snapshot
+        assert "sk-secret" not in repr(snapshot)
+
+        clone = cfg.clone()
+        clone.llm.replay_handoff.model = "changed"
+        assert cfg.llm.replay_handoff.model == ""
+
+
+class TestReplayHandoffThroughLlmHandlerServer:
+    """The handoff through a real LlmHandlerServer: the tags reach the new
+    run's own database, for both dispatch paths."""
+
+    def _server(self, tmp_path, cfg):
+        from agency.engine.host_servers.llm_handler_server import LlmHandlerServer
+        from agency.llm.usage_tracker import LlmUsageTracker
+
+        logger = _make_source_db(tmp_path / "server_data.sqlite3")
+        return LlmHandlerServer(cfg, logger, LlmUsageTracker()), logger
+
+    @staticmethod
+    def _stream(server, request):
+        handle = server.start_stream(request)
+        item = handle.first()
+        while item["type"] not in ("done", "error"):
+            item = handle.first()
+        handle._thread.join(timeout=2.0)
+        return item
+
+    def test_the_handoff_point_is_recorded_in_the_run(self, tmp_path):
+        from agency.observability.agdatalogger import read_llm_exchanges
+
+        replay_db = _recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE, _TOOL_EXCHANGE)
+        handoff_db = _recording(tmp_path / "b.sqlite3", _HANDOFF_EXCHANGE, _HANDOFF_EXCHANGE)
+        server, logger = self._server(
+            tmp_path, _handoff_config(replay_db, handoff_db, replay_turns=1)
+        )
+        request = {"messages": [{"role": "user", "blocks": [{"type": "text", "text": "go"}]}]}
+
+        streamed = [self._stream(server, request), self._stream(server, request)]
+        dispatched = server.dispatch(request)
+        logger.stop()
+
+        assert [item["type"] for item in streamed] == ["done", "done"]
+        texts = [
+            next(b for b in m["blocks"] if b["type"] == "text")["text"]
+            for m in (streamed[0]["message"], streamed[1]["message"], dispatched["message"])
+        ]
+        assert texts == [_TEXT_EXCHANGE[0]["text"]] + [_HANDOFF_EXCHANGE[0]["text"]] * 2
+
+        recorded = read_llm_exchanges(str(tmp_path / "server_data.sqlite3"), "llm_block")
+        handoff_tag = {"source": "handoff", "model": "handoff-model"}
+        assert [_replay_tags(e["response"]) for e in recorded] == [
+            [{"source": "recording", "turn": 0}],
+            [handoff_tag],
+            [handoff_tag],
+        ]
+        # The block the tag makes on a stream keeps the turn's usage, as the
+        # block of a dispatch does.
+        assert [
+            (_metadata(e["response"])["usage"], _metadata(e["response"])["stop_reason"])
+            for e in recorded
+        ] == [
+            (_TEXT_EXCHANGE[1]["usage"], "stop"),
+            (_HANDOFF_EXCHANGE[1]["usage"], "stop"),
+            (_HANDOFF_EXCHANGE[1]["usage"], "stop"),
+        ]
+
+    def test_splices_a_real_recording(self, tmp_path):
+        """Turns 0-1 of a real native-harness recording, then the same recording
+        again from turn 0 as the handoff: what the host hands on is each
+        recorded turn, in the spliced order."""
+        from agency.observability.agdatalogger import read_llm_exchanges
+
+        recording = _FIXTURES_DIR / "native" / "recording.sqlite3"
+        original = read_llm_exchanges(str(recording), "llm_block")
+        cfg = agconfig(
+            llmconfig(
+                provider="mock",
+                model="claude-sonnet-5",
+                replay_db_path=str(recording),
+                timing_mode="instant",
+                replay_turns=2,
+                replay_handoff=llmconfig(
+                    provider="mock",
+                    model="handoff-model",
+                    replay_db_path=str(recording),
+                    timing_mode="instant",
+                ),
+            )
+        )
+        server, logger = self._server(tmp_path, cfg)
+        request = {"messages": [{"role": "user", "blocks": [{"type": "text", "text": "go"}]}]}
+
+        served = [self._stream(server, request) for _ in range(4)]
+        logger.stop()
+
+        def tool_calls(blocks):
+            return [(b["name"], b["arguments"]) for b in blocks if b.get("type") == "tool_use"]
+
+        expected = [original[0], original[1], original[0], original[1]]
+        assert [tool_calls(s["message"]["blocks"]) for s in served] == [
+            tool_calls(e["response"]) for e in expected
+        ]
+        recorded = read_llm_exchanges(str(tmp_path / "server_data.sqlite3"), "llm_block")
+        assert [_replay_tags(e["response"])[0]["source"] for e in recorded] == [
+            "recording",
+            "recording",
+            "handoff",
+            "handoff",
+        ]
