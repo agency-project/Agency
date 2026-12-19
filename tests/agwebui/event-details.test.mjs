@@ -181,6 +181,15 @@ test('only complete, valid JSON objects and arrays are treated as JSON',()=>{
   for(const text of ['plain output','{"cut": "off','{not: json}','[1,2','42','"a string"','true','','Exit 1 · {"a":1}',null,undefined,{a:1},7])assert.equal(prettyJson(text),null);
   assert.equal(prettyJson('['+'1,'.repeat(100001)+'1]'),null);
 });
+test('model calls break input tokens into cache read, cache write and uncached parts when reported',()=>{
+  const cached=eventMeasurements({kind:'model',start:0,duration:1,tokens:16082,cache_read_tokens:16000,cache_write_tokens:78,uncached_tokens:4,output_tokens:9});
+  assert.deepEqual(cached.rows.filter(row=>row.unit==='tokens').map(row=>[row.key,row.value]),[['tokens',16082],['cache_read_tokens',16000],['cache_write_tokens',78],['uncached_tokens',4],['output_tokens',9]]);
+  assert.match(cached.rows.find(row=>row.key==='cache_read_tokens').note,/Part of the input tokens/);
+  const unreported=eventMeasurements({kind:'model',start:0,duration:1,tokens:29891,cache_read_tokens:null,cache_write_tokens:null,uncached_tokens:null,output_tokens:112});
+  assert.deepEqual(unreported.rows.filter(row=>row.unit==='tokens').map(row=>row.key),['tokens','output_tokens']);
+  const tool=eventMeasurements({kind:'tool',start:0,duration:1,cache_read_tokens:5});
+  assert(!tool.rows.some(row=>row.key==='cache_read_tokens'));
+});
 test('JSON highlighting classifies tokens and escapes everything, including clipped strings',()=>{
   const html=highlightJson('{\n  "key": "va<l>ue",\n  "n": -1.5e3,\n  "ok": true,\n  "none": null\n}');
   assert.match(html,/<span class="json-key">&quot;key&quot;:<\/span> <span class="json-string">&quot;va&lt;l&gt;ue&quot;<\/span>/);

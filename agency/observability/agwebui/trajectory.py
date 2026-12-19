@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import measurement
 from .investigator import classify, object_value
-from ...native_harness.usage import reported_prompt_tokens
+from ...native_harness.usage import PER_CALL_PROMPT_FIELDS, per_call_prompt_fields
 
 EVENT_TYPES = (
     "resource_sample",
@@ -394,7 +394,7 @@ class Trajectory:
                 "outcome": "unknown" if ending else "running",
                 "timing": "host_event_boundary",
                 "source": event.get("source", "canonical_event"),
-                "tokens": None,
+                **dict.fromkeys(PER_CALL_PROMPT_FIELDS),
                 "output_tokens": None,
                 "files": [],
                 "artifacts": [],
@@ -500,7 +500,8 @@ class Trajectory:
             action["end_ts"] = timestamp
             action["duration"] = max(0, timestamp - self.origin - action["start"])
             action["outcome"] = tool_outcome(payload)
-            action["tokens"] = payload.get("tokens") if kind == "model" else None
+            for field in PER_CALL_PROMPT_FIELDS:
+                action[field] = payload.get(field) if kind == "model" else None
             action["output_tokens"] = payload.get("output_tokens") if kind == "model" else None
             action["context"] = payload.get("context")
             if kind == "model" and payload.get("model_response") is not None:
@@ -1433,7 +1434,7 @@ class LiveSource:
             else "cancelled"
             if kind == "llm_stream_cancelled"
             else "success",
-            "tokens": reported_prompt_tokens(metadata.get("usage")),
+            **per_call_prompt_fields(metadata.get("usage")),
             "output_tokens": metadata.get("usage", {}).get("completion_tokens"),
             "tool_call_ids": [
                 b["id"] for b in chains["response"] if b.get("type") == "tool_use" and b.get("id")
@@ -1650,7 +1651,7 @@ def replay_events(run):
                         **common,
                         "result": action["result"],
                         "outcome": action["outcome"],
-                        "tokens": action.get("tokens"),
+                        **{field: action.get(field) for field in PER_CALL_PROMPT_FIELDS},
                         "output_tokens": action.get("output_tokens"),
                         "tool_call_ids": action.get("tool_call_ids", []),
                         "model_response": action.get("model_response"),

@@ -44,12 +44,17 @@ nearest rank over completed calls with known boundaries and show sample counts.
 Sparse P95 estimates are labeled. Aggregate durations can overlap; wall coverage
 is the union of measured intervals. Unclassified time is not called idle time.
 
-Token values retain provider reporting semantics. A partial sum includes only
-reported usage and shows reporting coverage; absent usage is unavailable.
-Client output throughput divides reported output tokens by corresponding E2E
-intervals; it is not server decode throughput. Current normalized actions do
-not expose reliable first-token/chunk timestamps, cache accounting, retries,
-prices, prefill or decode timing, so these are explicitly unavailable.
+Input tokens are the whole prompt for every backend, cached parts included.
+Anthropic and Bedrock report only the uncached part as input, with cache reads
+and writes beside it; Agency adds them back (agency/native_harness/usage.py).
+Each model call also shows its cache read, cache write and uncached input
+tokens when the backend reports cache counts; when it reports none, they are
+unavailable, not zero. A partial sum includes only reported usage and shows
+reporting coverage; absent usage is unavailable. Client output throughput
+divides reported output tokens by corresponding E2E intervals; it is not server
+decode throughput. Current normalized actions do not expose reliable
+first-token/chunk timestamps, retries, prices, prefill or decode timing, so
+these are explicitly unavailable.
 
 Tool errors follow existing projection semantics, including structured nonzero
 exit codes and isError. They are not described as infrastructure failures.
