@@ -14,7 +14,7 @@ dependencies = [
     "podman>=5.8.0",
     "fastapi>=0.100.0",
     "uvicorn[standard]>=0.20.0",
-    "pyseccomp",
+    "pyseccomp; sys_platform == 'linux'",
     "pyte>=0.8.2",
     "mcp",
     # Profiling (agprof) is a core dependency, not an opt-in extra: any

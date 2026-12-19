@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import socket
 import threading
 import uuid
@@ -997,9 +998,9 @@ def test_host_syscall_policy_short_circuits_unhooked_syscalls_by_default():
     "return_value, expected_error",
     [
         (0, None),
-        (-111, "ECONNREFUSED"),
-        (-101, "ENETUNREACH"),
-        (-115, None),  # a non-blocking connect that has started is not a failure
+        (-errno.ECONNREFUSED, "ECONNREFUSED"),
+        (-errno.ENETUNREACH, "ENETUNREACH"),
+        (-errno.EINPROGRESS, None),  # a non-blocking connect that has started is not a failure
         (None, None),
         (-99999, None),  # not an errno: nothing to name
     ],
@@ -1054,12 +1055,14 @@ def test_background_completion_is_sent_only_after_its_admission_was_recorded():
 
     policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
     call_id = policy.check(None, SimpleNamespace(syscall="connect"))[2]
-    policy.check_completion(None, call_id, -111)  # reported while the admission is still running
+    policy.check_completion(
+        None, call_id, -errno.ECONNREFUSED
+    )  # reported while the admission is still running
     assert order == []
 
     release_admission.set()
     assert completed.wait(timeout=5)
-    assert order == ["admitted", ("completed", -111, "ECONNREFUSED")]
+    assert order == ["admitted", ("completed", -errno.ECONNREFUSED, "ECONNREFUSED")]
 
 
 def test_background_completion_is_dropped_when_its_admission_was_never_recorded(monkeypatch):
@@ -1605,12 +1608,13 @@ def test_shutdown_daemon_client_method_returns_false_when_the_daemon_is_gone(tmp
     assert client.shutdown_daemon() is False
 
 
-def test_interaction_server_socket_is_group_and_world_writable_after_start(tmp_path):
+def test_interaction_server_socket_is_group_and_world_writable_after_start():
     """The chmod after start is what lets the ENGINE connect to a daemon-bound
     socket when the daemon runs under a per-agent uid (connect permission on a
     Unix socket is write permission on the inode). Uses a real uvicorn bind:
     the mode is a property of the bind, not of the app."""
     import stat
+    import tempfile
     import threading
     import time
 
@@ -1619,19 +1623,151 @@ def test_interaction_server_socket_is_group_and_world_writable_after_start(tmp_p
     from agency.harness.servers.harness_interaction_server import HarnessInteractionServer
     from agency.utils.serialized_server_construction import build_uvicorn_config
 
-    uds = tmp_path / "daemon.sock"
-    server = HarnessInteractionServer(str(uds), lambda request: None)
-    uv = uvicorn.Server(build_uvicorn_config(server.build_app(), uds=str(uds), log_level="error"))
-    thread = threading.Thread(target=uv.run, daemon=True)
-    thread.start()
-    try:
-        deadline = time.monotonic() + 10
-        while not uv.started and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert uv.started
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ag-sock-") as sock_dir:
+        uds = Path(sock_dir) / "daemon.sock"
+        server = HarnessInteractionServer(str(uds), lambda request: None)
+        uv = uvicorn.Server(
+            build_uvicorn_config(server.build_app(), uds=str(uds), log_level="error")
+        )
+        thread = threading.Thread(target=uv.run, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not uv.started and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert uv.started
 
-        assert stat.S_IMODE(uds.stat().st_mode) & 0o666 == 0o666
+            assert stat.S_IMODE(uds.stat().st_mode) & 0o666 == 0o666
+        finally:
+            server.stop()
+            thread.join(timeout=5)
+        assert not uds.exists()  # stop() unlinks it
+
+
+def test_unsupervised_imports_do_not_require_pyseccomp_or_ptrace():
+    import subprocess
+    import sys
+
+    probe = """
+import importlib.abc
+import sys
+
+class BlockPtraceAndSeccomp(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "pyseccomp" or fullname.startswith("agency.harness.ptrace"):
+            raise ImportError(f"blocked in test: {fullname}")
+        return None
+
+sys.meta_path.insert(0, BlockPtraceAndSeccomp())
+
+import agency.harness.daemon
+import agency.harness._native_hooks
+import agency.harness.adapters.pty.cli_mode
+import agency.interactive.entry
+"""
+    run = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+
+
+def test_unsupervised_daemon_control_rejects_pause_resume_cpu_affinity_but_allows_cancel(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from agency.configs.agconfig import agentconfig, ptraceconfig
+    from agency.harness.servers.harness_interaction_server import HarnessInteractionServer
+
+    cfg = agconfig(agentconfig(cli_mode=True), ptraceconfig(enabled=False, time_control=False))
+    manager = HarnessManager(
+        str(tmp_path / "sandbox.sock"),
+        str(tmp_path / "host.sock"),
+        "agent-1",
+        "claude_code",
+        agconfig=cfg,
+        harness_api_port=0,
+    )
+    calls = []
+    manager._current_request_id = "req-1"
+    manager._current_control_handle = SimpleNamespace(
+        terminate=lambda: calls.append("terminate"),
+        kill=lambda: calls.append("kill"),
+        _control_snapshot=lambda: {"local_state": "exited"},
+    )
+    server = HarnessInteractionServer(
+        "/unused",
+        lambda _: None,
+        control_handler=manager.control,
+        observation_handler=manager._control_observation,
+    )
+    with TestClient(server.build_app()) as client:
+        for path in ("/control/pause", "/control/resume"):
+            resp = client.post(path)
+            assert resp.status_code == 501
+            assert "unavailable" in resp.json()["error"]
+        aff = client.post("/control/cpu_affinity", json={"cpus": [0]})
+        assert aff.status_code == 501
+        assert "CPU pinning" in aff.json()["error"]
+        cancel = client.post("/control/cancel", json={"request_id": "req-1", "force": False})
+        assert cancel.status_code == 200
+        assert calls == ["terminate"]
+
+
+def test_interaction_client_raises_not_implemented_on_501():
+    import httpx
+
+    client = HarnessInteractionClient("/unused")
+    client._client.close()
+    client._client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(501, json={"error": "unsupported in this mode"})
+        ),
+        base_url="http://local",
+    )
+    try:
+        with pytest.raises(NotImplementedError, match="unsupported in this mode"):
+            client.pause_harness()
+        with pytest.raises(NotImplementedError, match="unsupported in this mode"):
+            client.set_cpu_affinity([0])
     finally:
-        server.stop()
-        thread.join(timeout=5)
-    assert not uds.exists()  # stop() unlinks it
+        client.close()
+
+
+def test_unsupervised_daemon_rejects_syscall_hooks():
+    from agency.configs.agconfig import agentconfig, ptraceconfig
+
+    manager = HarnessManager.__new__(HarnessManager)
+    manager._agconfig = agconfig(
+        agentconfig(cli_mode=True), ptraceconfig(enabled=False, time_control=False)
+    )
+    manager._unsupervised = True
+    manager._current_attempt_token = "attempt-one"
+    request = HarnessAttemptRequest(
+        prompt=PromptPayload("", ""),
+        harness="claude_code",
+        attempt_token="attempt-one",
+        syscall_hooked_names=["execve"],
+    )
+    result = manager._run_adapter_request(request)
+    assert result.ok is False
+    assert "syscall_hooks" in result.error_message
+
+
+def test_interaction_server_health_tolerates_missing_proc_self_stat(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from agency.harness.servers import harness_interaction_server as srv_mod
+    from agency.harness.servers.harness_interaction_server import HarnessInteractionServer
+
+    orig_read_text = srv_mod.Path.read_text
+
+    def fake_read_text(self, *args, **kwargs):
+        if str(self) == "/proc/self/stat":
+            raise FileNotFoundError("no /proc on macOS")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(srv_mod.Path, "read_text", fake_read_text)
+    server = HarnessInteractionServer("/unused", lambda _: None)
+    with TestClient(server.build_app()) as client:
+        resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"ready": True}
+    assert "X-Agency-Daemon-Pid" in resp.headers
+    assert "X-Agency-Daemon-Start-Ticks" not in resp.headers
