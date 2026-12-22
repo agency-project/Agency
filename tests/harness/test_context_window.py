@@ -43,7 +43,11 @@ from agency.harness.adapters.openai_chat_completions import _forward_usage
 from agency.harness.adapters.pty.driver import driver_for
 from agency.llm.agllm import agllm
 from agency.native_harness import compaction
-from agency.native_harness.usage import prompt_tokens
+from agency.native_harness.usage import (
+    PER_CALL_PROMPT_FIELDS,
+    per_call_prompt_fields,
+    prompt_tokens,
+)
 
 # One prompt of 190,000 tokens: 185,000 read from the cache, 2,000 written to
 # it, 3,000 neither; 500 output tokens.
@@ -143,6 +147,57 @@ def test_prompt_tokens_is_the_whole_prompt_for_every_backend(backend):
     usage = BACKEND_USAGE[backend]()
     assert prompt_tokens(usage) == (PROMPT, CACHE_READ, CACHE_WRITE)
     assert prompt_tokens(usage).uncached == UNCACHED
+    # The stored field itself is the whole (billed) prompt, whichever provider:
+    # the dashboard and the per-call delta read it.
+    assert usage["prompt_tokens"] == PROMPT
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        # Claude, recorded before the backends normalized prompt_tokens.
+        {
+            "prompt_tokens": UNCACHED,
+            "input_tokens": UNCACHED,
+            "cache_read_input_tokens": CACHE_READ,
+            "cache_creation_input_tokens": CACHE_WRITE,
+            "cache_read_tokens": CACHE_READ,
+            "cache_write_tokens": CACHE_WRITE,
+        },
+        # Kimi: input_tokens already whole, cache counts parts of it.
+        {
+            "input_tokens": PROMPT,
+            "cache_read_tokens": CACHE_READ,
+            "cache_write_tokens": CACHE_WRITE,
+        },
+    ],
+    ids=["claude-recorded-before-fix", "kimi"],
+)
+def test_prompt_tokens_reads_other_usage_shapes(usage):
+    assert prompt_tokens(usage) == (PROMPT, CACHE_READ, CACHE_WRITE)
+
+
+@pytest.mark.parametrize(
+    "usage,expected",
+    [
+        (
+            {
+                "input_tokens": 4,
+                "cache_read_input_tokens": 16000,
+                "cache_creation_input_tokens": 78,
+            },
+            (16082, 16000, 78, 4),
+        ),
+        ({"prompt_tokens": 9880, "cached_tokens": 9536}, (9880, 9536, 0, 344)),
+        ({"prompt_tokens": 29891, "completion_tokens": 112}, (29891, None, None, None)),
+        ({"completion_tokens": 3}, (None, None, None, None)),
+        (None, (None, None, None, None)),
+    ],
+    ids=["anthropic", "openai", "cache-unreported", "no-prompt-count", "no-usage"],
+)
+def test_per_call_prompt_fields_leave_unreported_cache_counts_none(usage, expected):
+    fields = per_call_prompt_fields(usage)
+    assert tuple(fields[key] for key in PER_CALL_PROMPT_FIELDS) == expected
 
 
 # -- What each harness counts, from what its adapter forwards ----------------

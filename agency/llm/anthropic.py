@@ -12,6 +12,7 @@ import httpx
 from . import portable_content, prompt_cache
 from .agllm import agllm
 from .openai_responses import ENCRYPTED_REASONING_TAG
+from ..native_harness.usage import normalize_prompt_usage
 
 try:
     import anthropic as _anthropic_sdk
@@ -199,9 +200,9 @@ def _serialize_anthropic_usage(usage) -> dict:
     output_tokens = dumped.get("output_tokens") or 0
     dumped["prompt_tokens"] = input_tokens
     dumped["completion_tokens"] = output_tokens
-    dumped["total_tokens"] = input_tokens + output_tokens
-    dumped["cache_read_tokens"] = dumped.get("cache_read_input_tokens") or 0
-    dumped["cache_write_tokens"] = dumped.get("cache_creation_input_tokens") or 0
+    # Anthropic's input_tokens excludes cache reads/writes; the prompt is all three.
+    normalize_prompt_usage(dumped)
+    dumped["total_tokens"] = dumped["prompt_tokens"] + output_tokens
     return dumped
 
 
@@ -1153,9 +1154,8 @@ class _AnthropicBackend(agllm):
         usage_dict = dict(usage_acc)
         usage_dict["prompt_tokens"] = input_tokens
         usage_dict["completion_tokens"] = output_tokens
-        usage_dict["total_tokens"] = input_tokens + output_tokens
-        usage_dict["cache_read_tokens"] = usage_acc.get("cache_read_input_tokens") or 0
-        usage_dict["cache_write_tokens"] = usage_acc.get("cache_creation_input_tokens") or 0
+        normalize_prompt_usage(usage_dict)
+        usage_dict["total_tokens"] = usage_dict["prompt_tokens"] + output_tokens
         # The metadata block is a plain block_delta -- like any other unknown
         # native block, it flows through the host server's generic block
         # accumulator with no dedicated handling required there. All

@@ -222,8 +222,9 @@ export function eventMeasurements(action,run={}) {
   if(!startUnavailable&&finite(action.execution_duration)&&action.execution_duration>=0)rows.push({key:'active',label:'Interval excluding recorded pauses',value:action.execution_duration,unit:'s',scope:'This call',provenance:`calculated from ${provenance} boundaries and pause intervals`,interval:start==null?null:[start,end],note:'Local pause intervals do not establish remote operation suspension.'});
   const intervalMetrics={cpu_ms:'Thread CPU',runqueue_ms:'Runqueue',blocked_ms:'Blocked'};
   for(const [key,label] of Object.entries(intervalMetrics))if(finite(action.metadata?.[key]))rows.push({key,label,value:action.metadata[key],unit:'ms',scope:'Recorded operation interval',provenance,interval:start==null?null:[start,end],note:'Recorded interval metric; overlapping spans are not exclusive work.'});
-  if(modelCall(action))for(const [key,label] of [['tokens','Input tokens'],['output_tokens','Output tokens']])if(finite(action[key])&&action[key]>=0)rows.push({key,label,value:action[key],unit:'tokens',scope:'This model request',provenance,interval:start==null?null:[start,end],note:'Reported usage; absent usage is unavailable.'});
-  const samples=[];
+  const usageNote='Reported usage; absent usage is unavailable.',cacheNote='Part of the input tokens; absent when the backend reported no cache counts.';
+  const usageRows=[['tokens','Input tokens',usageNote],['cache_read_tokens','Cache read tokens',cacheNote],['cache_write_tokens','Cache write tokens',cacheNote],['uncached_tokens','Uncached input tokens',cacheNote],['output_tokens','Output tokens',usageNote]];
+  if(modelCall(action))for(const [key,label,note] of usageRows)if(finite(action[key])&&action[key]>=0)rows.push({key,label,value:action[key],unit:'tokens',scope:'This model request',provenance,interval:start==null?null:[start,end],note});  const samples=[];
   if(start!=null)for(const [name,points] of Object.entries(run.counters||{})){
     let nearest=null;
     // Never substitute a later, current host sample for a completed call.
