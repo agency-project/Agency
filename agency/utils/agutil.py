@@ -214,11 +214,11 @@ def _b36_suffix(n: int, width: int = 4) -> str:
     return "".join(reversed(digits))
 
 
-# sizeof(struct sockaddr_un.sun_path) on Linux -- a kernel ABI constant,
-# NOT a filesystem limit (PATH_MAX is 4096), so a socket path can be a
-# perfectly legal *file* path and still be unbindable as a *socket*. The
-# usable length is one less: the path is NUL-terminated inside the array.
-UDS_SUN_PATH_MAX = 108
+# sizeof(struct sockaddr_un.sun_path) -- 108 on Linux, 104 on macOS/BSD.
+# It is a kernel ABI constant, NOT a filesystem limit (PATH_MAX is 4096), so a
+# socket path can be a perfectly legal *file* path and still be unbindable as a
+# *socket*. The usable length is one less: the path is NUL-terminated inside the array.
+UDS_SUN_PATH_MAX = 104 if sys.platform == "darwin" else 108
 
 # Records which process owns a per-run directory, so a later run can prove
 # the owner is dead before removing it -- the directory-level counterpart to

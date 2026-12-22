@@ -7,10 +7,16 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
+from agency.agpolicy import agpolicy
+from agency.configs.agconfig import agconfig, agentconfig, ptraceconfig
 from agency.harness._native_hooks import (
     decision_to_hook_response,
     hook_payload_to_syscallevent,
     resolve_mediation_mode,
+    resolve_supervision_mode,
+    supervision_request,
 )
 
 
@@ -77,3 +83,88 @@ def test_decision_to_hook_response_deny():
     resp = decision_to_hook_response((False, "nope"))
     assert resp["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert resp["hookSpecificOutput"]["permissionDecisionReason"] == "nope"
+
+
+@pytest.mark.parametrize(
+    ("enabled", "expected"),
+    [(True, "ptrace"), (False, "native_hooks"), ("auto", "auto")],
+)
+def test_supervision_request_accepts_valid_values(enabled, expected):
+    assert supervision_request(enabled) == expected
+
+
+@pytest.mark.parametrize("bad", [1, 0, None, "yes", "true", "false", ""])
+def test_supervision_request_rejects_invalid_values(bad):
+    with pytest.raises(ValueError, match="ptrace.enabled"):
+        supervision_request(bad)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "ptrace_ok", "expected"),
+    [
+        (True, True, "ptrace"),
+        (False, True, "native_hooks"),
+        (False, False, "native_hooks"),
+        ("auto", True, "ptrace"),
+        ("auto", False, "native_hooks"),
+    ],
+)
+def test_resolve_supervision_mode_matrix(enabled, ptrace_ok, expected):
+    cfg = agconfig(
+        agentconfig(cli_mode=True),
+        ptraceconfig(enabled=enabled, time_control=False),
+    )
+    with patch("agency.harness.ptrace.supervisor.ptrace_available", return_value=ptrace_ok):
+        assert resolve_supervision_mode(cfg, check_ptrace_available=True) == expected
+
+
+def test_resolve_supervision_mode_fails_when_ptrace_requested_and_unavailable():
+    cfg = agconfig(agentconfig(cli_mode=True), ptraceconfig(enabled=True, time_control=False))
+    with patch("agency.harness.ptrace.supervisor.ptrace_available", return_value=False):
+        with pytest.raises(RuntimeError, match="--ptrace.enabled=false"):
+            resolve_supervision_mode(cfg, check_ptrace_available=True)
+
+
+@pytest.mark.parametrize("enabled", [False, "auto"])
+def test_resolve_supervision_mode_rejects_non_cli_unsupervised(enabled):
+    cfg = agconfig(agentconfig(cli_mode=False), ptraceconfig(enabled=enabled, time_control=False))
+    with patch("agency.harness.ptrace.supervisor.ptrace_available", return_value=False):
+        with pytest.raises(ValueError, match="interactive CLI mode"):
+            resolve_supervision_mode(cfg)
+
+
+def test_resolve_supervision_mode_rejects_syscall_hooks_when_unsupervised():
+    cfg = agconfig(agentconfig(cli_mode=True), ptraceconfig(enabled=False, time_control=False))
+    policy = agpolicy(syscall_hooks={"execve": lambda _ev: True})
+    with pytest.raises(ValueError, match="syscall_hooks"):
+        resolve_supervision_mode(cfg, policy)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("file_access", True),
+        ("time_control", True),
+        ("time_realtime", True),
+        ("cpu_pinning", True),
+        ("profiler", "perf"),
+    ],
+)
+def test_resolve_supervision_mode_rejects_ptrace_only_features_when_unsupervised(field, value):
+    options = {"enabled": False, "time_control": False, field: value}
+    cfg = agconfig(agentconfig(cli_mode=True), ptraceconfig(**options))
+    with pytest.raises(ValueError, match=f"ptrace.{field}"):
+        resolve_supervision_mode(cfg)
+
+
+def test_ptrace_probe_rejects_non_linux_and_missing_pyseccomp(monkeypatch):
+    import sys
+    from agency.harness.ptrace import supervisor
+
+    monkeypatch.setattr(supervisor.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert supervisor._probe_ptrace_available() is False
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(supervisor.importlib.util, "find_spec", lambda _name: None)
+    assert supervisor._probe_ptrace_available() is False
