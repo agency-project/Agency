@@ -277,6 +277,10 @@ _CREDENTIAL_HEADERS = frozenset(
         "content-length",
         "transfer-encoding",
         "connection",
+        # The relayed error body is the decoded, re-serialized JSON: the
+        # upstream content-encoding no longer describes it, and copying it
+        # makes the harness fail to decompress (or show garbage).
+        "content-encoding",
     }
 )
 

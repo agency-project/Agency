@@ -1193,6 +1193,8 @@ def test_provider_retry_headers_are_preserved_without_secret_headers():
             "request-id": "req_fixture",
             "set-cookie": "secret",
             "authorization": "secret",
+            # The relayed body is re-serialized JSON, no longer gzip-encoded.
+            "Content-Encoding": "gzip",
         }
     )
     fields = mod._provider_error_fields(error)
