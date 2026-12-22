@@ -503,11 +503,14 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None,
             else:
                 result["content"] = content
             if result_block:
-                # Every other field of the result block rides on the wire
-                # block: error flags and future fields alike.
-                for key, value in result_block.items():
-                    if key not in ("type", "index", "text", "tool_call_id", "raw_content"):
-                        result[key] = value
+                # Anthropic's tool_result content block is a closed schema
+                # (type/tool_use_id/content/is_error/cache_control), like
+                # tool_use above: a field carried from another dialect (e.g.
+                # Codex's responses_item_id) is a real 400 ("Extra inputs are
+                # not permitted") -- it stays recorded on the block, never sent.
+                for key in ("is_error", "cache_control"):
+                    if key in result_block:
+                        result[key] = copy.deepcopy(result_block[key])
             prev_content = out[-1]["content"] if out and out[-1]["role"] == "user" else None
             if isinstance(prev_content, list):
                 prev_content.append(result)
