@@ -1017,3 +1017,32 @@ def test_stream_carries_upstream_call_ids_and_attaches_them_to_a_failure():
     with pytest.raises(StreamInterruptedError) as raised:
         list(backend.dispatch_stream({"messages": []}))
     assert raised.value.response_ids == ids
+
+
+def test_joined_signatures_are_replayed_as_separate_reasoning_items():
+    # Chat Completions harness adapters (native.py, openai_chat_completions.py)
+    # fold every thinking block of a turn into one reasoning_signature string.
+    # Replaying that string as one encrypted_content is a 400 ("could not be
+    # decrypted or parsed"), so each tagged piece must become its own item.
+    messages = [
+        {
+            "role": "assistant",
+            "blocks": [
+                {
+                    "type": "thinking",
+                    "index": 0,
+                    "text": "plan",
+                    "signature": _tagged("enc-1") + _tagged("enc-2"),
+                },
+            ],
+        }
+    ]
+    kwargs = _backend()._format_context_agency_to_backend({"messages": messages})
+    assert kwargs["input"] == [
+        {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "plan"}],
+            "encrypted_content": "enc-1",
+        },
+        {"type": "reasoning", "summary": [], "encrypted_content": "enc-2"},
+    ]

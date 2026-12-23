@@ -80,21 +80,38 @@ def _text_of(blocks: "list[dict]") -> str:
 # ---------------------------------------------------------------------------
 
 
-def _thinking_block_to_reasoning_item(block: dict) -> dict:
+def _reasoning_items_from_agency(block: dict) -> "list[dict]":
     # No "id" (the block's responses_item_id stays unused too): with
     # store=False the API checks encrypted_content against the
     # id when one is given, and a mismatched one is a 400 ("Encrypted content
     # item_id did not match"). Harness adapters mint their own reasoning ids
     # (codex.py sends Codex "rs_<uuid>"), so the only safe choice is to omit
     # it -- which the API accepts.
-    summary = [{"type": "summary_text", "text": block["text"]}] if block.get("text") else []
-    encrypted_content = block["signature"][len(ENCRYPTED_REASONING_TAG) :]
-    return {
-        **(block.get("responses_item_fields") or {}),
-        "type": "reasoning",
-        "summary": summary,
-        "encrypted_content": encrypted_content,
-    }
+    #
+    # One thinking block can carry several reasoning items' state: harness
+    # adapters that speak Chat Completions (native.py,
+    # openai_chat_completions.py) fold every thinking block of a turn into one
+    # message and join the signatures. Each piece still starts with
+    # ENCRYPTED_REASONING_TAG, so split on it and replay one reasoning item per
+    # piece. Sending the joined string as one encrypted_content is a 400
+    # ("could not be decrypted or parsed").
+    pieces = [p for p in block["signature"].split(ENCRYPTED_REASONING_TAG) if p]
+    items = []
+    for i, encrypted_content in enumerate(pieces):
+        summary = (
+            [{"type": "summary_text", "text": block["text"]}]
+            if (i == 0 and block.get("text"))
+            else []
+        )
+        items.append(
+            {
+                **((block.get("responses_item_fields") or {}) if i == 0 else {}),
+                "type": "reasoning",
+                "summary": summary,
+                "encrypted_content": encrypted_content,
+            }
+        )
+    return items
 
 
 def _signature_from_encrypted_content(encrypted_content: "str | None") -> str:
@@ -156,7 +173,7 @@ def _assistant_blocks_to_responses_items(blocks: "list[dict]") -> "list[dict]":
             # with none -- can't be verified under store=False and is
             # dropped; the conversation's text and tool calls are kept.
             if (block.get("signature") or "").startswith(ENCRYPTED_REASONING_TAG):
-                items.append(_thinking_block_to_reasoning_item(block))
+                items.extend(_reasoning_items_from_agency(block))
             elif block.get("signature"):
                 _warn_once(
                     ("responses_drops_foreign_reasoning",),
