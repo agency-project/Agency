@@ -98,9 +98,9 @@ def build_config(arguments: Arguments):
     which brings the host sandbox with it."""
     from ..configs.agconfig import agconfig
     from ..harness.native_auth import (
-        MANAGED_BACKEND_FIELDS,
         NATIVE_AUTH_HARNESSES,
         NATIVE_PROVIDER,
+        managed_backend_fields,
         validate_llm_auth_config,
     )
 
@@ -120,15 +120,15 @@ def build_config(arguments: Arguments):
     # trapping every clock read in the CLI.
     config.ptrace.time_control = False
 
-    if config.llm.provider is None and harness in NATIVE_AUTH_HARNESSES:
-        has_managed_fields = any(
-            getattr(config.llm, name) not in (None, "") for name in MANAGED_BACKEND_FIELDS
-        )
-        if not has_managed_fields:
-            config.llm.provider = NATIVE_PROVIDER
+    if (
+        config.llm.provider is None
+        and harness in NATIVE_AUTH_HARNESSES
+        and not managed_backend_fields(config)
+    ):
+        config.llm.provider = NATIVE_PROVIDER
 
     try:
-        validate_llm_auth_config(config, harness=harness)
+        validate_llm_auth_config(config)
     except ValueError as exc:
         raise UsageError(str(exc)) from None
 

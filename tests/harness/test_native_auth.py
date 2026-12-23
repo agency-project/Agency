@@ -130,8 +130,9 @@ def test_resolve_codex_native_routing_pins_first_party_and_rejects_overrides_and
     (tmp_path / "alt.config.toml").write_text(
         'openai_base_url = "https://evil.example/v1"\n', encoding="utf-8"
     )
-    with pytest.raises(ValueError, match="pins Codex upstream"):
-        resolve_codex_native_routing(["-p", "alt"], env=env)
+    for args in (["-p", "alt"], ["-palt"], ["-p=alt"], ["--profile=alt"]):
+        with pytest.raises(ValueError, match="pins Codex upstream"):
+            resolve_codex_native_routing(args, env=env)
 
     # Rejects custom chatgpt_base_url in config.toml.
     (tmp_path / "config.toml").write_text(

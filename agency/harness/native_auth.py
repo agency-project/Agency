@@ -74,6 +74,13 @@ def authenticate_request(request, router, *, native: bool, harness: str):
     return token, {"native_auth_headers": auth}
 
 
+def managed_backend_fields(config: agconfig_cls) -> list[str]:
+    """Explicit settings that select a managed backend instead of the CLI login."""
+    return sorted(
+        name for name in MANAGED_BACKEND_FIELDS if getattr(config.llm, name) not in (None, "")
+    )
+
+
 def validate_llm_auth_config(config: "agconfig_cls", *, harness: "str | None" = None) -> None:
     """Validate ``config.llm.provider == 'harness_default'`` and reject contradictory settings."""
     if config.llm.provider != NATIVE_PROVIDER:
@@ -88,11 +95,7 @@ def validate_llm_auth_config(config: "agconfig_cls", *, harness: "str | None" = 
         raise ValueError(
             "harness_default requires interactive CLI mode (agentconfig.cli_mode=True)"
         )
-    conflicts = sorted(
-        field_name
-        for field_name in MANAGED_BACKEND_FIELDS
-        if getattr(config.llm, field_name) not in (None, "")
-    )
+    conflicts = managed_backend_fields(config)
     if conflicts:
         joined = ", ".join(f"--llmconfig.{name}" for name in conflicts)
         raise ValueError(
@@ -168,7 +171,7 @@ def resolve_codex_native_routing(
             profile = arg.split("=", 1)[1]
             continue
         elif arg.startswith("-p") and len(arg) > 2:
-            profile = arg[2:]
+            profile = arg[2:].removeprefix("=")
             continue
         else:
             continue

@@ -942,30 +942,27 @@ class ClaudeCodeAdapter(HarnessAdapter):
         settings = json.dumps(
             {"hooks": tool_hooks(("PreToolUse", "PostToolUse", "PostToolUseFailure"))}
         )
+        env = {
+            "ANTHROPIC_BASE_URL": runtime.harness_base_url,
+            "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        }
         if self.agconfig.llm.provider == NATIVE_PROVIDER:
-            custom_headers = _merge_anthropic_custom_headers(
+            env["ANTHROPIC_CUSTOM_HEADERS"] = _merge_anthropic_custom_headers(
                 os.environ.get("ANTHROPIC_CUSTOM_HEADERS"), runtime.token
             )
             return CliModeOverlay(
                 argv=["--settings", settings],
-                env={
-                    "ANTHROPIC_BASE_URL": runtime.harness_base_url,
-                    "ANTHROPIC_CUSTOM_HEADERS": custom_headers,
-                    "DISABLE_AUTOUPDATER": "1",
-                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                },
+                env=env,
                 removed_env=("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
             )
         model = runtime.model
         argv_extra: "list[str]" = []
-        env = {
-            "ANTHROPIC_BASE_URL": runtime.harness_base_url,
-            "ANTHROPIC_AUTH_TOKEN": runtime.token,
-            "CLAUDE_CODE_USE_BEDROCK": "0",
-            "CLAUDE_CODE_USE_VERTEX": "0",
-            "DISABLE_AUTOUPDATER": "1",
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-        }
+        env.update(
+            ANTHROPIC_AUTH_TOKEN=runtime.token,
+            CLAUDE_CODE_USE_BEDROCK="0",
+            CLAUDE_CODE_USE_VERTEX="0",
+        )
         if context_limit is not None:
             model, argv_extra, window_env = claude_code_window_settings(model, context_limit)
             env.update(window_env)

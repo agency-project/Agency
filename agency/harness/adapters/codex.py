@@ -809,28 +809,24 @@ class CodexAdapter(HarnessAdapter):
         """
         from .pty.cli_mode import CliModeOverlay, permission_hook_command
 
-        if self.agconfig.llm.provider == NATIVE_PROVIDER:
-            provider = f"model_providers.{CODEX_NATIVE_PROVIDER_NAME}"
-            settings: "list[tuple[str, object]]" = [
-                ("model_provider", CODEX_NATIVE_PROVIDER_NAME),
-                (f"{provider}.name", "Agency Native"),
-                (f"{provider}.base_url", f"{runtime.harness_base_url}/v1"),
-                (f"{provider}.wire_api", "responses"),
-                (f"{provider}.requires_openai_auth", True),
-                (f"{provider}.supports_websockets", False),
-            ]
+        native = self.agconfig.llm.provider == NATIVE_PROVIDER
+        provider_name = CODEX_NATIVE_PROVIDER_NAME if native else self._PROVIDER_NAME
+        provider = f"model_providers.{provider_name}"
+        settings: list[tuple[str, object]] = [
+            ("model_provider", provider_name),
+            (f"{provider}.name", "Agency Native" if native else "Agency Proxy"),
+            (f"{provider}.base_url", f"{runtime.harness_base_url}/v1"),
+            (f"{provider}.wire_api", "responses"),
+        ]
+        if native:
             token_env = self._NATIVE_TOKEN_ENV_NAME
+            settings.append((f"{provider}.requires_openai_auth", True))
+            settings.append((f"{provider}.supports_websockets", False))
         else:
+            token_env = self._ENV_KEY_NAME
             model = runtime.model or "default"
-            provider = f"model_providers.{self._PROVIDER_NAME}"
-            settings = [
-                ("model", model),
-                ("model_provider", self._PROVIDER_NAME),
-                (f"{provider}.name", "Agency Proxy"),
-                (f"{provider}.base_url", f"{runtime.harness_base_url}/v1"),
-                (f"{provider}.env_key", self._ENV_KEY_NAME),
-                (f"{provider}.wire_api", "responses"),
-            ]
+            settings.append(("model", model))
+            settings.append((f"{provider}.env_key", token_env))
             for config_name, field in (
                 ("model_reasoning_effort", "reasoning_effort"),
                 ("model_reasoning_summary", "reasoning_summary"),
@@ -853,11 +849,10 @@ class CodexAdapter(HarnessAdapter):
             catalog = state_dir / "model_catalog.json"
             catalog.write_text(json.dumps(codex_model_catalog(model, catalog_window)))
             settings.append(("model_catalog_json", str(catalog)))
-            token_env = self._ENV_KEY_NAME
         overrides: "list[str]" = []
         for key, value in settings:
             overrides += ["-c", f"{key}={json.dumps(value)}"]
-        if self.agconfig.llm.provider == NATIVE_PROVIDER:
+        if native:
             overrides += [
                 "-c",
                 f"{provider}.env_http_headers="
