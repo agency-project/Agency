@@ -6,11 +6,15 @@ export const AgencyPlugin = async ({ client }) => {
   const root = process.env.AGENCY_PTY_STATE
   const pending = new Map()
   const submissions = new Map()
-  const boundSessions = new Set()
-  function bindSession(sessionId, source) {
-    if (!sessionId || boundSessions.has(sessionId)) return
-    boundSessions.add(sessionId)
-    post("/agpolicy/bind_session", { session_id: sessionId, source }).catch(() => boundSessions.delete(sessionId))
+  let activeSession
+  async function bindSession(sessionId) {
+    if (!sessionId || sessionId === activeSession) return
+    try {
+      await post("/agpolicy/bind_session", { session_id: sessionId, source: "chat.message" })
+      activeSession = sessionId
+    } catch {
+      activeSession = undefined // Retry on the next committed submission.
+    }
   }
   async function emit(event) {
     const dir = join(root, "events")
@@ -43,7 +47,7 @@ export const AgencyPlugin = async ({ client }) => {
         // A committed, matching user text part is the acceptance boundary.
         if (submission && !submission.acknowledged && part.messageID === submission.submission_id && part.type === "text" && part.text === submission.prompt) {
           submission.acknowledged = true
-          bindSession(submission.session_id, "chat.message")
+          await bindSession(submission.session_id)
           await emit({ session_id: submission.session_id, submission_id: submission.submission_id, kind: "submit", prompt: submission.prompt })
         }
         return

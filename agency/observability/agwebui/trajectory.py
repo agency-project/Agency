@@ -1342,7 +1342,7 @@ class LiveSource:
         return rows, gap
 
     @staticmethod
-    def _read_rows(source, path, cursors=None):
+    def _read_rows(source, path, cursors=None, *, session_id=None):
         """Page live databases, or stream a recording once for session replay."""
         if not path.is_file():
             return [], f"{source}: event database unavailable", False
@@ -1351,6 +1351,11 @@ class LiveSource:
         con = None
         try:
             con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1)
+            event_types = EVENT_TYPES
+            if session_id is not None:
+                # Read bindings and exchanges from the same SQLite snapshot.
+                con.execute("BEGIN")
+                event_types = (*EVENT_TYPES, "harness_session_bound")
             tables = {
                 row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
@@ -1363,11 +1368,11 @@ class LiveSource:
                 cursor = (cursors or {}).get(cursor_key, "")
                 payload = "payload" if table == "events" else "'{}'"
                 types = (
-                    f" AND type IN ({','.join('?' for _ in EVENT_TYPES)})"
+                    f" AND type IN ({','.join('?' for _ in event_types)})"
                     if table == "events"
                     else ""
                 )
-                parameters = (cursor, *EVENT_TYPES) if table == "events" else (cursor,)
+                parameters = (cursor, *event_types) if table == "events" else (cursor,)
                 batch = con.execute(
                     f"SELECT id,type,timestamp,name,call_label,{payload} FROM {table} WHERE id>?{types} ORDER BY id LIMIT ?",
                     (*parameters, limit),
@@ -1390,6 +1395,8 @@ class LiveSource:
                     }
                     rows.append(event if cursors is not None else _replay_event(event))
                     next_cursors[cursor_key] = row_id
+            if session_id is not None:
+                rows = _session_rows(rows, session_id)
             if cursors is not None:
                 cursors.update(next_cursors)
             return rows, None, more
@@ -1719,6 +1726,33 @@ def historical_projection(run):
     return run
 
 
+def _session_rows(rows, session_id):
+    """Select one session from an agent DB, keeping late results with their calls."""
+    # Event and exchange IDs share a sequence even when timestamps tie.
+    rows.sort(key=lambda row: row["id"].rsplit("/", 1)[-1])
+    # Some harnesses first report a session on tool use or stop.
+    active = next(
+        (
+            row["payload"].get("session_id")
+            for row in rows
+            if row["type"] == "harness_session_bound"
+        ),
+        None,
+    )
+    selected = []
+    owners = {}
+    for row in rows:
+        payload = row["payload"]
+        if row["type"] == "harness_session_bound":
+            active = payload.get("session_id")
+            continue
+        call = payload.get("call_id") or row["call_label"]
+        owner = owners.setdefault(call, active) if call else active
+        if owner == session_id:
+            selected.append(row)
+    return selected
+
+
 def _session_runs(dbs: dict[Path, float]) -> dict[Path, list[Path]]:
     """Group bound agent databases by log directory in first-binding order."""
     runs = {}
@@ -1771,7 +1805,9 @@ def session_trajectory(session_id: str, runs_root) -> "tuple[dict, list[dict]]":
             sources.append(profile)
         prefix = f"{log_dir.parent.name}/"
         for db in sources:
-            rows, gap, _ = LiveSource._read_rows(prefix + db.name, db)
+            rows, gap, _ = LiveSource._read_rows(
+                prefix + db.name, db, session_id=session_id if db in paths else None
+            )
             if gap:
                 gaps.append(gap)
             for event in rows:

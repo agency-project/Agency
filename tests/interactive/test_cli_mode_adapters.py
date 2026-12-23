@@ -253,6 +253,7 @@ def test_codex_keeps_the_callers_home_and_passes_agency_as_overrides(tmp_path, m
         assert 'model_providers.agency-proxy.wire_api="responses"' in overrides
         hooks = [o for o in overrides if o.startswith("hooks.")]
         assert [h.split("=", 1)[0] for h in hooks] == [
+            "hooks.SessionStart",
             "hooks.PreToolUse",
             "hooks.PostToolUse",
             "hooks.Stop",

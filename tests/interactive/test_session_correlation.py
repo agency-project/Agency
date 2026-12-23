@@ -139,4 +139,47 @@ def test_session_binding_through_gateway_and_tool_admission(tmp_path):
                 json={"session_id": "second", "tool_name": "Read", "tool_input": {}},
             )
             assert decision.json()["decision"] == "allow"
-    assert [entry["session_id"] for entry in read_harness_sessions(db)] == ["first", "second"]
+            assert client.post(bind, json={"session_id": "first"}).status_code == 200
+    assert [entry["session_id"] for entry in read_harness_sessions(db)] == [
+        "first",
+        "second",
+        "first",
+    ]
+
+
+def test_switching_sessions_separates_review_and_replay(tmp_path, monkeypatch):
+    from agency.llm.message_store import MessageStore
+    from agency.observability.agwebui import server
+
+    # Timestamps can tie. Both tables use the same per-logger sequence.
+    monkeypatch.setattr("agency.observability.agdatalogger.time", SimpleNamespace(time=lambda: 100))
+    logs = tmp_path / "run" / "logs"
+    with _logger(logs / "global_data.sqlite3"), _logger(logs / "agent_data.sqlite3") as logger:
+        for session, label in (("a", "first"), ("b", "second"), ("a", "third")):
+            logger.record_event("harness_session_bound", {"session_id": session})
+            logger.record_event("tool_call", {"tool": label, "call_id": label})
+            logger.record_llm_exchange(
+                f"model-{label}",
+                exchange_type="llm_block",
+                message_store=MessageStore(),
+                harness_message_hashes=[],
+                patched_message_hashes=[],
+                response_message_hashes=[],
+            )
+            if session == "b":
+                # A completion arriving after a switch belongs to the original call.
+                logger.record_event("tool_result", {"call_id": "first", "result": "finished"})
+
+    monkeypatch.setattr(server, "_run_dir", logs)
+    with TestClient(server.app) as client:
+        for sid, labels in (("a", ["first", "third"]), ("b", ["second"])):
+            review = client.get(f"/api/investigator/runs/session:{sid}").json()
+            with client.websocket_connect(
+                f"/ws/trajectory?mode=replay&run=session:{sid}&clock=0"
+            ) as ws:
+                replay = ws.receive_json()["run"]
+            for run in (review, replay):
+                actions = {action["call_id"]: action for action in run["actions"]}
+                assert set(actions) == set(labels) | {f"run/model-{label}" for label in labels}
+                if sid == "a":
+                    assert actions["first"]["result"] == "finished"

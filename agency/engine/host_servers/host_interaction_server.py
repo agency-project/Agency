@@ -81,8 +81,8 @@ class HostInteractionServer:
         # a denied call never really runs, so it has nothing to complete.
         self._pending_calls: "dict[str, tuple]" = {}
         self._pending_calls_lock = threading.Lock()
-        self._bound_sessions: "set[str]" = set()
-        self._bound_sessions_lock = threading.Lock()
+        self._active_session_id: str | None = None
+        self._session_lock = threading.Lock()
         self._syscall_admissions: "OrderedDict[str, _SyscallAdmission]" = OrderedDict()
         self._syscall_admissions_lock = threading.Lock()
         # Set by record_event() whenever a "harness_bootstrap_progress" event
@@ -406,20 +406,18 @@ class HostInteractionServer:
     def record_harness_session(
         self, session_id: "str | None", *, source: "str | None" = None
     ) -> None:
-        """Bind a CLI session ID to this run's data logger (deduplicated per
-        session ID so repeated hooks don't spam, while mid-run switches like
-        `/resume` still record each distinct session)."""
+        """Record transitions in order, including a return to an earlier session."""
         if not isinstance(session_id, str) or not session_id.strip():
             return
-        with self._bound_sessions_lock:
-            if session_id in self._bound_sessions:
+        with self._session_lock:
+            if session_id == self._active_session_id:
                 return
-            self._bound_sessions.add(session_id)
-        self._data_logger.record_event(
-            "harness_session_bound",
-            {"session_id": session_id, **({"source": source} if source else {})},
-            update_latest_snapshot=True,
-        )
+            self._data_logger.record_event(
+                "harness_session_bound",
+                {"session_id": session_id, **({"source": source} if source else {})},
+                update_latest_snapshot=True,
+            )
+            self._active_session_id = session_id
 
     def admit_tool_call(
         self,

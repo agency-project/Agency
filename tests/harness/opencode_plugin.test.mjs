@@ -60,7 +60,7 @@ test("the final answer after OpenCode compacted mid-submission", async () => {
   assert.equal(stop.text, "CODE-01 CODE-02")
 })
 
-test("only committed submissions bind an OpenCode session, once per ID", async t => {
+test("only committed submissions bind an OpenCode session, including switches back", async t => {
   process.env.AGENCY_PTY_STATE = await mkdtemp(join(tmpdir(), "agency-opencode-"))
   process.env.AGPOLICY_BASE_URL = "http://gateway"
   const requests = []
@@ -69,11 +69,11 @@ test("only committed submissions bind an OpenCode session, once per ID", async t
     return Response.json({ ok: true })
   })
   const hooks = await AgencyPlugin({})
-  for (const [id, sessionID] of [["u1", "a"], ["u2", "a"], ["u3", "b"]]) {
+  for (const [id, sessionID] of [["u1", "a"], ["u2", "a"], ["u3", "b"], ["u4", "a"]]) {
     const part = { type: "text", text: "task", sessionID, messageID: id }
     await hooks["chat.message"]({ sessionID }, { message: { id }, parts: [part] })
     if (id === "u1") assert.equal(requests.length, 0)
     await hooks.event({ event: { type: "message.part.updated", properties: { part } } })
   }
-  assert.deepEqual(requests, ["a", "b"].map(id => ["http://gateway/agpolicy/bind_session", id]))
+  assert.deepEqual(requests, ["a", "b", "a"].map(id => ["http://gateway/agpolicy/bind_session", id]))
 })
