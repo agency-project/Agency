@@ -142,6 +142,30 @@ def _catch_all_block_to_agency(native_type: str, value, index: int) -> dict:
     }
 
 
+class _ToolCallExtras:
+    """A tool call's provider extras (extra_content: Gemini's thought
+    signature), by tool call id. Harnesses that rebuild the conversation in
+    plain Chat Completions form (OpenCode, Antigravity) send earlier tool calls
+    back without them, and Gemini 400s a request whose function calls lost
+    their signature; the backend restores them from here. Ids are unique per
+    response. Bounded: the oldest entries are dropped first."""
+
+    MAX_ENTRIES = 20_000
+
+    def __init__(self) -> None:
+        self._by_id: "dict[str, object]" = {}
+
+    def remember(self, call_id: str, extra) -> None:
+        if not call_id or not extra:
+            return
+        self._by_id[call_id] = extra
+        while len(self._by_id) > self.MAX_ENTRIES:
+            self._by_id.pop(next(iter(self._by_id)))
+
+    def recall(self, call_id: str):
+        return self._by_id.get(call_id or "")
+
+
 def _tool_call_block_fields_to_agency(tool_call) -> dict:
     """The fields of the tool_use block for one Chat Completions tool call:
     its id, name and arguments, the fields of its function object beyond those
@@ -188,6 +212,13 @@ class _OpenAICompatibleBackend(agllm):
     openai SDK's own default (api.openai.com) is exactly the kind of silent
     wrong-endpoint footgun this backend exists to avoid: a real OpenAI key
     still needs base_url='https://api.openai.com/v1' spelled out."""
+
+    def __init__(self, agconfig) -> None:
+        self._tool_call_extras = _ToolCallExtras()
+        super().__init__(agconfig)
+
+    def _recall_tool_call_extra(self, call_id: str):
+        return self._tool_call_extras.recall(call_id)
 
     def _validate_config(self) -> None:
         super()._validate_config()
@@ -306,9 +337,9 @@ class _OpenAICompatibleBackend(agllm):
         if content:
             blocks.append({"type": "text", "index": 0, "text": content})
         for tc in message.get("tool_calls") or []:
-            blocks.append(
-                {**_tool_call_block_fields_to_agency(tc), "type": "tool_use", "index": len(blocks)}
-            )
+            fields = _tool_call_block_fields_to_agency(tc)
+            self._tool_call_extras.remember(fields["id"], fields.get("extra_content"))
+            blocks.append({**fields, "type": "tool_use", "index": len(blocks)})
         function_call = _serialize_sdk_object(message.get("function_call"), exclude_none=True)
         if function_call is not None:
             blocks.append(
@@ -376,6 +407,7 @@ class _OpenAICompatibleBackend(agllm):
         next_unknown_index = -3
         unindexed_tool_index: "int | None" = None
         next_unindexed_tool_index = 0
+        stream_call_ids: "dict[int, str]" = {}  # tool index -> id; later deltas omit the id
         chunks = 0
         terminated = False
         previous_envelope_fields: "dict | None" = None
@@ -435,6 +467,11 @@ class _OpenAICompatibleBackend(agllm):
                             unindexed_tool_index = next_unindexed_tool_index
                             next_unindexed_tool_index += 1
                         tool_index = unindexed_tool_index
+                    if fields["id"]:
+                        stream_call_ids[tool_index] = fields["id"]
+                    self._tool_call_extras.remember(
+                        stream_call_ids.get(tool_index, ""), fields.get("extra_content")
+                    )
                     yield {
                         **fields,
                         "type": "block_delta",
