@@ -281,7 +281,7 @@ def _merge_anthropic_usage(target: dict, update: dict) -> None:
             target[key] = value
 
 
-def native_result_to_agency(raw_result: dict, *, metadata_data=None, raw_content=None) -> dict:
+def native_result_to_agency(raw_result: dict) -> dict:
     """Convert a raw Anthropic Messages JSON response into Agency blocks."""
     blocks: "list[dict]" = []
     for idx, block in enumerate(raw_result.get("content") or []):
@@ -322,12 +322,7 @@ def native_result_to_agency(raw_result: dict, *, metadata_data=None, raw_content
                 }
             )
         elif btype:
-            raw_item = (
-                raw_content[idx]
-                if raw_content is not None and idx < len(raw_content)
-                else dict(block)
-            )
-            blocks.append({"type": f"anthropic_{btype}", "index": idx, "data": raw_item})
+            blocks.append({"type": f"anthropic_{btype}", "index": idx, "data": dict(block)})
     usage = _anthropic_usage_from_raw(raw_result.get("usage"))
     stop_reason = raw_result.get("stop_reason")
     blocks.append(
@@ -336,7 +331,7 @@ def native_result_to_agency(raw_result: dict, *, metadata_data=None, raw_content
             "index": len(blocks),
             "usage": usage,
             "stop_reason": stop_reason,
-            "data": dict(raw_result) if metadata_data is None else metadata_data,
+            "data": dict(raw_result),
         }
     )
     return {

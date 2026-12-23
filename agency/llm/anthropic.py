@@ -179,14 +179,6 @@ def _sdk_to_wire(obj, *, exclude_unset: bool = False):
     }
 
 
-def _sdk_items_from_anthropic(raw_result):
-    try:
-        items = vars(raw_result).get("content")
-    except TypeError:
-        return None
-    return [_serialize_sdk_object(item) for item in items] if isinstance(items, list) else None
-
-
 def _flatten_unknown_fragment(fragment) -> dict:
     if not isinstance(fragment, dict):
         return {}
@@ -829,12 +821,7 @@ class _AnthropicBackend(agllm):
             self._close(client)
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
-        raw = _sdk_to_wire(raw_result, exclude_unset=True)
-        return native_result_to_agency(
-            raw if isinstance(raw, dict) else {},
-            metadata_data=_serialize_sdk_object(raw_result, exclude_unset=True),
-            raw_content=_sdk_items_from_anthropic(raw_result),
-        )
+        return native_result_to_agency(_sdk_to_wire(raw_result, exclude_unset=True))
 
     def _call_backend_stream(self, backend_request: dict, on_client=None):
         client = self.make_client(self._client_timeout())

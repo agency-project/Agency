@@ -940,7 +940,11 @@ class ClaudeCodeAdapter(HarnessAdapter):
         from .pty.cli_mode import CliModeOverlay, tool_hooks
 
         settings = json.dumps(
-            {"hooks": tool_hooks(("PreToolUse", "PostToolUse", "PostToolUseFailure"))}
+            {
+                "hooks": tool_hooks(
+                    ("SessionStart", "PreToolUse", "PostToolUse", "PostToolUseFailure")
+                )
+            }
         )
         env = {
             "ANTHROPIC_BASE_URL": runtime.harness_base_url,

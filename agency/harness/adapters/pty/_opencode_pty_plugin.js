@@ -6,6 +6,15 @@ export const AgencyPlugin = async ({ client }) => {
   const root = process.env.AGENCY_PTY_STATE
   const pending = new Map()
   const submissions = new Map()
+  async function bindSession(sessionId) {
+    try {
+      // Always report: tool calls also move the host's active session, so only
+      // the host can tell which reports are repeats.
+      await post("/agpolicy/bind_session", { session_id: sessionId, source: "chat.message" })
+    } catch (error) {
+      console.error("[Agency] session binding failed:", error)
+    }
+  }
   async function emit(event) {
     const dir = join(root, "events")
     await mkdir(dir, { recursive: true })
@@ -37,6 +46,7 @@ export const AgencyPlugin = async ({ client }) => {
         // A committed, matching user text part is the acceptance boundary.
         if (submission && !submission.acknowledged && part.messageID === submission.submission_id && part.type === "text" && part.text === submission.prompt) {
           submission.acknowledged = true
+          await bindSession(submission.session_id)
           await emit({ session_id: submission.session_id, submission_id: submission.submission_id, kind: "submit", prompt: submission.prompt })
         }
         return
@@ -75,7 +85,11 @@ export const AgencyPlugin = async ({ client }) => {
         output_tokens: replies.reduce((sum, m) => sum + (m.info.tokens?.output || 0), 0) })
     },
     "tool.execute.before": async (input, output) => {
-      const decision = await post("/agpolicy/check_tool", { tool_name: input.tool, tool_input: output.args })
+      const decision = await post("/agpolicy/check_tool", {
+        tool_name: input.tool,
+        tool_input: output.args,
+        ...(input.sessionID ? { session_id: input.sessionID } : {}),
+      })
       if (decision.decision !== "allow") throw new Error(decision.reason || "denied by agpolicy")
       if (decision.call_id) pending.set(input.callID, decision.call_id)
     },

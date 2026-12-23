@@ -976,7 +976,9 @@ def test_start_stream_uses_spawn_traced(monkeypatch):
 
     assert len(calls) == 1
     assert calls[0][0] == server._run_stream_producer
-    assert calls[0][2] == {"daemon": True, "internal_kind": None}
+    assert calls[0][2]["daemon"] is True
+    assert calls[0][2]["internal_kind"] is None
+    assert calls[0][2]["native_auth_headers"] is None
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -1640,7 +1642,8 @@ def test_rejected_stream_error_enqueue_finalizes_as_cancelled():
     server._backend = _FailingBackend()
     handle = _RejectErrorHandle(mod.queue.Queue(), threading.Event(), "rejected-error")
 
-    server._run_stream_producer({"messages": []}, handle)
+    request = {"messages": []}
+    server._run_stream_producer(request, handle, request_info=server._request_info(request))
 
     assert server._data_logger.finalized == [
         (

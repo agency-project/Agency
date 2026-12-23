@@ -859,7 +859,7 @@ class CodexAdapter(HarnessAdapter):
                 f"{{{json.dumps(AGENCY_NATIVE_TOKEN_HEADER)}={json.dumps(token_env)}}}",
             ]
         command = json.dumps(permission_hook_command())
-        for event in ("PreToolUse", "PostToolUse", "Stop", "Interrupt"):
+        for event in ("SessionStart", "PreToolUse", "PostToolUse", "Stop", "Interrupt"):
             overrides += [
                 "-c",
                 f'hooks.{event}=[{{hooks=[{{type="command",command={command}}}]}}]',

@@ -65,6 +65,7 @@ def build_router(bridge: "HostServicesClient") -> APIRouter:
                     if body.get("model_tool_call_id")
                     else {}
                 ),
+                **({"session_id": body["session_id"]} if body.get("session_id") else {}),
             )
         except Exception as exc:  # noqa: BLE001 - every failure becomes a recorded, explained deny
             reason = f"admission failed in the harness manager: {type(exc).__name__}: {exc}"
@@ -92,6 +93,18 @@ def build_router(bridge: "HostServicesClient") -> APIRouter:
                 },
             )
         return JSONResponse(decision)
+
+    @router.post("/agpolicy/bind_session")
+    async def agpolicy_bind_session(request: Request):
+        token = extract_bearer_token(request)
+        if not token or not bridge.validate_token(token):
+            return JSONResponse({"error": "unknown or missing bearer token"}, status_code=401)
+        body = await request.json()
+        session_id = body.get("session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
+            return JSONResponse({"error": "invalid session_id"}, status_code=400)
+        await asyncio.to_thread(bridge.bind_harness_session, token, session_id, body.get("source"))
+        return JSONResponse({"ok": True})
 
     @router.post("/agpolicy/complete_tool")
     async def agpolicy_complete_tool(request: Request):

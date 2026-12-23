@@ -10,16 +10,13 @@ from __future__ import annotations
 
 import contextvars
 import json
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from typing import Mapping
 from urllib.parse import urlencode, urlsplit
 
 import httpx
 
-from ..harness.native_auth import (
-    resolve_claude_native_upstream,
-    resolve_codex_native_routing,
-)
+from ..harness.native_auth import resolve_native_upstream
 from .agllm import _METADATA_BLOCK_INDEX, StreamInterruptedError, agllm
 from .anthropic_translator import (
     NATIVE_REQUEST as ANTHROPIC_NATIVE_REQUEST,
@@ -39,6 +36,7 @@ from .responses_translator import (
     native_stream_to_agency as responses_stream_to_agency,
     request_body_from_agency as responses_request_body,
 )
+from .sse import open_sse_stream
 
 _NATIVE_AUTH_HEADERS: "contextvars.ContextVar[dict[str, str] | None]" = contextvars.ContextVar(
     "agency_native_auth_headers", default=None
@@ -107,31 +105,6 @@ def _is_loopback_url(url: str) -> bool:
     return urlsplit(url).hostname in {"127.0.0.1", "::1", "localhost"}
 
 
-def _iter_sse_frames(lines):
-    """Yield ``(event_name, payload)`` for each non-empty, non-[DONE] SSE frame."""
-    event_name: str | None = None
-    data_lines: list[str] = []
-    for line in lines:
-        if not line:
-            if data_lines:
-                payload = "\n".join(data_lines)
-                data_lines = []
-                name = event_name
-                event_name = None
-                if payload != "[DONE]":
-                    yield name, payload
-            else:
-                event_name = None
-        elif line.startswith("event:"):
-            event_name = line[6:].strip()
-        elif line.startswith("data:"):
-            data_lines.append(line[5:].removeprefix(" "))
-    if data_lines:
-        payload = "\n".join(data_lines)
-        if payload != "[DONE]":
-            yield event_name, payload
-
-
 def _json_object(payload: str) -> dict:
     """Strict SSE data decoding: a malformed frame interrupts the stream."""
     try:
@@ -143,36 +116,12 @@ def _json_object(payload: str) -> dict:
     return parsed
 
 
-class RawSseStream:
-    """Raw SSE ``(event_name, data)`` frames over httpx, without SDK retries or
-    auth mutation. ``close()`` releases the response and its client, once."""
-
-    def __init__(self, response, cleanup: ExitStack, decode=json.loads) -> None:
-        self.response = response
-        self._cleanup = cleanup
-        self._decode = decode
-
-    def __iter__(self):
-        for event_name, payload in _iter_sse_frames(self.response.iter_lines()):
-            yield event_name, self._decode(payload)
-
-    def close(self) -> None:
-        self._cleanup.close()
-
-
-def open_sse_stream(client, owner, *, decode=json.loads, check=None) -> RawSseStream:
-    """Enter *owner*, a streaming-response context of *client*. On success the
-    returned stream owns both; if entering or *check* fails, both are released."""
-    with ExitStack() as cleanup:
-        cleanup.callback(client.close)
-        response = cleanup.enter_context(owner)
-        if check is not None:
-            check(response)
-        return RawSseStream(response, cleanup.pop_all(), decode)
-
-
 class _NativeHttpMixin:
     """Share HTTP transport while each provider owns routing and translation."""
+
+    def _validate_config(self) -> None:
+        super()._validate_config()
+        self._api_base_url = resolve_native_upstream(self.agconfig)
 
     def fetch_context_limit(self):
         return None
@@ -278,10 +227,6 @@ class _NativeAnthropicPassthroughBackend(_NativeHttpMixin, agllm):
     _aux_path = _aux_route[1]
     _translate = staticmethod(anthropic_result_to_agency)
 
-    def _validate_config(self) -> None:
-        super()._validate_config()
-        self._api_base_url = resolve_claude_native_upstream()
-
     def _format_stream_to_agency(self, raw_stream):
         return anthropic_stream_to_agency(
             raw_stream,
@@ -301,10 +246,6 @@ class _NativeResponsesPassthroughBackend(_NativeHttpMixin, agllm):
     _aux_route = ("GET", "/v1/models")
     _aux_path = "/models"
     _translate = staticmethod(responses_result_to_agency)
-
-    def _validate_config(self) -> None:
-        super()._validate_config()
-        self._api_base_url = resolve_codex_native_routing(self.agconfig.agent.cli_arguments)
 
     def _format_stream_to_agency(self, raw_stream):
         return responses_stream_to_agency(raw_stream)

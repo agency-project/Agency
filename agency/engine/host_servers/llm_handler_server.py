@@ -321,7 +321,6 @@ class _StreamHandle:
         cancel_event: threading.Event,
         call_label: "str | None" = None,
     ) -> None:
-        self.request_info: tuple[str, _ResponsePolicy] | None = None
         self._queue = q
         self._queue_condition = threading.Condition()
         self._cancel_event = cancel_event
@@ -949,15 +948,14 @@ class LlmHandlerServer:
             call_label=call_label,
         )
         try:
-            handle.request_info = request_info
-            spawn_kwargs = {"internal_kind": internal_kind, "daemon": True}
-            if native_auth_headers is not None:
-                spawn_kwargs["native_auth_headers"] = native_auth_headers
             thread = agprof.spawn_traced(
                 self._run_stream_producer,
                 request,
                 handle,
-                **spawn_kwargs,
+                request_info=request_info,
+                internal_kind=internal_kind,
+                native_auth_headers=native_auth_headers,
+                daemon=True,
             )
             with self._handles_lock:
                 if self._stopping:
@@ -1451,6 +1449,8 @@ class LlmHandlerServer:
         self,
         request: dict,
         handle: "_StreamHandle",
+        *,
+        request_info: "tuple[str, _ResponsePolicy]",
         internal_kind: "str | None" = None,
         native_auth_headers: "Mapping[str, str] | None" = None,
     ) -> None:
@@ -1508,7 +1508,7 @@ class LlmHandlerServer:
                 finalize_cancelled()
             return enqueued
 
-        request_model, policy = handle.request_info or self._request_info(request)
+        request_model, policy = request_info
         retries: "list[dict]" = []
 
         def run_attempt(attempt: int, backend) -> tuple:

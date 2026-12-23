@@ -81,6 +81,8 @@ class HostInteractionServer:
         # a denied call never really runs, so it has nothing to complete.
         self._pending_calls: "dict[str, tuple]" = {}
         self._pending_calls_lock = threading.Lock()
+        self._active_session_id: str | None = None
+        self._session_lock = threading.Lock()
         self._syscall_admissions: "OrderedDict[str, _SyscallAdmission]" = OrderedDict()
         self._syscall_admissions_lock = threading.Lock()
         # Set by record_event() whenever a "harness_bootstrap_progress" event
@@ -401,14 +403,32 @@ class HostInteractionServer:
         )
         return {"ok": rejected == 0, "rejected": rejected}
 
+    def record_harness_session(
+        self, session_id: "str | None", *, source: "str | None" = None
+    ) -> None:
+        """Record transitions in order, including a return to an earlier session."""
+        if not isinstance(session_id, str) or not session_id.strip():
+            return
+        with self._session_lock:
+            if session_id == self._active_session_id:
+                return
+            self._data_logger.record_event(
+                "harness_session_bound",
+                {"session_id": session_id, **({"source": source} if source else {})},
+                update_latest_snapshot=True,
+            )
+            self._active_session_id = session_id
+
     def admit_tool_call(
         self,
         tool_name: str,
         tool_input: dict,
         annotation: dict | None = None,
         model_tool_call_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict:
         """Admission + telemetry entry point for a tool call."""
+        self.record_harness_session(session_id, source="PreToolUse")
         allowed, reason = self.check_tool(tool_name, tool_input)
         sandbox = self._sandbox
         call_id = uuid.uuid4().hex
@@ -647,8 +667,17 @@ class HostInteractionServer:
                     request["tool_input"],
                     request.get("annotation"),
                     request.get("model_tool_call_id"),
+                    request.get("session_id"),
                 )
             )
+
+        @app.post("/bind_session")
+        def _bind_session(request: dict, http_request: Request) -> JSONResponse:
+            http_request.app.state.interaction_server.record_harness_session(
+                request.get("session_id"),
+                source=request.get("source"),
+            )
+            return JSONResponse({"ok": True})
 
         @app.post("/complete_tool")
         def _complete_tool(request: dict, http_request: Request) -> JSONResponse:
