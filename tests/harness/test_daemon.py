@@ -1392,6 +1392,107 @@ def test_connection_outcomes_are_recorded_with_the_host_and_never_raise(monkeypa
     assert recorded == [("attempt-token", payload)]
 
 
+def test_stale_token_outcomes_log_once_then_debug(monkeypatch, caplog):
+    """Queued connection-outcome reports drained after the attempt ended hit
+    the retired-token guard: one warning names the drop, the rest are
+    debug-level, and no traceback is logged (a cancel-time burst once put
+    ~262k full tracebacks into one fleet's daemon logs)."""
+    import concurrent.futures
+    import logging
+
+    from agency.harness import daemon
+    from agency.harness.daemon import _HostSyscallPolicy
+
+    class _InlinePool:
+        def submit(self, function, *args):
+            future = concurrent.futures.Future()
+            future.set_result(function(*args))
+            return future
+
+    monkeypatch.setattr(daemon, "_SYSCALL_LOG_POOL", _InlinePool())
+
+    class _RetiredTokenHost:
+        def record_connection_outcome(self, token, payload):
+            raise RuntimeError("unknown or missing bearer token")
+
+    policy = _HostSyscallPolicy(_RetiredTokenHost(), "attempt-token")
+    with caplog.at_level(logging.DEBUG, logger="agency.harness.daemon"):
+        for index in range(5):
+            policy.record_connection_outcome({"call_id": index})
+    warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "attempt token is retired" in r.message
+    ]
+    debugs = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.DEBUG and "attempt token retired" in r.message
+    ]
+    assert len(warnings) == 1
+    assert len(debugs) == 4
+    assert not any(r.exc_info for r in caplog.records), "no traceback for a retired token"
+
+
+def test_stale_token_warning_repeats_for_a_new_policy(monkeypatch, caplog):
+    """The once-per-policy warning is per _HostSyscallPolicy object (per
+    attempt), not global: the next attempt's first drop warns again."""
+    import concurrent.futures
+    import logging
+
+    from agency.harness import daemon
+    from agency.harness.daemon import _HostSyscallPolicy
+
+    class _InlinePool:
+        def submit(self, function, *args):
+            future = concurrent.futures.Future()
+            future.set_result(function(*args))
+            return future
+
+    monkeypatch.setattr(daemon, "_SYSCALL_LOG_POOL", _InlinePool())
+
+    class _RetiredTokenHost:
+        def record_connection_outcome(self, token, payload):
+            raise RuntimeError("no active upstream attempt token")
+
+    first = _HostSyscallPolicy(_RetiredTokenHost(), "attempt-token")
+    second = _HostSyscallPolicy(_RetiredTokenHost(), "attempt-token")
+    with caplog.at_level(logging.WARNING, logger="agency.harness.daemon"):
+        first.record_connection_outcome({})
+        second.record_connection_outcome({})
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+
+
+def test_unexpected_outcome_errors_still_log_the_traceback(monkeypatch, caplog):
+    """Only the retired-token error is quieted: any other failure keeps the
+    full traceback (it may name a real defect)."""
+    import concurrent.futures
+    import logging
+
+    from agency.harness import daemon
+    from agency.harness.daemon import _HostSyscallPolicy
+
+    class _InlinePool:
+        def submit(self, function, *args):
+            future = concurrent.futures.Future()
+            future.set_result(function(*args))
+            return future
+
+    monkeypatch.setattr(daemon, "_SYSCALL_LOG_POOL", _InlinePool())
+
+    class _BrokenHost:
+        def record_connection_outcome(self, token, payload):
+            raise KeyError("unexpected")
+
+    policy = _HostSyscallPolicy(_BrokenHost(), "attempt-token")
+    with caplog.at_level(logging.WARNING, logger="agency.harness.daemon"):
+        policy.record_connection_outcome({})
+    records = [r for r in caplog.records if "recording a connection outcome failed" in r.message]
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+
+
 # ---------------------------------------------------------------------------
 # The CPU cap the host sends for a sandbox with no cgroup CPU controller.
 # ---------------------------------------------------------------------------

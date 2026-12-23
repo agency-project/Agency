@@ -40,7 +40,10 @@ permission checks still key off the unprivileged host uid the mapped
 where a cgroup mechanism is usable (per-jail cgroup v2/systemd/v1, probed once
 -- see `_chroot_cgroup.py`; where none can enforce a CPU limit it is applied as a cap
 on the number of CPUs instead, by pinning the harness daemon's traced processes -- see
-`_chroot_cpu_pinning.py`; memory limits are then not enforced), and only GPU device scoping by device-node
+`_chroot_cpu_pinning.py`; where none can enforce a memory limit it is applied as a
+per-task RLIMIT_AS cap the tracer injects at each exec -- see `harness/ptrace/memory_cap.py`:
+per-task, not a jail-wide total, so it stops a single runaway allocation but not a
+fork bomb), and only GPU device scoping by device-node
 visibility (see `gpu_scope.py`): a jail binds only the per-GPU nodes of the GPUs leased to
 it, plus the shared control devices every GPU needs, so processes inside enumerate exactly
 those GPUs. A long-lived daemon's jail binds every GPU's nodes, since one lease does not
@@ -210,8 +213,13 @@ from pathlib import Path
 from typing import Callable
 
 from ..configs.agconfig import agconfig as agconfig_cls
-from ..utils.agutil import _ensure_owned_by_us, agency_run_dir_name, agency_tmp_dir
-from ._chroot_cgroup import CgroupDriver, select_cgroup_factory
+from ..utils.agutil import (
+    _ensure_owned_by_us,
+    agency_package_dir as _agency_package_dir,
+    agency_run_dir_name,
+    agency_tmp_dir,
+)
+from ._chroot_cgroup import CgroupDriver, parse_memory_bytes, select_cgroup_factory
 from ._chroot_cpu_pinning import cpu_pin_planner, parse_cpu_list
 from .base import (
     AgSandboxBackendFields,
@@ -392,6 +400,82 @@ def _chroot_state_root() -> Path:
 _CHROOT_STATE_ROOT = _chroot_state_root()
 _CHROOT_JAILS_DIR = _CHROOT_STATE_ROOT / "jails"
 _CHROOT_SNAPSHOTS_DIR = _CHROOT_STATE_ROOT / "snapshots"
+
+# Host trees the jail-wide 0777 application never touches, matched exactly or
+# as a path prefix (a directory entry exempts its whole subtree, itself
+# included). The framework's own read-only source mount must keep its git
+# modes: the sweep would otherwise flip every tracked file 0644->0755 on
+# every exec, dirtying the checkout and churning the filesystem it lives on.
+JAIL_777_DEFAULT_EXEMPTS: "list[str]" = [
+    str(_agency_package_dir()),
+]
+
+
+# The exemption list is plain host paths: a directory entry exempts its
+# whole subtree (itself included), a file entry exempts exactly that file.
+# The motivating file case is a Unix domain socket: connect permission on a
+# socket IS the socket's own mode (owner-only 0600 keeps other host users
+# out), so widening it to 0777 would weaken the access policy its creator
+# chose -- a specific socket goes on the list by its own path.
+
+
+def _jail_777_exempt_prefixes(agconfig: "agconfig_cls | None") -> "list[str]":
+    """The absolute host paths exempt from the 0777 application: the defaults
+    plus the sandbox config's chroot_777_exempt_paths, resolved and
+    de-duplicated (a path nested inside another exemption is dropped)."""
+    raw = list(JAIL_777_DEFAULT_EXEMPTS)
+    if agconfig is not None:
+        raw.extend(agconfig.sandbox.chroot_777_exempt_paths)
+    resolved: "list[str]" = []
+    for entry in raw:
+        path = str(Path(entry).expanduser().resolve())
+        if path not in resolved:
+            resolved.append(path)
+    # a prefix of another exempt path makes the other redundant
+    return [p for p in resolved if not any(q != p and p.startswith(q + "/") for q in resolved)]
+
+
+def _is_jail_777_exempt(path: "str | Path", prefixes: "list[str]") -> bool:
+    """True when *path* is an exempt tree itself or lives under one."""
+    probe = str(Path(path).expanduser().resolve())
+    return any(probe == p or probe.startswith(p + "/") for p in prefixes)
+
+
+def _jail_tree_chmod_line(host_tree: str, prefixes: "list[str]") -> str:
+    """The per-exec shell line that opens *host_tree* to 0777 through its
+    jail bind, honoring the exemptions: a find(1) walk that chmods everything
+    under the tree except the exempt subtrees (pruned, never descended into)
+    and the exempt files themselves. Sockets are exempt unconditionally (see
+    the comment at JAIL_777_DEFAULT_EXEMPTS), so they are never widened by
+    any sweep."""
+    tree_path = str(Path(host_tree).resolve())
+    pruned: "list[str]" = []
+    spared_files: "list[str]" = []
+    for entry in prefixes:
+        if entry == tree_path:
+            continue  # the caller already skipped this tree wholesale
+        if entry.startswith(tree_path + "/"):
+            if os.path.isdir(entry):
+                pruned.append(entry)
+            else:
+                spared_files.append(entry)
+    quoted_tree = shlex.quote(host_tree)
+    parts = [quoted_tree]
+    for entry in pruned:
+        parts.append(f"-path {shlex.quote(entry)} -prune -o")
+    for entry in spared_files:
+        parts.append(f"! -path {shlex.quote(entry)}")
+    # sockets: never widened, on any tree
+    parts.append("! -type s")
+    return f"find {' '.join(parts)} -exec chmod 0777 {{}} + 2>/dev/null || true"
+
+
+def _host_tree_chmod_argv(tree: "str | Path", prefixes: "list[str]") -> "list[str]":
+    """The argv form of `_jail_tree_chmod_line` (the same shell through a
+    subprocess argv): the host-side sweep that opens *tree* to 0777 while
+    sparing the exempt subtrees, the exempt files, and sockets."""
+    return ["sudo", "-n", "bash", "-c", _jail_tree_chmod_line(str(tree), prefixes)]
+
 
 # /dev cannot be bind-mounted as a whole directory (devtmpfs bind-mounting
 # is refused from a nested unprivileged user namespace -- see module
@@ -675,6 +759,12 @@ class _ChrootBackend(agsandbox_backend):
         self._cpu_pin_sink = None
         self._cpu_pin_delivered: "object" = _NOTHING_DELIVERED
         self._cpu_pin_lock = threading.Lock()
+        # Where no cgroup memory controller exists the memory limit is applied as a
+        # per-task RLIMIT_AS cap in the traced trees (see set_memory_cap_sink()).
+        self._memory_limit: "str | None" = None
+        self._memory_limit_requested = False
+        self._memory_cap_sink: "Callable[[int | None], None] | None" = None
+        self._memory_cap_delivered: "int | None | object" = _NOTHING_DELIVERED
         self._checkpoint_image: str | None = checkpoint_image
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
         self._validate_config(self._agconfig)
@@ -709,12 +799,16 @@ class _ChrootBackend(agsandbox_backend):
         state.pop("_cpu_pin_lock", None)
         state["_cpu_pin_sink"] = None
         state["_cpu_pin_delivered"] = _NOTHING_DELIVERED
+        state["_memory_cap_sink"] = None
+        state["_memory_cap_delivered"] = _NOTHING_DELIVERED
         return state
 
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
         self._cgroup_lock = threading.Lock()
         self._cpu_pin_lock = threading.Lock()
+        self._memory_cap_sink = None
+        self._memory_cap_delivered = _NOTHING_DELIVERED
 
     def _cgroup_driver(self) -> "CgroupDriver | None":
         """This jail's cgroup, created (with the idle limits the container
@@ -1023,7 +1117,31 @@ class _ChrootBackend(agsandbox_backend):
                     file=__import__("sys").stderr,
                     flush=True,
                 )
-        if not self._workspace.is_dir():
+        # Materialize on a missing JAIL ROOT (the real ground truth for "the
+        # jail has no filesystem"): the workspace alone is not it - a caller
+        # may pre-create workspace mountpoints (a mount nested under
+        # /workspace) before start, which used to skip the template copy and
+        # left the jail root empty (bash missing).
+        #
+        # An overlay jail's merged root is a mountpoint that exists only
+        # inside each exec's transient mount namespace: from the host the
+        # directory is always empty between execs, so an empty root there
+        # is NOT evidence of a missing filesystem. The overlay options file
+        # distinguishes the two empty-root states: a missing file means no
+        # filesystem was ever laid (materialize); a present file means the
+        # template and the upper/work pair exist and the next exec mounts
+        # them (skip). Re-materializing with the file present would wipe
+        # the upper layer, discarding every earlier exec's writes. A
+        # vanished workspace still materializes in both layouts: it is the
+        # rm_container()/restore() contract (the workspace comes back from
+        # the checkpoint).
+        if self._overlay_options_file.is_file() and self._workspace.is_dir():
+            pass
+        elif (
+            not self._workspace.is_dir()
+            or not self._root.is_dir()
+            or not any(self._root.iterdir() if self._root.is_dir() else [])
+        ):
             self._materialize_workspace(self._checkpoint_image)
 
     def _overlay_options_for(self, template: Path) -> "str | None":
@@ -1090,12 +1208,58 @@ class _ChrootBackend(agsandbox_backend):
                 "template can be built, or use a container backend instead."
             )
         if self._jail_dir.is_dir() and any(self._jail_dir.iterdir()):
+            # preserve the whole workspace when it lives inside the jail dir:
+            # an existing workspace is never overwritten by a re-materialization
+            # (the snapshot contract), and a caller's pre-created mountpoint
+            # dirs survive the same way. With a tag whose snapshot EXISTS the
+            # snapshot is the source of truth (restore replaces the workspace),
+            # so nothing is preserved; a tag with no snapshot dir (an
+            # ensure_started checkpoint label) preserves like the no-tag case.
+            workspace_inside = self._workspace.resolve() != self._jail_dir.resolve() and (
+                str(self._workspace.resolve()) + "/"
+            ).startswith(str(self._jail_dir.resolve()) + "/")
+            has_snapshot = bool(tag) and (_CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag)).is_dir()
+            preserved = None
+            if (
+                workspace_inside
+                and not has_snapshot
+                and self._workspace.is_dir()
+                and any(self._workspace.iterdir())
+            ):
+                import tempfile
+
+                preserved = Path(tempfile.mkdtemp(prefix="agency_ws_preserve_"))
+                for entry in list(self._workspace.iterdir()):
+                    result = _engine_sudo(
+                        "mv", str(entry), str(preserved / entry.name), timeout=600
+                    )
+                    if result.returncode != 0:
+                        if "No such file or directory" in result.stderr:
+                            continue  # a concurrent writer removed it first
+                        raise RuntimeError(
+                            f"could not preserve the workspace entry {entry}: "
+                            f"{result.stderr.strip()[:200]}"
+                        )
             _remove_jail_directory(self._jail_dir)
             if self._jail_dir.exists() and any(self._jail_dir.iterdir()):
                 raise RuntimeError(
                     f"could not clear the previous jail directory {self._jail_dir} "
                     "(an agent-owned tree the engine and root both failed to remove)"
                 )
+            if preserved is not None:
+                self._workspace.mkdir(parents=True, exist_ok=True)
+                for entry in list(preserved.iterdir()):
+                    result = _engine_sudo(
+                        "mv", str(entry), str(self._workspace / entry.name), timeout=600
+                    )
+                    if result.returncode != 0:
+                        raise RuntimeError(
+                            f"could not restore the workspace entry {entry}: "
+                            f"{result.stderr.strip()[:200]}"
+                        )
+                import shutil as _shutil
+
+                _shutil.rmtree(preserved, ignore_errors=True)
         self._root.mkdir(parents=True, exist_ok=True)
         overlay_options = self._overlay_options_for(template)
         if overlay_options is not None:
@@ -1178,6 +1342,29 @@ class _ChrootBackend(agsandbox_backend):
                         f"could not open {world_writable} for the engine-side setup: "
                         f"{result.stderr.strip()[:200]}"
                     )
+        # Jail-wide open permissions (operator policy), applied host-side
+        # through sudo so it lands on the agent-owned tree too: the whole jail
+        # root and the whole workspace, dirs and files 0777, in BOTH init paths
+        # (daemon_uid set or not). A failed chmod fails the start loudly - a
+        # closed path inside the jail is exactly the failure class this
+        # replaces. Exempt trees (chroot_777_exempt_paths and the framework
+        # defaults) are skipped entirely: an exempted workspace keeps its own
+        # modes across materialization. Sockets are never widened (see
+        # _host_tree_chmod_argv): the walk spares them on every tree.
+        exempt = _jail_777_exempt_prefixes(self._agconfig)
+        for opened_tree in (self._root, self._workspace):
+            if _is_jail_777_exempt(opened_tree, exempt):
+                continue
+            result = subprocess.run(
+                _host_tree_chmod_argv(opened_tree, exempt),
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"could not open {opened_tree} (jail-wide 0777): {result.stderr.strip()[:200]}"
+                )
         snapshot_dir = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag) if tag else None
         if snapshot_dir is not None and snapshot_dir.is_dir():
             for entry in snapshot_dir.iterdir():
@@ -1220,6 +1407,7 @@ class _ChrootBackend(agsandbox_backend):
         host's /proc from outside the jail (`_read_proc_table()`/
         `_exec_with_pid_tracking()`).
         """
+        exempt = _jail_777_exempt_prefixes(self._agconfig)
         root = str(self._root)
         lines: "list[str]" = []
         overlay_options = self._jail_overlay_options()
@@ -1300,12 +1488,35 @@ class _ChrootBackend(agsandbox_backend):
                 lines.append(
                     f"mount -o remount,bind,ro {shlex.quote(jail_path)} 2>/dev/null || true"
                 )
+            # Jail-wide open permissions (operator policy): the engine uid and
+            # the agents' subuids share no group, and a closed mode anywhere on
+            # a mounted tree once made the path unusable from the jail. Every
+            # mounted host tree is opened recursively - dirs 0777, files 0666 -
+            # at every jail build and every exec (the chmods run as the
+            # namespace's mapped root through the bind, so they land on the
+            # host files; a file the mapper does not own is skipped by || true).
+            # Exempt trees (chroot_777_exempt_paths and the framework
+            # defaults) never open: the read-only agency-package source keeps
+            # its git modes, and a configured exemption keeps whatever modes
+            # its operator chose. Exempt FILES (a socket's own path on the
+            # list) are spared individually, and sockets are never widened on
+            # any tree: connect permission on a Unix domain socket IS the
+            # socket's own mode, an owner-only socket's access policy must
+            # survive the sweep (see _jail_tree_chmod_line).
+            if not _is_jail_777_exempt(host, exempt):
+                lines.append(_jail_tree_chmod_line(host, exempt))
         # The host's /proc, since there is no PID namespace to own a fresh one.
         # Runtimes read /proc/self/exe (Bun aborts without it, Node and Codex
         # warn), and the harness daemon reads its own /proc/self/stat.
         lines.append(f"mkdir -p {shlex.quote(root + '/proc')}")
         lines.append(f"mount --rbind /proc {shlex.quote(root + '/proc')}")
         lines.append(f"mkdir -p {shlex.quote(root + '/tmp')}")
+        # The jail ROOT dir's mode is set at materialization (host-side) and
+        # is NOT re-chmod'ed here: a chmod on the merged root directory of an
+        # overlay mount triggers a root-directory copy-up which, with
+        # index=off, breaks cross-exec upper-layer consistency (files written
+        # by a previous exec vanished from the next exec's view - the CI
+        # workdir/detached-marker failures).
         return lines
 
     @staticmethod
@@ -1327,7 +1538,9 @@ class _ChrootBackend(agsandbox_backend):
     def _build_jail_script(self, sh_cmd: str, *, workdir: str, shell: str) -> str:
         root = str(self._root)
         setup = self._setup_script()
-        inner_cmd = f"cd {shlex.quote(workdir)} 2>/dev/null; {sh_cmd}"
+        # umask 000: the jail-wide open-permission policy covers files the
+        # jailed process creates (see _exec_in_jail)
+        inner_cmd = f"umask 000; cd {shlex.quote(workdir)} 2>/dev/null; {sh_cmd}"
         exec_line = f"exec chroot {shlex.quote(root)} {shell} -c {shlex.quote(inner_cmd)}"
         return f"{setup}\n{exec_line}"
 
@@ -1549,7 +1762,10 @@ class _ChrootBackend(agsandbox_backend):
         self._ensure_started()
         root = str(self._root)
         setup = self._setup_script(every_gpu=every_gpu)
-        inner_cmd = f"cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
+        # umask 000: the jail-wide open-permission policy covers files the
+        # agent creates too (a fresh dir is 0777, a fresh file 0666, whatever
+        # the creating process's own umask would have narrowed it to)
+        inner_cmd = f"umask 000; cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
         # With a per-agent daemon uid the jailed command drops to that uid
         # INSIDE the namespace, after the mounts are in place. The namespace's
         # uid map (written by the _chroot_uid_supervisor) maps inner uid
@@ -1607,6 +1823,9 @@ class _ChrootBackend(agsandbox_backend):
         if cpus is not None:
             self._cpu_limit, self._cpu_limit_requested = cpus, True
             self._deliver_cpu_pin()
+        if memory is not None:
+            self._memory_limit, self._memory_limit_requested = memory, True
+            self._deliver_memory_cap()
 
     def cpu_pinning_is_fallback(self) -> bool:
         """Whether this jail's CPU limit is applied by pinning because no cgroup CPU
@@ -1615,6 +1834,52 @@ class _ChrootBackend(agsandbox_backend):
             return False
         cgroup = self._cgroup_driver()
         return cgroup is None or "cpu" not in cgroup.enforces
+
+    def memory_cap_is_fallback(self) -> bool:
+        """Whether this jail's memory limit is applied as a per-task RLIMIT_AS cap
+        because no cgroup memory controller can enforce it."""
+        if not self._agconfig.sandbox.chroot_cap_memory_without_cgroup:
+            return False
+        cgroup = self._cgroup_driver()
+        return cgroup is None or "memory" not in cgroup.enforces
+
+    def set_memory_cap_sink(self, sink: "Callable[[int | None], None] | None" = None) -> None:
+        """Register where the per-task memory cap is delivered (None to stop), and
+        deliver the current one. The sink is called again whenever the limit changes."""
+        with self._cpu_pin_lock:
+            self._memory_cap_sink = sink
+            self._memory_cap_delivered: "int | None | object" = _NOTHING_DELIVERED
+        if sink is not None:
+            self._deliver_memory_cap()
+
+    def _memory_cap_limit_bytes(self) -> "int | None":
+        """The jail's memory limit in bytes for the per-task cap, or None for none."""
+        limit = (
+            self._memory_limit
+            if getattr(self, "_memory_limit_requested", False)
+            else self._agconfig.resources.idle_memory
+        )
+        if limit is None:
+            return None
+        return parse_memory_bytes(limit)
+
+    def _deliver_memory_cap(self) -> None:
+        with self._cpu_pin_lock:
+            sink = self._memory_cap_sink
+            if sink is None or not self.memory_cap_is_fallback():
+                return
+            limit_bytes = self._memory_cap_limit_bytes()
+            if limit_bytes == self._memory_cap_delivered:
+                return
+            try:
+                sink(limit_bytes)
+            except Exception as e:
+                print(
+                    f"[agsandbox_backend] WARNING: could not deliver the memory cap of "
+                    f"{self._name}: {e}"
+                )
+                return
+            self._memory_cap_delivered = limit_bytes
 
     def set_cpu_pin_sink(self, sink: "Callable[[list[int] | None], None] | None") -> None:
         """Register where the pinned CPUs are delivered (None to stop), and deliver the
@@ -1699,6 +1964,7 @@ class _ChrootBackend(agsandbox_backend):
         self._watched_pids = {}
         self._invocation_pgids = set()
         self.set_cpu_pin_sink(None)
+        self.set_memory_cap_sink(None)
 
     def rm_container(self) -> None:
         """Discard the jail's current workspace outright -- kill tracked

@@ -263,11 +263,32 @@ class sandboxconfig(confignamespace):
     # Chroot only: where no cgroup CPU controller is usable, cap a sandbox's CPU limit by
     # pinning its traced processes to that many CPUs (a count cap, not a time quota).
     chroot_pin_cpus_without_cgroup: bool = True
+    # Chroot only: where no cgroup memory controller is usable, apply a sandbox's memory
+    # limit as a per-task RLIMIT_AS cap injected at every exec in its traced trees
+    # (per-task, not a jail-wide total: it stops a single runaway, not a fork bomb).
+    chroot_cap_memory_without_cgroup: bool = True
     # Chroot only: run this agent's harness daemon (and therefore the whole jail
     # process tree beneath it) under this host uid instead of the engine user's.
     # The launcher assigns one distinct subuid per live agent (see
     # agency/utils/subuid.py); unset (None) keeps the engine user's uid.
     daemon_uid: "int | None" = None
+    # Chroot only: host files and directories EXEMPT from the jail-wide 0777
+    # application. Each entry is a host path: a directory entry exempts its
+    # whole subtree (itself included), a file entry exempts exactly that
+    # file (e.g. a Unix domain socket whose owner-only mode IS its access
+    # policy). Default mounts the policy must never touch are exempt
+    # automatically (see chroot.JAIL_777_DEFAULT_EXEMPTS: the read-only
+    # agency-package source tree, whose git-tracked modes the sweep would
+    # otherwise flip 0644->0755 on every exec). Append entries here for
+    # project-specific cases: trees that must keep their own modes (git
+    # checkouts mounted into the jail), must stay closed (write-once
+    # exports other readers depend on, e.g. model weights under /dev/shm),
+    # or individual files such as sockets that must keep their own mode.
+    # Sockets need no entry either way: the sweep never widens any socket's
+    # mode by default (connect permission on a Unix domain socket IS the
+    # socket's own mode). The jail root, the workspace, and every
+    # non-exempt mount still open 0777 as before.
+    chroot_777_exempt_paths: "list[str]" = field(default_factory=list)
     # Container creation constraints, retained across hibernation and rollback.
     # Changing these on an existing container requires recreating that container.
     cpuset_cpus: "str | None" = None

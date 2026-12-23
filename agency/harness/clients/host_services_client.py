@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, AsyncIterator, Mapping
 
 import httpx
 
-from ...llm.message_store import auxiliary_headers, extract_native_auth_headers
+from ...llm.message_store import extract_native_auth_headers, forwardable_headers
 from ...native_harness.guarded_call import guarded_call, may_be_repeated
 from ..protocol import ATTEMPT_TOKEN_HEADER
 
@@ -450,7 +450,7 @@ class HostServicesClient:
         mount: str = "llm",
     ) -> "tuple[int, dict[str, str], bytes]":
         """Forward one authenticated auxiliary native CLI request through the host."""
-        outbound = auxiliary_headers(headers)
+        outbound = forwardable_headers(headers, preserve_content_type=True)
         outbound.update(self._dispatch_headers(token, native_auth_headers))
         async with httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(uds=self._uds_path),

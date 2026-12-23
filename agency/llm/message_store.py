@@ -249,6 +249,11 @@ _RESPONSE_EXCLUSIONS = CREDENTIAL_HEADER_NAMES | frozenset(
         "trailer",
         "upgrade",
         "content-encoding",
+        # The backend's HTTP client negotiates and decodes its own response
+        # encoding. Replaying the harness's (e.g. br/zstd) asks the provider
+        # for an encoding that client may not decode, so a provider error
+        # surfaces as undecodable bytes instead of its message.
+        "accept-encoding",
     }
 )
 
@@ -256,20 +261,6 @@ _RESPONSE_EXCLUSIONS = CREDENTIAL_HEADER_NAMES | frozenset(
 def safe_response_headers(headers) -> dict[str, str]:
     """Exclude credentials and framing for the already-decoded upstream body."""
     return {k: v for k, v in (headers or {}).items() if k.lower() not in _RESPONSE_EXCLUSIONS}
-
-
-_CREDENTIAL_HEADER_NAMES = _RESPONSE_EXCLUSIONS | frozenset(
-    {
-        # Content framing describes the hop, not the payload: the backend's
-        # own client sets it for its connection. Replaying an inbound
-        # content-type alongside the client's merges into e.g.
-        # "application/json, application/json", an inbound content-encoding
-        # describes an already-decoded body, and an inbound accept-encoding
-        # can advertise codecs (e.g. zstd) that httpx cannot decode.
-        "content-type",
-        "accept-encoding",
-    }
-)
 
 
 def extract_native_auth_headers(headers) -> "dict[str, str]":
@@ -284,27 +275,12 @@ def extract_native_auth_headers(headers) -> "dict[str, str]":
     }
 
 
-def forwardable_headers(headers) -> "dict":
-    """Every non-credential, non-transport header, keyed lowercase."""
-    if not headers:
-        return {}
-    if not isinstance(headers, dict):
-        headers = dict(headers.items())
-    return {
-        key.lower(): value
-        for key, value in headers.items()
-        if key.lower() not in _CREDENTIAL_HEADER_NAMES
-    }
-
-
-def auxiliary_headers(headers) -> dict:
-    """Raw auxiliary bodies retain the original media type across hops."""
-    safe = forwardable_headers(headers)
-    for key, value in (headers or {}).items():
-        if key.lower() == "content-type" and value:
-            safe["content-type"] = value
-            break
-    return safe
+def forwardable_headers(headers, *, preserve_content_type: bool = False) -> dict[str, str]:
+    """Raw auxiliary requests keep their media type. JSON clients supply their own."""
+    forwarded = {key.lower(): value for key, value in safe_response_headers(headers).items()}
+    if not preserve_content_type:
+        forwarded.pop("content-type", None)
+    return forwarded
 
 
 def request_envelope_parts(

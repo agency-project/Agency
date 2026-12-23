@@ -48,6 +48,7 @@ from .clients.host_services_client import HostServicesClient
 from .common import extract_bearer_token
 from .control_observation import ControlObservations
 from .ptrace.cpu_affinity import cpu_affinity_cap
+from .ptrace.memory_cap import memory_cap
 from .executable import prepare_harness_executable_local
 from .protocol import HarnessAttemptRequest, HarnessAttemptResult
 from .servers import HarnessInteractionServer
@@ -135,6 +136,7 @@ class _HostSyscallPolicy:
     ) -> None:
         self._host_services = host_services
         self._attempt_token = attempt_token
+        self._stale_outcome_warned = False
         self._default_to_deny = default_to_deny
         self._hooked_syscalls = hooked_syscalls or frozenset()
         # call id -> the background admission whose completion the tracer has not reported yet.
@@ -151,6 +153,30 @@ class _HostSyscallPolicy:
     def _record_connection_outcome_best_effort(self, payload) -> None:
         try:
             self._host_services.record_connection_outcome(self._attempt_token, payload)
+        except RuntimeError as error:
+            # A stale attempt token is EXPECTED for outcome reports: the traced
+            # process's getsockopt observations are queued on the background
+            # pool and drained after the attempt ended (its token cleared), so
+            # a cancel-time burst re-raises this per queued report — 262k
+            # tracebacks across one fleet's daemon logs, the bulk of their
+            # lines. The event is genuinely unrecordable then (the host has
+            # retired the attempt too), so say so once per token at debug
+            # level and skip the traceback.
+            if "bearer token" in str(error) or "active upstream" in str(error):
+                logger = logging.getLogger(__name__)
+                if self._stale_outcome_warned:
+                    logger.debug("connection outcome dropped (attempt token retired)")
+                else:
+                    self._stale_outcome_warned = True
+                    logger.warning(
+                        "connection outcomes dropped from here: the attempt token is retired "
+                        "(queued reports drained after the attempt ended); further drops are "
+                        "debug-level"
+                    )
+            else:
+                logging.getLogger(__name__).warning(
+                    "recording a connection outcome failed", exc_info=True
+                )
         except Exception:
             logging.getLogger(__name__).warning(
                 "recording a connection outcome failed", exc_info=True
@@ -752,6 +778,7 @@ class HarnessManager:
         force: bool = True,
         wait_timeout_s: "float | None" = None,
         cpus: "list[int] | None" = None,
+        limit_bytes: "int | None" = None,
     ) -> "dict | None":
         """Backs HarnessInteractionServer's /control/{action} route.
         No-op (not an error) when nothing is currently registered -- see
@@ -760,10 +787,16 @@ class HarnessManager:
         ``cpu_affinity`` caps the traced process trees to *cpus* (None lifts the cap);
         it also applies to trees launched later.
 
+        ``memory_cap`` caps each traced task's address space to *limit_bytes* (None
+        lifts the cap); tasks already running get it at their next exec.
+
         ``pause`` with a ``wait_timeout_s`` is synchronous: it returns only
         once the harness is actually stopped, as ``{"parked": bool}``."""
         if action == "cpu_affinity":
             cpu_affinity_cap.set_allowed(cpus)
+            return None
+        if action == "memory_cap":
+            memory_cap.set_limit(limit_bytes)
             return None
         with self._control_lock:
             if action == "cancel" and (

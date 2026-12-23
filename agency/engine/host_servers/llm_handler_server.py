@@ -382,6 +382,11 @@ class _StreamHandle:
             if not (self._stream_closed or self._stream_ref is None):
                 self._stream_closed = True
                 stream = self._stream_ref
+                # Release the client graph once the stream is closed: the handle
+                # outlives the stream (it sits in the server's _handles until
+                # retired), and a retained client pins its httpx pool, SSL
+                # context, and buffered response body.
+                self._stream_ref = None
         if stream is not None:
             try:
                 stream.close()
@@ -389,8 +394,9 @@ class _StreamHandle:
                 # A failed close must remain retryable. In particular, stop()
                 # retains the handle after a timeout and may call cancel again.
                 with self._stream_ref_lock:
-                    if self._stream_ref is stream:
+                    if self._stream_ref is None:
                         self._stream_closed = False
+                        self._stream_ref = stream
                 raise
 
     def first(self) -> dict:
@@ -537,6 +543,28 @@ class LlmHandlerServer:
         for handle in handles:
             entries.extend(handle.get_transcript())
         return entries
+
+    def _retire_handle(self, handle: "_StreamHandle") -> None:
+        """Release a terminated stream's handle: move its transcript entry (if any)
+        into ``_transcript`` so ``get_all_transcripts``/``get_main_history`` keep
+        returning it, then drop the handle from ``_handles``. The handle itself —
+        its client graph, queue, and condition — becomes garbage with it.
+
+        Without this, one retained handle per completed call pinned the client and
+        the full request/response transcript for the life of the engine (measured:
+        handles == completed-stream count, ~17 KB/call in the lab, ~0.5-1 MB/call
+        against a real openai client)."""
+        with self._transcript_lock:
+            entry = handle._entry
+            if entry is not None:
+                self._transcript.append(dict(entry))
+        with self._handles_lock:
+            if handle in self._handles:
+                self._handles.remove(handle)
+        # The producer thread is ending; nothing may read the entry through the
+        # handle after this point.
+        with handle._transcript_lock:
+            handle._entry = None
 
     def get_main_history(self, needle: "str | None" = None) -> "list[str]":
         """The skill run's final history as message hashes, which resolve against
@@ -1804,3 +1832,7 @@ class LlmHandlerServer:
                     )
         finally:
             handle._close_stream()
+            # The stream is over (done, cancelled, or failed): move the
+            # exchange to _transcript and release the handle. The queue was
+            # fully delivered before this point, so no consumer can miss it.
+            self._retire_handle(handle)

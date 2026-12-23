@@ -4,7 +4,9 @@
 Split from the original single file for CI wall time (the mounts/isolation/
 lifecycle half is test_all_backends_lifecycle.py); the shared harness
 (_Box, fixtures, helpers) lives in test_all_backends_common.py. Each test
-is parametrized over ``sandbox_kind`` (chroot, docker, podman) and only
+is parametrized over ``sandbox_kind`` (chroot in both filesystem layouts --
+the host-probe default overlay and the forced ``chroot-copy`` full copy --
+plus docker and podman) and only
 uses the public ``agSandbox`` facade, so the same assertion holds for all
 backends. A backend that is not usable on the host fails. Where a
 backend genuinely cannot honour part of the contract the test calls

@@ -313,8 +313,23 @@ def _register_cpu_pinning(sandbox, handle) -> None:
     register(deliver)
 
 
+def _register_memory_cap(sandbox, handle) -> None:
+    """Send the daemon the per-task address-space cap, now and after each change of the
+    sandbox's memory limit, when the backend applies that limit as an RLIMIT_AS cap."""
+    register = getattr(getattr(sandbox, "_backend", None), "set_memory_cap_sink", None)
+    if register is None or sandbox._backend.memory_cap_is_fallback() is not True:
+        return
+
+    def deliver(limit_bytes: "int | None") -> None:
+        with handle.client(timeout_s=10) as client:
+            client.set_memory_cap(limit_bytes)
+
+    register(deliver)
+
+
 def _register_daemon(sandbox, handle):
     _register_cpu_pinning(sandbox, handle)
+    _register_memory_cap(sandbox, handle)
     # The daemon is infrastructure, not a user background job. Explicitly
     # register its PID so a liveness refresh can still discover user children.
     if not hasattr(sandbox, "_register_harness_pid"):

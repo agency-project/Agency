@@ -28,8 +28,8 @@ from .anthropic_translator import (
     request_body_from_agency as anthropic_request_body,
 )
 from .message_store import (
-    CREDENTIAL_HEADER_NAMES,
-    auxiliary_headers,
+    extract_native_auth_headers,
+    forwardable_headers,
     safe_response_headers,
     split_request_envelope,
 )
@@ -105,24 +105,6 @@ def _upstream_error_from_response(response: httpx.Response) -> NativeUpstreamErr
 
 def _is_loopback_url(url: str) -> bool:
     return urlsplit(url).hostname in {"127.0.0.1", "::1", "localhost"}
-
-
-def _merge_outbound_headers(
-    safe_headers: Mapping[str, str],
-    auth_headers: "Mapping[str, str] | None",
-    *,
-    content_type: "str | None" = "application/json",
-) -> "dict[str, str]":
-    merged = {
-        k: v for k, v in (safe_headers or {}).items() if k.lower() not in CREDENTIAL_HEADER_NAMES
-    }
-    if content_type is not None:
-        merged.setdefault("content-type", content_type)
-    if auth_headers:
-        for k, v in auth_headers.items():
-            if v:
-                merged[k] = v
-    return merged
 
 
 def _iter_sse_frames(lines):
@@ -211,9 +193,9 @@ class _NativeHttpMixin:
 
     def _url_and_headers(self, backend_request):
         url = self._url(self._inference_path, backend_request.get("query"))
-        return url, _merge_outbound_headers(
-            backend_request.get("headers") or {}, _NATIVE_AUTH_HEADERS.get()
-        )
+        headers = forwardable_headers(backend_request.get("headers"))
+        headers.update(extract_native_auth_headers(_NATIVE_AUTH_HEADERS.get()))
+        return url, headers
 
     def _client_options(self, url: str) -> dict:
         return {
@@ -241,9 +223,8 @@ class _NativeHttpMixin:
         # Only explicitly supported auxiliary calls may bypass recorded inference.
         if (method.upper(), path) != self._aux_route:
             return 404, {"content-type": "application/json"}, b'{"error":"unsupported endpoint"}'
-        outbound = _merge_outbound_headers(
-            auxiliary_headers(headers), native_auth_headers, content_type=None
-        )
+        outbound = forwardable_headers(headers, preserve_content_type=True)
+        outbound.update(extract_native_auth_headers(native_auth_headers))
         url = self._url(self._aux_path, query)
         async with self._aux_client(url) as client:
             response = await client.request(method, url, headers=outbound, content=content)

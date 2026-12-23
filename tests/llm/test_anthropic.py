@@ -600,6 +600,29 @@ class TestAgencyMessagesToAnthropic:
             "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "result"}],
         }
 
+    @pytest.mark.parametrize("raw_content", [None, [{"type": "text", "text": "structured"}]])
+    def test_tool_result_drops_foreign_fields_keeps_error_and_cache_flags(self, raw_content):
+        """Anthropic's tool_result is a closed schema: a Codex-carried
+        responses_item_id is a 400, while is_error/cache_control ride."""
+        block = {
+            "type": "tool_result",
+            "index": 0,
+            "tool_call_id": "c1",
+            "text": "boom",
+            "is_error": True,
+            "cache_control": {"type": "ephemeral"},
+            "responses_item_id": "fc_123",
+        }
+        if raw_content is not None:
+            block["raw_content"] = raw_content
+        _, msgs = _agency_messages_to_anthropic(
+            [_text_msg("user", "x"), {"role": "tool", "blocks": [block]}]
+        )
+        result = msgs[1]["content"][0]
+        assert set(result) == {"type", "tool_use_id", "content", "is_error", "cache_control"}
+        assert result["is_error"] is True
+        assert result["cache_control"] == {"type": "ephemeral"}
+
     def test_tool_result_raw_content_takes_priority_over_text(self):
         _, msgs = _agency_messages_to_anthropic(
             [

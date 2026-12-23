@@ -14,7 +14,9 @@ Tier 3 -- sandbox-wide:       test_all_backends.py (the ``agSandbox`` contract:
 
 Fixtures
 --------
-``sandbox_kind``      every registered backend. Real-backend runs fail when that
+``sandbox_kind``      every registered backend, with chroot run twice (the
+                      host-probe default layout and the forced copy layout
+                      via ``chroot-copy``). Real-backend runs fail when that
                       backend is unusable on this host.
 ``container_kind``    every container backend, failing the same way.
 ``container_runtime`` docker | podman and NEVER skips: for mock-based tier-2
@@ -53,6 +55,25 @@ from tests.product_space import CONTAINER_SANDBOXES, SANDBOXES, sandbox_class
 # The sandbox backends come from the product's registry (tests/product_space.py).
 ALL_BACKENDS = SANDBOXES
 CONTAINER_BACKENDS = CONTAINER_SANDBOXES
+
+# The chroot backend has two filesystem layouts -- an overlay over the shared
+# template (the host-probe default) and a full copy of it (the
+# ``chroot_copy_filesystem_template`` flag) -- with genuinely different
+# behavior (mount assembly, state persistence across execs, the merged root's
+# visibility from the host). The tier-3 fixtures run the chroot leg twice
+# under this synthetic kind: the suffix selects the copy layout, and every
+# kind-keyed helper strips it before touching the product registry, so tests
+# see plain ``chroot`` either way and container backends are unaffected.
+CHROOT_COPY_KIND = "chroot-copy"
+
+
+def split_chroot_copy_kind(kind: str) -> "tuple[str, bool]":
+    """(backend kind, copy-the-template flag) for a fixture kind; the
+    ``chroot-copy`` synthetic kind maps to chroot with the flag set."""
+    if kind == CHROOT_COPY_KIND:
+        return "chroot", True
+    return kind, False
+
 
 # What each backend can honour. A tier-3 test whose contract only some
 # backends can satisfy calls ``requires(kind, "<capability>")`` so the gap
@@ -93,6 +114,7 @@ _CHROOT_CGROUP_CAPABILITIES = frozenset({"cgroup_limits", "session_escape_tracki
 def has_capability(kind: str, capability: str) -> bool:
     if capability not in CAPABILITY_DESCRIPTIONS:
         raise KeyError(f"unknown capability {capability!r}")
+    kind, _copy = split_chroot_copy_kind(kind)
     if kind == "chroot" and capability in _CHROOT_CGROUP_CAPABILITIES:
         from agency.sandbox._chroot_cgroup import select_cgroup_factory
 
@@ -130,6 +152,7 @@ def pytest_runtest_makereport(item, call):
 @functools.lru_cache(maxsize=None)
 def backend_available(kind: str) -> bool:
     """True if *kind* can actually run a sandbox on this host."""
+    kind, _copy = split_chroot_copy_kind(kind)
     if kind == "chroot":
         from agency.sandbox.chroot import chroot_available
 
@@ -156,14 +179,18 @@ def make_sandbox(kind: str, *, agconfig=None, probe: bool = True, **kwargs):
     ``probe=False`` skips the live-daemon check done at backend selection, for
     configuration-only tests that never run a command. ``gpu_passthrough`` is
     off unless the caller's config says otherwise: filesystem, lifecycle and
-    process tests do not need GPU device setup.
+    process tests do not need GPU device setup. The ``chroot-copy`` synthetic
+    kind builds chroot with ``chroot_copy_filesystem_template`` enabled.
     """
     from agency.configs.agconfig import agconfig as agconfig_cls
     from agency.sandbox.agsandbox import agSandbox
 
+    kind, chroot_copy = split_chroot_copy_kind(kind)
     cfg = agconfig.clone() if agconfig is not None else agconfig_cls()
     if agconfig is None:
         cfg.sandbox.gpu_passthrough = False
+    if chroot_copy:
+        cfg.sandbox.chroot_copy_filesystem_template = True
     cfg.sandbox.backend = kind
     sandbox_id = str(uuid.uuid4())
     if probe or kind == "chroot":
@@ -176,23 +203,32 @@ def make_sandbox(kind: str, *, agconfig=None, probe: bool = True, **kwargs):
 def make_backend(kind: str, **kwargs):
     """Build a bare backend object directly, bypassing ``for_config()``'s live
     daemon check. For unit tests that mock ``_run``/``_container_running``/
-    etc. and never issue a real ``docker``/``podman`` call."""
+    etc. and never issue a real ``docker``/``podman`` call. The ``chroot-copy``
+    synthetic kind builds chroot with ``chroot_copy_filesystem_template``
+    enabled."""
+    kind, chroot_copy = split_chroot_copy_kind(kind)
     name = f"{kind}-test-{uuid.uuid4().hex[:8]}"
     defaults = dict(agname=name, name=name, checkpoint_image=None, mounts={}, agconfig=None)
     if kind in CONTAINER_BACKENDS:
         defaults["base_image"] = "docker.io/library/python:3.12-slim"
     defaults.update(kwargs)
-    return sandbox_class(kind)(defaults.pop("agname"), **defaults)
+    backend = sandbox_class(kind)(defaults.pop("agname"), **defaults)
+    if chroot_copy:
+        backend._agconfig.sandbox.chroot_copy_filesystem_template = True
+    return backend
 
 
 def backend_class(kind: str):
-    """The backend class for *kind* (for its static image helpers)."""
-    return sandbox_class(kind)
+    """The backend class for *kind* (for its static image helpers). The
+    chroot-copy synthetic kind reads as chroot: static image/snapshot helpers
+    are mode-blind."""
+    return sandbox_class(split_chroot_copy_kind(kind)[0])
 
 
 def checkpoint_exists(kind: str, tag: str) -> bool:
     """True if a checkpoint committed under *tag* still exists on this host
     (an image for docker/podman, a snapshot directory for chroot)."""
+    kind, _copy = split_chroot_copy_kind(kind)
     if kind == "chroot":
         from agency.sandbox.chroot import _CHROOT_SNAPSHOTS_DIR, _sanitize_tag
 
@@ -225,9 +261,17 @@ def started_run_cmd(sb, *, status=(False, ""), extra=(), cfs=False, cpu_count=No
     return retry.call_args.args[0]
 
 
-@pytest.fixture(params=ALL_BACKENDS)
+# The tier-3 fixture axis: every real backend plus the chroot-copy synthetic
+# kind, so the chroot contract runs in both filesystem layouts (the host-probe
+# default overlay and the forced full copy).
+SANDBOX_TEST_KINDS = (*ALL_BACKENDS, CHROOT_COPY_KIND)
+
+
+@pytest.fixture(params=SANDBOX_TEST_KINDS)
 def sandbox_kind(request) -> str:
-    """Every sandbox backend; one that is unusable on this host fails."""
+    """Every sandbox backend, with chroot run twice (default layout and the
+    forced copy layout via ``chroot-copy``); one that is unusable on this host
+    fails."""
     _require_available(request.param)
     return request.param
 

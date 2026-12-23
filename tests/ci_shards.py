@@ -112,6 +112,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_agharness.py",
         "tests/harness/test_ptrace_read_edge_linux.py",
         "tests/harness/test_ptrace_cpu_pinning_linux.py",
+        "tests/harness/test_memory_cap.py",
         "tests/harness/test_native_env_passthrough.py",
     ],
     "harness_pty_adapters": [
