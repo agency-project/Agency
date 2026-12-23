@@ -10,7 +10,11 @@ from dataclasses import dataclass
 import httpx
 
 from . import portable_content, prompt_cache
-from .agllm import agllm
+from .agllm import _METADATA_BLOCK_INDEX, agllm
+from .anthropic_translator import (
+    native_result_to_agency,
+    native_stream_to_agency,
+)
 from .openai_responses import ENCRYPTED_REASONING_TAG
 
 try:
@@ -150,88 +154,37 @@ def _serialize_sdk_object(obj, *, exclude_unset=False):
     return dump() if dump is not None else obj
 
 
-def _sdk_object_fields_to_agency(obj) -> dict:
-    """Every field the provider set on an SDK object -- a content block, a
-    stream event -- as a plain dict. Null values are the SDK's placeholder for
-    an absent field and do not ride."""
-    dumped = _serialize_sdk_object(obj, exclude_unset=True)
-    if not isinstance(dumped, dict):
-        try:
-            dumped = vars(dumped)
-        except TypeError:
-            return {}
-    return {name: value for name, value in dumped.items() if value is not None}
-
-
 _ANTHROPIC_TYPE_PREFIX = "anthropic_"
-_METADATA_BLOCK_INDEX = 2**31 - 1  # reserved index, sorts after any real content-block index
 
 
-def _anthropic_native_block_type(native_type: str) -> str:
-    return f"{_ANTHROPIC_TYPE_PREFIX}{native_type}"
-
-
-def _sdk_fields_to_dict(obj) -> dict:
-    """Every field of an SDK object as a real dict, even when
-    _serialize_sdk_object can't: reading one by name needs no getattr."""
-    if obj is None:
-        return {}
-    dumped = _serialize_sdk_object(obj)
-    if isinstance(dumped, dict):
-        return dumped
+def _sdk_to_wire(obj, *, exclude_unset: bool = False):
+    """Recursively normalize SDK/Pydantic objects (and SimpleNamespace test fakes) to wire dicts."""
+    if obj is None or isinstance(obj, (str, int, float, bool)):
+        return obj
+    if isinstance(obj, dict):
+        return {k: _sdk_to_wire(v, exclude_unset=exclude_unset) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sdk_to_wire(v, exclude_unset=exclude_unset) for v in obj]
+    dumped = _serialize_sdk_object(obj, exclude_unset=exclude_unset)
+    if dumped is not obj:
+        return _sdk_to_wire(dumped, exclude_unset=exclude_unset)
     try:
-        return dict(vars(dumped))
+        raw_vars = vars(obj)
     except TypeError:
-        return {}
-
-
-def _merge_usage(acc: dict, dump: dict) -> None:
-    """Merges without letting a later falsy field clobber an earlier real one."""
-    for k, v in dump.items():
-        if v or k not in acc:
-            acc[k] = v
-
-
-def _serialize_anthropic_usage(usage) -> dict:
-    """Full copy of the SDK's usage object, not a hand-picked subset."""
-    dumped = _sdk_fields_to_dict(usage)
-    input_tokens = dumped.get("input_tokens") or 0
-    output_tokens = dumped.get("output_tokens") or 0
-    dumped["prompt_tokens"] = input_tokens
-    dumped["completion_tokens"] = output_tokens
-    dumped["total_tokens"] = input_tokens + output_tokens
-    dumped["cache_read_tokens"] = dumped.get("cache_read_input_tokens") or 0
-    dumped["cache_write_tokens"] = dumped.get("cache_creation_input_tokens") or 0
-    return dumped
-
-
-def _response_usage_and_stop_reason(raw_result) -> "tuple[dict, object]":
-    """Agency's usage numbers and the stop reason of a Messages response. Both
-    are consumed fields: the response itself rides whole on its metadata
-    block, which portable_content.provider_envelope reads back."""
-    fields = _sdk_fields_to_dict(raw_result)
-    return _serialize_anthropic_usage(fields.get("usage")), fields.get("stop_reason")
-
-
-def _content_block_delta_record(event) -> dict:
+        return obj
     return {
-        "event": "content_block_delta",
-        "data": _serialize_sdk_object(event, exclude_unset=True),
+        k: _sdk_to_wire(v, exclude_unset=exclude_unset)
+        for k, v in raw_vars.items()
+        if not k.startswith("_") and not callable(v) and not (exclude_unset and v is None)
     }
 
 
-def _buffered_unknown_delta(buffered: dict, index: int) -> dict:
-    """The block delta the buffered stream fragments of an unknown native
-    block become. Every field of the buffer rides: the fragments themselves,
-    and whatever the provider set on the events that carried them."""
-    return {
-        **buffered["extra_fields"],
-        **portable_content.remainder(buffered, "native_type", "start", "deltas", "extra_fields"),
-        "type": "block_delta",
-        "index": index,
-        "block_type": _anthropic_native_block_type(buffered["native_type"]),
-        "data": {"start": buffered["start"], "deltas": buffered["deltas"]},
-    }
+def _sdk_items_from_anthropic(raw_result):
+    try:
+        items = vars(raw_result).get("content")
+    except TypeError:
+        return None
+    return [_serialize_sdk_object(item) for item in items] if isinstance(items, list) else None
 
 
 def _flatten_unknown_fragment(fragment) -> dict:
@@ -503,11 +456,14 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None,
             else:
                 result["content"] = content
             if result_block:
-                # Every other field of the result block rides on the wire
-                # block: error flags and future fields alike.
-                for key, value in result_block.items():
-                    if key not in ("type", "index", "text", "tool_call_id", "raw_content"):
-                        result[key] = value
+                # Anthropic's tool_result content block is a closed schema
+                # (type/tool_use_id/content/is_error/cache_control), like
+                # tool_use above: a field carried from another dialect (e.g.
+                # Codex's responses_item_id) is a real 400 ("Extra inputs are
+                # not permitted") -- it stays recorded on the block, never sent.
+                for key in ("is_error", "cache_control"):
+                    if key in result_block:
+                        result[key] = copy.deepcopy(result_block[key])
             prev_content = out[-1]["content"] if out and out[-1]["role"] == "user" else None
             if isinstance(prev_content, list):
                 prev_content.append(result)
@@ -758,7 +714,7 @@ class _AnthropicBackend(agllm):
         info = _anthropic_model_info(model)
         messages, envelope = split_request_envelope(request["messages"])
         tools, tool_choice = envelope["tools"], envelope["tool_choice"]
-        from .anthropic_native import NATIVE_REQUEST, request_from_agency
+        from .anthropic_translator import NATIVE_REQUEST, request_from_agency
 
         if NATIVE_REQUEST in envelope["extra"]:
             return _NativeBackendRequest(
@@ -873,65 +829,12 @@ class _AnthropicBackend(agllm):
             self._close(client)
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
-        usage_dict, stop_reason = _response_usage_and_stop_reason(raw_result)
-        blocks: "list[dict]" = []
-        for i, b in enumerate(raw_result.content):
-            fields = _sdk_object_fields_to_agency(b)
-            btype = fields.get("type")
-            if btype == "text":
-                block = {
-                    **portable_content.remainder(fields, "type", "text", "citations"),
-                    "type": "text",
-                    "index": i,
-                    "text": b.text,
-                }
-                citations = fields.get("citations")
-                if citations:
-                    block["citations"] = [_serialize_sdk_object(c) for c in citations]
-                blocks.append(block)
-            elif btype == "tool_use":
-                blocks.append(
-                    {
-                        **portable_content.remainder(fields, "type", "id", "name", "input"),
-                        "type": "tool_use",
-                        "index": i,
-                        "id": b.id,
-                        "name": b.name,
-                        "arguments": json.dumps(b.input),
-                    }
-                )
-            elif btype == "thinking":
-                blocks.append(
-                    {
-                        **portable_content.remainder(fields, "type", "thinking", "signature"),
-                        "type": "thinking",
-                        "index": i,
-                        "text": fields.get("thinking") or "",
-                        "signature": fields.get("signature") or "",
-                    }
-                )
-            else:
-                blocks.append(
-                    {
-                        "type": _anthropic_native_block_type(btype),
-                        "index": i,
-                        "data": _serialize_sdk_object(b),
-                    }
-                )
-        blocks.append(
-            {
-                "type": "metadata",
-                "index": len(blocks),
-                "usage": usage_dict,
-                "stop_reason": stop_reason,
-                "data": _serialize_sdk_object(raw_result, exclude_unset=True),
-            }
+        raw = _sdk_to_wire(raw_result, exclude_unset=True)
+        return native_result_to_agency(
+            raw if isinstance(raw, dict) else {},
+            metadata_data=_serialize_sdk_object(raw_result, exclude_unset=True),
+            raw_content=_sdk_items_from_anthropic(raw_result),
         )
-        return {
-            "message": {"role": "assistant", "blocks": blocks},
-            "usage": usage_dict,
-            "stop_reason": stop_reason,
-        }
 
     def _call_backend_stream(self, backend_request: dict, on_client=None):
         client = self.make_client(self._client_timeout())
@@ -943,233 +846,9 @@ class _AnthropicBackend(agllm):
         return raw_stream, client
 
     def _format_stream_to_agency(self, raw_stream):
-        """Tool-call JSON input is buffered per content block and emitted as
-        a single item on content_block_stop, rather than fragment-by-
-        fragment. Partial tool-call arguments are never rendered to a live
-        viewer anyway, so nothing is lost — and emitting one complete item
-        instead of many small ones avoids relying on every fragment
-        individually surviving whatever consumes this generator."""
-        usage_acc: "dict" = {}
-        stop_reason = None
-        # index -> {"id", "name", "json_parts", "extra_fields"}
-        tool_blocks: "dict[int, dict]" = {}
-        # index -> {"native_type", "start", "deltas", "extra_fields"}
-        unknown_blocks: "dict[int, dict]" = {}
-        metadata_events: "list[dict]" = []  # raw message_start/message_delta events, for the metadata block
-
-        for event in raw_stream:
-            event_fields = _sdk_object_fields_to_agency(event)
-            etype = event_fields.get("type")
-            # Whatever the provider set on the event itself beyond the fields
-            # read here rides on the block the event belongs to.
-            event_extra = portable_content.remainder(
-                event_fields, "type", "index", "content_block", "delta", "message", "usage"
-            )
-            if etype == "message_start":
-                metadata_events.append(
-                    {
-                        "event": "message_start",
-                        "data": _serialize_sdk_object(event, exclude_unset=True),
-                    }
-                )
-                usage = _sdk_fields_to_dict(event_fields.get("message")).get("usage")
-                if usage is not None:
-                    usage_dump = _sdk_fields_to_dict(usage)
-                    _merge_usage(usage_acc, usage_dump)
-            elif etype == "content_block_start":
-                block = event.content_block
-                if block.type == "tool_use":
-                    tool_blocks[event.index] = {
-                        "id": block.id,
-                        "name": block.name,
-                        "json_parts": [],
-                        "extra_fields": {
-                            **event_extra,
-                            **portable_content.remainder(
-                                _sdk_object_fields_to_agency(block), "type", "id", "name", "input"
-                            ),
-                        },
-                    }
-                elif block.type == "text":
-                    extra_fields = {
-                        **event_extra,
-                        **portable_content.remainder(
-                            _sdk_object_fields_to_agency(block), "type", "text", "citations"
-                        ),
-                    }
-                    if extra_fields:
-                        yield {
-                            **extra_fields,
-                            "type": "block_delta",
-                            "index": event.index,
-                            "block_type": "text",
-                            "text": block.text,
-                        }
-                elif block.type == "thinking":
-                    extra_fields = {
-                        **event_extra,
-                        **portable_content.remainder(
-                            _sdk_object_fields_to_agency(block), "type", "thinking", "signature"
-                        ),
-                    }
-                    if extra_fields:
-                        yield {
-                            **extra_fields,
-                            "type": "block_delta",
-                            "index": event.index,
-                            "block_type": "thinking",
-                            "text": block.thinking,
-                            "signature": block.signature,
-                        }
-                elif block.type not in ("text", "thinking"):
-                    unknown_blocks[event.index] = {
-                        "native_type": block.type,
-                        "start": _serialize_sdk_object(block),
-                        "deltas": [],
-                        "extra_fields": dict(event_extra),
-                    }
-            elif etype == "content_block_delta":
-                delta = event.delta
-                delta_fields = _sdk_object_fields_to_agency(delta)
-                kind = delta_fields.get("type")
-                if event.index in unknown_blocks:
-                    unknown_blocks[event.index]["deltas"].append(_serialize_sdk_object(delta))
-                    unknown_blocks[event.index]["extra_fields"].update(event_extra)
-                elif kind == "text_delta":
-                    yield {
-                        **event_extra,
-                        **portable_content.remainder(delta_fields, "type", "text"),
-                        "type": "block_delta",
-                        "index": event.index,
-                        "block_type": "text",
-                        "text": delta.text,
-                    }
-                elif kind == "thinking_delta":
-                    yield {
-                        **event_extra,
-                        **portable_content.remainder(delta_fields, "type", "thinking"),
-                        "type": "block_delta",
-                        "index": event.index,
-                        "block_type": "thinking",
-                        "text": delta.thinking,
-                    }
-                elif kind == "signature_delta":
-                    yield {
-                        **event_extra,
-                        **portable_content.remainder(delta_fields, "type", "signature"),
-                        "type": "block_delta",
-                        "index": event.index,
-                        "block_type": "thinking",
-                        "signature": delta.signature,
-                    }
-                elif kind == "input_json_delta":
-                    block = tool_blocks.get(event.index)
-                    if block is not None:
-                        block["json_parts"].append(delta.partial_json or "")
-                        block["extra_fields"].update(event_extra)
-                        block["extra_fields"].update(
-                            portable_content.remainder(delta_fields, "type", "partial_json")
-                        )
-                    else:
-                        metadata_events.append(_content_block_delta_record(event))
-                elif kind == "citations_delta":
-                    yield {
-                        **event_extra,
-                        **portable_content.remainder(delta_fields, "type", "citation"),
-                        "type": "block_delta",
-                        "index": event.index,
-                        "block_type": "text",
-                        "citations": [_serialize_sdk_object(delta_fields.get("citation"))],
-                    }
-                else:
-                    # A delta kind this backend does not read stays on record
-                    # whole, beside the message events.
-                    metadata_events.append(_content_block_delta_record(event))
-            elif etype == "content_block_stop":
-                block = tool_blocks.pop(event.index, None)
-                if block is not None:
-                    yield {
-                        **block["extra_fields"],
-                        **event_extra,
-                        "type": "block_delta",
-                        "index": event.index,
-                        "block_type": "tool_use",
-                        "id": block["id"],
-                        "name": block["name"],
-                        "arguments": "".join(block["json_parts"]),
-                    }
-                unknown = unknown_blocks.pop(event.index, None)
-                if unknown is not None:
-                    unknown["extra_fields"].update(event_extra)
-                    yield _buffered_unknown_delta(unknown, event.index)
-            elif etype == "message_delta":
-                usage = event_fields.get("usage")
-                if usage is not None:
-                    usage_dump = _sdk_fields_to_dict(usage)
-                    _merge_usage(usage_acc, usage_dump)
-                delta_stop_reason = _sdk_fields_to_dict(event_fields.get("delta")).get(
-                    "stop_reason"
-                )
-                if delta_stop_reason is not None:
-                    stop_reason = delta_stop_reason
-                metadata_events.append(
-                    {
-                        "event": "message_delta",
-                        "data": _serialize_sdk_object(event, exclude_unset=True),
-                    }
-                )
-
-        # If the stream ended (e.g. stop_reason="max_tokens") while a tool_use
-        # block was still open, content_block_stop never fires for it and the
-        # tool call would otherwise vanish with no trace — the assistant turn
-        # comes out completely empty and callers loop forever re-requesting it.
-        # Flush whatever JSON was collected so far instead; a downstream
-        # json.loads() failure on truncated arguments is at least visible.
-        for index in sorted(tool_blocks):
-            block = tool_blocks[index]
-            print(
-                f"[agllm] WARNING: tool_use block {block['name']!r} "
-                f"(id={block['id']}) truncated mid-stream (likely hit max_tokens) "
-                f"— flushing partial arguments instead of dropping the call"
-            )
-            yield {
-                **block["extra_fields"],
-                "type": "block_delta",
-                "index": index,
-                "block_type": "tool_use",
-                "id": block["id"],
-                "name": block["name"],
-                "arguments": "".join(block["json_parts"]),
-            }
-
-        for index in sorted(unknown_blocks):
-            yield _buffered_unknown_delta(unknown_blocks[index], index)
-
-        input_tokens = usage_acc.get("input_tokens") or 0
-        output_tokens = usage_acc.get("output_tokens") or 0
-        usage_dict = dict(usage_acc)
-        usage_dict["prompt_tokens"] = input_tokens
-        usage_dict["completion_tokens"] = output_tokens
-        usage_dict["total_tokens"] = input_tokens + output_tokens
-        usage_dict["cache_read_tokens"] = usage_acc.get("cache_read_input_tokens") or 0
-        usage_dict["cache_write_tokens"] = usage_acc.get("cache_creation_input_tokens") or 0
-        # The metadata block is a plain block_delta -- like any other unknown
-        # native block, it flows through the host server's generic block
-        # accumulator with no dedicated handling required there. All
-        # translation of what "usage"/"stop_reason" mean stays in this
-        # backend, not the host server.
-        yield {
-            "type": "block_delta",
-            "index": _METADATA_BLOCK_INDEX,
-            "block_type": "metadata",
-            "data": {
-                "usage": usage_dict,
-                "stop_reason": stop_reason,
-                "raw_events": metadata_events,
-            },
-        }
-        yield {
-            "type": "usage",
-            "usage": usage_dict,
-            "stop_reason": stop_reason,
-        }
+        events = (
+            (d.get("type"), d)
+            for d in (_sdk_to_wire(event, exclude_unset=True) for event in raw_stream)
+            if isinstance(d, dict)
+        )
+        return native_stream_to_agency(events, metadata_block_index=_METADATA_BLOCK_INDEX)

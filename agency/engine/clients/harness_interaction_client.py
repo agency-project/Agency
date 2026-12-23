@@ -91,6 +91,13 @@ class HarnessInteractionClient:
         response = self._client.post("/control/cpu_affinity", json={"cpus": cpus}, timeout=10)
         response.raise_for_status()
 
+    def set_memory_cap(self, limit_bytes: "int | None") -> None:
+        """Cap each traced task's address space to *limit_bytes*; None lifts the cap."""
+        response = self._client.post(
+            "/control/memory_cap", json={"limit_bytes": limit_bytes}, timeout=10
+        )
+        response.raise_for_status()
+
     def is_ready(self) -> bool:
         response = self._client.get("/health")
         response.raise_for_status()

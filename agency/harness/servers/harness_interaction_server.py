@@ -114,6 +114,23 @@ class HarnessInteractionServer:
             self._control_handler("cpu_affinity", cpus=cpus)
             return JSONResponse({"ok": True})
 
+        @app.post("/control/memory_cap")
+        def _memory_cap(payload: dict | None = None) -> JSONResponse:
+            if self._control_handler is None:
+                return JSONResponse({"error": "no control handler configured"}, status_code=501)
+            limit_bytes = (payload or {}).get("limit_bytes")
+            if limit_bytes is not None and (
+                isinstance(limit_bytes, bool)
+                or not isinstance(limit_bytes, int)
+                or limit_bytes <= 0
+            ):
+                return JSONResponse(
+                    {"error": "limit_bytes must be null or a positive integer"},
+                    status_code=400,
+                )
+            self._control_handler("memory_cap", limit_bytes=limit_bytes)
+            return JSONResponse({"ok": True})
+
         @app.post("/control/{action}")
         def _control(action: str, payload: dict | None = None) -> JSONResponse:
             # A sync route -- like /harness_attempt above -- runs in

@@ -21,6 +21,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from agency.harness.adapters.base import HarnessAdapter
+from agency.harness.native_auth import NATIVE_AUTH_HARNESSES
 from agency.sandbox.base import registered_backends
 
 _ADAPTERS = HarnessAdapter.registered_adapters()
@@ -42,6 +43,11 @@ CLI_MODE_HARNESSES = tuple(
     name
     for name in EXTERNAL_HARNESSES
     if _ADAPTERS[name].cli_mode_overlay is not HarnessAdapter.cli_mode_overlay
+)
+
+SUBSCRIPTION_HARNESSES = tuple(name for name in HARNESSES if name in NATIVE_AUTH_HARNESSES)
+MANAGED_ONLY_CLI_HARNESSES = tuple(
+    name for name in CLI_MODE_HARNESSES if name not in SUBSCRIPTION_HARNESSES
 )
 
 # Sandboxes that run containers through a daemon, and the one that does not.

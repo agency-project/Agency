@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import pty
 import select
+import signal
 import socket
 import sys
 import time
@@ -22,7 +23,7 @@ out = os.environ.get("FAKE_OUT")
 if out:
     with open(out, "w") as f:
         json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(), "tty": [os.isatty(0), os.isatty(1)],
-                   "env": dict(os.environ)}, f)
+                   "pid": os.getpid(), "parent": os.getppid(), "env": dict(os.environ)}, f)
 os.write(1, b"FAKE-CLI-READY\r\n")
 line = sys.stdin.readline()
 os.write(1, ("GOT:" + line.strip() + "\r\n").encode())
@@ -51,7 +52,7 @@ def free_port() -> int:
         return probe.getsockname()[1]
 
 
-def run_on_terminal(argv, *, cwd, env, answer: bytes = b"hello\r", timeout=120.0):
+def run_on_terminal(argv, *, cwd, env, answer: bytes = b"hello\r", timeout=120.0, terminate=False):
     """Run *argv* with a pseudo-terminal as its terminal. Returns what the
     terminal showed and the exit status."""
     pid, fd = pty.fork()
@@ -72,7 +73,10 @@ def run_on_terminal(argv, *, cwd, env, answer: bytes = b"hello\r", timeout=120.0
                 break
             shown += data
             if b"FAKE-CLI-READY" in shown and not answered:
-                os.write(fd, answer)
+                if terminate:
+                    os.kill(pid, signal.SIGTERM)
+                else:
+                    os.write(fd, answer)
                 answered = True
     else:
         os.kill(pid, 9)
@@ -90,7 +94,10 @@ def agency_environment(home: Path, **extra) -> "dict[str, str]":
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("ANTHROPIC", "CODEX", "AGPOLICY", "XAI", "GROK", "KIMI", "OPENCODE"))
+        if k != "AGENCY_API_KEY_INPUT"
+        and not k.startswith(
+            ("OPENAI", "ANTHROPIC", "CODEX", "AGPOLICY", "XAI", "GROK", "KIMI", "OPENCODE")
+        )
     }
     env.update(HOME=str(home), PYTHONPATH=str(REPO), **extra)
     return env
@@ -100,8 +107,6 @@ def run_with_keyboard_stop(argv, *, cwd, env, timeout=120.0):
     """Like `run_on_terminal`, but presses Ctrl-Z once the CLI is up, checks the
     session's whole job stopped, then continues it the way a shell's `fg` does.
     Returns (shown, exit status, stopped_signal)."""
-    import signal
-
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(cwd)

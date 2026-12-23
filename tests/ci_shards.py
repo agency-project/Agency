@@ -75,6 +75,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_claude_pty_live.py",
         "tests/harness/test_kimi_pty_live.py",
         "tests/harness/test_context_window_live.py",
+        "tests/harness/test_native_gateway_capture.py",
     ],
     # Everything else, in three parts by runtime profile. The executable tests
     # that start real containers take most of the time on their own; the next
@@ -90,6 +91,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_harness_permission_hook.py",
         "tests/harness/test_host_client_routes.py",
         "tests/harness/test_native_hooks.py",
+        "tests/harness/test_native_auth.py",
         "tests/harness/test_harness_pins.py",
         "tests/harness/test_sandbox_mcp.py",
         "tests/harness/test_time_ctrl_linux.py",
@@ -110,6 +112,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_agharness.py",
         "tests/harness/test_ptrace_read_edge_linux.py",
         "tests/harness/test_ptrace_cpu_pinning_linux.py",
+        "tests/harness/test_memory_cap.py",
         "tests/harness/test_native_env_passthrough.py",
     ],
     "harness_pty_adapters": [
@@ -130,10 +133,12 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/adapters/test_daemon_seam.py",
         "tests/harness/adapters/test_base.py",
         "tests/harness/adapters/test_claude_code.py",
+        "tests/harness/adapters/test_claude_code_native.py",
         "tests/harness/adapters/test_adapter_routes.py",
         "tests/harness/adapters/test_grok.py",
         "tests/harness/adapters/test_opencode.py",
         "tests/harness/adapters/test_codex.py",
+        "tests/harness/adapters/test_codex_native.py",
         "tests/harness/adapters/test_antigravity.py",
         "tests/harness/adapters/test_gemini_api.py",
     ],

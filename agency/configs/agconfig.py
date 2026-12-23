@@ -263,6 +263,10 @@ class sandboxconfig(confignamespace):
     # Chroot only: where no cgroup CPU controller is usable, cap a sandbox's CPU limit by
     # pinning its traced processes to that many CPUs (a count cap, not a time quota).
     chroot_pin_cpus_without_cgroup: bool = True
+    # Chroot only: where no cgroup memory controller is usable, apply a sandbox's memory
+    # limit as a per-task RLIMIT_AS cap injected at every exec in its traced trees
+    # (per-task, not a jail-wide total: it stops a single runaway, not a fork bomb).
+    chroot_cap_memory_without_cgroup: bool = True
     # Chroot only: run this agent's harness daemon (and therefore the whole jail
     # process tree beneath it) under this host uid instead of the engine user's.
     # The launcher assigns one distinct subuid per live agent (see
