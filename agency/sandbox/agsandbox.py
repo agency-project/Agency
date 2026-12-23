@@ -79,6 +79,9 @@ class agSandbox:
         # AgentEngine holds this for a complete execution so two agents sharing
         # this facade cannot interleave harness or teardown operations.
         self._lock = threading.RLock()
+        # update_limits only: host tool threads call it mid-session, while
+        # AgentEngine holds _lock (see update_limits).
+        self._limits_lock = threading.Lock()
         self._destroyed = False
         # Cloned so this sandbox's own agconfig is independent of the
         # caller's -- mutating the caller's original agconfig afterward does
@@ -340,6 +343,7 @@ class agSandbox:
         # nothing meaningful to carry if a caller explicitly serializes a sandbox.
         state = self.__dict__.copy()
         del state["_lock"]
+        del state["_limits_lock"]
         # A serialized view reuses the gateway, but does not own its directory.
         state["_gateway_owner_pid"] = None
         return state
@@ -347,6 +351,7 @@ class agSandbox:
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         self._lock = threading.RLock()
+        self._limits_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Sandboxing operations -- all forwarded straight to the backend.
@@ -386,7 +391,11 @@ class agSandbox:
                 return self._backend.write_file_bytes(*args, **kwargs)
 
     def update_limits(self, *args, **kwargs) -> None:
-        with self._lock:
+        # Not self._lock: AgentEngine.execute() holds it for the whole harness session, and this is called from
+        # host tool threads (reserve_resource / release_resource) during that session, so taking it deadlocks the
+        # tool call until the session is killed. Limit updates (a `docker update`, a cgroup write) are safe
+        # alongside exec; _limits_lock only keeps two of them from interleaving.
+        with self._limits_lock:
             with agprof.span("sandbox:update_limits"):
                 self._backend.update_limits(*args, **kwargs)
 
