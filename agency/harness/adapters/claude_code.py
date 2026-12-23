@@ -530,14 +530,14 @@ def _forward_usage_to_anthropic(
     split comes from `prompt_tokens()` rather than a field-by-field copy."""
     prompt = prompt_tokens(usage)
     usage = dict(usage or {})
-    usage["input_tokens"] = prompt.uncached
+    usage["input_tokens"] = prompt.total if prompt.uncached is None else prompt.uncached
     usage["output_tokens"] = (
         output_tokens
         if output_tokens is not None
         else usage.get("completion_tokens", usage.get("output_tokens", 0))
     )
-    usage["cache_read_input_tokens"] = prompt.cache_read
-    usage["cache_creation_input_tokens"] = prompt.cache_write
+    usage["cache_read_input_tokens"] = prompt.cache_read or 0
+    usage["cache_creation_input_tokens"] = prompt.cache_write or 0
     return usage
 
 

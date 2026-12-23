@@ -25,15 +25,61 @@ from __future__ import annotations
 from typing import NamedTuple
 
 
+def _count(usage: dict, key: "str | tuple[str, ...]") -> "int | None":
+    """The count under `key` (a name, or a path into nested dicts), or None."""
+    value = usage
+    for part in key if isinstance(key, tuple) else (key,):
+        value = value.get(part) if isinstance(value, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _first(usage: dict, keys) -> "int | None":
+    return next((n for n in (_count(usage, key) for key in keys) if n is not None), None)
+
+
+# Names where the cache counts are PARTS of the prompt count: Agency's own
+# fields first, then OpenAI-compatible ones, flat or nested in a details object.
+_PROMPT = ("prompt_tokens", "input_tokens")
+_CACHE_READ = (
+    "cache_read_tokens",
+    "cached_tokens",
+    ("prompt_tokens_details", "cached_tokens"),
+    ("input_tokens_details", "cached_tokens"),
+)
+_CACHE_WRITE = (
+    "cache_write_tokens",
+    ("prompt_tokens_details", "cache_write_tokens"),
+    ("prompt_tokens_details", "created_cache_tokens"),
+    ("input_tokens_details", "cache_write_tokens"),
+)
+
+
 class PromptTokens(NamedTuple):
     total: int
     """The whole prompt, cached or not."""
-    cache_read: int
-    cache_write: int
+    cache_read: "int | None"
+    cache_write: "int | None"
 
     @property
-    def uncached(self) -> int:
-        return max(0, self.total - self.cache_read - self.cache_write)
+    def uncached(self) -> "int | None":
+        if self.cache_read is None and self.cache_write is None:
+            return None
+        return max(0, self.total - (self.cache_read or 0) - (self.cache_write or 0))
+
+    @classmethod
+    def from_usage(cls, usage) -> "PromptTokens | None":
+        """The one place that reads a provider's usage. None when it has no prompt count."""
+        if not isinstance(usage, dict):
+            return None
+        for input_key, read_key, write_key in _BESIDE_INPUT:
+            if input_key in usage and (read_key in usage or write_key in usage):
+                read, write = _count(usage, read_key), _count(usage, write_key)
+                total = (_count(usage, input_key) or 0) + (read or 0) + (write or 0)
+                return cls(total, read, write)
+        total = _first(usage, _PROMPT)
+        if total is None:
+            return None
+        return cls(total, _first(usage, _CACHE_READ), _first(usage, _CACHE_WRITE))
 
 
 def _int(value) -> int:
@@ -50,25 +96,13 @@ _BESIDE_INPUT = (
 
 def prompt_tokens(usage: "dict | None") -> PromptTokens:
     """The whole prompt and its cached parts, whichever way the backend counted."""
-    usage = usage or {}
-    for input_key, read_key, write_key in _BESIDE_INPUT:
-        if input_key in usage and (read_key in usage or write_key in usage):
-            read, write = _int(usage.get(read_key)), _int(usage.get(write_key))
-            return PromptTokens(_int(usage[input_key]) + read + write, read, write)
-    # Agency's convention (and OpenAI's): the cache counts are parts of the prompt.
-    reported = _int(usage.get("prompt_tokens", usage.get("input_tokens")))
-    read = _int(usage.get("cache_read_tokens", usage.get("cached_tokens")))
-    write = _int(usage.get("cache_write_tokens"))
-    return PromptTokens(max(reported, read + write), read, write)
+    return PromptTokens.from_usage(usage) or PromptTokens(0, None, None)
 
 
 def reported_prompt_tokens(usage) -> "int | None":
     """The whole prompt, or None when the usage carries no prompt count."""
-    if not isinstance(usage, dict) or not any(
-        key in usage for key in ("prompt_tokens", "input_tokens", "inputTokens")
-    ):
-        return None
-    return prompt_tokens(usage).total
+    prompt = PromptTokens.from_usage(usage)
+    return prompt.total if prompt else None
 
 
 def normalize_prompt_usage(usage: dict) -> dict:
@@ -82,34 +116,21 @@ def normalize_prompt_usage(usage: dict) -> dict:
     return usage
 
 
-# Any of these on a usage dict means the backend reported its cache counts.
-_CACHE_KEYS = frozenset(
-    {"cache_read_tokens", "cache_write_tokens", "cached_tokens"}
-    | {key for _, read, write in _BESIDE_INPUT for key in (read, write)}
-)
-# The prompt fields trajectory.py puts on every model call.
 PER_CALL_PROMPT_FIELDS = ("tokens", "cache_read_tokens", "cache_write_tokens", "uncached_tokens")
 
 
-def per_call_prompt_fields(usage):
-    """
-    One model call's prompt, for the dashboard: the whole prompt in `tokens`,
-    and its cache read / cache write / uncached parts.
-
-    The parts are None when the backend reported no cache count at all: the
-    dashboard shows them as unreported, not as a cache miss."""
-
-    fields = dict.fromkeys(PER_CALL_PROMPT_FIELDS)
-    total = reported_prompt_tokens(usage)
-    if total is None:
-        return fields
-    fields["tokens"] = total
-    if any(key in usage for key in _CACHE_KEYS):
-        prompt = prompt_tokens(usage)
-        fields["cache_read_tokens"] = prompt.cache_read
-        fields["cache_write_tokens"] = prompt.cache_write
-        fields["uncached_tokens"] = prompt.uncached
-    return fields
+def per_call_prompt_fields(usage) -> dict:
+    """One model call's prompt, for the dashboard: the whole prompt in `tokens`,
+    and its cache read / cache write / uncached parts, None when unreported."""
+    prompt = PromptTokens.from_usage(usage)
+    if prompt is None:
+        return dict.fromkeys(PER_CALL_PROMPT_FIELDS)
+    return dict(
+        zip(
+            PER_CALL_PROMPT_FIELDS,
+            (prompt.total, prompt.cache_read, prompt.cache_write, prompt.uncached),
+        )
+    )
 
 
 __all__ = [

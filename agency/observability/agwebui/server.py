@@ -894,8 +894,8 @@ def _token_totals(rows) -> dict:
         totals["input"] += prompt.total
         totals["new_input"] += new_input or 0
         totals["output"] += usage.get("completion_tokens") or 0
-        totals["cache_read"] += prompt.cache_read
-        totals["cache_write"] += prompt.cache_write
+        totals["cache_read"] += prompt.cache_read or 0
+        totals["cache_write"] += prompt.cache_write or 0
     return totals
 
 

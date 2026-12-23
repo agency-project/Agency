@@ -188,7 +188,7 @@ def test_prompt_tokens_reads_other_usage_shapes(usage):
             },
             (16082, 16000, 78, 4),
         ),
-        ({"prompt_tokens": 9880, "cached_tokens": 9536}, (9880, 9536, 0, 344)),
+        ({"prompt_tokens": 9880, "cached_tokens": 9536}, (9880, 9536, None, 344)),
         ({"prompt_tokens": 29891, "completion_tokens": 112}, (29891, None, None, None)),
         ({"completion_tokens": 3}, (None, None, None, None)),
         (None, (None, None, None, None)),
