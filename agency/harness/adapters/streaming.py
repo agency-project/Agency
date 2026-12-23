@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from ..common import run_until_disconnect
+
 # How providers say a prompt exceeded the model's window (Anthropic, OpenAI,
 # Bedrock, vLLM, LiteLLM's wrappers of them).
 _CONTEXT_OVERFLOW = re.compile(
@@ -158,27 +160,6 @@ def provider_error_response(exc):
     headers = safe_response_headers(getattr(exc, "provider_headers", None))
     response = JSONResponse if isinstance(body, dict) else Response
     return response(body, status_code=upstream_error(exc)[1], headers=headers)
-
-
-async def run_until_disconnect(request, operation):
-    """Cancel the host request when its CLI disconnects before the first byte."""
-    import asyncio
-    import anyio
-
-    async def wait_for_disconnect():
-        while (await request.receive())["type"] != "http.disconnect":
-            pass
-
-    worker = asyncio.create_task(operation)
-    disconnect = asyncio.create_task(wait_for_disconnect())
-    try:
-        done, _ = await asyncio.wait({worker, disconnect}, return_when=asyncio.FIRST_COMPLETED)
-        return None if disconnect in done else worker.result()
-    finally:
-        with anyio.CancelScope(shield=True):
-            worker.cancel()
-            disconnect.cancel()
-            await asyncio.gather(worker, disconnect, return_exceptions=True)
 
 
 async def auxiliary_response(request, operation):

@@ -18,6 +18,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
+from ...harness.common import run_until_disconnect, wait_for_disconnect
 from ...llm import (
     API_CONN_EXCS,
     API_ERROR_EXCS,
@@ -1035,7 +1036,7 @@ class LlmHandlerServer:
         cleanup=None,
     ) -> bool:
         async_result = asyncio.wrap_future(result)
-        disconnect_task = asyncio.create_task(self._wait_for_disconnect(request))
+        disconnect_task = asyncio.create_task(wait_for_disconnect(request))
 
         def abort_and_join() -> None:
             errors: "list[BaseException]" = []
@@ -1081,13 +1082,6 @@ class LlmHandlerServer:
                 disconnect_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await disconnect_task
-
-    @staticmethod
-    async def _wait_for_disconnect(request: Request) -> None:
-        while True:
-            message = await request.receive()
-            if message["type"] == "http.disconnect":
-                return
 
     async def _first_stream_item(self, request: Request, handle: _StreamHandle) -> dict:
         worker, result = self._spawn_http_worker(handle.first)
@@ -1207,7 +1201,8 @@ class LlmHandlerServer:
                 return JSONResponse({"error": "unsupported endpoint"}, status_code=404)
             content = await http_request.body()
             native_auth_headers = extract_native_auth_headers(http_request.headers)
-            upstream = asyncio.create_task(
+            result = await run_until_disconnect(
+                http_request,
                 passthrough(
                     method,
                     path,
@@ -1215,21 +1210,11 @@ class LlmHandlerServer:
                     headers=http_request.headers,
                     content=content,
                     native_auth_headers=native_auth_headers,
-                )
+                ),
             )
-            disconnected = asyncio.create_task(server._wait_for_disconnect(http_request))
-            try:
-                done, _ = await asyncio.wait(
-                    {upstream, disconnected}, return_when=asyncio.FIRST_COMPLETED
-                )
-                if disconnected in done:
-                    raise ClientDisconnect
-                status_code, resp_headers, resp_body = upstream.result()
-            finally:
-                # Keep the attempt lease until upstream cleanup finishes.
-                upstream.cancel()
-                disconnected.cancel()
-                await asyncio.gather(upstream, disconnected, return_exceptions=True)
+            if result is None:
+                raise ClientDisconnect
+            status_code, resp_headers, resp_body = result
             return Response(content=resp_body, status_code=status_code, headers=resp_headers)
 
         return app
