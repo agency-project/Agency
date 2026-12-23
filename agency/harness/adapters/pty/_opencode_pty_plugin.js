@@ -6,14 +6,13 @@ export const AgencyPlugin = async ({ client }) => {
   const root = process.env.AGENCY_PTY_STATE
   const pending = new Map()
   const submissions = new Map()
-  let activeSession
   async function bindSession(sessionId) {
-    if (!sessionId || sessionId === activeSession) return
     try {
+      // Always report: tool calls also move the host's active session, so only
+      // the host can tell which reports are repeats.
       await post("/agpolicy/bind_session", { session_id: sessionId, source: "chat.message" })
-      activeSession = sessionId
-    } catch {
-      activeSession = undefined // Retry on the next committed submission.
+    } catch (error) {
+      console.error("[Agency] session binding failed:", error)
     }
   }
   async function emit(event) {

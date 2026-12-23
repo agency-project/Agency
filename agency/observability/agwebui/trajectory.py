@@ -1342,8 +1342,9 @@ class LiveSource:
         return rows, gap
 
     @staticmethod
-    def _read_rows(source, path, cursors=None, *, session_id=None):
-        """Page live databases, or stream a recording once for session replay."""
+    def _read_rows(source, path, cursors=None):
+        """Page a live database from *cursors*, or without them read a whole
+        recording once, with its session bindings and bounded previews."""
         if not path.is_file():
             return [], f"{source}: event database unavailable", False
         more = False
@@ -1352,7 +1353,7 @@ class LiveSource:
         try:
             con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1)
             event_types = EVENT_TYPES
-            if session_id is not None:
+            if cursors is None:
                 # Read bindings and exchanges from the same SQLite snapshot.
                 con.execute("BEGIN")
                 event_types = (*EVENT_TYPES, "harness_session_bound")
@@ -1395,8 +1396,6 @@ class LiveSource:
                     }
                     rows.append(event if cursors is not None else _replay_event(event))
                     next_cursors[cursor_key] = row_id
-            if session_id is not None:
-                rows = _session_rows(rows, session_id)
             if cursors is not None:
                 cursors.update(next_cursors)
             return rows, None, more
@@ -1805,9 +1804,9 @@ def session_trajectory(session_id: str, runs_root) -> "tuple[dict, list[dict]]":
             sources.append(profile)
         prefix = f"{log_dir.parent.name}/"
         for db in sources:
-            rows, gap, _ = LiveSource._read_rows(
-                prefix + db.name, db, session_id=session_id if db in paths else None
-            )
+            rows, gap, _ = LiveSource._read_rows(prefix + db.name, db)
+            if db in paths:
+                rows = _session_rows(rows, session_id)
             if gap:
                 gaps.append(gap)
             for event in rows:

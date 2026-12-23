@@ -60,7 +60,7 @@ test("the final answer after OpenCode compacted mid-submission", async () => {
   assert.equal(stop.text, "CODE-01 CODE-02")
 })
 
-test("only committed submissions bind an OpenCode session, including switches back", async t => {
+test("every committed submission reports its OpenCode session, and only committed ones do", async t => {
   process.env.AGENCY_PTY_STATE = await mkdtemp(join(tmpdir(), "agency-opencode-"))
   process.env.AGPOLICY_BASE_URL = "http://gateway"
   const requests = []
@@ -75,5 +75,5 @@ test("only committed submissions bind an OpenCode session, including switches ba
     if (id === "u1") assert.equal(requests.length, 0)
     await hooks.event({ event: { type: "message.part.updated", properties: { part } } })
   }
-  assert.deepEqual(requests, ["a", "b", "a"].map(id => ["http://gateway/agpolicy/bind_session", id]))
+  assert.deepEqual(requests, ["a", "a", "b", "a"].map(id => ["http://gateway/agpolicy/bind_session", id]))
 })
