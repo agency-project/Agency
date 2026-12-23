@@ -66,6 +66,7 @@ def test_agwebui_session_catalog_and_stitched_trajectory(tmp_path, monkeypatch):
         log_dir = runs_root / run_name / "logs"
         agent_db = log_dir / "agent_claude_0000_data.sqlite3"
         with _logger(log_dir / "global_data.sqlite3") as global_log, _logger(agent_db) as a_log:
+            global_log.record_event("workload_started", {})
             global_log.record_event("agent_registered", {"db_path": str(agent_db)})
             a_log.record_event("harness_session_bound", {"session_id": "sess-ui-1234"})
             store = MessageStore()
@@ -85,6 +86,14 @@ def test_agwebui_session_catalog_and_stitched_trajectory(tmp_path, monkeypatch):
                 name="agent_claude_0000",
             )
 
+            a_log.record_event("agent_state", {"state": "running"})
+            if run_name == "z-earlier":
+                monkeypatch.setattr(
+                    "agency.observability.agdatalogger.time", SimpleNamespace(time=lambda: ts + 5)
+                )
+                global_log.record_event("workload_completed", {})
+                global_log.record_event("done", {"status": "completed"})
+
     monkeypatch.setattr(server, "_run_dir", log_dir)
     with TestClient(server.app) as client:
         runs = client.get("/api/investigator/runs").json()["runs"]
@@ -93,11 +102,14 @@ def test_agwebui_session_catalog_and_stitched_trajectory(tmp_path, monkeypatch):
         assert client.get("/api/investigator/runs/session:unknown").status_code == 404
         review = client.get("/api/investigator/runs/session:sess-ui-1234").json()
         assert [a["start"] for a in review["actions"]] == [0, 100]
+        assert review["measurement"]["state"] == "running"
+        assert review["execution_wall_time"] == 100
         with client.websocket_connect(
             "/ws/trajectory?mode=replay&run=session:sess-ui-1234&clock=100"
         ) as ws:
             replay = ws.receive_json()["run"]
             assert [a["start"] for a in replay["actions"]] == [0, 100]
+            assert replay["measurement"]["state"] == "running"
 
 
 def test_session_binding_through_gateway_and_tool_admission(tmp_path):

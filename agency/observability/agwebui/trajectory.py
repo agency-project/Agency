@@ -667,6 +667,9 @@ class Trajectory:
                     bisect.insort(series, point)
                     self.counter_updates.setdefault(name, []).append(point)
         elif kind == "workload_started":
+            # A resumed session continues past the preceding run's terminal boundary.
+            self.finished_at = None
+            self.run["measurement"].update(automatic_end_at=None, automatic_end_source=None)
             self.run["status"] = "running"
             self.run["task"] = payload.get("task")
             for field in ("model", "harness", "dataset"):
@@ -1716,35 +1719,38 @@ def historical_projection(run):
     return run
 
 
-def session_catalog(runs_root) -> "list[dict]":
-    """Return catalog entries for CLI sessions that span multiple Agency runs
-    under *runs_root* (newest first), so resumed runs can be viewed stitched."""
+def _session_runs(dbs: dict[Path, float]) -> dict[Path, list[Path]]:
+    """Group bound agent databases by log directory in first-binding order."""
+    runs = {}
+    for db in sorted(dbs, key=lambda path: (dbs[path], path)):
+        runs.setdefault(db.parent, []).append(db)
+    return runs
+
+
+def _session_entry(session_id, runs):
+    first = next(iter(runs)).parent.name
+    last = next(reversed(runs)).parent.name
+    return {
+        "id": f"session:{session_id}",
+        "title": f"Session {session_id[:8]} ({len(runs)} runs)",
+        "subtitle": f"Stitched resumed runs · {first} → {last}",
+        "source": "recorded",
+        "model": "Recorded in event metadata",
+        "harness": "Agency",
+        "mode": "review",
+    }
+
+
+def session_catalog(runs_root) -> list[dict]:
+    """List sessions spanning multiple runs, most recently resumed first."""
     from ..agdatalogger import harness_session_runs
 
     items = []
     for sid, dbs in harness_session_runs(runs_root).items():
-        runs = {}
-        for db, ts in dbs.items():
-            runs[db.parent] = min(runs.get(db.parent, ts), ts)
-        if len(runs) < 2:
-            continue
-        ordered = sorted(runs.items(), key=lambda pair: (pair[1], str(pair[0])))
-        first_name = ordered[0][0].parent.name
-        last_name = ordered[-1][0].parent.name
-        items.append(
-            (
-                ordered[-1][1],
-                {
-                    "id": f"session:{sid}",
-                    "title": f"Session {sid[:8]} ({len(ordered)} runs)",
-                    "subtitle": f"Stitched resumed runs · {first_name} → {last_name}",
-                    "source": "recorded",
-                    "model": "Recorded in event metadata",
-                    "harness": "Agency",
-                    "mode": "review",
-                },
-            )
-        )
+        runs = _session_runs(dbs)
+        if len(runs) > 1:
+            last_run = runs[next(reversed(runs))]
+            items.append((dbs[last_run[0]], _session_entry(sid, runs)))
     items.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
     return [entry for _ts, entry in items]
 
@@ -1754,14 +1760,8 @@ def session_trajectory(session_id: str, runs_root) -> "tuple[dict, list[dict]]":
     review-mode Trajectory snapshot plus its canonical event list."""
     from ..agdatalogger import harness_session_runs
 
-    dbs = harness_session_runs(runs_root).get(session_id, {})
-    by_run = {}
-    for db in sorted(dbs, key=lambda path: (dbs[path], path)):
-        by_run.setdefault(db.parent, []).append(db)
-    log_dirs = list(by_run)
-    if not log_dirs:
-        raise KeyError(session_id)
-
+    by_run = _session_runs(harness_session_runs(runs_root)[session_id])
+    entry = _session_entry(session_id, by_run)
     stitched, gaps = [], []
     for log_dir, paths in by_run.items():
         # Only read bound agents and this run's own global and profiler events.
@@ -1783,11 +1783,8 @@ def session_trajectory(session_id: str, runs_root) -> "tuple[dict, list[dict]]":
                 stitched.append(event)
 
     stitched.sort(key=lambda e: (e["ts"], e["id"]))
-    title = f"Session {session_id[:8]} ({len(log_dirs)} runs)"
-    model = Trajectory(f"session:{session_id}", title, mode="review", source="recorded")
-    model.run["subtitle"] = (
-        f"Stitched resumed runs · {log_dirs[0].parent.name} → {log_dirs[-1].parent.name}"
-    )
+    model = Trajectory(entry["id"], entry["title"], mode=entry["mode"], source=entry["source"])
+    model.run["subtitle"] = entry["subtitle"]
     # Like live data, these rows use Unix timestamps, not trace-relative seconds.
     model.origin = None
     model.run["coverage"]["gaps"] = gaps
