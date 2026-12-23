@@ -21,7 +21,7 @@ import copy
 
 from . import portable_content
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
-from .openai import _OpenAICompatibleBackend, _serialize_sdk_object
+from .openai import _CHATCOMPLETIONS_TYPE_PREFIX, _OpenAICompatibleBackend, _serialize_sdk_object
 from .responses_translator import (
     NATIVE_REQUEST,
     NativeRequest,
@@ -121,9 +121,48 @@ def tool_use_block_to_function_call_item(block: dict) -> dict:
     return item
 
 
+# A Chat Completions harness (native.py, openai_chat_completions.py) gets a
+# text or thinking block's Responses bookkeeping as fields of its assistant
+# message (content_block_message_fields) and echoes them back, so they return
+# as openai_chatcompletions_<field> blocks, merged across the turn's blocks and
+# no longer tied to one item. Replayed through the catch-all they would become
+# input items of an unknown type, a 400 ("Invalid value"). The ids, item
+# fields and sequence numbers are dropped (a merged id is not a valid id);
+# phase is restored on the turn's text.
+_ECHOED_RESPONSES_FIELDS = tuple(
+    f"{_CHATCOMPLETIONS_TYPE_PREFIX}{field}"
+    for field in (
+        "responses_item_id",
+        "responses_item_fields",
+        "responses_part_fields",
+        "responses_sequence_numbers",
+    )
+)
+_ECHOED_PHASE = f"{_CHATCOMPLETIONS_TYPE_PREFIX}phase"
+
+
+def _without_echoed_responses_fields(blocks: "list[dict]") -> "list[dict]":
+    phase = next(
+        (
+            b.get("data")
+            for b in blocks
+            if b["type"] == _ECHOED_PHASE and isinstance(b.get("data"), str)
+        ),
+        None,
+    )
+    kept = []
+    for block in blocks:
+        if block["type"] in _ECHOED_RESPONSES_FIELDS or block["type"] == _ECHOED_PHASE:
+            continue
+        if phase and block["type"] == "text" and not block.get("phase"):
+            block = {**block, "phase": phase}
+        kept.append(block)
+    return kept
+
+
 def _assistant_blocks_to_responses_items(blocks: "list[dict]") -> "list[dict]":
     items = []
-    for block in blocks:
+    for block in _without_echoed_responses_fields(blocks):
         if block["type"] == "metadata":
             # Host bookkeeping (usage, response ids, raw envelopes), not
             # model-visible content: never replayed into the request.
