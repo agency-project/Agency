@@ -53,6 +53,25 @@ _EFFORT_NO_XHIGH = frozenset({"low", "medium", "high", "max"})
 _EFFORT_BASIC = frozenset({"low", "medium", "high"})
 
 
+# Claude Code opens its system prompt with an attribution block
+# ("x-anthropic-billing-header: cc_version=2.1.311.c1d; cc_entrypoint=cli;").
+# The first-party API bills a request carrying it to the Claude Code
+# subscription instead of the API key's credits (a 400 "credit balance is too
+# low" when that balance is empty). This backend calls the API with Agency's
+# own configured key, so the header's key=value; fields are stripped; text that
+# follows them in the same block stays. provider="harness_default" requests go
+# through harness_default.py and keep the header.
+_BILLING_HEADER_RE = re.compile(
+    r"^\s*x-anthropic-billing-header:(?:\s*[A-Za-z0-9_.-]+=[^;\n]*;)*[ \t]*\n?", re.IGNORECASE
+)
+
+
+def _strip_billing_header(block: dict) -> dict:
+    if block.get("type") != "text" or not _BILLING_HEADER_RE.match(block.get("text") or ""):
+        return block
+    return {**block, "text": _BILLING_HEADER_RE.sub("", block["text"], count=1)}
+
+
 @dataclass(frozen=True)
 class _AnthropicModelInfo:
     """What Agency knows about one Claude model's request surface. `None`
@@ -85,6 +104,7 @@ class _AnthropicModelInfo:
 # against the live API on 2026-09-29 (Mythos entries: Anthropic's docs, same
 # surface as their Fable counterparts). Update when new models ship.
 _ANTHROPIC_MODELS: "dict[str, _AnthropicModelInfo]" = {
+    "claude-fable-5-2": _AnthropicModelInfo(1_000_000, False, "none", _EFFORT_ALL, True, True),
     "claude-fable-5-1": _AnthropicModelInfo(1_000_000, False, "none", _EFFORT_ALL, True, True),
     "claude-mythos-5-1": _AnthropicModelInfo(1_000_000, False, "none", _EFFORT_ALL, True),
     "claude-fable-5": _AnthropicModelInfo(1_000_000, True, "none", _EFFORT_ALL, True),
@@ -334,6 +354,7 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None,
                 pending_tool_ids.clear()
                 _flush_deferred_text(out, deferred_text)
         if role in _SYSTEM_CLASS_ROLES:
+            blocks = [_strip_billing_header(b) for b in blocks]
             text = portable_content.text_of(blocks)
             non_text = [b for b in blocks if b["type"] != "text"]
             if not text and not non_text:
