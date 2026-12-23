@@ -47,6 +47,11 @@ _ANTIGRAVITY_BUILDS = {
         "d01eb13ba7750eed18907f1ae8860864371e0ad9064415e8d033d22b4bd7b9b4"
         "e4c7f962058520b452d67db1c33163d9a889d55a7dffa159596ec6cd91a87b79",
     ),
+    "1.5.25": (
+        "1.5.25-4542227695927296",
+        "b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf11"
+        "08a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a",
+    ),
 }
 _PYPI = "https://pypi.org/pypi"
 _CHUNK = 1 << 20

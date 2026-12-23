@@ -346,7 +346,7 @@ def _native_threshold(model, limit, tmp_path, monkeypatch):
 
 
 def _antigravity_threshold(model, limit, tmp_path, monkeypatch):
-    # agy 1.5.9 compacts when the prompt count it is told passes
+    # agy compacts when the prompt count it is told passes
     # COMPACTION_TOKENS (test_context_window_live.py measures it); the
     # adapter scales the counts it reports, so the real count that reaches it
     # is COMPACTION_TOKENS / scale.

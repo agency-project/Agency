@@ -1,6 +1,6 @@
 """Antigravity CLI (``agy``) adapter, driven through its interactive terminal UI.
 
-Verified against Antigravity CLI 1.5.9. Each attempt is one ``agy`` session in a
+Verified against Antigravity CLI 1.5.25. Each attempt is one ``agy`` session in a
 pseudo-terminal under the same ptrace supervision as every other adapter
 (`AntigravityDriver`, run by `pty.execution.PtyExecution`); a later attempt
 resumes the conversation with ``--conversation <id>`` from the restored session
@@ -266,11 +266,13 @@ class AntigravityDriver(PtyDriver):
         return snapshot_session(self.root, self.name, self.session_id)
 
 
-# agy 1.5.9 compacts once the prompt count it is told passes a fixed number of
-# tokens (measured between 255,000 and 260,000) and reads no window from its
-# settings, so the counts Agency reports are scaled to put that point at
-# COMPACT_AT_SHARE of the model's real limit.
-COMPACTION_TOKENS = 257_500
+# agy compacts once the prompt count it is told passes a fixed number of tokens
+# and reads no window from its settings, so the counts Agency reports are
+# scaled to put that point at COMPACT_AT_SHARE of the model's real limit. The
+# number changes between releases (1.5.9: 255,000-260,000; 1.5.25, the pinned
+# version: 510,000-512,000); test_antigravity_compacts_at_its_own_fixed_token_count
+# measures it against the pinned binary.
+COMPACTION_TOKENS = 511_000
 COMPACT_AT_SHARE = 0.9
 
 
