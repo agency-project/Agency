@@ -1176,7 +1176,7 @@ class TestFormatContextBackendToAgency:
         assert usage["cache_read_tokens"] == 0
         assert usage["cache_write_tokens"] == 0
         # The SDK's own raw fields survive alongside the renamed aliases --
-        # not narrowed away, see _serialize_anthropic_usage's docstring.
+        # not narrowed away during usage normalization.
         assert usage["input_tokens"] == 10
         assert usage["output_tokens"] == 5
         assert result["stop_reason"] == "end_turn"

@@ -12,10 +12,11 @@ import json
 import threading
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from typing import TYPE_CHECKING, AsyncIterator
+from typing import TYPE_CHECKING, AsyncIterator, Mapping
 
 import httpx
 
+from ...llm.message_store import extract_native_auth_headers, forwardable_headers
 from ...native_harness.guarded_call import guarded_call, may_be_repeated
 from ..protocol import ATTEMPT_TOKEN_HEADER
 
@@ -52,6 +53,26 @@ class HostDispatchError(RuntimeError):
         self.transient = item.get("transient", False)
         self.provider_error = item.get("provider_error")
         self.provider_headers = item.get("provider_headers")
+
+    @classmethod
+    def from_response(cls, resp: httpx.Response):
+        try:
+            error = resp.json()["error"]
+        except (ValueError, KeyError, TypeError):
+            error = {}
+        if not isinstance(error, dict):
+            error = {}
+        return cls(
+            {
+                "message": error.get(
+                    "message", f"host dispatch failed: {resp.status_code} {resp.text}"
+                ),
+                "status_code": resp.status_code,
+                "transient": error.get("transient", resp.status_code >= 500),
+                "provider_error": error.get("provider_error"),
+                "provider_headers": error.get("provider_headers"),
+            }
+        )
 
 
 class HostServicesClient:
@@ -116,8 +137,17 @@ class HostServicesClient:
             raise RuntimeError("no active upstream attempt token")
         return {ATTEMPT_TOKEN_HEADER: upstream}
 
-    def _dispatch_headers(self, token: str) -> dict[str, str]:
-        return self._attempt_headers(token)
+    def _dispatch_headers(
+        self,
+        token: str,
+        native_auth_headers: "Mapping[str, str] | None" = None,
+    ) -> dict[str, str]:
+        # Keep the CLI local token, host attempt token, and provider credentials
+        # separate: validate the local token first, forward only provider auth
+        # headers over UDS outside JSON, and always own ATTEMPT_TOKEN_HEADER.
+        headers = dict(extract_native_auth_headers(native_auth_headers))
+        headers.update(self._attempt_headers(token))
+        return headers
 
     def _get_repeatable(self, token: str, path: str) -> httpx.Response:
         """A read-only host call, sent again after a dropped connection, timeout or 5xx answer."""
@@ -331,53 +361,58 @@ class HostServicesClient:
         )
         response.raise_for_status()
 
-    def dispatch(self, token: str, agency_context: dict, *, mount: str = "llm") -> dict:
+    def dispatch(
+        self,
+        token: str,
+        agency_context: dict,
+        *,
+        mount: str = "llm",
+        native_auth_headers: "Mapping[str, str] | None" = None,
+    ) -> dict:
         resp = self.client.post(
             f"/{mount}/dispatch",
             json=agency_context,
-            headers=self._dispatch_headers(token),
+            headers=self._dispatch_headers(token, native_auth_headers),
         )
         if resp.status_code != 200:
-            try:
-                error = resp.json()["error"]
-            except (ValueError, KeyError, TypeError):
-                error = {}
-            if not isinstance(error, dict):
-                error = {}
-            raise HostDispatchError(
-                {
-                    "message": error.get(
-                        "message", f"host dispatch failed: {resp.status_code} {resp.text}"
-                    ),
-                    "status_code": resp.status_code,
-                    "transient": error.get("transient", resp.status_code >= 500),
-                    "provider_error": error.get("provider_error"),
-                    "provider_headers": error.get("provider_headers"),
-                }
-            )
+            raise HostDispatchError.from_response(resp)
         return resp.json()
 
-    def dispatch_stream(self, token: str, agency_context: dict, *, mount: str = "llm"):
+    def dispatch_stream(
+        self,
+        token: str,
+        agency_context: dict,
+        *,
+        mount: str = "llm",
+        native_auth_headers: "Mapping[str, str] | None" = None,
+    ):
         with self.client.stream(
             "POST",
             f"/{mount}/dispatch",
             json={**agency_context, "stream": True},
-            headers=self._dispatch_headers(token),
+            headers=self._dispatch_headers(token, native_auth_headers),
         ) as resp:
             if resp.status_code != 200:
                 resp.read()
-                raise RuntimeError(f"host dispatch failed: {resp.status_code} {resp.text}")
+                raise HostDispatchError.from_response(resp)
             for line in resp.iter_lines():
                 if not line:
                     continue
                 item = json.loads(line)
                 if item["type"] == "error":
-                    raise RuntimeError(f"host dispatch failed: {item['message']}")
+                    raise HostDispatchError(item)
                 yield item
                 if item["type"] == "done":
                     return
 
-    async def dispatch_stream_async(self, token: str, agency_context: dict, *, mount: str = "llm"):
+    async def dispatch_stream_async(
+        self,
+        token: str,
+        agency_context: dict,
+        *,
+        mount: str = "llm",
+        native_auth_headers: "Mapping[str, str] | None" = None,
+    ):
         async with httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(uds=self._uds_path),
             base_url="http://agency-host",
@@ -387,23 +422,11 @@ class HostServicesClient:
                 "POST",
                 f"/{mount}/dispatch",
                 json={**agency_context, "stream": True},
-                headers=self._dispatch_headers(token),
+                headers=self._dispatch_headers(token, native_auth_headers),
             ) as response:
                 if response.is_error:
                     await response.aread()
-                    try:
-                        error = response.json()["error"]
-                    except (ValueError, KeyError, TypeError):
-                        response.raise_for_status()
-                    raise HostDispatchError(
-                        {
-                            "message": error.get("message", "host dispatch failed"),
-                            "status_code": response.status_code,
-                            "transient": error.get("transient", response.status_code >= 500),
-                            "provider_error": error.get("provider_error"),
-                            "provider_headers": error.get("provider_headers"),
-                        }
-                    )
+                    raise HostDispatchError.from_response(response)
                 async for line in response.aiter_lines():
                     if not line:
                         continue
@@ -413,6 +436,34 @@ class HostServicesClient:
                     yield item
                     if item["type"] == "done":
                         return
+
+    async def native_http(
+        self,
+        token: str,
+        method: str,
+        path: str,
+        *,
+        query: str = "",
+        headers: "Mapping[str, str] | None" = None,
+        content: bytes = b"",
+        native_auth_headers: "Mapping[str, str] | None" = None,
+        mount: str = "llm",
+    ) -> "tuple[int, dict[str, str], bytes]":
+        """Forward one authenticated auxiliary native CLI request through the host."""
+        outbound = forwardable_headers(headers, preserve_content_type=True)
+        outbound.update(self._dispatch_headers(token, native_auth_headers))
+        async with httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(uds=self._uds_path),
+            base_url="http://agency-host",
+            timeout=self._timeout_s,
+        ) as client:
+            resp = await client.post(
+                f"/{mount}/native_http",
+                params={"method": method, "path": path, "query": query},
+                content=content,
+                headers=outbound,
+            )
+        return resp.status_code, dict(resp.headers), resp.content
 
     @asynccontextmanager
     async def forward_mcp_request(

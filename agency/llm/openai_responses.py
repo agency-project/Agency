@@ -22,13 +22,13 @@ import copy
 from . import portable_content
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
 from .openai import _OpenAICompatibleBackend, _serialize_sdk_object
-from .responses_native import (
+from .harness_default import RawSseStream, open_sse_stream
+from .responses_translator import (
     NATIVE_REQUEST,
     NativeRequest,
-    NativeResult,
-    NativeStream,
-    request_from_agency,
     native_result_to_agency,
+    native_stream_to_agency,
+    request_from_agency,
 )
 
 _RESPONSES_TYPE_PREFIX = "openai_responses_"
@@ -450,7 +450,7 @@ def _stop_reason(response: dict) -> "str | None":
     if status != "completed":
         return status
     for item in response.get("output") or []:
-        if item.get("type") == "function_call":
+        if item.get("type") in ("function_call", "custom_tool_call"):
             return "tool_calls"
     return "stop"
 
@@ -725,19 +725,18 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         client = self.make_client(self._client_timeout())
         try:
             if isinstance(backend_request, NativeRequest):
+                # The raw JSON body: the CLI owns retries and the exact wire.
                 client.max_retries = 0
-                return NativeResult(
-                    client.responses.with_raw_response.create(
-                        **backend_request
-                    ).http_response.json()
-                )
+                return client.responses.with_raw_response.create(
+                    **backend_request
+                ).http_response.json()
             return client.responses.create(**backend_request)
         finally:
             client.close()
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
-        if isinstance(raw_result, NativeResult):
-            return native_result_to_agency(raw_result.value)
+        if isinstance(raw_result, dict):
+            return native_result_to_agency(raw_result)
         result = _serialize_sdk_object(raw_result, exclude_none=True)
         if result.get("status") == "failed":
             raise _response_failure(result)
@@ -766,10 +765,11 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         try:
             if isinstance(backend_request, NativeRequest):
                 client.max_retries = 0
-                owner = client.responses.with_streaming_response.create(
-                    **backend_request, stream=True
+                raw_stream = open_sse_stream(
+                    client,
+                    client.responses.with_streaming_response.create(**backend_request, stream=True),
                 )
-                raw_stream = NativeStream(owner.__enter__(), owner)
+                return raw_stream, raw_stream
             else:
                 raw_stream = client.responses.create(**backend_request, stream=True)
         except BaseException:
@@ -778,8 +778,8 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         return raw_stream, client
 
     def _format_stream_to_agency(self, raw_stream):
-        if isinstance(raw_stream, NativeStream):
-            yield from self._native_stream_to_agency(raw_stream)
+        if isinstance(raw_stream, RawSseStream):
+            yield from native_stream_to_agency(raw_stream)
             return
         indexes = _StreamBlockIndexes()
         events = 0
@@ -843,33 +843,6 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
                 f"responses stream ended without a terminal event after {events} event(s)",
                 details={"events": events},
             )
-
-    def _native_stream_to_agency(self, raw_stream):
-        events = []
-        body = {}
-        for data in raw_stream:
-            events.append(data)
-            if data.get("type") in {
-                "response.completed",
-                "response.incomplete",
-                "response.failed",
-                "error",
-            }:
-                body = data.get("response", {})
-        # EOF is native protocol state too. Some routers end an HTTP 200 SSE
-        # stream with an untyped error object and no completion event. Replay
-        # those events unchanged and let the CLI apply its stream retry policy;
-        # converting EOF to an HTTP error selects a different retry path.
-        result = native_result_to_agency(body, events)
-        for block in result["message"]["blocks"]:
-            yield {
-                "type": "block_delta",
-                "block_type": block["type"],
-                **{k: v for k, v in block.items() if k != "type"},
-            }
-        # Everything the result holds beyond its blocks rides on the usage
-        # item, whatever the native translation puts there.
-        yield {"type": "usage", **portable_content.remainder(result, "message")}
 
     @staticmethod
     def _final_deltas(response: dict, terminal_event_fields: dict):
