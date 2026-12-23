@@ -81,15 +81,14 @@ def managed_backend_fields(config: agconfig_cls) -> list[str]:
     )
 
 
-def validate_llm_auth_config(config: "agconfig_cls", *, harness: "str | None" = None) -> None:
+def validate_llm_auth_config(config: "agconfig_cls") -> None:
     """Validate ``config.llm.provider == 'harness_default'`` and reject contradictory settings."""
     if config.llm.provider != NATIVE_PROVIDER:
         return
-    resolved_harness = harness if harness is not None else config.agent.harness
-    if resolved_harness not in NATIVE_AUTH_HARNESSES:
+    if config.agent.harness not in NATIVE_AUTH_HARNESSES:
         raise ValueError(
             f"harness_default provider (llmconfig.provider='harness_default') is only supported for "
-            f"{sorted(NATIVE_AUTH_HARNESSES)}, not {resolved_harness!r}"
+            f"{sorted(NATIVE_AUTH_HARNESSES)}, not {config.agent.harness!r}"
         )
     if not config.agent.cli_mode:
         raise ValueError(
@@ -101,6 +100,16 @@ def validate_llm_auth_config(config: "agconfig_cls", *, harness: "str | None" = 
         raise ValueError(
             f"cannot combine llmconfig.provider='harness_default' with custom backend setting(s): {joined}"
         )
+
+
+def resolve_native_upstream(config: "agconfig_cls") -> str:
+    """The pinned upstream for *config*'s CLI login, or ValueError if its
+    environment, config or flags would route elsewhere."""
+    if config.agent.harness == "claude_code":
+        return resolve_claude_native_upstream()
+    if config.agent.harness == "codex":
+        return resolve_codex_native_routing(config.agent.cli_arguments)
+    raise ValueError(f"no native login upstream for harness {config.agent.harness!r}")
 
 
 def resolve_claude_native_upstream(*, env: "Mapping[str, str] | None" = None) -> str:

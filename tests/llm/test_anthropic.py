@@ -16,6 +16,7 @@ from agency.llm.anthropic import (
     _AnthropicBackend,
     _AnthropicModelInfo,
     _agency_messages_to_anthropic,
+    _sdk_to_wire,
     _agency_tool_choice_to_anthropic,
     _agency_tools_to_anthropic,
     _anthropic_sdk_timeout,
@@ -53,7 +54,7 @@ def _metadata_block(
             "cache_write_tokens": cache_write_tokens,
         },
         "stop_reason": stop_reason,
-        "data": raw,
+        "data": _sdk_to_wire(raw, exclude_unset=True),
     }
 
 
@@ -1197,12 +1198,17 @@ class TestFormatContextBackendToAgency:
             _metadata_block(raw, index=1, stop_reason="end_turn"),
         ]
 
-    def test_unrecognized_block_without_model_dump_stored_as_is(self):
-        raw_block = _ev(type="server_tool_use", id="st1")
-        raw = _ev(content=[raw_block], usage=None, stop_reason="end_turn")
+    def test_unrecognized_block_without_model_dump_stored_as_its_fields(self):
+        raw = _ev(
+            content=[_ev(type="server_tool_use", id="st1")], usage=None, stop_reason="end_turn"
+        )
         result = _AnthropicBackend(_cfg())._format_context_backend_to_agency(raw)
         assert result["message"]["blocks"] == [
-            {"type": "anthropic_server_tool_use", "index": 0, "data": raw_block},
+            {
+                "type": "anthropic_server_tool_use",
+                "index": 0,
+                "data": {"type": "server_tool_use", "id": "st1"},
+            },
             _metadata_block(raw, index=1, stop_reason="end_turn"),
         ]
 

@@ -22,7 +22,6 @@ import copy
 from . import portable_content
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
 from .openai import _OpenAICompatibleBackend, _serialize_sdk_object
-from .harness_default import RawSseStream, open_sse_stream
 from .responses_translator import (
     NATIVE_REQUEST,
     NativeRequest,
@@ -30,6 +29,7 @@ from .responses_translator import (
     native_stream_to_agency,
     request_from_agency,
 )
+from .sse import RawSseStream, open_sse_stream
 
 _RESPONSES_TYPE_PREFIX = "openai_responses_"
 _METADATA_BLOCK_INDEX = 2**31 - 1  # reserved index, sorts after any real content-block index

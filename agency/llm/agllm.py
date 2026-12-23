@@ -248,7 +248,9 @@ class agllm:
 
         provider = agconfig.llm.provider
         model = agconfig.llm.model or ""
-        if provider == "harness_default":
+        from ..harness.native_auth import NATIVE_PROVIDER
+
+        if provider == NATIVE_PROVIDER:
             from .harness_default import (
                 _NativeAnthropicPassthroughBackend,
                 _NativeResponsesPassthroughBackend,

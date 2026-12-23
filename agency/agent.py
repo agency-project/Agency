@@ -154,7 +154,7 @@ class agent:
             self.agconfig.agent.harness = self.harness  # keep config snapshot consistent
             from .harness.native_auth import validate_llm_auth_config
 
-            validate_llm_auth_config(self.agconfig, harness=self.harness)
+            validate_llm_auth_config(self.agconfig)
             if self.agconfig.agent.annotation_arm != "baseline" and self.harness != "native":
                 raise ValueError("Tool annotation treatments support only the native harness")
             self.context: agcontext = agcontext()

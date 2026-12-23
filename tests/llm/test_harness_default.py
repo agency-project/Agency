@@ -168,7 +168,8 @@ class _CountingCloseClient:
 
 
 def test_raw_sse_streams_handle_multiline_eof_done_and_idempotent_close():
-    from agency.llm.harness_default import _json_object, open_sse_stream
+    from agency.llm.harness_default import _json_object
+    from agency.llm.sse import open_sse_stream
 
     anthropic_lines = [
         "event: content_block_delta",
