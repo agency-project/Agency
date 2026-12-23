@@ -2029,3 +2029,26 @@ class TestToolStrict:
         if strict is not None:
             fn["strict"] = strict
         assert "strict" not in _agency_tools_to_anthropic([{"type": "function", "function": fn}])[0]
+
+
+def test_a_cache_marked_tool_result_from_a_chat_completions_harness():
+    """The native harness marks its newest tool result with cache_control on
+    the text part, so ingress keeps the parts whole as raw_content. The text
+    goes once (not again as a leading part), and the marker goes on the
+    tool_result itself: Bedrock rejects one inside tool_result.content."""
+    from agency.harness.adapters.base import HarnessAdapter
+
+    native = HarnessAdapter.for_config("native", agconfig())
+    marker = {"type": "ephemeral"}
+    tool_message = {
+        "role": "tool",
+        "tool_call_id": "toolu_1",
+        "content": [{"type": "text", "text": "500 rows", "cache_control": marker}],
+    }
+    messages = native._format_context_harness_to_agency({"messages": [tool_message]})["messages"]
+    assert messages[0]["blocks"][0].get("raw_content")
+
+    _, out = _agency_messages_to_anthropic(messages)
+    (result,) = out[0]["content"]
+    assert result["content"] == [{"type": "text", "text": "500 rows"}]
+    assert result["cache_control"] == marker
