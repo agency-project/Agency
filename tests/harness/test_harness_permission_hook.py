@@ -732,3 +732,13 @@ def test_session_start_and_pre_tool_use_report_session_id(monkeypatch, capsys, t
     )
     assert seen[1][0] == "http://gateway/agpolicy/check_tool"
     assert seen[1][1]["session_id"] == "sess-abc"
+
+
+def test_bad_session_gateway_does_not_interrupt_startup(monkeypatch, capsys):
+    monkeypatch.setenv("AGPOLICY_BASE_URL", "not-a-url")
+    monkeypatch.setenv("AGPOLICY_TOKEN", "token")
+    monkeypatch.setattr(
+        "sys.stdin", io.StringIO(json.dumps({"hook_event_name": "SessionStart", "session_id": "s"}))
+    )
+    assert hook.main() == 0
+    assert capsys.readouterr().out == ""

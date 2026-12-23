@@ -212,23 +212,30 @@ def _session_id(payload: dict) -> "str | None":
 
 
 def _bind_session(payload: dict, source: str) -> None:
-    """Best-effort report of the CLI's session ID so Agency's per-run DB can be
-    correlated across `--resume` invocations without mutating older DBs."""
     session_id = _session_id(payload)
+    if session_id:
+        _post_telemetry("bind_session", {"session_id": session_id, "source": source})
+
+
+def _post_telemetry(endpoint: str, payload: dict) -> bool:
+    """Keep session and completion reporting bounded even when the gateway is unavailable."""
     base_url = os.environ.get("AGPOLICY_BASE_URL")
     token = os.environ.get("AGPOLICY_TOKEN")
-    if not session_id or not base_url or not token:
-        return
-    body = json.dumps({"session_id": session_id, "source": source}).encode()
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/agpolicy/bind_session",
-        data=body,
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-        method="POST",
-    )
-    with suppress(Exception):
-        with urllib.request.urlopen(req, timeout=_COMPLETION_TIMEOUT_S) as resp:
-            resp.read()
+    if not base_url or not token:
+        return False
+    try:
+        request = urllib.request.Request(
+            f"{base_url.rstrip('/')}/agpolicy/{endpoint}",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=_COMPLETION_TIMEOUT_S) as response:
+            response.read()
+        return True
+    except Exception as exc:
+        print(f"[agpolicy hook] {endpoint} request failed: {exc!r}", file=sys.stderr)
+        return False
 
 
 def _remember_call_id(payload: dict, call_id: "str | None") -> None:
@@ -256,35 +263,13 @@ def _remember_call_id(payload: dict, call_id: "str | None") -> None:
 
 
 def _post_completion(call_id: str, result, error: "str | None") -> bool:
-    base_url = os.environ.get("AGPOLICY_BASE_URL")
-    token = os.environ.get("AGPOLICY_TOKEN")
-    if not base_url or not token:
-        return False
-
     encoded_result = json.dumps(result, default=str)
     if len(encoded_result) > _MAX_RESULT_FIELD_CHARS:
         result = {"_truncated_json": encoded_result[:_MAX_RESULT_FIELD_CHARS] + "…[truncated]"}
     if isinstance(error, str) and len(error) > _MAX_RESULT_FIELD_CHARS:
         error = error[:_MAX_RESULT_FIELD_CHARS] + "…[truncated]"
 
-    body = json.dumps({"call_id": call_id, "result": result, "error": error}).encode()
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/agpolicy/complete_tool",
-        data=body,
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-        method="POST",
-    )
-    try:
-        # A gateway outage must add a small bounded hiccup, never block the
-        # harness's own PostToolUse handling on Agency's telemetry.
-        with urllib.request.urlopen(req, timeout=_COMPLETION_TIMEOUT_S) as resp:
-            resp.read()
-        return True
-    except Exception as exc:
-        # DATACOLLECTOR: append, correlate (tool_use_id) -- this subprocess has no transport
-        # to agDataCollector today; folding needs a new HTTP call here, not just a type name.
-        print(f"[agpolicy hook] complete_tool request failed: {exc!r}", file=sys.stderr)
-        return False
+    return _post_telemetry("complete_tool", {"call_id": call_id, "result": result, "error": error})
 
 
 def _report_completion(payload: dict, hook_event_name: str) -> None:
