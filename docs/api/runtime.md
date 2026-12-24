@@ -47,11 +47,11 @@ print(state.running_count, state.blocked_count)
 | --- | --- |
 | `acquire_real_gpus(sandbox, count, timeout=None, is_cancelled=None, poll_interval=0.5)` | Blocks until grant; returns IDs and attaches them to sandbox. Nonpositive count returns []; count above capacity raises ValueError. Smallest queued count first, FIFO ties. TimeoutError on waiting timeout; GpuWaitCancelled when callback becomes true. |
 | `release_real_gpus(sandbox, gpu_ids)` | Releases leases and wakes waiters, returns None. Owner must avoid releasing another sandbox's resources. |
-| `acquire_cpu_mem(sandbox, cpus=None, memory_mb=None)` | Sets/bookkeeps limits and returns None; does not wait for a global CPU/memory quota. Floors actual caps at 1 CPU/1024 MB. |
-| `release_cpu_mem(sandbox, cpu=False, memory=False)` | Resets selected limits to idle values, returns None. Neither flag means no selected release. |
+| `acquire_cpu_mem(sandbox, cpus=None, memory_mb=None)` | Adds to what the sandbox already holds, sets its limits to the new totals and returns None. Totals count from zero: the first reservation replaces the idle limit (even a higher one), later ones add to it. Does not wait for a global CPU/memory quota. Totals are floored at 1 CPU/1024 MB; a total above the pool's `total_cpus`/`total_memory_mb` raises ValueError and changes nothing. |
+| `release_cpu_mem(sandbox, cpu=False, memory=False)` | Gives back everything the sandbox holds of the selected resources and resets those limits to idle values, returns None. With no `idle_memory` configured (the default) there is no idle memory value to go back to, so the container keeps its last memory limit. The engine also does this when a failed or cancelled run discards its container; reservations otherwise last across runs. Neither flag means no selected release. |
 | `get_config_copy()` / `change_config(config)` | Clone return / clone replacement returning None. Totals are not redetected by changing config. |
 
-`GpuWaitCancelled` is a RuntimeError subclass from `agency.orchestrator.agresources`. Pool totals and `cpus_acquired`, `memory_acquired_mb` are inspectable bookkeeping; resource tools reject requests above host totals, but CPU/memory reservations are not a fair blocking allocator like GPU leases.
+`GpuWaitCancelled` is a RuntimeError subclass from `agency.orchestrator.agresources`. Pool totals and `cpus_acquired`, `memory_acquired_mb` are inspectable bookkeeping. CPU/memory reservations and releases on one sandbox take turns, so its limits and its bookkeeping change together; other sandboxes are not held up. Resource tools reject a request that would take one sandbox above the pool totals, but several sandboxes together can exceed them: CPU/memory reservations are not a fair blocking allocator like GPU leases.
 
 ## Conversation context
 

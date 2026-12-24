@@ -146,6 +146,7 @@ class HostServerManager:
             # Native tools have already passed the loop's admission fence.
             is_cancelled=is_cancelled if getattr(agent, "harness", None) != "native" else None,
             context_view=self._context_view,
+            tool_timeout_s=agent.agconfig.tool.timeout_s,
         )
         self.change_config(agent.agconfig)
 

@@ -267,6 +267,7 @@ class TestBackendSerialization:
         )
         assert copy._real_gpu_holders == {"7"}
         assert copy._real_gpu_lock is not original._real_gpu_lock
+        assert copy._limits_lock is not original._limits_lock
         with copy._real_gpu_lock:
             with copy._real_gpu_lock:  # re-entrant, like the original
                 pass

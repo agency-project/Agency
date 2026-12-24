@@ -70,6 +70,7 @@ def test_config_is_the_overrides_with_cli_mode_on():
     assert config.agent.cli_mode is True
     assert config.agent.cli_arguments == []
     assert config.ptrace.time_control is False
+    assert config.tool.timeout_s is None
 
 
 def test_the_cli_arguments_reach_the_config_unchanged():

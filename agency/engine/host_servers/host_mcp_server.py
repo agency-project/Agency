@@ -86,10 +86,12 @@ class HostMcpServer:
         *,
         is_cancelled: "Callable[[], bool] | None" = None,
         context_view: "ContextView | None" = None,
+        tool_timeout_s: "float | None" = None,
     ) -> None:
         # The skill run's own LLM context, for tools that ask for it
         # (agency/tools/context_tools.py).
         self._context_view = context_view
+        self._tool_timeout_s = tool_timeout_s
         self._sandbox = sandbox
         self._skill = skill
         self._resource_pool = resource_pool
@@ -119,6 +121,7 @@ class HostMcpServer:
                     persistent[var_name] = self._persistent_vars[var_name]
             return tool(
                 agdata(**kwargs),
+                timeout=self._tool_timeout_s,
                 sandbox=self._sandbox,
                 resource_pool=self._resource_pool,
                 output_schema=self._skill.output_schema,

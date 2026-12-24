@@ -119,6 +119,8 @@ def build_config(arguments: Arguments):
     # Pausing freezes clocks only when asked to; CLI mode never pays for
     # trapping every clock read in the CLI.
     config.ptrace.time_control = False
+    # A person is there to interrupt a tool that takes too long.
+    config.tool.timeout_s = None
 
     if (
         config.llm.provider is None
