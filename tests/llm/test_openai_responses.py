@@ -1059,24 +1059,3 @@ def test_a_turn_echoed_by_a_chat_completions_harness_replays_as_valid_items():
     items = _backend()._format_context_agency_to_backend({"messages": messages})["input"]
     assert [item.get("type") for item in items] == ["reasoning", "message", "function_call"]
     assert items[1]["phase"] == "commentary"
-
-
-def test_a_cache_marked_tool_result_from_a_chat_completions_harness_goes_as_text():
-    """The native harness marks its newest tool result with cache_control on
-    the text part, so ingress keeps the parts whole as raw_content. The
-    Responses wire has no slot for a "text" part, a cache marker or the
-    block's text beside it (agency_text: a 400, "Unknown parameter"), so the
-    result goes as its text."""
-    from agency.harness.adapters.base import HarnessAdapter
-
-    native = HarnessAdapter.for_config("native", agconfig())
-    tool_message = {
-        "role": "tool",
-        "tool_call_id": "call_1",
-        "content": [{"type": "text", "text": "500 rows", "cache_control": {"type": "ephemeral"}}],
-    }
-    messages = native._format_context_harness_to_agency({"messages": [tool_message]})["messages"]
-    assert messages[0]["blocks"][0].get("raw_content")
-
-    (item,) = _backend()._format_context_agency_to_backend({"messages": messages})["input"]
-    assert item == {"type": "function_call_output", "call_id": "call_1", "output": "500 rows"}

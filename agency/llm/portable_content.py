@@ -68,6 +68,20 @@ def block_remainder(block: dict, *consumed: str) -> dict:
     return remainder(block, "index", *BLOCK_BOOKKEEPING_FIELDS, *consumed)
 
 
+def lift_cache_marker(parts: list) -> "tuple[list, dict]":
+    """A tool result's content parts without their ``cache_control``, and that
+    marker as a field for the tool_result block, where every backend looks for
+    it. Left on a part, it keeps plain text from being sent as plain text, and
+    Bedrock rejects it inside a tool_result's content."""
+    lifted, marker = [], {}
+    for part in parts:
+        if isinstance(part, dict) and "cache_control" in part:
+            marker = {"cache_control": part["cache_control"]}
+            part = remainder(part, "cache_control")
+        lifted.append(part)
+    return lifted, marker
+
+
 def provider_envelope(message: dict) -> dict:
     """Every field of the provider's raw response that is not a message block,
     from the message's metadata blocks. One fragment merges flat; the fragments

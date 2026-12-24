@@ -216,12 +216,6 @@ def _assistant_blocks_to_responses_items(blocks: "list[dict]") -> "list[dict]":
     return items
 
 
-def _chat_text_parts_only(raw_content) -> bool:
-    return isinstance(raw_content, list) and all(
-        isinstance(part, dict) and part.get("type") == "text" for part in raw_content
-    )
-
-
 def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
 
     items: "list[dict]" = []
@@ -245,18 +239,13 @@ def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
                 "type": "function_call_output",
                 "call_id": result.get("tool_call_id", ""),
             }
-            if raw_content is not None and not _chat_text_parts_only(raw_content):
+            if raw_content is not None:
                 item["output"] = raw_content
                 # The block's own text rides beside the structured output so
                 # neither form is lost.
                 if result.get("text"):
                     item["agency_text"] = result["text"]
             else:
-                # Chat Completions text parts kept whole only for a field beside
-                # their text (the native harness marks its newest tool result
-                # with cache_control) go as their text: this wire has no "text"
-                # part and no slot for the marker, and agency_text beside them
-                # is a 400 ("Unknown parameter: 'input[6].agency_text'").
                 item["output"] = result.get("text", "")
             # function_call_output's real schema is exactly type/call_id/
             # output (plus agency_text, above): no other field has a slot

@@ -439,9 +439,12 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None,
                 "tool_use_id": result_block.get("tool_call_id", "") if result_block else "",
             }
             if raw_content is not None:
-                result["content"], marker = _tool_result_content_from_agency(content, raw_content)
-                if marker is not None:
-                    result["cache_control"] = marker
+                # Structured content rides in the content slot, with the
+                # block's own text as a leading text part so neither is lost.
+                parts = raw_content if isinstance(raw_content, list) else [raw_content]
+                result["content"] = ([{"type": "text", "text": content}] if content else []) + list(
+                    parts
+                )
             else:
                 result["content"] = content
             if result_block:
@@ -471,30 +474,6 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None,
         {"type": "text", "text": part} if isinstance(part, str) else part for part in system_parts
     ]
     return (system_blocks or None), out
-
-
-def _tool_result_content_from_agency(text: str, raw_content) -> "tuple[list, dict | None]":
-    """A tool_result's content for a block with structured raw_content, and the
-    cache marker its parts carried.
-
-    Structured content rides in the content slot, with the block's own text as
-    a leading text part so neither is lost -- unless the parts are that text
-    already (a Chat Completions harness keeps text parts whole for a field
-    beside them), which would send the output twice. A cache_control on a part
-    moves to the tool_result itself: Bedrock rejects one inside
-    tool_result.content ("place it directly on tool_result"), and on the
-    tool_result it is valid on every Anthropic endpoint."""
-    parts = [
-        copy.deepcopy(p) for p in (raw_content if isinstance(raw_content, list) else [raw_content])
-    ]
-    marker = None
-    for part in parts:
-        if isinstance(part, dict) and "cache_control" in part:
-            marker = part.pop("cache_control")
-    text_only = all(isinstance(p, dict) and p.get("type") == "text" for p in parts)
-    if text and not (text_only and "".join(p.get("text", "") for p in parts) == text):
-        parts.insert(0, {"type": "text", "text": text})
-    return parts, marker
 
 
 def _agency_tools_to_anthropic(tools: "list[dict] | None") -> "list[dict] | None":

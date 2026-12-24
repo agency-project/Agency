@@ -15,7 +15,12 @@ import uuid
 from fastapi import Request
 
 from ...llm.message_store import request_envelope_parts, with_tool_schema
-from ...llm.portable_content import BLOCK_BOOKKEEPING_FIELDS, block_remainder, remainder
+from ...llm.portable_content import (
+    BLOCK_BOOKKEEPING_FIELDS,
+    block_remainder,
+    lift_cache_marker,
+    remainder,
+)
 from ..common import extract_bearer_token
 from .streaming import start_streaming_response, stream_response, upstream_error
 from ...native_harness.usage import prompt_tokens
@@ -351,6 +356,8 @@ class ChatCompletionsProtocol:
         if isinstance(content, str):
             tool_result_block["text"] = content
         elif isinstance(content, list):
+            content, marker = lift_cache_marker(content)
+            tool_result_block = {**marker, **tool_result_block}
             text_parts = []
             # A part the flattened text cannot stand for -- not text, or text
             # with fields beside it -- keeps the whole list as raw_content.
