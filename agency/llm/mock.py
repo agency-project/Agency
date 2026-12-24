@@ -182,13 +182,31 @@ class _MockBackend:
     per-instance: reconstructing the backend (e.g. a later `change_config()`
     call on the same `LlmHandlerServer`) starts replay over from the
     beginning. Not addressed here -- out of scope for the deterministic
-    single-run-replay use case this backend targets."""
+    single-run-replay use case this backend targets. Each skill run builds
+    its own backend, so each one starts the replay over.
+
+    With `replay_handoff` set, only the first `replay_turns` recorded turns
+    are replayed (all of them when `replay_turns` is None); every later call
+    goes to the backend `agllm.for_config` builds from `replay_handoff`, any
+    provider, `mock` included, which splices two recordings. Each response's
+    metadata block then gets one `data` fragment saying where it came from
+    -- `{"replay": {"source": "recording", "turn": i}}` for the i-th
+    recorded turn (from 0), `{"replay": {"source": "handoff", "model":
+    ...}}` after the handoff -- so the handoff point is in the new run's own
+    data. Turns are counted one per call, in call order, and a call takes
+    the turn it counted, also when calls are concurrent. A call the host
+    re-asks (an unusable or cut-off response) replays the next recorded
+    turn. The response policy (`unusable_response_retries`,
+    `truncation_retries`, ...) is this config's; the handoff config chooses
+    only the backend that answers. Without `context_limit` here, the window
+    the harness is told is the handoff backend's."""
 
     def __init__(self, agconfig: "agconfig_cls") -> None:
         self.agconfig = agconfig
         self._exchanges: "list[list[dict]] | None" = None
         self._next_index = 0
         self._validate_config()
+        self._start_handoff()
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
         """Replace the held agconfig (not cloned -- see class docstring) and
@@ -197,6 +215,18 @@ class _MockBackend:
         self._exchanges = None
         self._next_index = 0
         self._validate_config()
+        self._start_handoff()
+
+    def _start_handoff(self) -> None:
+        """Build the `replay_handoff` backend and a fresh replay position, or
+        neither without `replay_handoff`."""
+        self._handoff = None
+        self._position: "_ReplayPosition | None" = None
+        if self.agconfig.llm.replay_handoff is not None:
+            from .agllm import agllm  # imported here: `.agllm` imports this module
+
+            self._handoff = agllm.for_config(_handoff_agconfig(self.agconfig))
+            self._position = _ReplayPosition()
 
     def _validate_config(self) -> None:
         if self.agconfig.llm.replay_turns is not None and self.agconfig.llm.replay_handoff is None:
@@ -210,9 +240,23 @@ class _MockBackend:
                 "source agent's own <agname>_data.sqlite3 (agconfig(llmconfig("
                 "provider='mock', replay_db_path=...)))"
             )
+        handoff = self.agconfig.llm.replay_handoff
+        if handoff is not None and not isinstance(handoff, llmconfig):
+            raise TypeError(
+                f"mock LLM backend: replay_handoff is an llmconfig, not {type(handoff).__name__}"
+            )
+        turns = self.agconfig.llm.replay_turns
+        if turns is not None and (
+            isinstance(turns, bool) or not isinstance(turns, int) or turns < 0
+        ):
+            raise ValueError(
+                f"mock LLM backend: replay_turns is None or an int >= 0, not {turns!r}"
+            )
 
     @property
     def model(self) -> str:
+        if self._handed_off():
+            return self._handoff.model
         return self.agconfig.llm.model
 
     def _ensure_loaded(self) -> "list[list[dict]]":
@@ -231,6 +275,53 @@ class _MockBackend:
         self._next_index += 1
         return blocks
 
+    def _take_exchange(self, turn: "int | None") -> "list[dict]":
+        """The recorded turn a handoff replay counted for this call, or the
+        next one in call order without a handoff."""
+        if turn is None:
+            return self._next_exchange()
+        return self._ensure_loaded()[turn]
+
+    def _replay_limit(self) -> int:
+        """The number of turns to replay before the handoff. Called with the
+        position lock held."""
+        position = self._position
+        if position.limit is None:
+            turns = self.agconfig.llm.replay_turns
+            if turns == 0:
+                position.limit = 0
+            else:
+                recorded = len(self._ensure_loaded())
+                if turns is not None and turns > recorded:
+                    raise ValueError(
+                        f"mock LLM backend: replay_turns={turns} but "
+                        f"{self.agconfig.llm.replay_db_path!r} holds {recorded} recorded "
+                        "turn(s)"
+                    )
+                position.limit = recorded if turns is None else turns
+        return position.limit
+
+    def _claim_replay_turn(self) -> "int | None":
+        """The recorded turn this call replays, or None once replay is over."""
+        position = self._position
+        with position.lock:
+            if position.replayed >= self._replay_limit():
+                return None
+            position.replayed += 1
+            return position.replayed - 1
+
+    def _handed_off(self) -> bool:
+        if self._handoff is None:
+            return False
+        if self.agconfig.llm.replay_turns == 0:
+            return True
+        position = self._position
+        with position.lock:
+            return position.limit is not None and position.replayed >= position.limit
+
+    def _handoff_fragment(self) -> dict:
+        return {"replay": {"source": "handoff", "model": self._handoff.model or ""}}
+
     def _resolve_timing_fn(self) -> "Callable[[dict, list[int]], Iterator[float]]":
         if self.agconfig.llm.timing_fn is not None:
             return self.agconfig.llm.timing_fn
@@ -247,26 +338,66 @@ class _MockBackend:
         return _BUILTIN_TIMING_MODES.get(self.agconfig.llm.timing_mode, exact_replay_timing)
 
     def fetch_context_limit(self) -> int:
+        if self.agconfig.llm.context_limit is None and self._handoff is not None:
+            return self._handoff.fetch_context_limit()
         return (
             int(self.agconfig.llm.context_limit)
             if self.agconfig.llm.context_limit is not None
             else 200_000
         )
 
+    def output_token_cap(self) -> int:
+        """The handoff backend's output limit; a replayed turn has none, so
+        without a handoff it is this config's, as `agllm` computes it."""
+        if self._handoff is not None:
+            return self._handoff.output_token_cap()
+        llm = self.agconfig.llm
+        return int(llm.max_completion_tokens or llm.max_tokens or llm.default_max_tokens)
+
+    def with_output_token_cap(self, tokens: int) -> "_MockBackend":
+        """For a re-ask after a cut-off response. Replay ignores the limit, so
+        without a handoff this is the same backend, and the re-ask is the
+        next recorded turn. With one, a copy that shares the replay position
+        and holds the handoff backend with the raised limit."""
+        if self._handoff is None:
+            return self
+        output = copy.copy(self)
+        output._handoff = self._handoff.with_output_token_cap(tokens)
+        return output
+
     def dispatch(self, request: dict) -> dict:
+        turn = None
+        if self._handoff is not None:
+            turn = self._claim_replay_turn()
+            if turn is None:
+                return _tag_response(self._handoff.dispatch(request), self._handoff_fragment())
         self._before_dispatch(request)
-        blocks = copy.deepcopy(self._next_exchange())
+        blocks = copy.deepcopy(self._take_exchange(turn))
         metadata = next((b for b in blocks if b.get("type") == "metadata"), {})
-        return {
+        result = {
             "message": {"role": "assistant", "blocks": blocks},
             "usage": metadata.get("usage"),
             "stop_reason": metadata.get("stop_reason"),
         }
+        return result if turn is None else _tag_response(result, _recording_fragment(turn))
 
     def dispatch_stream(self, request: dict, on_client=None) -> "Iterator[dict]":
-        del on_client
+        # A generator, so a turn is counted and taken at the first read.
+        if self._handoff is None:
+            yield from self._replay_stream(request, None)
+            return
+        turn = self._claim_replay_turn()
+        if turn is None:
+            yield from _tag_stream(
+                self._handoff.dispatch_stream(request, on_client=on_client),
+                self._handoff_fragment(),
+            )
+        else:
+            yield from _tag_stream(self._replay_stream(request, turn), _recording_fragment(turn))
+
+    def _replay_stream(self, request: dict, turn: "int | None") -> "Iterator[dict]":
         self._before_dispatch(request)
-        blocks = copy.deepcopy(self._next_exchange())
+        blocks = copy.deepcopy(self._take_exchange(turn))
         metadata = next((b for b in blocks if b.get("type") == "metadata"), {})
         content_blocks = [b for b in blocks if b.get("type") != "metadata"]
 
@@ -361,7 +492,7 @@ def _tag_stream(items: "Iterator[dict]", fragment: dict) -> "Iterator[dict]":
 
 
 class _ReplayPosition:
-    """How far a replay has got, shared by a `_ReplayHandoffBackend` and the
+    """How far a handoff replay has got, shared by a `_MockBackend` and the
     copies `with_output_token_cap` makes of it."""
 
     __slots__ = ("lock", "replayed", "limit")
@@ -372,133 +503,5 @@ class _ReplayPosition:
         self.limit: "int | None" = None
 
 
-class _ReplayHandoffBackend:
-    """Backend selected by `provider="mock"` with `replay_handoff` set.
-    Replays the first `replay_turns` recorded turns through a `_MockBackend`
-    (all of them when `replay_turns` is None), then answers every later call
-    with the backend `agllm.for_config` builds from `replay_handoff`. The
-    handoff config can be any provider, `mock` included, which splices two
-    recordings.
-
-    Each response's metadata block gets one `data` fragment saying where it
-    came from -- `{"replay": {"source": "recording", "turn": i}}` for the
-    i-th recorded turn (from 0), `{"replay": {"source": "handoff", "model":
-    ...}}` after the handoff -- so the handoff point is in the new run's own
-    data.
-
-    Turns are counted the way `_MockBackend` replays them: one per call, in
-    call order. A call that the host re-asks (an unusable or cut-off
-    response) replays the next recorded turn, as it does without a handoff.
-    Concurrent calls (subagents) replay exactly `replay_turns` turns between
-    them, but which call gets which turn is the order they reach
-    `_MockBackend`, and a tag's turn is the order they were counted. The
-    two agree when calls come one at a time. The response policy (`unusable_response_retries`, `truncation_retries`,
-    ...) is the replay config's; the handoff config chooses only the backend
-    that answers. Without `context_limit` on the replay config, the window
-    the harness is told is the handoff backend's, the model that carries the
-    conversation on."""
-
-    def __init__(self, agconfig: "agconfig_cls") -> None:
-        self.agconfig = agconfig
-        self._validate_config()
-        from .agllm import agllm  # imported here: `.agllm` imports this module
-
-        self._replay = _MockBackend(agconfig)
-        self._handoff = agllm.for_config(_handoff_agconfig(agconfig))
-        self._position = _ReplayPosition()
-
-    def _validate_config(self) -> None:
-        llm = self.agconfig.llm
-        if not isinstance(llm.replay_handoff, llmconfig):
-            raise TypeError(
-                "mock LLM backend: replay_handoff is an llmconfig, not "
-                f"{type(llm.replay_handoff).__name__}"
-            )
-        turns = llm.replay_turns
-        if turns is not None and (
-            isinstance(turns, bool) or not isinstance(turns, int) or turns < 0
-        ):
-            raise ValueError(
-                f"mock LLM backend: replay_turns is None or an int >= 0, not {turns!r}"
-            )
-
-    def _replay_limit(self) -> int:
-        """The number of turns to replay. Called with the position lock held."""
-        position = self._position
-        if position.limit is None:
-            turns = self.agconfig.llm.replay_turns
-            if turns == 0:
-                position.limit = 0
-            else:
-                recorded = len(self._replay._ensure_loaded())
-                if turns is not None and turns > recorded:
-                    raise ValueError(
-                        f"mock LLM backend: replay_turns={turns} but "
-                        f"{self.agconfig.llm.replay_db_path!r} holds {recorded} recorded "
-                        "turn(s)"
-                    )
-                position.limit = recorded if turns is None else turns
-        return position.limit
-
-    def _claim_replay_turn(self) -> "int | None":
-        """The recorded turn this call replays, or None once replay is over."""
-        position = self._position
-        with position.lock:
-            if position.replayed >= self._replay_limit():
-                return None
-            position.replayed += 1
-            return position.replayed - 1
-
-    def _handed_off(self) -> bool:
-        if self.agconfig.llm.replay_turns == 0:
-            return True
-        position = self._position
-        with position.lock:
-            return position.limit is not None and position.replayed >= position.limit
-
-    def _handoff_fragment(self) -> dict:
-        return {"replay": {"source": "handoff", "model": self._handoff.model or ""}}
-
-    @property
-    def model(self) -> str:
-        return self._handoff.model if self._handed_off() else self._replay.model
-
-    def fetch_context_limit(self) -> int:
-        if self.agconfig.llm.context_limit is not None:
-            return int(self.agconfig.llm.context_limit)
-        return self._handoff.fetch_context_limit()
-
-    def output_token_cap(self) -> int:
-        """The handoff backend's output limit; a replayed turn has none."""
-        return self._handoff.output_token_cap()
-
-    def with_output_token_cap(self, tokens: int) -> "_ReplayHandoffBackend":
-        """This backend with the handoff backend's output limit raised. It
-        shares the replay position, so the re-ask is the next recorded turn
-        during replay and a handoff call with the raised limit after it."""
-        output = copy.copy(self)
-        output._handoff = self._handoff.with_output_token_cap(tokens)
-        return output
-
-    def dispatch(self, request: dict) -> dict:
-        turn = self._claim_replay_turn()
-        if turn is None:
-            return _tag_response(self._handoff.dispatch(request), self._handoff_fragment())
-        return _tag_response(
-            self._replay.dispatch(request), {"replay": {"source": "recording", "turn": turn}}
-        )
-
-    def dispatch_stream(self, request: dict, on_client=None) -> "Iterator[dict]":
-        # A generator, so the turn is claimed at the first read, as
-        # `_MockBackend.dispatch_stream` takes its exchange.
-        turn = self._claim_replay_turn()
-        if turn is None:
-            yield from _tag_stream(
-                self._handoff.dispatch_stream(request, on_client=on_client),
-                self._handoff_fragment(),
-            )
-        else:
-            yield from _tag_stream(
-                self._replay.dispatch_stream(request),
-                {"replay": {"source": "recording", "turn": turn}},
-            )
+def _recording_fragment(turn: int) -> dict:
+    return {"replay": {"source": "recording", "turn": turn}}

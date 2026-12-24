@@ -509,13 +509,33 @@ class _FakeHandoff:
 
 
 class TestReplayHandoff:
-    def test_handoff_config_selects_the_handoff_backend(self, tmp_path):
-        from agency.llm.mock import _MockBackend, _ReplayHandoffBackend
+    def test_the_mock_backend_builds_its_handoff_with_for_config(self, tmp_path):
+        from agency.llm.mock import _MockBackend
 
         backend = _handoff_backend(tmp_path / "a.sqlite3", tmp_path / "b.sqlite3", replay_turns=1)
-        assert isinstance(backend, _ReplayHandoffBackend)
-        assert isinstance(backend._handoff, _MockBackend)
+        assert type(backend) is _MockBackend
+        assert type(backend._handoff) is _MockBackend
         assert backend._handoff.model == "handoff-model"
+        assert backend._handoff._handoff is None
+
+    def test_without_a_handoff_nothing_is_tagged(self, tmp_path):
+        backend = _mock_backend(_recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE))
+        assert backend._handoff is None
+        assert backend.dispatch({"messages": []})["message"]["blocks"] == _replayed(_TEXT_EXCHANGE)
+
+    def test_each_backend_starts_the_replay_over(self, tmp_path):
+        """A skill run builds its own backend, so a second skill run on the
+        same agent replays the first turns again before the handoff."""
+        replay_db = _recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE, _TOOL_EXCHANGE)
+        handoff_db = _recording(tmp_path / "b.sqlite3", _HANDOFF_EXCHANGE)
+        from agency.llm.agllm import agllm
+
+        cfg = _handoff_config(replay_db, handoff_db, replay_turns=1)
+        for _ in range(2):
+            backend = agllm.for_config(cfg)
+            assert _replay_tags(backend.dispatch({"messages": []})["message"]["blocks"]) == [
+                {"source": "recording", "turn": 0}
+            ]
 
     def test_replays_the_first_turns_then_hands_off(self, tmp_path):
         replay_db = _recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE, _TOOL_EXCHANGE)
@@ -687,7 +707,11 @@ class TestReplayHandoff:
         assert _replay_tags(result["message"]["blocks"]) == [{"source": "recording", "turn": 0}]
 
     def test_concurrent_calls_replay_exactly_replay_turns(self, tmp_path):
-        replay_db = _recording(tmp_path / "a.sqlite3", *([_TEXT_EXCHANGE] * 5))
+        turns = [
+            [{**_TEXT_EXCHANGE[0], "text": f"recorded turn {i}"}, _TEXT_EXCHANGE[1]]
+            for i in range(5)
+        ]
+        replay_db = _recording(tmp_path / "a.sqlite3", *turns)
         handoff_db = _recording(tmp_path / "b.sqlite3", *([_HANDOFF_EXCHANGE] * 20))
         backend = _handoff_backend(replay_db, handoff_db, replay_turns=5)
 
@@ -697,6 +721,17 @@ class TestReplayHandoff:
         tags = [_replay_tags(r["message"]["blocks"])[0] for r in results]
         assert sorted(t["turn"] for t in tags if t["source"] == "recording") == [0, 1, 2, 3, 4]
         assert sum(t["source"] == "handoff" for t in tags) == 15
+        # Each call gets the recorded turn its tag names.
+        for result, tag in zip(results, tags):
+            if tag["source"] == "recording":
+                assert _content(result)[0]["text"] == f"recorded turn {tag['turn']}"
+
+    def test_without_a_handoff_a_raised_output_cap_keeps_the_same_replay(self, tmp_path):
+        backend = _mock_backend(
+            _recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE), max_completion_tokens=500
+        )
+        assert backend.output_token_cap() == 500
+        assert backend.with_output_token_cap(1000) is backend
 
     def test_output_cap_copies_share_the_replay_position(self, tmp_path):
         replay_db = _recording(tmp_path / "a.sqlite3", _TEXT_EXCHANGE)
