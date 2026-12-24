@@ -111,7 +111,8 @@ async def _call_tool_async(
     # No client-side timeout: a tool call may legitimately run for minutes (a batch of model
     # generations, a long analysis). httpx's 5 s default turned every such call into an
     # ExceptionGroup on the harness side while the tool kept running on the host. The host
-    # services client already waits indefinitely (timeout_s=0); tools bound their own run time.
+    # services client already waits indefinitely (timeout_s=0); the MCP server answers with an
+    # error once agconfig.tool.timeout_s has passed.
     http_client = httpx2.AsyncClient(headers=headers, timeout=None)
     async with streamable_http_client(url, http_client=http_client) as (read, write):
         async with ClientSession(read, write) as session:

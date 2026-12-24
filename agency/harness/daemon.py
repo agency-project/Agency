@@ -468,6 +468,7 @@ class _HarnessApiServer:
                     lambda: (
                         self._sandbox_mcp_app is app and self._bridge.validate_token(accepted_token)
                     ),
+                    request.tool_timeout_s,
                 )
                 await stack.enter_async_context(app.router.lifespan_context(app))
             except Exception as exc:

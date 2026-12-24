@@ -31,12 +31,13 @@ Default host tools provide resource reserve/release/inspection, daemon release, 
 
 ## Tools and execution location
 
-`agtool(name, description, fn, params=None, log_fn=None, persistent_vars=None)` stores an executable callable and OpenAI-style JSON parameter schema. `params=None` uses an empty object schema. The callable receives one agdata argument plus explicitly named context parameters (selected from its signature). It must return agdata; direct calls do not enforce/coerce this return type or validate arguments against `params`.
+`agtool(name, description, fn, params=None, log_fn=None, persistent_vars=None, timeout_s=None)` stores an executable callable and OpenAI-style JSON parameter schema. `params=None` uses an empty object schema. The callable receives one agdata argument plus explicitly named context parameters (selected from its signature). It must return agdata; direct calls do not enforce/coerce this return type or validate arguments against `params`.
 
 | API/placement | Return, effects and ownership |
 | --- | --- |
-| `tool(arg, timeout=None, **context)` | Synchronous in the calling thread/process, returns `fn`'s result. Catches callable exceptions into a direct agerror with traceback. **The accepted timeout is not enforced.** Implement an actual deadline inside long-running tools. |
-| `add_host_mcp_tools=[tool]` | Executes the real host callable/closure, with access to captured host objects. MCP transport waits for the call; tool configuration is not a general hard kill deadline. |
+| `tool(arg, timeout=None, **context)` | Synchronous in the calling process, returns `fn`'s result. Catches callable exceptions into a direct agerror with traceback. With a limit, `fn` runs in its own thread and the call returns an agerror once `timeout` seconds pass. **`fn` is not stopped**: it may still finish and have effects, so give long-running tools a deadline of their own. |
+| `timeout_s` | This tool's own limit in seconds, used instead of `timeout`; 0 for none (e.g. a tool that waits for a person), None (default) to use the caller's. Harness calls pass [`tool.timeout_s`](configuration.md), 1800 by default; direct calls have no limit unless given one. |
+| `add_host_mcp_tools=[tool]` | Executes the real host callable/closure, with access to captured host objects. MCP transport waits for the call, up to its time limit. |
 | `add_sandbox_mcp_tools=[tool]` | Cloudpickles/reconstructs tools in the sandbox. Captured values must be serializable and dependencies installed there. Host-only live objects are not magically available. |
 | `persistent_vars` | Dict of variable names to factories for persistent MCP-server state on the selected host/sandbox side; callable execution context receives requested named state. Factories must work in the executing environment. |
 | `log(arg, result, elapsed_ms)` | Calls `log_fn(tool, arg, result, elapsed_ms)` when supplied, returns `None`. Logging is outside the callable exception wrapper; callback exceptions propagate. |

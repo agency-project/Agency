@@ -422,7 +422,8 @@ class skillconfig(confignamespace):
 class toolconfig(confignamespace):
     """agency/agtool.py."""
 
-    timeout_s: float = 1800
+    # Limit on one call to an agtool by a harness; None or 0 for none.
+    timeout_s: "float | None" = 1800
     output_offload_chars: int = 40_000
     offload_id_prefix_len: int = 12
 

@@ -1,16 +1,39 @@
 from __future__ import annotations
 import inspect
 import time
+from concurrent.futures import Future, wait
 from typing import Callable
 from .agdata import agdata, agerror
+from .observability.profiler import agprof
 from .utils.agutil import format_exception
+
+
+def _call_with_limit(call: "Callable[[], agdata]", limit_s: float) -> agdata:
+    """Return ``call()``'s result, or an error once *limit_s* has passed.
+
+    Python cannot stop a thread, so a call that runs out of time keeps going in
+    the background and its result is dropped."""
+    future: "Future[agdata]" = Future()
+
+    def run() -> None:
+        try:
+            future.set_result(call())
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    agprof.spawn_traced(run).start()
+    if not wait([future], timeout=limit_s).done:
+        return agerror(
+            f"tool timed out after {limit_s:g}s; it may still be running in the background"
+        )
+    return future.result()
 
 
 class agtool:
     """A named callable tool that an LLM can invoke via function calling.
 
-    Provides the OpenAI tool schema and executes when called, directly in
-    the calling thread/process -- whichever process actually holds the real
+    Provides the OpenAI tool schema and executes when called, in the calling
+    process -- whichever process actually holds the real
     `fn` closure and whatever host state it references (a sandbox object, a
     live resource pool, etc.). Only tools explicitly supplied through
     ``add_sandbox_mcp_tools`` are serialized and reconstructed sandbox-side.
@@ -19,6 +42,11 @@ class agtool:
     -------
     Every invocation calls ``self.log(arg, result, elapsed_ms)``, which can
     be overridden per-tool by passing a custom *log_fn* to the constructor.
+
+    Time limit
+    ----------
+    A harness's call returns an error after ``agconfig.tool.timeout_s``.
+    *timeout_s* overrides that for this tool; 0 means no limit.
     """
 
     def __init__(
@@ -29,6 +57,7 @@ class agtool:
         params: dict | None = None,
         log_fn: "Callable[[agtool, agdata, agdata, int], None] | None" = None,
         persistent_vars: "dict[str, Callable[[], object]] | None" = None,
+        timeout_s: "float | None" = None,
     ):
         self.name = name
         self.description = description
@@ -36,6 +65,7 @@ class agtool:
         self.params = params or {"type": "object", "properties": {}}
         self._log_fn = log_fn
         self.persistent_vars = persistent_vars or {}
+        self.timeout_s = timeout_s
 
     # ------------------------------------------------------------------
     # Pickle support — a custom log_fn may hold state that doesn't survive
@@ -51,6 +81,7 @@ class agtool:
             "params": self.params,
             "_log_fn": self._log_fn,
             "persistent_vars": self.persistent_vars,
+            "timeout_s": self.timeout_s,
         }
 
     def __setstate__(self, state: dict) -> None:
@@ -71,19 +102,19 @@ class agtool:
     # Invocation
     # ------------------------------------------------------------------
 
-    def __call__(self, arg: agdata, timeout: int | None = None, **context: object) -> agdata:
-        # Always runs directly in the calling thread/process -- no
-        # subprocess isolation, no pickling `fn` across a process boundary
-        # (a host-authored closure often captures host-only state, like a
-        # sandbox object or a live resource pool, that has no meaning
-        # anywhere else). `timeout` is accepted for call-site compatibility
-        # but not enforced -- there is no separate process/thread to bound
-        # without reintroducing the isolation this deliberately avoids;
-        # the caller controls blocking behavior instead (e.g. ask_human).
+    def __call__(self, arg: agdata, timeout: "float | None" = None, **context: object) -> agdata:
+        # Always runs in the calling process -- no subprocess isolation, no
+        # pickling `fn` across a process boundary (a host-authored closure
+        # often captures host-only state, like a sandbox object or a live
+        # resource pool, that has no meaning anywhere else).
+        limit_s = timeout if self.timeout_s is None else self.timeout_s
         t0 = time.monotonic()
         try:
             wanted = self._wanted_context(context)
-            result = self.fn(arg, **wanted)
+            if limit_s:
+                result = _call_with_limit(lambda: self.fn(arg, **wanted), limit_s)
+            else:
+                result = self.fn(arg, **wanted)
         except Exception as e:
             result = agerror(format_exception(e))
         self.log(arg, result, int((time.monotonic() - t0) * 1000))

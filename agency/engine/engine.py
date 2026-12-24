@@ -553,6 +553,7 @@ class AgentEngine:
                 prior_session_blob_b64=prior_session_blob_b64,
                 attempt_token=attempt_token,
                 sandbox_mcp_tools_b64=sandbox_mcp_tools_b64,
+                tool_timeout_s=self.agconfig.tool.timeout_s,
                 syscall_default_to_deny=bool(policy.default_to_deny)
                 if policy is not None
                 else False,

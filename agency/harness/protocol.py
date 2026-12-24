@@ -30,6 +30,9 @@ class HarnessAttemptRequest:
     attempt_token: "str | None" = None
     # Explicit sandbox tools only; host tools and the skill stay on the host.
     sandbox_mcp_tools_b64: "str | None" = None
+    # agconfig.tool.timeout_s for those tools; sent per attempt because the
+    # daemon outlives the config it was started with.
+    tool_timeout_s: "float | None" = None
     # Static summary of this attempt's syscall policy (see agpolicy) -- lets
     # the daemon's _HostSyscallPolicy decide locally, without a host round
     # trip, whenever a trapped syscall has no hook (see daemon.py). Only

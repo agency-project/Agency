@@ -1,6 +1,11 @@
 """Tests for the agtool class."""
 
 import os
+import threading
+import time
+
+import pytest
+
 from agency.agdata import agdata
 from agency.agtool import agtool
 
@@ -124,6 +129,54 @@ def test_call_exception_returns_error_agdata():
     result = t(agdata())
     assert result.error is not None
     assert "intentional failure" in result.error
+
+
+# ---------------------------------------------------------------------------
+# Time limit
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("own", "caller"),
+    [
+        (None, 0.05),  # the caller's limit (agconfig.tool.timeout_s)
+        (0.05, 60),  # the tool's own limit wins
+    ],
+)
+def test_a_call_over_its_limit_returns_an_error_and_is_abandoned(own, caller):
+    release, finished = threading.Event(), threading.Event()
+
+    def _slow(arg: agdata) -> agdata:
+        release.wait(5)
+        finished.set()
+        return agdata(done=True)
+
+    result = agtool("slow", "", _slow, timeout_s=own)(agdata(), timeout=caller)
+    assert result.error == "tool timed out after 0.05s; it may still be running in the background"
+    assert not finished.is_set()
+    release.set()
+    assert finished.wait(5)
+
+
+@pytest.mark.parametrize(
+    ("own", "caller"),
+    [(60, 0.05), (0, 0.05), (None, 0), (None, None)],  # longer, then three ways to say no limit
+)
+def test_a_call_within_its_limit_or_without_one_finishes(own, caller):
+    def _slow(arg: agdata) -> agdata:
+        time.sleep(0.2)
+        return agdata(done=True)
+
+    assert agtool("slow", "", _slow, timeout_s=own)(agdata(), timeout=caller).done is True
+
+
+def test_a_tools_own_timeout_error_is_not_mistaken_for_the_limit():
+    def _raise(arg: agdata) -> agdata:
+        raise TimeoutError("the tool's own socket timed out")
+
+    error = agtool("raise", "", _raise)(agdata(), timeout=5).error
+    assert "the tool's own socket timed out" in error
+    assert "tool timed out after" not in error
 
 
 # ---------------------------------------------------------------------------
