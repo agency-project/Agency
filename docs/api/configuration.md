@@ -53,7 +53,7 @@ Initial orchestrator pool construction currently omits the supplied config; its 
 
 The tables below list dataclass fields and defaults, including fresh mutable default factories. Check the linked source when updating configuration. Per-backend/provider options are intentionally preserved rather than reduced to a universal settings model.
 
-- llm: selection, generation controls, credential fields, retry/network limits and mock replay controls. Retry/stream fields govern gateway requests; max_tokens is deprecated.
+- llm: selection, generation controls, credential fields, retry/network limits and mock replay controls, including the [replay handoff](../architecture/llm.md#replay-handoff) to a live backend. Retry/stream fields govern gateway requests; max_tokens is deprecated.
 - sandbox: filesystem/runtime/checkpoint selection, initial limits, command/file/image timeouts and retry/hibernation settings. Persistent containers keep working state; checkpoint mounts stay external. Host-profile defaults apply through the supported launcher.
 - orchestrator: process admission and global persistence batching.
 - resources: each idle sandbox's CPU/memory limits.
@@ -134,6 +134,8 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 | `poisson_seed` | `int &#124; None` | `None` |
 | `timing_fn` | `Callable &#124; None` | `None` |
 | `replay_dispatch_hook` | `Callable[[dict], None] &#124; None` | `None` |
+| `replay_turns` | `int &#124; None` | `None` |
+| `replay_handoff` | `llmconfig &#124; None` | `None` |
 
 ### sandboxconfig
 
