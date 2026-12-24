@@ -25,12 +25,6 @@ def _reserve_virtual_resource(arg: agdata, sandbox, resource_pool) -> agdata:
     messages = []
     result: dict = {}
 
-    if cpus is not None and cpus > resource_pool.total_cpus:
-        return agerror(f"requested {cpus} cpus but pool only has {resource_pool.total_cpus}")
-    if memory_mb is not None and memory_mb > resource_pool.total_memory_mb:
-        return agerror(
-            f"requested {memory_mb} MB but pool only has {resource_pool.total_memory_mb} MB"
-        )
     if gpu and gpu > len(resource_pool.gpus):
         return agerror(f"requested {gpu} gpus but pool only has {len(resource_pool.gpus)}")
 

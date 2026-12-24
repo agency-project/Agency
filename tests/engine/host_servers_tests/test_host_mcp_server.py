@@ -324,20 +324,6 @@ def test_reserve_resource_cpu_and_memory_together():
     assert pool.acquire_cpu_mem_called_with == (2.0, 512)
 
 
-def test_reserve_resource_rejects_cpus_exceeding_pool_total():
-    server, sandbox, pool = _make_server(sandbox=_FakeSandbox(), resource_pool=_FakeResourcePool())
-    result = _call(server, "reserve_resource", {"cpus": 100.0})
-    assert "cpus" in result.content[0].text
-    assert not hasattr(pool, "acquire_cpu_mem_called_with")
-
-
-def test_reserve_resource_rejects_memory_exceeding_pool_total():
-    server, sandbox, pool = _make_server(sandbox=_FakeSandbox(), resource_pool=_FakeResourcePool())
-    result = _call(server, "reserve_resource", {"memory_mb": 999999})
-    assert "MB" in result.content[0].text
-    assert not hasattr(pool, "acquire_cpu_mem_called_with")
-
-
 def test_reserve_resource_reports_a_total_exceeding_the_pool_and_arms_no_gpu():
     pool = _FakeResourcePool()
 

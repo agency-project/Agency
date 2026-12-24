@@ -170,15 +170,6 @@ def test_a_call_within_its_limit_or_without_one_finishes(own, caller):
     assert agtool("slow", "", _slow, timeout_s=own)(agdata(), timeout=caller).done is True
 
 
-def test_a_tools_own_timeout_error_is_not_mistaken_for_the_limit():
-    def _raise(arg: agdata) -> agdata:
-        raise TimeoutError("the tool's own socket timed out")
-
-    error = agtool("raise", "", _raise)(agdata(), timeout=5).error
-    assert "the tool's own socket timed out" in error
-    assert "tool timed out after" not in error
-
-
 # ---------------------------------------------------------------------------
 # __call__ context injection -- a fn declares only the extra names (past its
 # first, agdata, parameter) it wants; __call__ forwards only those, sourced

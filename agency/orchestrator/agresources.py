@@ -271,38 +271,33 @@ class agResourcePool:
         """
         if cpus is None and memory_mb is None:
             return
-        added_cpus = added_memory_mb = None
         with sandbox._limits_lock:
             held_cpus, held_memory_mb = sandbox._cpu_acquired, sandbox._memory_acquired_mb
-            new_cpus = None if cpus is None else max(held_cpus + cpus, MIN_CPUS)
+            new_cpus = held_cpus if cpus is None else max(held_cpus + cpus, MIN_CPUS)
             new_memory_mb = (
-                None if memory_mb is None else max(held_memory_mb + memory_mb, MIN_MEMORY_MB)
+                held_memory_mb
+                if memory_mb is None
+                else max(held_memory_mb + memory_mb, MIN_MEMORY_MB)
             )
-            if new_cpus is not None and new_cpus > self.total_cpus:
+            if new_cpus > self.total_cpus or new_memory_mb > self.total_memory_mb:
                 raise ValueError(
-                    f"requested {cpus} cpus on top of the {held_cpus} this sandbox already "
-                    f"holds, but pool only has {self.total_cpus}"
+                    f"this sandbox already holds {held_cpus} cpus and {held_memory_mb} MB; adding "
+                    f"{cpus or 0} cpus and {memory_mb or 0} MB exceeds the pool's "
+                    f"{self.total_cpus} cpus and {self.total_memory_mb} MB"
                 )
-            if new_memory_mb is not None and new_memory_mb > self.total_memory_mb:
-                raise ValueError(
-                    f"requested {memory_mb} MB on top of the {held_memory_mb} MB this sandbox "
-                    f"already holds, but pool only has {self.total_memory_mb} MB"
-                )
-            sandbox.update_limits(cpus=new_cpus, memory=_memory_mb_to_docker_str(new_memory_mb))
-            if new_cpus is not None:
-                added_cpus = new_cpus - held_cpus
-                sandbox._cpu_acquired = new_cpus
-            if new_memory_mb is not None:
-                added_memory_mb = new_memory_mb - held_memory_mb
-                sandbox._memory_acquired_mb = new_memory_mb
+            sandbox.update_limits(
+                cpus=None if cpus is None else new_cpus,
+                memory=None if memory_mb is None else _memory_mb_to_docker_str(new_memory_mb),
+            )
+            sandbox._cpu_acquired, sandbox._memory_acquired_mb = new_cpus, new_memory_mb
             with self._cpu_mem_cond:
-                self.cpus_acquired += added_cpus or 0.0
-                self.memory_acquired_mb += added_memory_mb or 0
+                self.cpus_acquired += new_cpus - held_cpus
+                self.memory_acquired_mb += new_memory_mb - held_memory_mb
         self._update_resource_log(
             who=sandbox._name,
             action="acquire_cpu_mem",
-            cpus=added_cpus,
-            memory_mb=added_memory_mb,
+            cpus=new_cpus - held_cpus,
+            memory_mb=new_memory_mb - held_memory_mb,
         )
 
     def release_cpu_mem(self, sandbox, cpu: bool = False, memory: bool = False) -> None:

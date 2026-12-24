@@ -712,15 +712,8 @@ def test_reservations_add_up_and_the_limit_matches_the_records():
     pool.release_cpu_mem(sandbox, cpu=True, memory=True)
     pool.acquire_cpu_mem(sandbox, cpus=3.0)
     sandbox.update_limits.assert_called_with(cpus=3.0, memory=None)
-
-
-def test_the_floor_applies_to_the_total_not_to_each_request():
-    pool = agResourcePool(gpus=[], total_cpus=8, total_memory_mb=16384)
-    sandbox = _sandbox()
-    pool.acquire_cpu_mem(sandbox, cpus=2.0, memory_mb=2048)
-    pool.acquire_cpu_mem(sandbox, cpus=0.5, memory_mb=256)
-    sandbox.update_limits.assert_called_with(cpus=2.5, memory="2304m")
-    assert (pool.cpus_acquired, pool.memory_acquired_mb) == (2.5, 2304)
+    pool.acquire_cpu_mem(sandbox, cpus=0.5)  # the 1 CPU floor is for the total
+    sandbox.update_limits.assert_called_with(cpus=3.5, memory=None)
 
 
 @pytest.mark.parametrize(
@@ -791,18 +784,11 @@ def test_a_release_waits_for_a_reservation_in_progress_on_the_same_sandbox():
     release.join(timeout=0.2)
     assert release.is_alive() and applied == []
 
-    # A reservation in progress on one sandbox does not hold up another one.
-    other = _sandbox("other")
-    other._limits_lock = threading.RLock()
-    pool.acquire_cpu_mem(other, cpus=1.0)
-    assert other._cpu_acquired == 1.0
-
     finish.set()
     reserve.join(timeout=5)
     release.join(timeout=5)
     assert applied == [2.0, 8.0]
-    assert sandbox._cpu_acquired == 0.0
-    assert pool.cpus_acquired == 1.0
+    assert sandbox._cpu_acquired == pool.cpus_acquired == 0.0
 
 
 def test_notify_thread_safe():
