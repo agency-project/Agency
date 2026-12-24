@@ -217,6 +217,10 @@ class AgentEngine:
                     self._pending_session_update = None
                     with agprof.span("teardown:discard"):
                         sandbox.rm_container()
+                        # The next container starts with the idle limits, so what this one
+                        # reserved must not count toward later reservations.
+                        if sandbox._cpu_acquired or sandbox._memory_acquired_mb:
+                            resource_pool.release_cpu_mem(sandbox, cpu=True, memory=True)
         finally:
             try:
                 sandbox_lock.release()

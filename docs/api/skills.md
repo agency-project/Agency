@@ -27,7 +27,7 @@ if error is not None:
 
 Output fields are validated during submission/final-answer handling. Missing structured fields can trigger correction attempts up to the configured retry count; not every type/file failure is retried. Exhausted incomplete output returns an error payload. Adapters can return partial/empty output after inactivity, so successful raw-text output does not prove task completion (see [harness architecture](../architecture/harness.md#completion-and-session-continuity)). `build_user_content(skill_input)` returns JSON text, a raw single-field string, or multimodal content blocks; may resolve/serialize input and access host image files. The exact schema/type semantics are in [schemas and types](types.md).
 
-Default host tools provide resource reserve/release/inspection, daemon release, `submit_output` and `submitted_output`. Extra tools extend these. Structured output normally submits named fields; single-field `agrawstring` is a raw-text contract.
+Default host tools provide resource reserve/release/inspection, daemon release, `submit_output` and `submitted_output`. CPU/memory reservations add up from zero, so the first one replaces the sandbox's idle limit (see [resource pool](runtime.md#resource-pool)). Extra tools extend these. Structured output normally submits named fields; single-field `agrawstring` is a raw-text contract.
 
 ## Tools and execution location
 

@@ -35,7 +35,10 @@ def _reserve_virtual_resource(arg: agdata, sandbox, resource_pool) -> agdata:
         return agerror(f"requested {gpu} gpus but pool only has {len(resource_pool.gpus)}")
 
     if cpus is not None or memory_mb is not None:
-        resource_pool.acquire_cpu_mem(sandbox, cpus=cpus, memory_mb=memory_mb)
+        try:
+            resource_pool.acquire_cpu_mem(sandbox, cpus=cpus, memory_mb=memory_mb)
+        except ValueError as exc:  # more than the pool has, counting what is already held
+            return agerror(str(exc))
         messages.append(f"cpus={cpus}, memory_mb={memory_mb}")
 
     if gpu:
@@ -156,14 +159,21 @@ _DEFAULT_HOST_MCP_TOOLS: "list[agtool]" = [
         description=(
             "Reserve additional CPU/memory/GPU capacity for this sandbox. "
             "Any combination of cpus/memory_mb/gpu may be given in one call; "
-            "omitted resources are left untouched."
+            "omitted resources are left untouched. CPU and memory add up: each "
+            "call raises the limit by the amount given. They count from zero, "
+            "so the first reservation replaces the sandbox's default limit, "
+            "which may be higher; ask for everything the work needs. "
+            "release_resource gives back all of it at once."
         ),
         fn=_reserve_virtual_resource,
         params={
             "type": "object",
             "properties": {
-                "cpus": {"type": "number", "description": "CPUs to reserve"},
-                "memory_mb": {"type": "number", "description": "memory to reserve, in MB"},
+                "cpus": {"type": "number", "description": "CPUs to add to those already reserved"},
+                "memory_mb": {
+                    "type": "number",
+                    "description": "memory to add to that already reserved, in MB",
+                },
                 "gpu": {"type": "integer", "description": "number of GPUs to reserve"},
             },
             "required": [],

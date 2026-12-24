@@ -318,6 +318,21 @@ def test_reserve_resource_rejects_memory_exceeding_pool_total():
     assert not hasattr(pool, "acquire_cpu_mem_called_with")
 
 
+def test_reserve_resource_reports_a_total_exceeding_the_pool_and_arms_no_gpu():
+    pool = _FakeResourcePool()
+
+    def reject(sandbox, cpus=None, memory_mb=None):
+        raise ValueError("requested 5 cpus on top of the 4 this sandbox already holds")
+
+    pool.acquire_cpu_mem = reject
+    server, sandbox, _ = _make_server(sandbox=_FakeSandbox(), resource_pool=pool)
+    result = _call(server, "reserve_resource", {"cpus": 5, "gpu": 1})
+    assert json.loads(result.content[0].text) == {
+        "error": "requested 5 cpus on top of the 4 this sandbox already holds"
+    }
+    assert sandbox._virtual_gpu_count_requested == 0
+
+
 def test_reserve_resource_gpu_only_arms_lazy_acquire_without_calling_the_pool():
     sandbox = _FakeSandbox()
     pool = _FakeResourcePool()

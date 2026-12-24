@@ -65,8 +65,8 @@ class agResourcePool:
             gpus=[0], total_cpus=8, total_memory_mb=16384
         )
 
-    ``total_cpus`` and ``total_memory_mb`` set the ceiling for ``reserve_cpu``
-    (what an agent may request). ``idle_cpus``/``idle_memory`` are the
+    ``total_cpus`` and ``total_memory_mb`` set the ceiling for what one
+    sandbox may hold in total. ``idle_cpus``/``idle_memory`` are the
     resting-state limits -- applied both when a sandbox container is first
     created (see ``agsandbox.py``'s ``_ensure_started()``) and whenever it's
     reset to idle afterward (restored by ``cpu_release``). Read fresh from
@@ -250,16 +250,20 @@ class agResourcePool:
     def acquire_cpu_mem(
         self, sandbox, cpus: "float | None" = None, memory_mb: "float | None" = None
     ) -> None:
-        """Boost *sandbox*'s CPU/memory limits (applying the min_cpus/
-        min_memory_mb floor), update its `_cpu_acquired`/
-        `_memory_acquired_mb` bookkeeping, and record the acquisition.
+        """Add *cpus*/*memory_mb* to what *sandbox* already holds, set its
+        limits to the new totals, and record them in `_cpu_acquired`/
+        `_memory_acquired_mb` and the pool's totals.
+
+        The total counts from zero, not from idle_cpus/idle_memory: the
+        first reservation replaces the idle limit, later ones add to it.
 
         A running container throttled to 0 cpu shares or 0 memory can't
-        make forward progress, so a requested value is never let below the
-        floor -- silently raised rather than rejected, since a too-small
-        request is a caller mistake to correct for, not a real capacity
-        constraint (see the total_cpus/total_memory_mb ceiling check, which
-        IS a real rejection, in agskill.py's _reserve_virtual_resource).
+        make forward progress, so a total is never let below the
+        min_cpus/min_memory_mb floor -- silently raised rather than
+        rejected, since a too-small request is a caller mistake to correct
+        for, not a real capacity constraint. A total above the pool's
+        total_cpus/total_memory_mb IS one: it raises ValueError and changes
+        nothing.
 
         Applying the limit and recording it happen under the sandbox's
         `_limits_lock`, so parallel tool calls on one sandbox take turns.
@@ -267,24 +271,38 @@ class agResourcePool:
         """
         if cpus is None and memory_mb is None:
             return
-        applied_cpus = _floor(cpus, MIN_CPUS)
-        applied_memory_mb = _floor(memory_mb, MIN_MEMORY_MB)
+        added_cpus = added_memory_mb = None
         with sandbox._limits_lock:
-            sandbox.update_limits(
-                cpus=applied_cpus, memory=_memory_mb_to_docker_str(applied_memory_mb)
+            held_cpus, held_memory_mb = sandbox._cpu_acquired, sandbox._memory_acquired_mb
+            new_cpus = None if cpus is None else max(held_cpus + cpus, MIN_CPUS)
+            new_memory_mb = (
+                None if memory_mb is None else max(held_memory_mb + memory_mb, MIN_MEMORY_MB)
             )
-            if applied_cpus is not None:
-                sandbox._cpu_acquired += applied_cpus
-            if applied_memory_mb is not None:
-                sandbox._memory_acquired_mb += applied_memory_mb
+            if new_cpus is not None and new_cpus > self.total_cpus:
+                raise ValueError(
+                    f"requested {cpus} cpus on top of the {held_cpus} this sandbox already "
+                    f"holds, but pool only has {self.total_cpus}"
+                )
+            if new_memory_mb is not None and new_memory_mb > self.total_memory_mb:
+                raise ValueError(
+                    f"requested {memory_mb} MB on top of the {held_memory_mb} MB this sandbox "
+                    f"already holds, but pool only has {self.total_memory_mb} MB"
+                )
+            sandbox.update_limits(cpus=new_cpus, memory=_memory_mb_to_docker_str(new_memory_mb))
+            if new_cpus is not None:
+                added_cpus = new_cpus - held_cpus
+                sandbox._cpu_acquired = new_cpus
+            if new_memory_mb is not None:
+                added_memory_mb = new_memory_mb - held_memory_mb
+                sandbox._memory_acquired_mb = new_memory_mb
             with self._cpu_mem_cond:
-                self.cpus_acquired += applied_cpus or 0.0
-                self.memory_acquired_mb += applied_memory_mb or 0
+                self.cpus_acquired += added_cpus or 0.0
+                self.memory_acquired_mb += added_memory_mb or 0
         self._update_resource_log(
             who=sandbox._name,
             action="acquire_cpu_mem",
-            cpus=applied_cpus,
-            memory_mb=applied_memory_mb,
+            cpus=added_cpus,
+            memory_mb=added_memory_mb,
         )
 
     def release_cpu_mem(self, sandbox, cpu: bool = False, memory: bool = False) -> None:
