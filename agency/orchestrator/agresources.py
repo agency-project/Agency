@@ -260,19 +260,26 @@ class agResourcePool:
         request is a caller mistake to correct for, not a real capacity
         constraint (see the total_cpus/total_memory_mb ceiling check, which
         IS a real rejection, in agskill.py's _reserve_virtual_resource).
+
+        Applying the limit and recording it happen under the sandbox's
+        `_limits_lock`, so parallel tool calls on one sandbox take turns.
+        Other sandboxes are not held up.
         """
         if cpus is None and memory_mb is None:
             return
         applied_cpus = _floor(cpus, MIN_CPUS)
         applied_memory_mb = _floor(memory_mb, MIN_MEMORY_MB)
-        sandbox.update_limits(cpus=applied_cpus, memory=_memory_mb_to_docker_str(applied_memory_mb))
-        if applied_cpus is not None:
-            sandbox._cpu_acquired += applied_cpus
-        if applied_memory_mb is not None:
-            sandbox._memory_acquired_mb += applied_memory_mb
-        with self._cpu_mem_cond:
-            self.cpus_acquired += applied_cpus or 0.0
-            self.memory_acquired_mb += applied_memory_mb or 0
+        with sandbox._limits_lock:
+            sandbox.update_limits(
+                cpus=applied_cpus, memory=_memory_mb_to_docker_str(applied_memory_mb)
+            )
+            if applied_cpus is not None:
+                sandbox._cpu_acquired += applied_cpus
+            if applied_memory_mb is not None:
+                sandbox._memory_acquired_mb += applied_memory_mb
+            with self._cpu_mem_cond:
+                self.cpus_acquired += applied_cpus or 0.0
+                self.memory_acquired_mb += applied_memory_mb or 0
         self._update_resource_log(
             who=sandbox._name,
             action="acquire_cpu_mem",
@@ -287,21 +294,24 @@ class agResourcePool:
 
         idle_memory is a pre-formatted docker string (e.g. "1g") or None
         (unlimited) -- unlike memory_mb on the acquire side, it's not a raw
-        MB number, so it's passed straight through rather than floored."""
+        MB number, so it's passed straight through rather than floored.
+
+        Holds the sandbox's `_limits_lock` throughout, like acquire_cpu_mem()."""
         if cpu or memory:
-            held_cpus = sandbox._cpu_acquired if cpu else 0.0
-            held_mb = sandbox._memory_acquired_mb if memory else 0
-            sandbox.update_limits(
-                cpus=_floor(self.agconfig.resources.idle_cpus, MIN_CPUS) if cpu else None,
-                memory=self.agconfig.resources.idle_memory if memory else None,
-            )
-            if cpu:
-                sandbox._cpu_acquired = 0.0
-            if memory:
-                sandbox._memory_acquired_mb = 0
-            with self._cpu_mem_cond:
-                self.cpus_acquired = max(0.0, self.cpus_acquired - held_cpus)
-                self.memory_acquired_mb = max(0, self.memory_acquired_mb - held_mb)
+            with sandbox._limits_lock:
+                held_cpus = sandbox._cpu_acquired if cpu else 0.0
+                held_mb = sandbox._memory_acquired_mb if memory else 0
+                sandbox.update_limits(
+                    cpus=_floor(self.agconfig.resources.idle_cpus, MIN_CPUS) if cpu else None,
+                    memory=self.agconfig.resources.idle_memory if memory else None,
+                )
+                if cpu:
+                    sandbox._cpu_acquired = 0.0
+                if memory:
+                    sandbox._memory_acquired_mb = 0
+                with self._cpu_mem_cond:
+                    self.cpus_acquired = max(0.0, self.cpus_acquired - held_cpus)
+                    self.memory_acquired_mb = max(0, self.memory_acquired_mb - held_mb)
             self._update_resource_log(
                 who=sandbox._name, action="release_cpu_mem", cpus=held_cpus, memory_mb=held_mb
             )

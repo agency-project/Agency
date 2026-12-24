@@ -79,9 +79,6 @@ class agSandbox:
         # AgentEngine holds this for a complete execution so two agents sharing
         # this facade cannot interleave harness or teardown operations.
         self._lock = threading.RLock()
-        # update_limits only: host tool threads call it mid-session, while
-        # AgentEngine holds _lock (see update_limits).
-        self._limits_lock = threading.Lock()
         self._destroyed = False
         # Cloned so this sandbox's own agconfig is independent of the
         # caller's -- mutating the caller's original agconfig afterward does
@@ -295,6 +292,13 @@ class agSandbox:
         return self._backend._has_pending_background_work()
 
     @property
+    def _limits_lock(self) -> "threading.RLock":
+        """Serializes changes to this sandbox's CPU/memory limits. agResourcePool holds it
+        while it applies a limit and records it, so the two cannot disagree. Never take
+        ``_lock`` while holding it: AgentEngine holds ``_lock`` for a whole session."""
+        return self._backend._limits_lock
+
+    @property
     def _cpu_acquired(self) -> float:
         return self._backend._cpu_acquired
 
@@ -343,7 +347,6 @@ class agSandbox:
         # nothing meaningful to carry if a caller explicitly serializes a sandbox.
         state = self.__dict__.copy()
         del state["_lock"]
-        del state["_limits_lock"]
         # A serialized view reuses the gateway, but does not own its directory.
         state["_gateway_owner_pid"] = None
         return state
@@ -351,7 +354,6 @@ class agSandbox:
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         self._lock = threading.RLock()
-        self._limits_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Sandboxing operations -- all forwarded straight to the backend.
@@ -394,7 +396,8 @@ class agSandbox:
         # Not self._lock: AgentEngine.execute() holds it for the whole harness session, and this is called from
         # host tool threads (reserve_resource / release_resource) during that session, so taking it deadlocks the
         # tool call until the session is killed. Limit updates (a `docker update`, a cgroup write) are safe
-        # alongside exec; _limits_lock only keeps two of them from interleaving.
+        # alongside exec; _limits_lock only keeps them from interleaving with each other. It is re-entrant
+        # because agResourcePool already holds it here.
         with self._limits_lock:
             with agprof.span("sandbox:update_limits"):
                 self._backend.update_limits(*args, **kwargs)

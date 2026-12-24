@@ -695,6 +695,46 @@ def test_acquire_cpu_mem_floors_below_minimum():
     assert sandbox._memory_acquired_mb == MIN_MEMORY_MB
 
 
+def test_a_release_waits_for_a_reservation_in_progress_on_the_same_sandbox():
+    """Applying a limit and recording it are one step: a release that lands between the
+    two would reset the limit while the reservation is still added to the records."""
+    pool = agResourcePool(gpus=[], total_cpus=8, total_memory_mb=16384, idle_cpus=8.0)
+    sandbox = _sandbox()
+    sandbox._limits_lock = threading.RLock()
+    applying, finish = threading.Event(), threading.Event()
+    applied = []
+
+    def update_limits(cpus=None, memory=None):
+        if cpus == 2.0:
+            applying.set()
+            assert finish.wait(5)
+        applied.append(cpus)
+
+    sandbox.update_limits = update_limits
+    reserve = threading.Thread(target=pool.acquire_cpu_mem, args=(sandbox, 2.0), daemon=True)
+    release = threading.Thread(
+        target=pool.release_cpu_mem, args=(sandbox,), kwargs={"cpu": True}, daemon=True
+    )
+    reserve.start()
+    assert applying.wait(5)
+    release.start()
+    release.join(timeout=0.2)
+    assert release.is_alive() and applied == []
+
+    # A reservation in progress on one sandbox does not hold up another one.
+    other = _sandbox("other")
+    other._limits_lock = threading.RLock()
+    pool.acquire_cpu_mem(other, cpus=1.0)
+    assert other._cpu_acquired == 1.0
+
+    finish.set()
+    reserve.join(timeout=5)
+    release.join(timeout=5)
+    assert applied == [2.0, 8.0]
+    assert sandbox._cpu_acquired == 0.0
+    assert pool.cpus_acquired == 1.0
+
+
 def test_notify_thread_safe():
     pool = agResourcePool(gpus=[], total_cpus=32, total_memory_mb=65536)
     errors = []

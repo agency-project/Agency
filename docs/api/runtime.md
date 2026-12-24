@@ -51,7 +51,7 @@ print(state.running_count, state.blocked_count)
 | `release_cpu_mem(sandbox, cpu=False, memory=False)` | Resets selected limits to idle values, returns None. Neither flag means no selected release. |
 | `get_config_copy()` / `change_config(config)` | Clone return / clone replacement returning None. Totals are not redetected by changing config. |
 
-`GpuWaitCancelled` is a RuntimeError subclass from `agency.orchestrator.agresources`. Pool totals and `cpus_acquired`, `memory_acquired_mb` are inspectable bookkeeping; resource tools reject requests above host totals, but CPU/memory reservations are not a fair blocking allocator like GPU leases.
+`GpuWaitCancelled` is a RuntimeError subclass from `agency.orchestrator.agresources`. Pool totals and `cpus_acquired`, `memory_acquired_mb` are inspectable bookkeeping. CPU/memory reservations and releases on one sandbox take turns, so its limits and its bookkeeping change together; other sandboxes are not held up. Resource tools reject requests above host totals, but CPU/memory reservations are not a fair blocking allocator like GPU leases.
 
 ## Conversation context
 

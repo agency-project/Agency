@@ -902,6 +902,7 @@ class _ContainerBackendBase(agsandbox_backend):
         self._real_gpu_release_fn = None
         self._real_gpu_holders: set[str] = set()
         self._real_gpu_lock = threading.RLock()
+        self._limits_lock = threading.RLock()
         self._real_gpu_idle_thread: "threading.Thread | None" = None
         self._cpu_acquired: float = 0.0
         self._memory_acquired_mb: int = 0

@@ -182,16 +182,18 @@ class agsandbox_backend(AgSandboxBackendFields):
     def __getstate__(self) -> dict:
         # A backend may be serialized and re-created in a worker process (the
         # workspace lives on disk / in the runtime, so the copy re-attaches to
-        # it). The GPU-lease lock and idle-release thread are process-local and
-        # unpicklable; the copy starts with fresh ones.
+        # it). The GPU-lease and limits locks and the idle-release thread are
+        # process-local and unpicklable; the copy starts with fresh ones.
         state = self.__dict__.copy()
         state.pop("_real_gpu_lock", None)
+        state.pop("_limits_lock", None)
         state["_real_gpu_idle_thread"] = None
         return state
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         self._real_gpu_lock = threading.RLock()
+        self._limits_lock = threading.RLock()
 
     def _validate_config(self, agconfig: "agconfig_cls") -> None:
         backend = agconfig.sandbox.backend

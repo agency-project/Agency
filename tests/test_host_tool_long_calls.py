@@ -50,13 +50,14 @@ def test_tool_listing_keeps_a_bounded_timeout(captured_client):
 def test_update_limits_does_not_wait_for_the_session_lock():
     sb = object.__new__(agSandbox)
     sb._lock = threading.RLock()
-    sb._limits_lock = threading.Lock()
     sb._agname, sb._destroyed = (
         "test-sandbox",
         True,
     )  # a bare facade: nothing to tear down in __del__
     calls = []
-    sb._backend = types.SimpleNamespace(update_limits=lambda *a, **k: calls.append(k))
+    sb._backend = types.SimpleNamespace(
+        _limits_lock=threading.RLock(), update_limits=lambda *a, **k: calls.append(k)
+    )
 
     held, release = threading.Event(), threading.Event()
 
