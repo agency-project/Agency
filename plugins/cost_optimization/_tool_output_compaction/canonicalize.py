@@ -1,6 +1,6 @@
 """Canonical compact form of command and test-run output, and the box-table row reader.
 
-``canonicalize_run`` is what M7 (run-output compaction) applies. Kept lines are byte-identical to
+``canonicalize_run`` is what OM7 (run-output compaction) applies. Kept lines are byte-identical to
 the input; the only changes are cleanup that loses nothing a reader sees (ANSI codes,
 carriage-return progress, trailing spaces) and, for large outputs only, omitting lines behind an
 explicit ``[... N lines omitted ...]`` marker. Large outputs keep the first and last lines, every

@@ -1,4 +1,4 @@
-"""M1 layout cleanup, M2 cross-output repeated lines, M3 repeated multi-line blocks (lossless)."""
+"""M1 layout cleanup, OM2 cross-output repeated lines, OM3 repeated multi-line blocks (lossless)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from collections import defaultdict
 from .base import Ctx, technique
 
 ANSI = re.compile(r"\x1b\[[0-9;:?<=>]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
-SOURCE_KINDS = {"file_read", "diff", "json_yaml", "file_edit"}
 
 
 def _kind(ctx: Ctx) -> str:
@@ -19,71 +18,33 @@ def _kind(ctx: Ctx) -> str:
 READ_CMD = re.compile(
     r"^\s*(?:cd [^;&|]*(?:&&|;)\s*)?(?:cat|head|tail|sed|nl|bat|less|more|awk|git\s+(?:diff|show|log\s+-p)|diff)\b"
 )
-CODE_LINE = re.compile(
-    r"^\s*(?:def |class |import |from \w[\w.]* import |function |const |let |var |#include|public |private |package |fn |impl |use \w|@@ |diff --git |\+\+\+ |--- )"
-)
-NOPAD_CHARS = re.compile(r"[\^~{};=<>\"'`│├└─┬┌┐┘┤┴┼║═]")
-NOPAD_START = re.compile(r"^\s*(?:E\s|>\s|[-+]\S|\d*\s*\|)")
-MAKEFILE = re.compile(r"(^|[\s/])(?:[Mm]akefile|GNUmakefile|[\w.-]+\.mk)\b")
-PAD = re.compile(r" {3,}")
 MAX_CHARS = 600_000
 
 
-def _verbatim(text: str, ctx: Ctx) -> bool:
-    cmd = ctx.command or ""
-    if _kind(ctx) in SOURCE_KINDS or READ_CMD.match(cmd) or MAKEFILE.search(cmd):
-        return True
-    n = 0
-    for line in text.split("\n"):
-        if CODE_LINE.match(line):
-            n += 1
-            if n >= 3:
-                return True
-    return False
-
-
-def _collapse_cr(line: str) -> str:
-    parts = [p for p in line.split("\r") if p.strip()]
-    return parts[-1] if parts else ""
+def _drop_covered_states(line: str) -> str:
+    """*line* without the carriage-return states a terminal would hide entirely, which are those
+    that the next state is at least as long as. A closing "\\r" of a "\\r\\n" ending stays."""
+    ending = "\r" if line.endswith("\r") else ""
+    parts = [part for part in line.split("\r") if part]
+    kept = [
+        part
+        for i, part in enumerate(parts)
+        if not (i + 1 < len(parts) and len(parts[i + 1]) >= len(part))
+    ]
+    return "\r".join(kept) + ending
 
 
 @technique(
     "M1",
     "layout cleanup",
-    note="lossy: ANSI codes, overwritten CR progress states, extra blank lines, trailing "
-    "whitespace and 3+ space padding inside log-like lines (never leading whitespace); skips file reads, diffs, "
-    "json/yaml, cat/sed/git-diff style commands and outputs that contain code",
+    note="lossy: removes ANSI codes and the carriage-return states that a later state covers; "
+    "whitespace and line endings are kept",
 )
 def layout_cleanup(text: str, ctx: Ctx) -> str:
-    if not text or len(text) > MAX_CHARS or _kind(ctx) == "file_read":
-        return text
     out = ANSI.sub("", text) if "\x1b" in text else text
-    if _verbatim(out, ctx):
-        return out
     if "\r" in out:
-        out = out.replace("\r\n", "\n")
-        if "\r" in out:
-            out = "\n".join(_collapse_cr(x) if "\r" in x else x for x in out.split("\n"))
-    res, blank = [], False
-    for line in out.split("\n"):
-        line = line.rstrip()
-        if not line:
-            if blank:
-                continue
-            blank = True
-            res.append(line)
-            continue
-        blank = False
-        if (
-            "   " in line
-            and not NOPAD_START.match(line)
-            and not NOPAD_CHARS.search(line)
-            and not line.endswith((":", ","))
-        ):
-            body = line.lstrip(" ")
-            line = line[: len(line) - len(body)] + PAD.sub("  ", body)
-        res.append(line)
-    return "\n".join(res)
+        out = "\n".join(_drop_covered_states(x) if "\r" in x else x for x in out.split("\n"))
+    return out
 
 
 TRIVIAL = re.compile(r"^\W*$")
@@ -103,7 +64,7 @@ def _short(cmd: str, n: int = 50) -> str:
 
 
 @technique(
-    "M2",
+    "OM2",
     "cross-output repeated lines",
     note="lossy only in that repeated runs point to an earlier output; "
     "output numbers are 1-based positions in ctx.prior; lines with error/fail keywords are never folded "
@@ -292,7 +253,7 @@ def repeat_inverse(compressed: str, ctx: Ctx) -> str:
 
 
 technique(
-    "M3",
+    "OM3",
     "repeated multi-line blocks",
     lossless=True,
     inverse=repeat_inverse,

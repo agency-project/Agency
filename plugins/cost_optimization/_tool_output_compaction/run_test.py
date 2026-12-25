@@ -1,5 +1,5 @@
-"""M7 run-output compaction, M8 test-summary compactor, M9 failure clustering, M10 diff against last passing run,
-M11 compiler diagnostics, M12 stack-trace filtering. All lossy, deterministic and text-only."""
+"""OM7 run-output compaction, and M2 test and build output: compiler messages, stack traces, alike
+failures and passing tests, applied in that order. All lossy, deterministic and text-only."""
 
 from __future__ import annotations
 
@@ -7,11 +7,11 @@ import re
 
 from .base import Ctx, technique
 from .canonicalize import canonicalize_run
+from .classify import _READ_TOOLS
 
 MAX_CHARS = 600_000
 MAX_LINE = 20_000
 RUN_KINDS = {"test_run", "build_compile", "script_run", "lint_typecheck", "install"}
-LOG_KINDS = RUN_KINDS | {"other_shell", "stack_trace", "other_tool", ""}
 READ_CMD = re.compile(
     r"^(?:cat(?!\s*>)|head|tail|sed|nl|bat|less|more|awk|grep|egrep|rg|ag|git\s+(?:diff|show|log|grep)|diff|gofmt\s+-d|"
     r"ls(?!\s*=)|find|tree|vim|nano|view)\b"
@@ -21,7 +21,6 @@ CD_PREFIX = re.compile(
 )
 SEGMENT = re.compile(r"&&|\|\||;|\n")
 QUOTED = re.compile(r"\"(?:\\.|[^\"\\])*\"|'[^']*'")
-LOG_TARGET = re.compile(r"\.(?:log|out|txt)\b|stderr|stdout")
 QUERY_CMD = re.compile(r"duckdb|\bselect\b", re.I)
 
 
@@ -45,22 +44,15 @@ def _sane(text: str) -> bool:
     return 0 < len(text) <= MAX_CHARS and max(map(len, text.split("\n"))) <= MAX_LINE
 
 
-def _is_log(ctx: Ctx, logs_ok: bool = False) -> bool:
-    """The output of running something, not the content of a file, search or listing (logs count if logs_ok)."""
-    if _kind(ctx) not in LOG_KINDS:
-        return False
-    return not _is_read(ctx) or (logs_ok and bool(LOG_TARGET.search(ctx.command or "")))
-
-
 def _is_run(ctx: Ctx) -> bool:
     return _kind(ctx) in RUN_KINDS and not _is_read(ctx)
 
 
-# --- M7 ---------------------------------------------------------------------------------------------------------
+# --- OM7 ---------------------------------------------------------------------------------------------------------
 
 
 @technique(
-    "M7",
+    "OM7",
     "run-output compaction",
     note="Wraps agency canonicalize_run (repeated-shape blocks, head/tail and error lines kept, rest omitted) "
     "but only on run/test/build/script/lint/install kinds whose command is not a read or query. "
@@ -99,7 +91,7 @@ def looks_like_test_report(text: str) -> bool:
     return bool(_STRONG.search(text))
 
 
-# --- M8 ---------------------------------------------------------------------------------------------------------
+# --- passing tests ---------------------------------------------------------------------------------------------------------
 
 _PASS_LINE = re.compile(
     "|".join(
@@ -134,15 +126,8 @@ def _droppable(line: str) -> bool:
     return True
 
 
-@technique(
-    "M8",
-    "test-summary compactor",
-    note="Fires only when the output has a test-runner report (pytest, unittest, jest/mocha, go test, JUnit, cargo). "
-    "Drops only passing-test lines (progress dots, PASSED/ok/check-mark lines, go === RUN, passing JUnit classes) "
-    "behind a count marker; failures, tracebacks and every summary line are kept verbatim.",
-)
-def test_summary(text: str, ctx: Ctx) -> str:
-    if not _is_log(ctx) or not _sane(text) or not looks_like_test_report(text):
+def _passing_tests(text: str) -> str:
+    if not looks_like_test_report(text):
         return text
     lines = text.split("\n")
     n = len(lines)
@@ -167,7 +152,7 @@ def test_summary(text: str, ctx: Ctx) -> str:
     return "\n".join(out) if dropped else text
 
 
-# --- M9 ---------------------------------------------------------------------------------------------------------
+# --- alike failures ---------------------------------------------------------------------------------------------------------
 
 _PY_HDR = re.compile(r"^_{2,} (.+?) _{2,}$")
 _SECTION = re.compile(r"^={3,} .* ={3,}$")
@@ -184,15 +169,13 @@ _JU_HDR = re.compile(
 )
 _JU_END = re.compile(r"^\[(?:INFO|ERROR|WARNING)\]|^Results\b|^Tests run:")
 _MOCHA_HDR = re.compile(r"^  (\d+)\) (.+)$")
-_FINAL = re.compile(r"\b\w*(?:Error|Exception|Failure)\b|assert|panic|[Ee]xpect|FAIL|Timeout")
+_LOCATION = re.compile(r"(?<![\w.\-/])[\w.\-/]*[\w\-]\.[A-Za-z]\w*:\d+(?=:)")
 _HEX = re.compile(r"\b0x[0-9a-fA-F]+\b")
 _ID = re.compile(
     r"\b(?=[0-9a-f]*\d)[0-9a-f]{8,}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
 )
 _PATH = re.compile(r"(?:[A-Za-z]:)?(?:/[\w.@+\-]+){2,}")
 _NUM = re.compile(r"\d+")
-_WORD = re.compile(r"\w+|[^\w\s]")
-MAX_NAMES = 25
 
 
 def _mask(s: str) -> str:
@@ -320,224 +303,61 @@ _SPLITTERS = (
 )
 
 
-def _final_line(body):
-    nz = [l.strip() for l in body if l.strip()]
-    e_lines = [l for l in nz if re.match(r"^E\s", l)]
-    if e_lines:
-        return e_lines[-1]
-    for l in reversed(nz):
-        if _FINAL.search(l):
-            return l
-    return nz[-1] if nz else ""
+def _crash_location_and_errors(body: list) -> "tuple[str | None, list[str]]":
+    """Where a failure was raised (the last ``path:line:`` of its block) and its error lines: the
+    ``E`` lines, or else the lines that name that location."""
+    location = None
+    for line in body:
+        for found in _LOCATION.findall(line):
+            location = found
+    errors = [line.strip() for line in body if re.match(r"^\s*E\s", line)]
+    if not errors and location:
+        errors = [line.strip() for line in body if f"{location}:" in line]
+    return location, errors
 
 
-def _shingles(body, name=""):
-    text = "\n".join(body)
-    base = re.split(r"[\[( ]", name, 1)[0].rsplit("/", 1)[-1]
-    if len(base) > 3:
-        text = text.replace(base, "<T>")
-    words = _WORD.findall(_mask(text))
-    if len(words) < 3:
-        return frozenset([tuple(words)])
-    return frozenset(tuple(words[i : i + 3]) for i in range(len(words) - 2))
-
-
-def _jaccard(a, b):
-    return len(a & b) / len(a | b) if a or b else 1.0
-
-
-def cluster_blocks(blocks, lines):
-    """Group (start, end, name, body_start) blocks into clusters of near-identical failures; returns lists of block indices."""
-    info = []
-    for s, e, name, bs in blocks:
-        body = [l for l in lines[bs:e] if not _GO_HDR.match(l)]
-        if not any(l.strip() for l in body):
-            info.append((f"\x00{len(info)}", frozenset()))
-            continue
-        base = re.split(r"[\[( ]", name, 1)[0].rsplit("/", 1)[-1]
-        fin = _final_line(body)
-        info.append(
-            (_mask(fin.replace(base, "<T>") if len(base) > 3 else fin), _shingles(body, name))
-        )
-    clusters, reps = [], []
-
-    for i, (fin, sh) in enumerate(info):
-        placed = False
-        for c, r in zip(clusters, reps):
-            if info[r][0] != fin:
-                continue
-            if sh == info[r][1] or (_jaccard(sh, info[r][1]) >= 0.8):
-                c.append(i)
-                placed = True
-                break
-        if not placed:
-            clusters.append([i])
-            reps.append(i)
-    return clusters
-
-
-@technique(
-    "M9",
-    "failure-block clustering",
-    note="Splits pytest/unittest/go/jest/mocha/JUnit failure blocks, clusters blocks with the same masked final "
-    "exception line and word-3-shingle Jaccard >= 0.8 (exact), keeps one example "
-    "and lists the other test names. Loses the bodies of the other cluster members (numbers, paths, ids masked "
-    "when comparing, so differing values in an assertion message can be merged).",
-)
-def failure_clusters(text: str, ctx: Ctx) -> str:
-    if not _is_log(ctx) or not _sane(text) or not looks_like_test_report(text):
+def _alike_failures(text: str) -> str:
+    """Failures raised at one crash location with the same error lines, numbers aside, keep the
+    first block; each other one is listed by name, with its error lines where they differ."""
+    if not looks_like_test_report(text):
         return text
     lines = text.split("\n")
     blocks = []
-    for sp in _SPLITTERS:
-        blocks = sp(lines)
+    for splitter in _SPLITTERS:
+        blocks = splitter(lines)
         if len(blocks) >= 2:
             break
-    if len(blocks) < 2 or len({b[2] for b in blocks}) < len(blocks) or len(blocks) > 2000:
+    if len(blocks) < 2 or len({block[2] for block in blocks}) < len(blocks):
         return text
-    clusters = cluster_blocks(blocks, lines)
+    groups: dict = {}
+    for index, (_start, end, _name, body_start) in enumerate(blocks):
+        body = [line for line in lines[body_start:end] if not _GO_HDR.match(line)]
+        location, errors = _crash_location_and_errors(body)
+        key = index if location is None else (location, tuple(_mask(line) for line in errors))
+        groups.setdefault(key, []).append((index, location, errors))
     drop, notes = set(), {}
-    for c in clusters:
-        if len(c) < 2:
+    for members in groups.values():
+        if len(members) < 2:
             continue
-        names = [blocks[i][2] for i in c[1:]]
-        shown = ", ".join(names[:MAX_NAMES]) + (
-            f", ... (+{len(names) - MAX_NAMES} more)" if len(names) > MAX_NAMES else ""
-        )
-        notes[blocks[c[0]][1]] = f"[+{len(names)} more failures with the same traceback: {shown}]"
-        for i in c[1:]:
-            drop.update(range(blocks[i][0], blocks[i][1]))
+        first, location, first_errors = members[0]
+        note = [f"[+{len(members) - 1} more failures at {location} with a similar error]"]
+        for index, _location, errors in members[1:]:
+            start, end, name, _body_start = blocks[index]
+            note.append(name if errors == first_errors else f"{name}: " + "\n    ".join(errors))
+            drop.update(range(start, end))
+        notes[blocks[first][1]] = note
     if not drop:
         return text
     out = []
-    for i, l in enumerate(lines):
-        if i in notes:
-            out.append(notes[i])
+    for i, line in enumerate(lines):
+        out.extend(notes.get(i, ()))
         if i not in drop:
-            out.append(l)
-    if len(lines) in notes:
-        out.append(notes[len(lines)])
+            out.append(line)
+    out.extend(notes.get(len(lines), ()))
     return "\n".join(out)
 
 
-# --- M10 --------------------------------------------------------------------------------------------------------
-
-_TAIL_HEAD = re.compile(r"\s*\|\s*(?:tail|head)\b[^|;&]*$")
-_REDIR = re.compile(r"\s*2>&1")
-_ZERO = re.compile(
-    r"\b0 (?:failed|failures?|errors?)\b|\b(?:failures|errors|failed)[=:] ?0\b|\bno (?:errors|failures)\b|Errors: 0|Failures: 0",
-    re.I,
-)
-_BAD = re.compile(
-    r"\b(?:FAIL(?:ED|URES?)?|ERROR|Error|Traceback|Exception|panic|fatal|Segmentation|AssertionError|Killed)\b|✕|✗|\berror:|"
-    r"\b[1-9]\d* (?:failed|failures?|errors?)\b|timed out|command not found|No such file",
-    re.I,
-)
-_EXIT = re.compile(r"<returncode>(\d+)|[Ee]xit code:? (\d+)|\"exit_code\": (\d+)|exit status (\d+)")
-_KEEP_CASE = re.compile(
-    r"FAIL|ERROR|Error|Exception|Traceback|panic|✕|✗|error:|fatal|^\s*(?:E|>)\s"
-)
-_KEEP_COUNT = re.compile(
-    r"\d+\s+(?:passed|failed|failures?|errors?|warnings?|skipped|tests?|passing|failing|deselected)\b|"
-    r"\b(?:passed|failed|failures|errors|warnings|skipped|total)\s*[:=]\s*\d+|Tests run:|OK \(|\bexit|return ?code|^Ran \d+",
-    re.I,
-)
-_WRAP = re.compile(
-    r"^</?(?:output|returncode|exception|stdout|stderr)\b|^\[(?:stdout|stderr|metadata)\]"
-)
-_TS = re.compile(
-    r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?|\b\d\d:\d\d:\d\d(?:[.,]\d+)?\b"
-)
-_HASH = re.compile(r"\b[0-9a-f]{7,64}\b")
-HEADER_LINES = 2
-MIN_RUN = 3
-
-
-def normalize_command(command: str) -> str:
-    c = _core_cmd(command)
-    while True:
-        c2 = _TAIL_HEAD.sub("", c)
-        if c2 == c:
-            break
-        c = c2
-    return re.sub(r"\s+", " ", _REDIR.sub("", c)).strip()
-
-
-def is_passing(text: str) -> bool:
-    """No failure/error marker (zero-count phrases such as '0 failed' ignored) and no non-zero exit code shown."""
-    for m in _EXIT.finditer(text):
-        if int(next(g for g in m.groups() if g is not None)) != 0:
-            return False
-    return not _BAD.search(_ZERO.sub("", text))
-
-
-def find_baseline(ctx: Ctx):
-    """Most recent earlier output of the same normalized command that passes, or None."""
-    key = normalize_command(ctx.command)
-    if not key:
-        return None
-    for p in reversed(ctx.prior or []):
-        if normalize_command(p.get("command", "")) == key and is_passing(p.get("text", "")):
-            return p["text"]
-    return None
-
-
-def _mask_line(line: str) -> str:
-    s = _TS.sub("<ts>", line.strip())
-    s = _HEX.sub("0x#", s)
-    s = _HASH.sub(
-        lambda m: (
-            "<h>" if re.search(r"\d", m.group()) and re.search(r"[a-f]", m.group()) else m.group()
-        ),
-        s,
-    )
-    return _NUM.sub("#", _PATH.sub("<path>", s))
-
-
-@technique(
-    "M10",
-    "diff against last passing run",
-    note="Needs an earlier output of the same normalized command in ctx.prior. 'Passing' = no failure/error marker "
-    "(zero-count phrases ignored) and no non-zero exit code (<returncode>, Exit code, exit_code). Drops current "
-    "lines whose masked text (numbers, hashes, addresses, paths, timestamps) occurs in the baseline, never lines "
-    "with failure markers or counts; keeps 2 header lines. Often no baseline offline.",
-)
-def diff_last_pass(text: str, ctx: Ctx) -> str:
-    if not _is_run(ctx) or not _sane(text):
-        return text
-    base = find_baseline(ctx)
-    if base is None:
-        return text
-    seen = {_mask_line(l) for l in base.split("\n") if l.strip()}
-    lines = text.split("\n")
-    cand = []
-    for i, l in enumerate(lines):
-        if not l.strip():
-            cand.append(None)
-        elif i < HEADER_LINES or _WRAP.match(l) or _KEEP_CASE.search(l) or _KEEP_COUNT.search(l):
-            cand.append(False)
-        else:
-            cand.append(_mask_line(l) in seen)
-    out, i, n, dropped = [], 0, len(lines), 0
-    while i < n:
-        if cand[i]:
-            j = i
-            while j < n and cand[j] is not False:
-                j += 1
-            end = j
-            while end > i and cand[end - 1] is None:
-                end -= 1
-            if sum(1 for k in range(i, end) if cand[k]) >= MIN_RUN:
-                out.append(f"[{end - i} lines identical to the last passing run of this command]")
-                dropped += end - i
-                i = end
-                continue
-        out.append(lines[i])
-        i += 1
-    return "\n".join(out) if dropped else text
-
-
-# --- M11 --------------------------------------------------------------------------------------------------------
+# --- compiler messages --------------------------------------------------------------------------------------------------------
 
 _GCC = re.compile(
     r"^(?P<file>[^\s:][^:]*?):(?P<line>\d+):(?:(?P<col>\d+):)?\s*(?P<sev>fatal error|error|warning|note)\s*:\s*(?P<msg>.*)$"
@@ -566,11 +386,11 @@ MAX_ATTACH = 10
 
 
 class _Entry:
-    __slots__ = ("sev", "loc", "msg", "head", "body", "pre", "notes", "extra", "dups", "rust")
+    __slots__ = ("sev", "loc", "msg", "head", "body", "pre", "notes", "dups", "rust")
 
     def __init__(self, sev, loc, msg, head, rust=False):
         self.sev, self.loc, self.msg, self.head = sev, loc, msg, head
-        self.body, self.pre, self.notes, self.extra, self.dups, self.rust = [], [], [], [], 0, rust
+        self.body, self.pre, self.notes, self.dups, self.rust = [], [], [], 0, rust
 
 
 def _parse_header(line):
@@ -670,25 +490,11 @@ def _render_entry(e, prev_pre):
         out.append(f"[{len(e.notes) - MAX_ATTACH} more notes omitted]")
     if e.dups:
         out.append(f"[identical diagnostic repeated {e.dups} more time{'s' if e.dups > 1 else ''}]")
-    if e.extra:
-        msgs = " | ".join(m if len(m) <= 100 else m[:100] + "..." for m in e.extra[:5])
-        more = f" (+{len(e.extra) - 5} more)" if len(e.extra) > 5 else ""
-        out.append(
-            f"[+{len(e.extra)} more error{'s' if len(e.extra) > 1 else ''} at {e.loc[0]}:{e.loc[1]} omitted: {msgs}{more}]"
-        )
     return out
 
 
-@technique(
-    "M11",
-    "compiler diagnostics",
-    note="Parses gcc/clang/javac/mypy, tsc, rustc and go build text diagnostics. Keeps the first error per file:line "
-    "(the messages of later ones are listed in a marker), collapses exact repeats, caps notes and backtraces at 10 "
-    "and repeated instantiation chains; every line that is not a diagnostic (counts, make lines) is kept and a "
-    "counts line is appended if the output had none.",
-)
-def compiler_diagnostics(text: str, ctx: Ctx) -> str:
-    if not _is_log(ctx, logs_ok=True) or not _sane(text) or "\n" not in text:
+def _compiler_messages(text: str) -> str:
+    if "\n" not in text:
         return text
     lines = text.split("\n")
     items = _parse_diag(lines)
@@ -703,12 +509,11 @@ def compiler_diagnostics(text: str, ctx: Ctx) -> str:
         if exact in seen:
             seen[exact].dups += 1
             dropped.add(id(e))
-        elif e.sev == "error" and e.loc in first:
-            first[e.loc].extra.append(e.msg)
-            dropped.add(id(e))
         else:
             seen[exact] = e
-            if e.sev == "error":
+            if e.sev == "error" and e.loc in first:
+                e.body = [line for line in e.body if e.rust and _RUST_LOC.match(line)]
+            elif e.sev == "error":
                 first[e.loc] = e
     out, prev_pre = [], None
     for x in items:
@@ -729,7 +534,7 @@ def compiler_diagnostics(text: str, ctx: Ctx) -> str:
     return res if len(res) < len(text) else text
 
 
-# --- M12 --------------------------------------------------------------------------------------------------------
+# --- stack traces --------------------------------------------------------------------------------------------------------
 
 TOP_N = 6
 _PY_FRAME = re.compile(r'^  File "([^"]*)", line (\d+)(?:, in (.*))?$')
@@ -886,16 +691,7 @@ def _go_goroutines(lines):
     return out, changed
 
 
-@technique(
-    "M12",
-    "stack-trace filtering",
-    note="Python tracebacks, Java/Kotlin and Node 'at' stacks, Go goroutine stacks. Skips library frames (marker with "
-    "count), keeps the 6 innermost user frames (earlier ones counted in a marker), collapses recursion, and keeps "
-    "exception lines, chained-exception and Caused by lines untouched. Loses library frame details and outer user frames.",
-)
-def stack_filter(text: str, ctx: Ctx) -> str:
-    if not _is_log(ctx, logs_ok=True) or not _sane(text):
-        return text
+def _stack_traces(text: str) -> str:
     if (
         "Traceback (most" not in text
         and "goroutine " not in text
@@ -908,3 +704,33 @@ def stack_filter(text: str, ctx: Ctx) -> str:
         changed |= c
     out = "\n".join(lines)
     return out if changed and len(out) < len(text) else text
+
+
+# --- M2 ---------------------------------------------------------------------------------------------------------
+
+_LOG_FILE = re.compile(r"\.(?:log|out|txt)\b")
+_ONE_FILE_VIEW = re.compile(r"^(?:cat|head|tail|nl|less|more|bat|view|sed -n)\b[^<>|;&\n]*$")
+
+
+def _is_file_content(ctx: Ctx) -> bool:
+    """Whether the output is the content of one file that is not a log."""
+    command = (ctx.command or "").strip()
+    if _LOG_FILE.search(command):
+        return False
+    return (ctx.tool or "").lower() in _READ_TOOLS or bool(_ONE_FILE_VIEW.match(command))
+
+
+@technique(
+    "M2",
+    "test and build output",
+    note="lossy: counts repeated compiler messages, skips library stack frames, merges failures "
+    "raised at one location and drops passing-test lines",
+)
+def test_and_build_output(text: str, ctx: Ctx) -> str:
+    if _is_file_content(ctx):
+        return text
+    for step in (_compiler_messages, _stack_traces, _alike_failures, _passing_tests):
+        out = step(text)
+        if len(out) < len(text):
+            text = out
+    return text

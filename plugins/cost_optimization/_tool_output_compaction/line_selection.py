@@ -1,4 +1,4 @@
-"""M6 query-biased MMR line selection: keeps the lines of a long log that matter to what the agent
+"""OM6 query-biased MMR line selection: keeps the lines of a long log that matter to what the agent
 was doing, within a token budget, and omits the rest behind markers."""
 
 from __future__ import annotations
@@ -175,7 +175,7 @@ def _shorten(ln: str) -> str:
 
 
 @technique(
-    "M6",
+    "OM6",
     "query-biased MMR line selection",
     note=(
         f"Lossy and statistical but deterministic: TF-IDF overlap of each line with ctx.query + ctx.command (command only "

@@ -58,25 +58,21 @@ FALLBACK_COMMAND_FIELDS = ("file_path", "path", "pattern", "url")
 
 TECHNIQUE_OPTIONS = {
     "layout_cleanup": "M1",
-    "cross_output_repeated_lines": "M2",
-    "repeated_multi_line_blocks": "M3",
-    "query_biased_line_selection": "M6",
-    "run_output_compaction": "M7",
-    "test_summary_compactor": "M8",
-    "failure_block_clustering": "M9",
-    "diff_against_last_passing_run": "M10",
-    "compiler_diagnostics": "M11",
-    "stack_trace_filtering": "M12",
-    "code_read_compaction": "M13",
-    "outline_elision": "M14",
-    "zero_context_diffs": "M15",
-    "structural_diff_postprocessing": "M16",
-    "search_trimming": "M17",
-    "grep_hits_grouped_by_file": "M18",
-    "compressed_directory_listings": "M19",
-    "table_compaction": "M20",
-    "json_yaml_shape_compression": "M21",
-    "json_arrays_schema_and_samples": "M21s",
+    "test_and_build_output": "M2",
+    "cross_output_repeated_lines": "OM2",
+    "repeated_multi_line_blocks": "OM3",
+    "query_biased_line_selection": "OM6",
+    "run_output_compaction": "OM7",
+    "code_read_compaction": "OM13",
+    "outline_elision": "OM14",
+    "zero_context_diffs": "OM15",
+    "structural_diff_postprocessing": "OM16",
+    "search_trimming": "OM17",
+    "grep_hits_grouped_by_file": "OM18",
+    "compressed_directory_listings": "OM19",
+    "table_compaction": "OM20",
+    "json_yaml_shape_compression": "OM21",
+    "json_arrays_schema_and_samples": "OM21s",
 }
 """The option that turns each technique of the level on or off, with the technique's id."""
 
@@ -91,64 +87,52 @@ class ToolOutputCompactionOptions:
     before the model first sees it."""
 
     layout_cleanup: bool = True
-    """M1, light level and above. Removes ANSI codes, progress states and extra whitespace."""
+    """M1, light level and above. Removes ANSI codes and covered progress states."""
+
+    test_and_build_output: bool = True
+    """M2, medium level and above. Shortens compiler messages, stack traces and test reports."""
 
     cross_output_repeated_lines: bool = True
-    """M2, medium level and above. Replaces lines an earlier result holds with a pointer to that result."""
+    """OM2, medium level and above. Replaces lines an earlier result holds with a pointer to that result."""
 
     repeated_multi_line_blocks: bool = True
-    """M3, light level and above. Keeps the first copy of a repeated block."""
+    """OM3, light level and above. Keeps the first copy of a repeated block."""
 
     query_biased_line_selection: bool = True
-    """M6, heavy level and above. Keeps the lines of a long output that fit a token budget."""
+    """OM6, heavy level and above. Keeps the lines of a long output that fit a token budget."""
 
     run_output_compaction: bool = True
-    """M7, medium level and above. Trims the middle of repeating line patterns in run output."""
-
-    test_summary_compactor: bool = True
-    """M8, medium level and above. Drops passing test lines."""
-
-    failure_block_clustering: bool = True
-    """M9, medium level and above. Keeps one of each group of alike test failures."""
-
-    diff_against_last_passing_run: bool = True
-    """M10, medium level and above. Drops lines the last passing run of the command also printed."""
-
-    compiler_diagnostics: bool = True
-    """M11, light level and above. Keeps the first error of each file and line and collapses repeats."""
-
-    stack_trace_filtering: bool = True
-    """M12, medium level and above. Skips library frames of stack traces."""
+    """OM7, medium level and above. Trims the middle of repeating line patterns in run output."""
 
     code_read_compaction: bool = True
-    """M13, light level and above. Removes license headers and extra blank lines from code reads."""
+    """OM13, light level and above. Removes license headers and extra blank lines from code reads."""
 
     outline_elision: bool = True
-    """M14, heavy level and above. Replaces long function bodies of code reads with their outline."""
+    """OM14, heavy level and above. Replaces long function bodies of code reads with their outline."""
 
     zero_context_diffs: bool = True
-    """M15, light level and above. Drops unchanged lines of diffs."""
+    """OM15, light level and above. Drops unchanged lines of diffs."""
 
     structural_diff_postprocessing: bool = True
-    """M16, medium level and above. Marks whitespace changes, import reorders and moved blocks."""
+    """OM16, medium level and above. Marks whitespace changes, import reorders and moved blocks."""
 
     search_trimming: bool = True
-    """M17, medium level and above. Cuts long search hits and caps the hits of each file."""
+    """OM17, medium level and above. Cuts long search hits and caps the hits of each file."""
 
     grep_hits_grouped_by_file: bool = True
-    """M18, light level and above. Groups search hits under their file."""
+    """OM18, light level and above. Groups search hits under their file."""
 
     compressed_directory_listings: bool = True
-    """M19, heavy level and above. Shortens directory listings."""
+    """OM19, heavy level and above. Shortens directory listings."""
 
     table_compaction: bool = True
-    """M20, light level and above. Removes table borders and padding."""
+    """OM20, light level and above. Removes table borders and padding."""
 
     json_yaml_shape_compression: bool = True
-    """M21, light level and above. Writes uniform arrays as one header and one row per entry."""
+    """OM21, light level and above. Writes uniform arrays as one header and one row per entry."""
 
     json_arrays_schema_and_samples: bool = True
-    """M21s, heavy level and above. Replaces long arrays with a schema and samples."""
+    """OM21s, heavy level and above. Replaces long arrays with a schema and samples."""
 
     def __post_init__(self) -> None:
         if self.level not in LEVELS:

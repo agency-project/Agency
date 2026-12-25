@@ -1,7 +1,7 @@
-"""M13-M16: source-code reads and diffs.
+"""OM13-OM16: source-code reads and diffs.
 
-M13 code-read compaction, M14 tree-sitter outline elision (with `fetch`), M15 zero-context diffs,
-M16 structural diff post-processing. All deterministic; the only module state is a cache of tree-sitter parsers.
+OM13 code-read compaction, OM14 tree-sitter outline elision (with `fetch`), OM15 zero-context diffs,
+OM16 structural diff post-processing. All deterministic; the only module state is a cache of tree-sitter parsers.
 """
 
 from __future__ import annotations
@@ -175,7 +175,7 @@ def _base(command: str, numbered: bool):
     return r[0] if r[0] > 0 else None
 
 
-# ---------------------------------------------------------------- M13
+# ---------------------------------------------------------------- OM13
 
 _LICENSE_RE = re.compile(
     r"copyright|\(c\)\s*\d{4}|spdx-license|licensed under|permission is hereby granted|"
@@ -227,7 +227,7 @@ def _license_end(contents):
 
 
 @technique(
-    "M13",
+    "OM13",
     "code-read compaction",
     note=(
         "Lossy but code-preserving: strips a leading license/copyright block (only when the read starts at line 1), "
@@ -271,7 +271,7 @@ def code_read_compaction(text: str, ctx: Ctx) -> str:
     return res if len(res) < len(text) else text
 
 
-# ---------------------------------------------------------------- M14
+# ---------------------------------------------------------------- OM14
 
 _FUNC_TYPES = {
     "python": {"function_definition"},
@@ -552,7 +552,7 @@ def _render(rows, nums, lang, plans):
 
 
 @technique(
-    "M14",
+    "OM14",
     "reversible outline elision",
     note=(
         "Replaces function/method bodies of 8+ lines in large (>1200 token) code reads with signature, first docstring/"
@@ -601,7 +601,7 @@ def fetch(original: str, start: int, end: int, base: int = 1) -> str:
     return "\n".join(got)
 
 
-# ---------------------------------------------------------------- diff parsing (M15, M16)
+# ---------------------------------------------------------------- diff parsing (OM15, OM16)
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _GIT_RE = re.compile(r"^diff --git a/(.*) b/(.*)$")
@@ -694,7 +694,7 @@ def _diffable(text: str):
 
 
 @technique(
-    "M15",
+    "OM15",
     "zero-context diffs",
     note=(
         "Lossy: drops unchanged context lines inside unified-diff hunks (diff --git / ---,+++ headers plus @@ counted "
@@ -859,7 +859,7 @@ def _find_moves(hunks):
 
 
 @technique(
-    "M16",
+    "OM16",
     "structural diff post-processing",
     note=(
         "Lossy, text-level: drops whitespace-only hunks (indentation, blank lines, and, for non-indent-sensitive files "

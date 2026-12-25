@@ -33,7 +33,7 @@ class Ctx:
 
 @dataclass
 class Technique:
-    mid: str  # "M1" ... "M21"
+    mid: str  # "M1" ... "OM21"
     name: str
     fn: Callable[[str, Ctx], str]
     lossless: bool = False

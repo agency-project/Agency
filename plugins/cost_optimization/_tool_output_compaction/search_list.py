@@ -1,4 +1,4 @@
-"""M17-M19: search-hit trimming, hits grouped by file with licence headers dropped, compact directory listings."""
+"""OM17-OM19: search-hit trimming, hits grouped by file with licence headers dropped, compact directory listings."""
 
 from __future__ import annotations
 
@@ -117,7 +117,7 @@ def _hit_runs(lines):
 
 
 @technique(
-    "M17",
+    "OM17",
     "Search trimming",
     note="wraps compressors.search_trim on runs of grep -n hit lines (dedupe, cut lines >240 chars "
     "with a marker) and caps hits per file at 20 with a count of the rest; lossy; non-hit lines are never touched",
@@ -202,7 +202,7 @@ def _group_run(lines, parsed, a, b, strip, stats):
 
 
 @technique(
-    "M18",
+    "OM18",
     "Grep hits grouped by file + licence headers stripped",
     lossless=False,
     note=(
@@ -269,7 +269,7 @@ def group_hits_inverse(text: str, ctx: Ctx) -> str:
     return "\n".join(out)
 
 
-REGISTRY["M18"].inverse = group_hits_inverse
+REGISTRY["OM18"].inverse = group_hits_inverse
 
 _LS_DATE = (
     r"(?:[A-Z][a-z]{2}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4})"
@@ -419,7 +419,7 @@ def _cap_block(block):
 
 
 @technique(
-    "M19",
+    "OM19",
     "Compressed directory listings",
     lossless=False,
     note=(
@@ -466,4 +466,4 @@ def compact_listing_inverse(text: str, ctx: Ctx) -> str:
     return "\n".join(out)
 
 
-REGISTRY["M19"].inverse = compact_listing_inverse
+REGISTRY["OM19"].inverse = compact_listing_inverse

@@ -86,8 +86,8 @@ def test_the_golden_cases_exercise_most_of_the_heavy_techniques():
     fired = {
         technique for name in CASES for technique in EXPECTED_RESULTS[name]["heavy"]["applied"]
     }
-    assert fired >= {"M1", "M2", "M3", "M6", "M7", "M8", "M12", "M13", "M14", "M15", "M18"}
-    assert fired >= {"M20", "M21s"}
+    assert fired >= {"OM2", "OM3", "OM6", "OM7", "M2", "OM13", "OM14", "OM15", "OM18"}
+    assert fired >= {"OM20", "OM21s"}
 
 
 def test_compaction_never_makes_a_text_longer():
@@ -100,7 +100,7 @@ def test_compaction_never_makes_a_text_longer():
 
 def test_the_levels_nest_and_the_heavy_level_is_the_measured_technique_set():
     assert LEVELS["light"] < LEVELS["medium"] < LEVELS["heavy"]
-    measured = {f"M{n}" for n in (1, 2, 3, *range(6, 22))} | {"M21s"}
+    measured = {"M1", "M2", "OM21s"} | {f"OM{n}" for n in (2, 3, 6, 7, *range(13, 22))}
     assert set(LEVELS["heavy"]) == measured
     assert set(ORDER) == measured
     assert len(ORDER) == len(set(ORDER))
@@ -112,13 +112,13 @@ def test_a_technique_that_raises_is_skipped_and_reported_and_the_others_still_ap
     def broken(text, ctx):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(REGISTRY["M8"], "fn", broken)
+    monkeypatch.setattr(REGISTRY["M2"], "fn", broken)
     case = CASES["pytest_failure"]
     kind = classify(case["tool"], case["command"], case["text"])
     result = compact_text(case["text"], library_context(case, kind), "heavy")
-    assert result.failures == [("M8", "RuntimeError: boom")]
-    assert "M8" not in result.applied
-    assert result.applied == ["M1", "M7"]
+    assert result.failures == [("M2", "RuntimeError: boom")]
+    assert "M2" not in result.applied
+    assert result.applied == ["OM7"]
     assert len(result.text) < len(case["text"])
 
 
@@ -136,13 +136,13 @@ def test_run_output_compaction_keeps_distinct_lines_however_large_the_output_is(
     text = "\n".join(f"host {word} reports its own separate result" for word in words)
     assert len(text) > 6000
     ctx = Ctx(tool="bash", command="python probe.py", kind="script run")
-    assert REGISTRY["M7"].fn(text, ctx) == text
+    assert REGISTRY["OM7"].fn(text, ctx) == text
 
 
 def test_techniques_are_gated_by_the_kind_of_output():
     text = samples.python_module()
     result = compact_text(text, Ctx(tool="bash", command="cat x.py", kind="table"), "heavy")
-    assert "M13" not in result.applied and "M14" not in result.applied
+    assert "OM13" not in result.applied and "OM14" not in result.applied
 
 
 def test_a_failing_test_run_keeps_what_the_model_needs_to_fix_it():
@@ -339,7 +339,7 @@ def test_the_plugin_is_logged_once_with_what_it_did():
     assert details["tool_call_id"] == "call_1"
     assert details["chars_before"] == len(samples.pytest_run())
     assert details["chars_after"] < details["chars_before"] / 10
-    assert details["techniques"] == ["M1 layout cleanup", "M8 test-summary compactor"]
+    assert details["techniques"] == ["M2 test and build output"]
 
 
 def test_the_compaction_is_the_same_on_every_later_request_and_made_once():
@@ -715,19 +715,16 @@ def test_a_technique_that_raises_is_logged_and_the_other_techniques_still_apply(
     def broken(text, ctx):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(REGISTRY["M8"], "fn", broken)
+    monkeypatch.setattr(REGISTRY["M2"], "fn", broken)
     server, backend, runtime = make_server()
     with caplog.at_level(logging.WARNING, logger=plugin_module.LOGGER.name):
         server.dispatch({"messages": conversation([pytest_turn()])})
     [shown] = sent_results(backend)
     assert len(shown) < len(samples.pytest_run())
     assert "[240 passing-test lines omitted]" not in shown
-    assert any("M8 failed: RuntimeError: boom" in record.getMessage() for record in caplog.records)
+    assert any("M2 failed: RuntimeError: boom" in record.getMessage() for record in caplog.records)
     assert runtime.state.event_count("plugin_error") == 0
-    assert applied_events(server)[0]["details"]["techniques"] == [
-        "M1 layout cleanup",
-        "M7 run-output compaction",
-    ]
+    assert applied_events(server)[0]["details"]["techniques"] == ["OM7 run-output compaction"]
 
 
 # -- options and naming -----------------------------------------------------------------------
@@ -780,7 +777,7 @@ def test_loading_the_plugin_file_again_reads_the_changed_technique_library(tmp_p
 
 
 def test_each_applied_technique_has_the_text_it_left():
-    case = CASES["pytest_failure"]
+    case = CASES["pytest_second_run"]
     kind = classify(case["tool"], case["command"], case["text"])
     result = compact_text(case["text"], library_context(case, kind), "heavy")
     assert len(result.outputs) == len(result.applied) > 1
@@ -793,3 +790,68 @@ def test_every_technique_has_an_option_that_turns_it_off():
     assert sorted(TECHNIQUE_OPTIONS.values()) == sorted(ORDER)
     defaults = ToolOutputCompactionOptions()
     assert all(getattr(defaults, name) is True for name in TECHNIQUE_OPTIONS)
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("\x1b[31mred\x1b[0m", "red"),
+        ("10%\r 50%\r100%", "100%"),
+        ("[##    ]\r[######]\r\ndone", "[######]\r\ndone"),
+        ("ssh: timed out\r\nnext", "ssh: timed out\r\nnext"),
+        ("result: [Timeout, not responding.\r]", "result: [Timeout, not responding.\r]"),
+        ("name:     value   \n\n\n\nend", "name:     value   \n\n\n\nend"),
+    ],
+)
+def test_layout_cleanup_removes_only_codes_and_covered_progress_states(text, expected):
+    assert REGISTRY["M1"].fn(text, Ctx(tool="bash", command="run", kind="other shell")) == expected
+
+
+def run_test_and_build(text, command="run"):
+    return REGISTRY["M2"].fn(text, Ctx(tool="Bash", command=command, kind="other shell"))
+
+
+def _boolean_failure(name, check, line):
+    setup = "".join(f"        value_{c} = load_fixture(name='{c}')\n" for c in "abcdefghij")
+    return (
+        f"________ test_{name} ________\n\n    def test_{name}():\n{setup}>       assert {check}\n"
+        f"E       assert False\n\nt.py:{line}: AssertionError\n"
+    )
+
+
+def _failures(*blocks):
+    return "=" * 19 + " FAILURES " + "=" * 19 + "\n" + "".join(blocks) + "=== 2 failed in 0.1s ==="
+
+
+def test_failures_raised_at_different_lines_are_both_kept():
+    text = _failures(
+        _boolean_failure("user", "is_valid(account)", 20),
+        _boolean_failure("order", "is_shipped(parcel)", 40),
+    )
+    assert run_test_and_build(text) == text
+
+
+def test_failures_raised_at_one_line_are_merged_and_keep_their_differing_error_lines():
+    first = _boolean_failure("user", "total() == 10", 20).replace("assert False", "assert 7 == 10")
+    second = _boolean_failure("order", "total() == 10", 20).replace(
+        "assert False", "assert 9 == 10"
+    )
+    out = run_test_and_build(_failures(first, second))
+    assert "[+1 more failures at t.py:20 with a similar error]" in out
+    assert "test_order: E       assert 9 == 10" in out
+
+
+def test_a_later_compiler_error_on_one_line_keeps_its_message_and_drops_its_source_lines():
+    source = "    3 |   foo value = compute_total_for_all_items(first_argument, second_argument)\n"
+    text = (
+        f"a.c:3:3: error: unknown type name 'foo'\n{source}"
+        f"a.c:3:9: error: expected ';' before 'value'\n{source}2 errors"
+    )
+    out = run_test_and_build(text, "make")
+    assert out.split("\n")[2:] == ["a.c:3:9: error: expected ';' before 'value'", "2 errors"]
+
+
+def test_the_content_of_a_file_is_left_alone_unless_it_is_a_log():
+    text = "t.py::a PASSED\nt.py::b PASSED\nt.py::c PASSED\n=== 3 passed in 0.1s ==="
+    assert run_test_and_build(text, "cat notes.md") == text
+    assert "omitted" in run_test_and_build(text, "cat run.log")

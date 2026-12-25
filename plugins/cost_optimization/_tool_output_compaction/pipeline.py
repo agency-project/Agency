@@ -12,7 +12,9 @@ from . import code_diff, layout_repeats, line_selection, run_test, search_list, 
 from .base import REGISTRY, Ctx, Technique
 from .classify import classify as classify  # noqa: F401
 
-REGISTRY["M21s"] = Technique("M21s", "JSON arrays: schema + samples", structured.m21_schema_samples)
+REGISTRY["OM21s"] = Technique(
+    "OM21s", "JSON arrays: schema + samples", structured.m21_schema_samples
+)
 
 _SHELL = {
     "script run",
@@ -27,40 +29,29 @@ _RUN = {"test run", "build/compile", "lint/typecheck", "install"} | _SHELL
 # The output kinds each technique fires on; None means every kind.
 APPLIES = {
     "M1": None,
+    "OM2": None,
+    "OM3": None,
+    "OM6": _RUN | {"search hits", "web", "git", "stack trace", "file listing"},
+    "OM7": _RUN,
     "M2": None,
-    "M3": None,
-    "M6": _RUN | {"search hits", "web", "git", "stack trace", "file listing"},
-    "M7": _RUN,
-    "M8": {"test run", "script run", "other shell", "build/compile", "poll/wait on background job"},
-    "M9": {"test run", "script run", "other shell", "poll/wait on background job"},
-    "M10": _RUN,
-    "M11": {"build/compile", "lint/typecheck", "script run", "other shell", "test run", "install"},
-    "M12": {
-        "stack trace",
-        "script run",
-        "test run",
-        "other shell",
-        "build/compile",
-        "poll/wait on background job",
-    },
-    "M13": {"file read"},
-    "M14": {"file read"},
-    "M15": {"diff", "git"},
-    "M16": {"diff", "git"},
-    "M17": {"search hits"},
-    "M18": {"search hits"},
-    "M19": {"file listing"},
-    "M20": {"table", "json/yaml"} | _SHELL,
-    "M21": {"json/yaml", "file read", "web"} | _SHELL,
-    "M21s": {"json/yaml", "file read", "web"} | _SHELL,
+    "OM13": {"file read"},
+    "OM14": {"file read"},
+    "OM15": {"diff", "git"},
+    "OM16": {"diff", "git"},
+    "OM17": {"search hits"},
+    "OM18": {"search hits"},
+    "OM19": {"file listing"},
+    "OM20": {"table", "json/yaml"} | _SHELL,
+    "OM21": {"json/yaml", "file read", "web"} | _SHELL,
+    "OM21s": {"json/yaml", "file read", "web"} | _SHELL,
 }
 
 # light: near-lossless; medium adds run/test/search trimming and pointers to earlier outputs; heavy
 # adds budgeted line selection, outline elision of code reads, listing compression and JSON schema
 # plus samples.
-_LIGHT = ["M1", "M3", "M11", "M13", "M15", "M18", "M20", "M21"]
-_MEDIUM = _LIGHT + ["M2", "M7", "M8", "M9", "M10", "M12", "M16", "M17"]
-_HEAVY = _MEDIUM + ["M6", "M14", "M19", "M21s"]
+_LIGHT = ["M1", "OM3", "OM13", "OM15", "OM18", "OM20", "OM21"]
+_MEDIUM = _LIGHT + ["M2", "OM2", "OM7", "OM16", "OM17"]
+_HEAVY = _MEDIUM + ["OM6", "OM14", "OM19", "OM21s"]
 LEVELS = {
     "light": frozenset(_LIGHT),
     "medium": frozenset(_MEDIUM),
@@ -71,25 +62,21 @@ LEVELS = {
 # then the token budget.
 ORDER = [
     "M1",
-    "M21s",
-    "M21",
-    "M20",
-    "M11",
-    "M12",
-    "M9",
-    "M8",
-    "M10",
-    "M7",
-    "M14",
-    "M13",
-    "M15",
-    "M16",
-    "M17",
-    "M18",
-    "M19",
-    "M3",
+    "OM21s",
+    "OM21",
+    "OM20",
     "M2",
-    "M6",
+    "OM7",
+    "OM14",
+    "OM13",
+    "OM15",
+    "OM16",
+    "OM17",
+    "OM18",
+    "OM19",
+    "OM3",
+    "OM2",
+    "OM6",
 ]
 
 # Fields of a JSON-wrapped tool result that may hold the command output.

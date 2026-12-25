@@ -1,4 +1,4 @@
-"""M20 table compaction and M21 JSON/YAML shape compression."""
+"""OM20 table compaction and OM21 JSON/YAML shape compression."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def _kind(ctx: Ctx) -> str:
 _ntok = ntok
 
 
-# ---------------------------------------------------------------- M20 tables
+# ---------------------------------------------------------------- OM20 tables
 
 _SKIP_TABLE_KINDS = {"diff", "search hits", "stack trace", "file edit", "test run", "build/compile"}
 _DOC_CMD = re.compile(r"\.(md|markdown|txt|rst|csv|tsv)\b")
@@ -264,7 +264,7 @@ def _compact_tables(text: str, ctx: Ctx) -> str:
 
 
 @technique(
-    "M20",
+    "OM20",
     "table compaction",
     lossless=False,
     note="Box (DuckDB/sqlite), +---+ ASCII grid (psql/mysql/sqlite), psql plain, markdown pipe, dashed fixed-width and "
@@ -278,7 +278,7 @@ def m20(text: str, ctx: Ctx) -> str:
     return out if len(out) < len(text) else text
 
 
-# ---------------------------------------------------------------- M21 JSON
+# ---------------------------------------------------------------- OM21 JSON
 
 _UNSAFE = re.compile(r'[,"\[\]{}\\\x00-\x1f\x7f  ]|^\s|\s$')
 _NUMLIKE = "-0123456789tfnNI"
@@ -769,7 +769,7 @@ def m21_inverse(text: str, ctx: Ctx) -> str:
 
 
 @technique(
-    "M21",
+    "OM21",
     "JSON/YAML shape compression",
     lossless=True,
     inverse=m21_inverse,
@@ -778,7 +778,7 @@ def m21_inverse(text: str, ctx: Ctx) -> str:
     "JSON (parsed values equal, formatting and inner-string layout not). Also flat '- k: v' YAML lists. Small JSON "
     "unchanged. Lossy variant (arrays over 20 elements: inferred schema, first 3, last 1, error elements) is "
     "m21_schema_samples(); module flag M21_SCHEMA_SAMPLES=True means the runner should evaluate it as a separate "
-    "arm, M21 itself stays lossless.",
+    "arm, OM21 itself stays lossless.",
 )
 def m21(text: str, ctx: Ctx) -> str:
     return _compress(text, ctx, False)
