@@ -14,8 +14,6 @@ import json
 import sqlite3
 
 CONTEXT_LINES = 3
-MAXIMUM_DIFF_LINES = 300
-MAXIMUM_LINE_CHARACTERS = 1_000
 MAXIMUM_SOURCE_LINES = 5_000
 MAXIMUM_PAIRED_LINE_CHARACTERS = 2_000
 MINIMUM_SIMILARITY_FOR_MARKS = 0.4
@@ -67,19 +65,7 @@ def _marks(old: str, new: str) -> "tuple[list[list[int]], list[list[int]]]":
     return old_marks, new_marks
 
 
-def _clipped(text: str, marks: "list[list[int]]") -> "tuple[str, list[list[int]]]":
-    if len(text) <= MAXIMUM_LINE_CHARACTERS:
-        return text, marks
-    kept = [
-        [start, min(end, MAXIMUM_LINE_CHARACTERS)]
-        for start, end in marks
-        if start < MAXIMUM_LINE_CHARACTERS
-    ]
-    return text[:MAXIMUM_LINE_CHARACTERS] + "…", kept
-
-
 def _line(kind: str, old: "int | None", new: "int | None", text: str, marks=None) -> dict:
-    text, marks = _clipped(text, marks or [])
     line = {"kind": kind, "old": old, "new": new, "text": text}
     if marks:
         line["marks"] = marks
@@ -142,19 +128,11 @@ def lines_diff(old_lines: "list[str]", new_lines: "list[str]") -> dict:
         }
     matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
     hunks: "list[dict]" = []
-    added = removed = shown = omitted = 0
+    added = removed = 0
     for group in matcher.get_grouped_opcodes(CONTEXT_LINES):
         lines = _hunk_lines(old_lines, new_lines, group)
         added += sum(line["kind"] == "add" for line in lines)
         removed += sum(line["kind"] == "remove" for line in lines)
-        room = MAXIMUM_DIFF_LINES - shown
-        if room <= 0:
-            omitted += len(lines)
-            continue
-        if len(lines) > room:
-            omitted += len(lines) - room
-            lines = lines[:room]
-        shown += len(lines)
         first, last = group[0], group[-1]
         hunks.append(
             {
@@ -170,7 +148,6 @@ def lines_diff(old_lines: "list[str]", new_lines: "list[str]") -> dict:
         "added": added,
         "removed": removed,
         "hunks": hunks,
-        "omitted_lines": omitted,
     }
 
 
@@ -208,4 +185,18 @@ def patch_diffs(connection: sqlite3.Connection, patches: "list") -> "list[dict]"
         diff["role"] = original.get("role")
         diff["replacement_blocks"] = len(replacements)
         diffs.append(diff)
+    return diffs
+
+
+def step_diffs(text_steps: dict) -> "list[dict]":
+    """One diff per step of a text that was changed in steps, in order. *text_steps* holds the
+    ``input`` text and ``steps``, each with the ``name`` of what ran and the ``text`` after it."""
+    previous = text_steps.get("input")
+    diffs: "list[dict]" = []
+    for step in text_steps.get("steps") or []:
+        current = step.get("text") if isinstance(step, dict) else None
+        if not isinstance(previous, str) or not isinstance(current, str):
+            break
+        diffs.append({**text_diff(previous, current), "name": str(step.get("name"))})
+        previous = current
     return diffs

@@ -41,6 +41,7 @@ export function pluginRows(agentState) {
     inRun: Boolean(plugin.enabled_in_run),
     inConfiguration: Boolean(plugin.enabled_in_configuration),
     instances: plugin.instances ?? [],
+    values: plugin.values ?? null,
     canToggle: control,
   }));
   const explained = new Set(rows.flatMap(row => row.instances));
@@ -69,38 +70,74 @@ export function whereOn(row) {
   return 'Off';
 }
 
-// Options typed as JSON: empty means none, anything else must be one JSON object.
-export function parseOptions(text) {
-  const trimmed = String(text ?? '').trim();
-  if (!trimmed) return {ok: true, value: {}};
-  let value;
-  try {
-    value = JSON.parse(trimmed);
-  } catch (error) {
-    return {ok: false, error: `Options are not valid JSON: ${error.message}`};
+// The control that edits an option: a switch for a boolean, else a box for its value.
+export function optionKind(option) {
+  if (option.choices?.length) return 'choice';
+  const type = String(option.annotation).replace(/\s*\|\s*None$/, '');
+  if (type === 'bool') return 'toggle';
+  if (type === 'int' || type === 'float') return 'number';
+  return type === 'str' ? 'text' : 'json';
+}
+
+// The value an option has: the running plugin's, else the default when it is a literal.
+export function optionValue(row, option) {
+  if (row.values && option.name in row.values) return row.values[option.name];
+  return option.has_default && !option.default_is_expression ? option.default : null;
+}
+
+export function optionText(option, value) {
+  if (value === null || value === undefined) return '';
+  return optionKind(option) === 'json' ? JSON.stringify(value) : String(value);
+}
+
+// What a control holds, as the option's value.
+export function parseOption(option, raw) {
+  const kind = optionKind(option);
+  if (kind === 'toggle') return {ok: true, value: Boolean(raw)};
+  if (kind === 'choice') {
+    const found = option.choices.filter(choice => String(choice) === String(raw));
+    return found.length ? {ok: true, value: found[0]} : {ok: false, error: `${option.name} has no choice ${raw}.`};
   }
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return {ok: false, error: 'Options must be one JSON object, such as {"level": "light"}.'};
+  const optional = /\|\s*None$/.test(option.annotation);
+  if (optional && !String(raw).trim()) return {ok: true, value: null};
+  if (kind === 'text') return {ok: true, value: String(raw)};
+  if (kind === 'number') {
+    const value = Number(raw);
+    const whole = String(option.annotation).startsWith('int');
+    if (!String(raw).trim() || !Number.isFinite(value) || (whole && !Number.isInteger(value))) {
+      return {ok: false, error: `${option.name} must be ${whole ? 'a whole number' : 'a number'}.`};
+    }
+    return {ok: true, value};
+  }
+  try {
+    return {ok: true, value: JSON.parse(raw)};
+  } catch (error) {
+    return {ok: false, error: `${option.name} is not valid JSON: ${error.message}`};
+  }
+}
+
+// The options a page's edits give, or the first edit that cannot be read.
+export function editedOptions(options, edits = {}) {
+  const value = {};
+  for (const option of options) {
+    if (!(option.name in edits)) continue;
+    const parsed = parseOption(option, edits[option.name]);
+    if (!parsed.ok) return parsed;
+    value[option.name] = parsed.value;
   }
   return {ok: true, value};
 }
 
 const scopeOf = scope => (scope === 'run' ? 'run' : 'agent');
 export const addBody = (plugin, options, scope) => ({plugin, options, scope: scopeOf(scope)});
+export const replaceBody = (instanceName, plugin, options, scope) => ({
+  instance_name: instanceName, plugin, options, scope: scopeOf(scope), withdraw_patches: false,
+});
 export const removeBody = (instanceName, scope, withdrawPatches = false) => ({
   instance_name: instanceName,
   scope: scopeOf(scope),
   withdraw_patches: Boolean(withdrawPatches),
 });
-
-export function optionHint(option) {
-  const fallback = option.default_is_expression
-    ? `computed: ${option.default}`
-    : option.has_default
-      ? JSON.stringify(option.default)
-      : 'required';
-  return `${option.name} (${option.annotation}) — default ${fallback}${option.description ? ` — ${option.description}` : ''}`;
-}
 
 // The handler a row names, without the plugin's name in front of it.
 function handlerOf(who) {
@@ -150,6 +187,9 @@ export function logDetails(entry) {
 }
 
 export const logDiffs = entry => (Array.isArray(entry.diffs) ? entry.diffs : []);
+
+// One diff per step of an edit made in steps, in the order the steps ran.
+export const logStepDiffs = entry => (Array.isArray(entry.step_diffs) ? entry.step_diffs : []);
 
 // The ids of the rows with a diff whose blocks the data log does not hold yet.
 export const pendingLogIds = entries => entries

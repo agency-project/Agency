@@ -249,8 +249,15 @@ def test_a_response_with_several_tool_calls_is_logged_as_batched_with_the_names_
     assert row["patch_count"] == 0
 
 
-def test_a_response_with_one_tool_call_is_logged_as_not_batched():
+def test_a_response_with_one_tool_call_is_not_logged():
     server, _backend, _runtime = make_server(script=several_calls("Bash"))
+    server.dispatch({"messages": first_request()})
+    assert rows_of(server, "record_tool_calls") == []
+
+
+def test_a_response_with_one_tool_call_is_logged_as_not_batched_when_asked_for():
+    plugin = BatchedToolCalls({"log_single_calls": True})
+    server, _backend, _runtime = make_server(plugin, script=several_calls("Bash"))
     server.dispatch({"messages": first_request()})
     (row,) = rows_of(server, "record_tool_calls")
     assert row["details"]["tools"] == ["Bash"]
@@ -258,7 +265,7 @@ def test_a_response_with_one_tool_call_is_logged_as_not_batched():
     assert row["details"]["batched"] is False
 
 
-def test_every_response_that_calls_tools_is_logged_in_its_turn():
+def test_every_response_with_batched_calls_is_logged_in_its_turn():
     server, _backend, _runtime = make_server(script=several_calls("Read", "Grep"))
     server.dispatch({"messages": first_request()})
     server.dispatch({"messages": later_request()})

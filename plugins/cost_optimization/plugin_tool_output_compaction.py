@@ -1,10 +1,10 @@
-"""Cross tool output pointers: shorten each tool result with rule-based techniques.
+"""Tool output compaction: shorten each tool result with rule-based techniques.
 
 A tool result is replaced by a shorter text (long logs trimmed to their failures and totals,
 file reads elided to an outline, repeated lines pointing at the earlier output that holds them,
 search hits grouped, JSON arrays reduced to a schema and samples). The techniques are
 deterministic rules, grouped in the levels light, medium and heavy, each containing the one
-before. A result is compacted once, ``delay_in_turns`` turns after it arrived (0 compacts it
+before, and each has an option that turns it off. A result is compacted once, ``delay_in_turns`` turns after it arrived (0 compacts it
 before the model first sees it), and never again.
 
 The compacted text is a message patch on the result block, so it applies to every later request
@@ -24,7 +24,7 @@ import logging
 import re
 from dataclasses import dataclass
 from itertools import groupby
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from agency.plugin_infra import HookPoint, Plugin
 
@@ -56,14 +56,99 @@ POINTER = re.compile(r"\[same (\d+) lines as output #(\d+)(?: \(.*?\))?, lines (
 FALLBACK_COMMAND_FIELDS = ("file_path", "path", "pattern", "url")
 
 
+TECHNIQUE_OPTIONS = {
+    "layout_cleanup": "M1",
+    "cross_output_repeated_lines": "M2",
+    "repeated_multi_line_blocks": "M3",
+    "query_biased_line_selection": "M6",
+    "run_output_compaction": "M7",
+    "test_summary_compactor": "M8",
+    "failure_block_clustering": "M9",
+    "diff_against_last_passing_run": "M10",
+    "compiler_diagnostics": "M11",
+    "stack_trace_filtering": "M12",
+    "code_read_compaction": "M13",
+    "outline_elision": "M14",
+    "zero_context_diffs": "M15",
+    "structural_diff_postprocessing": "M16",
+    "search_trimming": "M17",
+    "grep_hits_grouped_by_file": "M18",
+    "compressed_directory_listings": "M19",
+    "table_compaction": "M20",
+    "json_yaml_shape_compression": "M21",
+    "json_arrays_schema_and_samples": "M21s",
+}
+"""The option that turns each technique of the level on or off, with the technique's id."""
+
+
 @dataclass
-class CrossToolOutputPointersOptions:
-    level: str = "heavy"
+class ToolOutputCompactionOptions:
+    level: Literal["light", "medium", "heavy"] = "heavy"
     """The technique level: ``light``, ``medium`` or ``heavy`` (each includes the one before)."""
 
     delay_in_turns: int = 0
     """How many turns a result stays as it arrived before it is compacted. 0 compacts a result
     before the model first sees it."""
+
+    layout_cleanup: bool = True
+    """M1, light level and above. Removes ANSI codes, progress states and extra whitespace."""
+
+    cross_output_repeated_lines: bool = True
+    """M2, medium level and above. Replaces lines an earlier result holds with a pointer to that result."""
+
+    repeated_multi_line_blocks: bool = True
+    """M3, light level and above. Keeps the first copy of a repeated block."""
+
+    query_biased_line_selection: bool = True
+    """M6, heavy level and above. Keeps the lines of a long output that fit a token budget."""
+
+    run_output_compaction: bool = True
+    """M7, medium level and above. Trims the middle of repeating line patterns in run output."""
+
+    test_summary_compactor: bool = True
+    """M8, medium level and above. Drops passing test lines."""
+
+    failure_block_clustering: bool = True
+    """M9, medium level and above. Keeps one of each group of alike test failures."""
+
+    diff_against_last_passing_run: bool = True
+    """M10, medium level and above. Drops lines the last passing run of the command also printed."""
+
+    compiler_diagnostics: bool = True
+    """M11, light level and above. Keeps the first error of each file and line and collapses repeats."""
+
+    stack_trace_filtering: bool = True
+    """M12, medium level and above. Skips library frames of stack traces."""
+
+    code_read_compaction: bool = True
+    """M13, light level and above. Removes license headers and extra blank lines from code reads."""
+
+    outline_elision: bool = True
+    """M14, heavy level and above. Replaces long function bodies of code reads with their outline."""
+
+    zero_context_diffs: bool = True
+    """M15, light level and above. Drops unchanged lines of diffs."""
+
+    structural_diff_postprocessing: bool = True
+    """M16, medium level and above. Marks whitespace changes, import reorders and moved blocks."""
+
+    search_trimming: bool = True
+    """M17, medium level and above. Cuts long search hits and caps the hits of each file."""
+
+    grep_hits_grouped_by_file: bool = True
+    """M18, light level and above. Groups search hits under their file."""
+
+    compressed_directory_listings: bool = True
+    """M19, heavy level and above. Shortens directory listings."""
+
+    table_compaction: bool = True
+    """M20, light level and above. Removes table borders and padding."""
+
+    json_yaml_shape_compression: bool = True
+    """M21, light level and above. Writes uniform arrays as one header and one row per entry."""
+
+    json_arrays_schema_and_samples: bool = True
+    """M21s, heavy level and above. Replaces long arrays with a schema and samples."""
 
     def __post_init__(self) -> None:
         if self.level not in LEVELS:
@@ -129,10 +214,10 @@ def arguments_of(tool_use: dict) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
-class CrossToolOutputPointers(Plugin):
-    name = "cross_tool_output_pointers"
-    display_name = "Cross Tool Output Pointers"
-    options_type = CrossToolOutputPointersOptions
+class ToolOutputCompaction(Plugin):
+    name = "tool_output_compaction"
+    display_name = "Tool output compaction"
+    options_type = ToolOutputCompactionOptions
 
     def __init__(self, options=None, *, instance_name=None) -> None:
         super().__init__(options, instance_name=instance_name)
@@ -164,22 +249,31 @@ class CrossToolOutputPointers(Plugin):
             query=history.query,
             prior=history.prior,
         )
-        outcome = compact_text(text, ctx, self.options.level)
+        skipped = tuple(
+            key for name, key in TECHNIQUE_OPTIONS.items() if not getattr(self.options, name)
+        )
+        outcome = compact_text(text, ctx, self.options.level, skip=skipped)
         for technique_id, error in outcome.failures:
             LOGGER.warning("tool output compaction: %s failed: %s", technique_id, error)
         if not outcome.applied:
             return
         context.replace_text(rewrap(outcome.text, wrapper))
         self._record_pointers(state, block.block_hash, outcome.text, history)
+        names = [f"{key} {REGISTRY[key].name}" for key in outcome.applied]
         context.report.update(
             {
                 "tool": history.tool_name,
                 "kind": history.kind,
                 "chars_before": len(text),
                 "chars_after": len(outcome.text),
-                "techniques": [f"{key} {REGISTRY[key].name}" for key in outcome.applied],
+                "techniques": names,
             }
         )
+        if len(names) > 1:
+            context.report["text_steps"] = {
+                "input": text,
+                "steps": [{"name": n, "text": out} for n, out in zip(names, outcome.outputs)],
+            }
 
     def _history(self, context, meta: dict) -> ResultHistory:
         """What the techniques need to know about the result at hand, read from the request's

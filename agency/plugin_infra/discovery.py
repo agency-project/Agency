@@ -32,9 +32,12 @@ class DiscoveredOption:
     default_is_expression: bool
     has_default: bool
     description: str
+    choices: "tuple[object, ...]" = ()
+    """The values an option annotated ``Literal[...]`` can have, else empty."""
 
     def to_dict(self) -> dict:
         return {
+            "choices": list(self.choices),
             "name": self.name,
             "annotation": self.annotation,
             "default": self.default,
@@ -125,6 +128,26 @@ def _json_safe(value: object) -> object:
     return json.loads(json.dumps(value, default=repr))
 
 
+def _choices(annotation: ast.expr) -> "tuple[object, ...]":
+    """The values of a ``Literal[...]`` annotation, or none for any other annotation."""
+    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+        try:
+            annotation = ast.parse(annotation.value, mode="eval").body
+        except SyntaxError:
+            return ()
+    if not isinstance(annotation, ast.Subscript):
+        return ()
+    base = annotation.value
+    if getattr(base, "attr", getattr(base, "id", None)) != "Literal":
+        return ()
+    listed = annotation.slice
+    elements = listed.elts if isinstance(listed, ast.Tuple) else [listed]
+    try:
+        return tuple(_json_safe(ast.literal_eval(element)) for element in elements)
+    except (ValueError, SyntaxError, TypeError):
+        return ()
+
+
 def _options_of(
     node: ast.ClassDef, classes: "dict[str, ast.ClassDef]"
 ) -> "tuple[DiscoveredOption, ...]":
@@ -167,6 +190,7 @@ def _options_of(
                 is_expression,
                 has_default,
                 description,
+                _choices(annotation),
             )
         )
     return tuple(options)

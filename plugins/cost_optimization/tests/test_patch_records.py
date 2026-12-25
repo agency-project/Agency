@@ -34,7 +34,7 @@ def finished_session(*, length=24):
 def test_every_listed_patch_names_blocks_the_message_store_holds():
     server = finished_session()
     lookup = server.message_store.message_block_lookup
-    for plugin in ("batched_tool_calls", "cross_tool_output_pointers"):
+    for plugin in ("batched_tool_calls", "tool_output_compaction"):
         events = applied_by(server, plugin)
         assert events, plugin
         assert sum(event["patch_count"] for event in events) >= 1, plugin
@@ -56,9 +56,9 @@ def test_batched_tool_calls_lists_the_one_patch_that_adds_the_rules_after_the_ta
     assert event["details"]["message_index"] >= 0
 
 
-def test_cross_tool_output_pointers_lists_a_shorter_text_for_the_result_it_compacted():
+def test_tool_output_compaction_lists_a_shorter_text_for_the_result_it_compacted():
     server = finished_session()
-    events = applied_by(server, "cross_tool_output_pointers")
+    events = applied_by(server, "tool_output_compaction")
     assert len(events) >= 2
     for event in events:
         (patch,) = event["patches"]

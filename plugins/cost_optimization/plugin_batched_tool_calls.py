@@ -8,14 +8,16 @@ The rules are a message patch on the block that ends the first user message. The
 every later request of the run, so the prompt prefix is identical from request to request and the
 harness's own record of the conversation is untouched.
 
-Each model response that makes tool calls is also logged, with the names of the tools it called in
-call order, how many calls it made and whether they are batched (more than one call in the one
-response). The response itself is delivered unchanged.
+Each model response that makes batched tool calls (more than one call in the one response) is also
+logged, with the names of the tools it called in call order and how many calls it made. The
+``log_single_calls`` option logs responses that make one call too. The response itself is delivered
+unchanged.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from agency.plugin_infra import Plugin, llm_egress, llm_ingress
 
@@ -39,11 +41,14 @@ class BatchedToolCallsOptions:
     rules: str = CALLING_RULES
     """The text added to the first user message."""
 
-    placement: str = "auto"
+    placement: Literal["auto", "new_block", "join_text"] = "auto"
     """``new_block`` adds the rules as a text block after the message's last block. ``join_text``
     appends them to the text of that block after a blank line, and falls back to a new block when
     that block is not a single text block. ``auto`` joins for the native harness, whose task
     message is one text, and adds a block for every other harness."""
+
+    log_single_calls: bool = False
+    """Also log a response that makes one tool call, which is not batched."""
 
     def __post_init__(self) -> None:
         if self.placement not in PLACEMENTS:
@@ -81,7 +86,7 @@ class BatchedToolCalls(Plugin):
             for block in context.blocks
             if block.get("type") == "tool_use"
         ]
-        if not tools:
+        if not tools or (len(tools) == 1 and not self.options.log_single_calls):
             return
         context.report.update(tools=tools, tool_call_count=len(tools), batched=len(tools) > 1)
 

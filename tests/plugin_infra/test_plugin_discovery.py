@@ -240,18 +240,18 @@ def test_the_default_directory_is_the_repository_plugins_directory_unless_the_en
 
 def test_the_repository_plugins_are_all_found_with_their_options():
     found = by_name(discover_plugins())
-    assert {"batched_tool_calls", "cross_tool_output_pointers"} <= set(found)
-    level = {o.name: o for o in found["cross_tool_output_pointers"].options}["level"]
+    assert {"batched_tool_calls", "tool_output_compaction"} <= set(found)
+    level = {o.name: o for o in found["tool_output_compaction"].options}["level"]
     assert level.default == "heavy"
-    assert found["cross_tool_output_pointers"].import_reference == (
-        "plugins.cost_optimization.plugin_cross_tool_output_pointers:CrossToolOutputPointers"
+    assert found["tool_output_compaction"].import_reference == (
+        "plugins.cost_optimization.plugin_tool_output_compaction:ToolOutputCompaction"
     )
 
 
 def test_the_repository_plugins_give_the_display_names_the_interface_shows():
     found = by_name(discover_plugins())
     assert found["batched_tool_calls"].display_name == "Batched Tool Calls"
-    assert found["cross_tool_output_pointers"].display_name == "Cross Tool Output Pointers"
+    assert found["tool_output_compaction"].display_name == "Tool output compaction"
 
 
 def test_a_discovered_display_name_is_the_one_the_loaded_class_declares():
@@ -274,3 +274,12 @@ def test_a_plugin_is_json_data():
 
     for plugin in discover_plugins():
         assert json.loads(json.dumps(plugin.to_dict()))["reference"] == plugin.reference
+
+
+def test_an_option_with_known_values_lists_them_as_its_choices():
+    found = by_name(discover_plugins())
+    options = {o.name: o for o in found["tool_output_compaction"].options}
+    assert options["level"].choices == ("light", "medium", "heavy")
+    assert options["delay_in_turns"].choices == ()
+    batched = {o.name: o for o in found["batched_tool_calls"].options}
+    assert batched["placement"].to_dict()["choices"] == ["auto", "new_block", "join_text"]

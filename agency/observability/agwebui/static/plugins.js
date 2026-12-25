@@ -1,8 +1,8 @@
 import {escapeHTML as esc} from './event-details.js';
 import {
-  EFFECT_COLUMN, LOG_COLUMNS, SCOPES, addBody, agentOption, canControl, controlServerNotice, formatTimestamp, logCells,
-  logDetails, logDiffs, logEffectSegments, optionHint, parseOptions, pendingLogIds, pluginLabel, pluginRows, removeBody,
-  whereOn,
+  EFFECT_COLUMN, LOG_COLUMNS, SCOPES, addBody, agentOption, canControl, controlServerNotice, editedOptions, formatTimestamp,
+  logCells, logDetails, logDiffs, logEffectSegments, logStepDiffs, optionKind, optionText, optionValue, parseOption,
+  pendingLogIds, pluginLabel, pluginRows, removeBody, replaceBody, whereOn,
 } from './plugins-model.js';
 
 const $ = id => document.getElementById(id);
@@ -10,7 +10,7 @@ const VIEWS = ['Plugins', 'Logs'];
 const params = new URLSearchParams(location.search);
 const state = {
   agents: [], agname: params.get('agent') || '', view: VIEWS.includes(params.get('view')) ? params.get('view') : 'Plugins',
-  scope: 'agent', agentState: null, rows: [], optionText: {}, rowErrors: {}, busy: false,
+  scope: 'agent', agentState: null, rows: [], edits: {}, openPlugins: new Set(), rowErrors: {}, busy: false,
   logs: {entries: [], next_before: null, plugins: [], display_names: {}}, logPlugin: params.get('plugin') || '', loaded: false,
   openLogs: new Set(), arrivedLogs: new Set(), pendingRounds: new Map(),
 };
@@ -64,14 +64,40 @@ function renderChrome() {
   host.innerHTML = notice ? `<strong>${esc(notice.title)}</strong>${esc(notice.message)}` : '';
 }
 
-function optionsMarkup(row, index) {
-  if (row.kind !== 'available') return '';
-  const listed = row.options.length
-    ? `<ul>${row.options.map(option => `<li>${esc(optionHint(option))}</li>`).join('')}</ul>`
-    : '<p>This plugin has no options.</p>';
-  const entry = row.enabled ? '' : `<label>Options as JSON, used when turning it on
-    <textarea data-options="${index}" spellcheck="false" placeholder="{}" aria-label="Options of ${esc(row.displayName)}">${esc(state.optionText[row.key] ?? '')}</textarea></label>`;
-  return `<details class="plugin-options"><summary>Options</summary>${listed}${entry}</details>`;
+function optionControl(row, index, option) {
+  // A running plugin's options can be changed only when its agent reports their values.
+  const locked = row.enabled && (!row.values || !row.canToggle);
+  const disabled = locked || state.busy ? ' disabled' : '';
+  const edit = row.enabled ? undefined : state.edits[row.key]?.[option.name];
+  const value = edit === undefined ? optionValue(row, option) : edit;
+  const kind = optionKind(option);
+  const target = `data-card="${index}" data-option="${esc(option.name)}"`;
+  const label = `aria-label="${esc(option.name)} of ${esc(row.displayName)}"`;
+  if (kind === 'toggle') {
+    return `<button class="option-switch" role="switch" aria-checked="${Boolean(value)}" ${target} ${label}${disabled}>${value ? 'On' : 'Off'}</button>`;
+  }
+  const text = edit === undefined ? optionText(option, value) : String(edit);
+  if (kind === 'choice') {
+    const choices = option.choices.map(choice => `<option value="${esc(choice)}"${String(choice) === text ? ' selected' : ''}>${esc(choice)}</option>`);
+    return `<select ${target} ${label}${disabled}>${choices.join('')}</select>`;
+  }
+  const hint = option.default_is_expression ? ` placeholder="default: ${esc(option.default)}"` : '';
+  if (text.includes('\n') || text.length > 60) {
+    return `<textarea ${target} ${label} rows="5" spellcheck="false"${hint}${disabled}>${esc(text)}</textarea>`;
+  }
+  return `<input type="text" ${kind === 'number' ? 'inputmode="decimal" ' : ''}${target} ${label} value="${esc(text)}" spellcheck="false"${hint}${disabled}>`;
+}
+
+function configMarkup(row, index) {
+  if (row.kind !== 'available' || !row.options.length) {
+    return '<div class="plugin-config"><p>This plugin has no options.</p></div>';
+  }
+  const note = row.enabled && !row.values
+    ? '<p>Restart the agent session to change the options of this running plugin.</p>' : '';
+  const fields = row.options.map(option => `<div class="plugin-field">
+    <div class="plugin-field-name"><strong>${esc(option.name)}</strong><span>${esc(option.description || '')}</span></div>
+    ${optionControl(row, index, option)}</div>`).join('');
+  return `<div class="plugin-config">${note}${fields}</div>`;
 }
 
 function pluginsMarkup() {
@@ -81,13 +107,14 @@ function pluginsMarkup() {
   return `<ul class="plugin-list">${state.rows.map((row, index) => {
     const disabled = !row.canToggle || state.busy;
     const error = state.rowErrors[row.key];
-    return `<li class="plugin-card ${row.enabled ? 'on' : 'off'}">
-      <h3>${esc(row.displayName)}</h3>
+    const open = state.openPlugins.has(row.key);
+    return `<li class="plugin-card ${row.enabled ? 'on' : 'off'}" data-card="${index}">
+      <h3><button class="plugin-expand" aria-expanded="${open}" data-card="${index}">${esc(row.displayName)}</button></h3>
       <button class="plugin-switch" role="switch" aria-checked="${row.enabled}" data-index="${index}"${disabled ? ' disabled' : ''}
         aria-label="${esc(row.displayName)} ${row.enabled ? 'is on; turn it off' : 'is off; turn it on'}">${row.enabled ? 'On' : 'Off'}</button>
       <div class="plugin-summary">${esc(row.summary)}</div>
       <div class="plugin-where">${esc(whereOn(row))}</div>
-      ${optionsMarkup(row, index)}
+      ${open ? configMarkup(row, index) : ''}
       ${error ? `<div class="plugin-error" role="alert">${esc(error)}</div>` : ''}
     </li>`;
   }).join('')}</ul>`;
@@ -114,24 +141,28 @@ function diffLineMarkup(line) {
     + `<td class="diff-code">${markedText(line.text, line.marks) || '&nbsp;'}</td></tr>`;
 }
 
-function diffMarkup(diff) {
-  const title = [diff.block_type, diff.role].filter(Boolean).map(esc).join(' · ') || 'Block';
+// A diff is folded until the reader opens it.
+function diffMarkup(diff, heading, foldKey) {
+  const title = heading ? esc(heading) : [diff.block_type, diff.role].filter(Boolean).map(esc).join(' · ') || 'Block';
   const stats = diff.unavailable ? '' : `<span class="diff-stat"><b class="added">+${esc(diff.added ?? 0)}</b> <b class="removed">-${esc(diff.removed ?? 0)}</b></span>`;
   let body;
   if (diff.unavailable) body = `<p class="diff-note">${esc(diff.unavailable)}</p>`;
   else if (diff.unchanged) body = '<p class="diff-note">The text of this block is unchanged.</p>';
   else {
     const hunks = diff.hunks.map(hunk => `<tr class="diff-hunk"><td colspan="4">${esc(hunk.header)}</td></tr>${hunk.lines.map(diffLineMarkup).join('')}`).join('');
-    const omitted = diff.omitted_lines ? `<p class="diff-note">${esc(diff.omitted_lines)} more changed lines are not shown.</p>` : '';
-    body = `<table class="diff-table"><colgroup><col class="diff-number-column"><col class="diff-number-column"><col class="diff-sign-column"><col></colgroup><tbody>${hunks}</tbody></table>${omitted}`;
+    body = `<table class="diff-table"><colgroup><col class="diff-number-column"><col class="diff-number-column"><col class="diff-sign-column"><col></colgroup><tbody>${hunks}</tbody></table>`;
   }
-  return `<div class="diff"><div class="diff-head"><span>${title}</span>${stats}</div>${body}</div>`;
+  const head = `<span>${title}</span>${stats}`;
+  return `<details class="diff" data-log="${esc(foldKey)}"${openAttribute(foldKey)}><summary class="diff-head">${head}</summary>${body}</details>`;
 }
 
 function logDetailMarkup(entry) {
   const details = logDetails(entry);
   const facts = Object.keys(details).length ? `<pre>${esc(JSON.stringify(details, null, 2))}</pre>` : '';
-  const diffs = logDiffs(entry).map(diffMarkup).join('');
+  const steps = logStepDiffs(entry);
+  const stepDiffs = steps.map((diff, index) => diffMarkup(diff, `Step ${index + 1}: ${diff.name}`, `${entry.id}:step:${index}`)).join('');
+  const whole = steps.length ? 'All steps together' : '';
+  const diffs = stepDiffs + logDiffs(entry).map((diff, index) => diffMarkup(diff, whole, `${entry.id}:diff:${index}`)).join('');
   const record = `<details data-log="${esc(entry.id)}:record"${openAttribute(`${entry.id}:record`)}><summary>Whole record</summary><pre>${esc(JSON.stringify(entry.payload, null, 2))}</pre></details>`;
   return `<tr class="log-detail"><td colspan="${LOG_COLUMNS.length}"><div class="log-body">${facts}${diffs}${record}</div></td></tr>`;
 }
@@ -332,7 +363,7 @@ async function toggle(index) {
       return {ok: true};
     };
   } else {
-    const parsed = parseOptions(state.optionText[row.key]);
+    const parsed = editedOptions(row.options, state.edits[row.key]);
     if (!parsed.ok) {
       state.rowErrors[row.key] = parsed.error;
       render();
@@ -340,22 +371,69 @@ async function toggle(index) {
     }
     perform = () => post('/add', addBody(row.key, parsed.value, state.scope));
   }
+  await change(row, perform, `${row.enabled ? 'Turning off' : 'Turning on'} ${row.displayName}…`,
+    `${row.displayName} is now ${row.enabled ? 'off' : 'on'}`);
+}
+
+// Sends a change of a plugin, then reads the agent's plugins again.
+async function change(row, perform, doing, done) {
   state.busy = true;
   render();
-  setStatus(`${row.enabled ? 'Turning off' : 'Turning on'} ${row.displayName}…`);
+  setStatus(doing);
   const result = await perform();
   state.busy = false;
-  if (!result.ok) state.rowErrors[row.key] = failure(result);
-  setStatus(result.ok ? `${row.displayName} is now ${row.enabled ? 'off' : 'on'}` : `${row.displayName} did not change`);
+  if (result.ok) delete state.edits[row.key];
+  else state.rowErrors[row.key] = failure(result);
+  setStatus(result.ok ? done : `${row.displayName} did not change`);
   const errors = {...state.rowErrors};
   await loadAgent();
   state.rowErrors = errors;
   render();
 }
 
+// Keeps the edit of a plugin that is off for when it is turned on; a plugin that is on is replaced
+// by one with the new value right away.
+async function setOption(index, name, raw) {
+  const row = state.rows[index];
+  const option = row?.options.find(candidate => candidate.name === name);
+  if (!option || state.busy) return;
+  delete state.rowErrors[row.key];
+  if (!row.enabled) {
+    state.edits[row.key] = {...state.edits[row.key], [name]: raw};
+    render();
+    return;
+  }
+  if (!row.values || !canControl(state.agentState)) return;
+  const parsed = parseOption(option, raw);
+  if (!parsed.ok) {
+    state.rowErrors[row.key] = parsed.error;
+    render();
+    return;
+  }
+  if (JSON.stringify(parsed.value) === JSON.stringify(optionValue(row, option))) return;
+  const options = {...row.values, [name]: parsed.value};
+  await change(row, () => post('/replace', replaceBody(row.instances[0], row.key, options, state.scope)),
+    `Changing ${name} of ${row.displayName}…`, `${name} of ${row.displayName} changed`);
+}
+
+function toggleCard(index) {
+  const key = state.rows[index]?.key;
+  if (!key) return;
+  if (state.openPlugins.has(key)) state.openPlugins.delete(key);
+  else state.openPlugins.add(key);
+  render();
+}
+
 $('plugins-content').addEventListener('click', event => {
   const switchButton = event.target.closest('.plugin-switch');
   if (switchButton) toggle(Number(switchButton.dataset.index));
+  const optionSwitch = event.target.closest('.option-switch');
+  if (optionSwitch) {
+    setOption(Number(optionSwitch.dataset.card), optionSwitch.dataset.option, optionSwitch.getAttribute('aria-checked') !== 'true');
+  }
+  // A click anywhere on a plugin's card, outside its switch and its options, opens or closes it.
+  const card = event.target.closest('[data-card]');
+  if (card && !switchButton && !optionSwitch && !event.target.closest('.plugin-config')) toggleCard(Number(card.dataset.card));
   if (event.target.closest('#log-older')) loadLogs(true);
   const logRow = event.target.closest('tr[data-log-row]');
   if (logRow) {
@@ -365,10 +443,6 @@ $('plugins-content').addEventListener('click', event => {
     render();
   }
 });
-$('plugins-content').addEventListener('input', event => {
-  const area = event.target.closest('textarea[data-options]');
-  if (area && state.rows[Number(area.dataset.options)]) state.optionText[state.rows[Number(area.dataset.options)].key] = area.value;
-});
 // A toggle event does not bubble, so the page listens for it while it travels down.
 $('plugins-content').addEventListener('toggle', event => {
   const key = event.target?.dataset?.log;
@@ -377,6 +451,8 @@ $('plugins-content').addEventListener('toggle', event => {
   else state.openLogs.delete(key);
 }, true);
 $('plugins-content').addEventListener('change', event => {
+  const field = event.target.dataset;
+  if (field?.option !== undefined) setOption(Number(field.card), field.option, event.target.value);
   if (event.target.id === 'log-plugin') {
     state.logPlugin = event.target.value;
     updateURL();
@@ -395,6 +471,7 @@ $('plugins-views').addEventListener('click', event => {
 $('plugins-agent').addEventListener('change', event => {
   state.agname = event.target.value;
   state.rowErrors = {};
+  state.edits = {};
   updateURL();
   loadAgent();
 });

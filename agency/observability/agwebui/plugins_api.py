@@ -25,7 +25,7 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
-from .plugin_diffs import patch_diffs
+from .plugin_diffs import patch_diffs, step_diffs
 
 CONTROL_SERVER_TOKEN_HEADER = "X-Agency-Plugin-Token"
 CONTROL_SERVER_EVENT = "plugin_server_started"
@@ -201,13 +201,18 @@ def display_names(available: "list[dict]") -> "dict[str, str]":
     return {plugin["name"]: plugin["display_name"] for plugin in available}
 
 
-def _with_enablement(available: "list[dict]", active: "list[str]", configured: "list[str]") -> list:
+def _with_enablement(
+    available: "list[dict]", active: "list[str]", configured: "list[str]", options: dict
+) -> list:
+    """*available* marked on or off. ``values`` holds the option values of a plugin that is on,
+    and is None when it is off or the agent does not report them."""
     names = set(active) | set(configured)
     return [
         {
             **plugin,
             "instances": [plugin["name"]] if plugin["name"] in names else [],
             "enabled": plugin["name"] in names,
+            "values": options.get(plugin["name"]) if plugin["name"] in names else None,
             "enabled_in_run": plugin["name"] in set(active),
             "enabled_in_configuration": plugin["name"] in set(configured),
         }
@@ -227,6 +232,7 @@ def agent_plugin_state(database: "str | Path", directory: Path) -> dict:
         "active": [],
         "configured": [],
     }
+    options: dict = {}
     if location.state == "available":
         try:
             names = control_server_request(location, "GET", "/plugins")
@@ -238,7 +244,8 @@ def agent_plugin_state(database: "str | Path", directory: Path) -> dict:
                 active=list(names.get("active") or []),
                 configured=list(names.get("configured") or []),
             )
-    state["available"] = _with_enablement(available, state["active"], state["configured"])
+            options = dict(names.get("options") or {})
+    state["available"] = _with_enablement(available, state["active"], state["configured"], options)
     return state
 
 
@@ -295,7 +302,8 @@ def plugin_logs(
     rows newer than that row id, so a page that is already shown can be brought up to date; *ids*
     keeps only the rows with those ids (at most one page of them), so rows already shown can be
     read again. A ``plugin_applied`` row that lists patches also carries ``diffs``, one line diff
-    per patch."""
+    per patch. A row whose ``details`` hold ``text_steps`` carries ``step_diffs``, one diff per
+    step, and its payload leaves the texts of the steps out."""
     limit = max(1, min(int(limit), MAXIMUM_LOG_PAGE_SIZE))
     wanted = list(ids)[:MAXIMUM_LOG_PAGE_SIZE] if ids else []
     if wanted:
@@ -333,6 +341,11 @@ def plugin_logs(
             if len(entries) == limit:
                 more = True
                 break
+            details = payload.get("details")
+            text_steps = details.get("text_steps") if isinstance(details, dict) else None
+            if text_steps is not None:
+                kept = {key: value for key, value in details.items() if key != "text_steps"}
+                payload = {**payload, "details": kept}
             entry = {
                 "id": row_id,
                 "type": row_type,
@@ -343,6 +356,8 @@ def plugin_logs(
             patches = payload.get("patches")
             if row_type == "plugin_applied" and isinstance(patches, list) and patches:
                 entry["diffs"] = patch_diffs(connection, patches[:KEPT_PATCHES_OF_LARGE_ENTRY])
+            if isinstance(text_steps, dict):
+                entry["step_diffs"] = step_diffs(text_steps)
             entries.append(entry)
         seen = {
             _instance_of(row_type, who)

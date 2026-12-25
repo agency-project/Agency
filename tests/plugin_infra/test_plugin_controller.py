@@ -72,6 +72,7 @@ def test_nothing_is_there_to_begin_with(controller):
         "persisted": False,
         "active": [],
         "configured": [],
+        "options": {},
     }
 
 

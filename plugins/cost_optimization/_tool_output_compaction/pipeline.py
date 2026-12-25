@@ -100,6 +100,8 @@ class Compaction(NamedTuple):
     text: str
     applied: list[str]
     failures: list[tuple[str, str]]
+    outputs: list[str]
+    """The text after each technique of ``applied``, in the same order."""
 
 
 def compact_text(text: str, ctx: Ctx, level: str, skip: "tuple[str, ...]" = ()) -> Compaction:
@@ -109,6 +111,7 @@ def compact_text(text: str, ctx: Ctx, level: str, skip: "tuple[str, ...]" = ()) 
     enabled = LEVELS[level] - set(skip)
     applied: list[str] = []
     failures: list[tuple[str, str]] = []
+    outputs: list[str] = []
     for technique_id in ORDER:
         if technique_id not in enabled:
             continue
@@ -123,4 +126,5 @@ def compact_text(text: str, ctx: Ctx, level: str, skip: "tuple[str, ...]" = ()) 
         if out != text and len(out) < len(text):
             text = out
             applied.append(technique_id)
-    return Compaction(text, applied, failures)
+            outputs.append(text)
+    return Compaction(text, applied, failures, outputs)

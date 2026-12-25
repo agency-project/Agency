@@ -10,6 +10,8 @@ removes it from the run in progress and leaves the skill's list alone.
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import threading
 import weakref
 from typing import TYPE_CHECKING, Any
@@ -32,6 +34,19 @@ SCOPES = ("run", "agent")
 
 class NoActiveRunError(RuntimeError):
     """The change needs a run in progress that takes plugin changes, and there is none."""
+
+
+def _json_values(options: Any) -> dict:
+    if dataclasses.is_dataclass(options) and not isinstance(options, type):
+        options = {f.name: getattr(options, f.name) for f in dataclasses.fields(options)}
+    values: dict = {}
+    for key, value in dict(options or {}).items():
+        try:
+            json.dumps(value)
+        except (TypeError, ValueError):
+            continue
+        values[key] = value
+    return values
 
 
 class PluginController:
@@ -67,6 +82,17 @@ class PluginController:
                 names.append(None)
         return names
 
+    def _options(self, runtime: "PluginRuntime | None") -> "dict[str, dict]":
+        """Each plugin's option values that can be sent as JSON, by instance name: those of the
+        run in progress, else those the agent's configuration gives."""
+        found: "dict[str, Any]" = {}
+        for name, entry in zip(self._configured_names(), self._configured()):
+            if name is not None:
+                found[name] = getattr(normalize_reference(entry), "options", None)
+        for plugin in runtime.plugins if runtime is not None else []:
+            found[plugin.instance_name] = plugin.options
+        return {name: _json_values(options) for name, options in found.items()}
+
     def _state(self, *, applied_to_run: bool = False, persisted: bool = False) -> dict:
         runtime = self._live_runtime()
         return {
@@ -75,12 +101,13 @@ class PluginController:
             "persisted": persisted,
             "active": runtime.plugin_names() if runtime is not None else [],
             "configured": [name for name in self._configured_names() if name is not None],
+            "options": self._options(runtime),
         }
 
     def names(self) -> dict:
         """The plugins of the run in progress (``active``) and of the agent's configuration
         (``configured``). ``running`` says whether a run that takes plugin changes is in
-        progress."""
+        progress, and ``options`` holds each one's option values."""
         with self._lock:
             return self._state()
 
@@ -129,6 +156,9 @@ class PluginController:
                     f"a plugin named {name!r} is already in the agent's configuration"
                 )
             applied = False
+            if runtime is None:
+                # No run builds the plugin now, so building it here rejects bad options.
+                self._registry.create(entry)
             if runtime is not None:
                 runtime.add_plugin(entry, after=after)
                 applied = True
@@ -180,6 +210,8 @@ class PluginController:
             index = self._configured_index(instance_name) if scope == "agent" else None
             if not live and index is None:
                 raise UnknownPluginError(self._unknown_message(instance_name, scope))
+            if not live:
+                self._registry.create(entry)
             if live:
                 runtime.replace_plugin(instance_name, entry, withdraw_patches=withdraw_patches)
             if index is not None:

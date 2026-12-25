@@ -9,8 +9,6 @@ import pytest
 
 from agency.observability.agwebui import plugin_diffs
 from agency.observability.agwebui.plugin_diffs import (
-    MAXIMUM_DIFF_LINES,
-    MAXIMUM_LINE_CHARACTERS,
     block_text,
     patch_diffs,
     text_diff,
@@ -86,18 +84,13 @@ def test_replaced_lines_that_share_little_are_not_marked():
     assert all("marks" not in line for line in diff["hunks"][0]["lines"])
 
 
-def test_a_very_long_line_is_cut_and_its_marks_are_clipped():
-    old = "x" * (MAXIMUM_LINE_CHARACTERS + 500)
-    diff = text_diff(old, old + "y")
-    for line in diff["hunks"][0]["lines"]:
-        assert len(line["text"]) == MAXIMUM_LINE_CHARACTERS + 1 and line["text"].endswith("…")
-
-
-def test_the_lines_shown_are_capped_and_the_rest_is_counted():
-    diff = text_diff("", "\n".join(f"new {number}" for number in range(MAXIMUM_DIFF_LINES + 40)))
-    assert sum(len(hunk["lines"]) for hunk in diff["hunks"]) == MAXIMUM_DIFF_LINES
-    assert diff["omitted_lines"] == 41
-    assert diff["added"] == MAXIMUM_DIFF_LINES + 40
+def test_every_line_of_a_diff_is_given_whole():
+    old = "\n".join(f"old {number}" for number in range(500))
+    new = "\n".join([*(f"new {number}" for number in range(400)), "x" * 20_000])
+    diff = text_diff(old, new)
+    drawn = kinds(diff)
+    assert (drawn.count("remove"), drawn.count("add")) == (500, 401)
+    assert diff["hunks"][0]["lines"][-1]["text"] == "x" * 20_000
 
 
 def test_a_text_with_too_many_lines_is_not_diffed():

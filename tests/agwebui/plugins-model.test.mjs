@@ -3,8 +3,8 @@ import {test} from 'node:test';
 import {loadModule} from './module-loader.mjs';
 const {
   LOG_COLUMNS, addBody, agentOption, canControl, controlServerNotice, formatClock, formatDuration,
-  formatTimestamp, logAction, logCells, logDetails, logDiffs, logEffect, logEffectSegments, logInjectLocation, optionHint,
-  parseOptions, pendingLogIds, pluginLabel, pluginRows, removeBody, whereOn,
+  formatTimestamp, logAction, logCells, logDetails, logDiffs, logEffect, logEffectSegments, logInjectLocation, optionKind, optionText, optionValue,
+  editedOptions, parseOption, pendingLogIds, pluginLabel, pluginRows, removeBody, replaceBody, whereOn,
 } = await loadModule('plugins-model.js');
 
 const available = (name, extra = {}) => ({
@@ -63,30 +63,36 @@ test('where a plugin is on is said in words', () => {
   assert.equal(whereOn({inRun: false, inConfiguration: false}), 'Off');
 });
 
-test('options are one JSON object, empty meaning none', () => {
-  assert.deepEqual(parseOptions(''), {ok: true, value: {}});
-  assert.deepEqual(parseOptions('   '), {ok: true, value: {}});
-  assert.deepEqual(parseOptions(undefined), {ok: true, value: {}});
-  assert.deepEqual(parseOptions('{"level": "light", "n": 2}'), {ok: true, value: {level: 'light', n: 2}});
-  for (const bad of ['{', '[1]', '3', '"text"', 'null']) {
-    const result = parseOptions(bad);
-    assert.equal(result.ok, false, bad);
-    assert.ok(result.error.length > 0);
-  }
+test('each option gets the control its type calls for', () => {
+  const kind = annotation => optionKind({annotation});
+  assert.deepEqual(['bool', 'int', 'float', 'str', 'str | None', 'list[str]'].map(kind),
+    ['toggle', 'number', 'number', 'text', 'text', 'json']);
 });
 
-test('requests carry exactly what the routes take and never any other scope than the two', () => {
-  assert.deepEqual(addBody('/p.py:A', {tag: 'x'}, 'run'), {plugin: '/p.py:A', options: {tag: 'x'}, scope: 'run'});
-  assert.equal(addBody('/p.py:A', {}, 'anything').scope, 'agent');
-  assert.deepEqual(removeBody('alpha', 'agent'), {instance_name: 'alpha', scope: 'agent', withdraw_patches: false});
-  assert.deepEqual(removeBody('alpha', 'run', 1), {instance_name: 'alpha', scope: 'run', withdraw_patches: true});
+test('an option shows the running value, else a literal default', () => {
+  const option = {name: 'level', annotation: 'str', default: 'heavy', has_default: true, default_is_expression: false};
+  assert.equal(optionValue({values: {level: 'light'}}, option), 'light');
+  assert.equal(optionValue({values: null}, option), 'heavy');
+  assert.equal(optionValue({}, {...option, default: 'RULES', default_is_expression: true}), null);
+  assert.equal(optionText(option, null), '');
+  assert.equal(optionText({annotation: 'list[str]'}, ['a']), '["a"]');
 });
 
-test('option hints say the type, the default and the description', () => {
-  const base = {name: 'level', annotation: 'str', default: 'heavy', default_is_expression: false, has_default: true, description: 'How strong'};
-  assert.equal(optionHint(base), 'level (str) — default "heavy" — How strong');
-  assert.match(optionHint({...base, default: 'TABLE', default_is_expression: true, description: ''}), /default computed: TABLE$/);
-  assert.match(optionHint({...base, has_default: false, default: null}), /default required/);
+test('what a control holds is read as the type of its option', () => {
+  const of = (annotation, raw) => parseOption({name: 'n', annotation}, raw);
+  assert.deepEqual(of('int', '3'), {ok: true, value: 3});
+  assert.equal(of('int', '3.5').ok, false);
+  assert.equal(of('int', '').ok, false);
+  assert.deepEqual(of('int | None', ' '), {ok: true, value: null});
+  assert.deepEqual(of('bool', false), {ok: true, value: false});
+  assert.deepEqual(of('str', ''), {ok: true, value: ''});
+  assert.equal(of('list[str]', '[').ok, false);
+  const options = [{name: 'a', annotation: 'int'}, {name: 'b', annotation: 'str'}];
+  assert.deepEqual(editedOptions(options, {b: 'x'}), {ok: true, value: {b: 'x'}});
+  assert.deepEqual(editedOptions(options), {ok: true, value: {}});
+  assert.equal(editedOptions(options, {a: 'x'}).ok, false);
+  assert.deepEqual(replaceBody('beta', '/p.py:B', {a: 1}, 'run'),
+    {instance_name: 'beta', plugin: '/p.py:B', options: {a: 1}, scope: 'run', withdraw_patches: false});
 });
 
 test('the log table has the seven columns in the order a reader scans a row', () => {
@@ -193,4 +199,11 @@ test('times and agents are shown plainly', () => {
   assert.equal(agentOption({agname: 'a', control_server: 'available'}), 'a — control server on');
   assert.equal(agentOption({agname: 'a', control_server: 'not_enabled'}), 'a — no control server');
   assert.equal(agentOption({agname: 'a', control_server: 'stopped'}), 'a — control server unavailable');
+});
+
+test('an option with choices is a drop-down that reads only those choices', () => {
+  const option = {name: 'level', annotation: "Literal['light', 'heavy']", choices: ['light', 'heavy']};
+  assert.equal(optionKind(option), 'choice');
+  assert.deepEqual(parseOption(option, 'heavy'), {ok: true, value: 'heavy'});
+  assert.equal(parseOption(option, 'other').ok, false);
 });

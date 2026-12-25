@@ -1,4 +1,4 @@
-"""The cost-optimization plugins together: batching and cross tool output pointers attached to one
+"""The cost-optimization plugins together: batching and tool output compaction attached to one
 run, on a long conversation sent one request at a time through the LLM handler server, the way a
 harness sends it."""
 
@@ -9,7 +9,7 @@ import json
 from agency.llm.message_store import split_request_envelope
 from agency.plugin_infra import PluginRegistry, PluginRuntime
 from plugins.cost_optimization.plugin_batched_tool_calls import CALLING_RULES, BatchedToolCalls
-from plugins.cost_optimization.plugin_cross_tool_output_pointers import CrossToolOutputPointers
+from plugins.cost_optimization.plugin_tool_output_compaction import ToolOutputCompaction
 from plugins.cost_optimization.tests.conversation_samples import (
     call_turn,
     conversation,
@@ -65,7 +65,7 @@ def history(length: int) -> list:
 
 def make_stack():
     registry = PluginRegistry()
-    plugins = [BatchedToolCalls(), CrossToolOutputPointers()]
+    plugins = [BatchedToolCalls(), ToolOutputCompaction()]
     server, _ = server_with([[]])
     backend = RecordingBackend([GOOD_TOOL])
     server._backend = backend
@@ -147,7 +147,7 @@ def test_both_plugins_act_on_the_session_and_each_leaves_its_record():
         for kind, payload, _ in server._data_logger.events
         if kind == "plugin_applied"
     ]
-    assert {"batched_tool_calls", "cross_tool_output_pointers"} <= set(applied)
+    assert {"batched_tool_calls", "tool_output_compaction"} <= set(applied)
 
 
 def test_the_same_conversation_sent_again_is_answered_with_the_same_prompt():
@@ -164,7 +164,7 @@ def compactions_so_far(server) -> int:
     return sum(
         1
         for kind, payload, _ in server._data_logger.events
-        if kind == "plugin_applied" and payload["plugin"] == "cross_tool_output_pointers"
+        if kind == "plugin_applied" and payload["plugin"] == "tool_output_compaction"
     )
 
 

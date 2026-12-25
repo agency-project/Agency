@@ -172,6 +172,7 @@ def test_the_names_route_reports_the_plugins_and_whether_a_run_is_in_progress(ht
         "persisted": False,
         "active": [],
         "configured": [],
+        "options": {},
     }
 
 

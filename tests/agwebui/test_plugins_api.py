@@ -523,6 +523,22 @@ def test_ids_that_name_no_log_row_give_no_rows(client, logged):
     assert len(client.get(url(logged, "/logs"), params={"ids": ""}).json()["entries"]) == 8
 
 
+def test_a_row_with_text_steps_carries_a_diff_of_each_step_and_not_the_texts(client, served_agent):
+    text_steps = {
+        "input": "a\nb\nc",
+        "steps": [{"name": "first", "text": "a\nc"}, {"name": "second", "text": "a"}],
+    }
+    record(
+        served_agent,
+        "plugin_applied",
+        {"plugin": "alpha", "details": {"tool": "Bash", "text_steps": text_steps}},
+    )
+    served_agent.data_logger.flush()
+    (entry,) = client.get(url(served_agent, "/logs")).json()["entries"]
+    assert entry["payload"]["details"] == {"tool": "Bash"}
+    assert [(d["name"], d["removed"]) for d in entry["step_diffs"]] == [("first", 1), ("second", 1)]
+
+
 def test_only_rows_newer_than_the_after_row_are_returned(client, logged):
     everything = client.get(url(logged, "/logs")).json()["entries"]
     newest_first_ids = [entry["id"] for entry in everything]
@@ -646,3 +662,33 @@ def test_every_page_of_the_webui_links_to_the_plugins_view():
     for name in ("investigator.html", "compare.html", "critical-path.html", "plugins.html"):
         assert 'href="/plugins"' in (static / name).read_text(), name
     assert 'href="/plugins"' in (static / "investigator.js").read_text()
+
+
+def test_a_plugin_that_is_on_reports_its_option_values_and_replacing_it_changes_them(
+    client, served_agent, plugins_directory
+):
+    reference = tagger_reference(plugins_directory)
+
+    def values():
+        state = client.get(url(served_agent)).json()
+        return {plugin["name"]: plugin["values"] for plugin in state["available"]}
+
+    assert values() == {"other_plugin": None, "tagger": None}
+    client.post(url(served_agent, "/add"), json={"plugin": reference, "options": {"tag": "one"}})
+    assert values()["tagger"] == {"tag": "one"}
+    client.post(
+        url(served_agent, "/replace"),
+        json={"instance_name": "tagger", "plugin": reference, "options": {"tag": "two"}},
+    )
+    assert values()["tagger"] == {"tag": "two"}
+
+
+def test_an_unknown_option_value_is_refused_with_no_run_in_progress(client, served_agent):
+    plugins = Path(__file__).parents[2] / "plugins" / "cost_optimization"
+    reference = f"{plugins / 'plugin_batched_tool_calls.py'}:BatchedToolCalls"
+    served_agent.plugins.add({"name": reference, "options": {}})
+    with pytest.raises(ValueError, match="placement"):
+        served_agent.plugins.replace(
+            "batched_tool_calls", {"name": reference, "options": {"placement": "nowhere"}}
+        )
+    assert served_agent.plugins.names()["options"]["batched_tool_calls"] == {}

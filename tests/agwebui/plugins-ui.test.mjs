@@ -102,14 +102,17 @@ test('the page lists agents, selects one with a control server and draws every p
   ]), stateRoute(), logsRoute()]});
   assert.match(ui.node('plugins-agent').innerHTML, /<option value="worker" selected>worker — control server on<\/option>/);
   const html = ui.content();
-  assert.match(html, /<h3>alpha<\/h3>/);
+  assert.match(html, />alpha<\/button><\/h3>/);
   assert.match(html, /role="switch" aria-checked="false" data-index="0"/);
   assert.match(html, /role="switch" aria-checked="true" data-index="1"/);
   assert.doesNotMatch(html, /data-index="\d" disabled/);
   assert.match(html, /Summary of alpha/);
   assert.match(html, /In the agent configuration, for the next run/);
-  assert.match(html, /level \(str\) — default &quot;heavy&quot; — Strength|level \(str\) — default "heavy" — Strength/);
-  assert.equal(ui.node('plugins-notice').hidden, true);
+  assert.doesNotMatch(html, /plugin-config/);
+  await ui.click('plugins-content', {'[data-card]': {dataset: {card: '0'}}});
+  const opened = ui.content();
+  assert.match(opened, /<strong>level<\/strong><span>Strength<\/span>/);
+  assert.match(opened, /<input type="text" data-card="0" data-option="level" aria-label="level of alpha" value="heavy"/);
   assert.equal(ui.page.location.href.includes('agent=worker'), true);
   assert.equal(ui.node('plugins-status').textContent, 'Plugins of worker');
 });
@@ -118,30 +121,29 @@ test('a plugin card shows the public name its plugin gives and the switch is nam
   const state = stateOf({available: [plugin('batched_tool_calls', {display_name: 'Batched Tool Calls'}), plugin('plain')]});
   const ui = await open({routes: [agentsRoute(), stateRoute(state), logsRoute()]});
   const html = ui.content();
-  assert.match(html, /<h3>Batched Tool Calls<\/h3>/);
-  assert.doesNotMatch(html, /<h3>batched_tool_calls<\/h3>/);
+  assert.match(html, />Batched Tool Calls<\/button><\/h3>/);
+  assert.doesNotMatch(html, />batched_tool_calls<\/button><\/h3>/);
   assert.match(html, /aria-label="Batched Tool Calls is off; turn it on"/);
-  assert.match(html, /aria-label="Options of Batched Tool Calls"/);
-  assert.match(html, /<h3>plain<\/h3>/);
+  assert.match(html, />plain<\/button><\/h3>/);
 });
 
 test('the log table and the plugin filter show public names while the filter still sends the registered name', async () => {
-  const names = {batched_tool_calls: 'Batched Tool Calls', cross_tool_output_pointers: 'Cross Tool Output Pointers'};
+  const names = {batched_tool_calls: 'Batched Tool Calls', tool_output_compaction: 'Tool output compaction'};
   const entries = [
-    {id: '2', type: 'plugin_applied', timestamp: 2, plugin: 'cross_tool_output_pointers', payload: {point: 'tool_output', handler: 'cross_tool_output_pointers.shrink'}},
+    {id: '2', type: 'plugin_applied', timestamp: 2, plugin: 'tool_output_compaction', payload: {point: 'tool_output', handler: 'tool_output_compaction.shrink'}},
     {id: '1', type: 'plugin_applied', timestamp: 1, plugin: 'batched_tool_calls', payload: {point: 'llm_egress', handler: 'batched_tool_calls.add_calling_rules'}},
   ];
   const ui = await open({
-    routes: [agentsRoute(), stateRoute(), logsRoute({entries, next_before: null, plugins: ['batched_tool_calls', 'cross_tool_output_pointers'], display_names: names})],
+    routes: [agentsRoute(), stateRoute(), logsRoute({entries, next_before: null, plugins: ['batched_tool_calls', 'tool_output_compaction'], display_names: names})],
     location: '?view=Logs',
   });
   const html = ui.content();
-  assert.match(html, /<td title="Cross Tool Output Pointers">Cross Tool Output Pointers<\/td>/);
+  assert.match(html, /<td title="Tool output compaction">Tool output compaction<\/td>/);
   assert.match(html, /<td title="Batched Tool Calls">Batched Tool Calls<\/td>/);
-  assert.match(html, /<option value="batched_tool_calls">Batched Tool Calls<\/option><option value="cross_tool_output_pointers">Cross Tool Output Pointers<\/option>/);
-  ui.node('plugins-content').handlers.change({target: {id: 'log-plugin', value: 'cross_tool_output_pointers'}});
+  assert.match(html, /<option value="batched_tool_calls">Batched Tool Calls<\/option><option value="tool_output_compaction">Tool output compaction<\/option>/);
+  ui.node('plugins-content').handlers.change({target: {id: 'log-plugin', value: 'tool_output_compaction'}});
   await settle();
-  assert.match(ui.server.calls.filter(call => /\/logs\?/.test(call.url)).at(-1).url, /plugin=cross_tool_output_pointers/);
+  assert.match(ui.server.calls.filter(call => /\/logs\?/.test(call.url)).at(-1).url, /plugin=tool_output_compaction/);
 });
 
 test('turning a plugin on sends its reference, its options and the scope, then shows the new state', async () => {
@@ -155,8 +157,7 @@ test('turning a plugin on sends its reference, its options and the scope, then s
     {method: 'POST', match: url => /\/add$/.test(url), answer: () => {on = true; return {status: 200, data: {}};}},
   ];
   const ui = await open({routes});
-  const area = ui.node('plugins-content').handlers;
-  area.input({target: {closest: selector => selector === 'textarea[data-options]' ? {dataset: {options: '0'}, value: '{"level": "light"}'} : null}});
+  ui.node('plugins-content').handlers.change({target: {dataset: {card: '0', option: 'level'}, value: 'light'}});
   ui.node('plugins-scope').handlers.change({target: {value: 'run'}});
   await ui.click('plugins-content', {'.plugin-switch': {dataset: {index: '0'}}});
   const add = ui.server.calls.find(call => call.method === 'POST');
@@ -166,12 +167,37 @@ test('turning a plugin on sends its reference, its options and the scope, then s
   assert.equal(ui.node('plugins-status').textContent, 'Plugins of worker');
 });
 
-test('options that are not a JSON object are reported and nothing is sent', async () => {
-  const ui = await open({routes: [agentsRoute(), stateRoute(), logsRoute()]});
-  ui.node('plugins-content').handlers.input({target: {closest: selector => selector === 'textarea[data-options]' ? {dataset: {options: '0'}, value: '[1, 2]'} : null}});
-  await ui.click('plugins-content', {'.plugin-switch': {dataset: {index: '0'}}});
+const switches = [
+  {name: 'verbose', annotation: 'bool', default: false, has_default: true, default_is_expression: false, description: ''},
+  {name: 'limit', annotation: 'int', default: 3, has_default: true, default_is_expression: false, description: ''},
+];
+const onState = values => stateOf({available: [plugin('beta', {options: switches, values, instances: ['beta'], enabled: true, enabled_in_run: true})]});
+const replaceRoute = {method: 'POST', match: url => /\/replace$/.test(url), answer: () => ({status: 200, data: {}})};
+const optionSwitch = checked => ({'.option-switch': {dataset: {card: '0', option: 'verbose'}, getAttribute: () => checked}});
+
+test('a toggle of a plugin that is on replaces it with the new value and its other values', async () => {
+  const ui = await open({routes: [agentsRoute(), stateRoute(onState({verbose: false, limit: 7})), logsRoute(), replaceRoute]});
+  await ui.click('plugins-content', optionSwitch('false'));
+  const post = ui.server.calls.find(call => call.method === 'POST');
+  assert.equal(post.url, '/api/plugins/agents/worker/replace');
+  assert.deepEqual(post.body.options, {verbose: true, limit: 7});
+  assert.equal(post.body.instance_name, 'beta');
+});
+
+test('a value that cannot be read is reported and nothing is sent', async () => {
+  const ui = await open({routes: [agentsRoute(), stateRoute(onState({verbose: false, limit: 7})), logsRoute(), replaceRoute]});
+  await ui.click('plugins-content', {'[data-card]': {dataset: {card: '0'}}});
+  ui.node('plugins-content').handlers.change({target: {dataset: {card: '0', option: 'limit'}, value: 'many'}});
+  await settle();
   assert.equal(ui.server.calls.some(call => call.method === 'POST'), false);
-  assert.match(ui.content(), /role="alert">Options must be one JSON object/);
+  assert.match(ui.content(), /role="alert">limit must be a whole number/);
+});
+
+test('the options of a running plugin whose agent reports no values cannot be changed', async () => {
+  const ui = await open({routes: [agentsRoute(), stateRoute(onState(null)), logsRoute(), replaceRoute]});
+  await ui.click('plugins-content', {'[data-card]': {dataset: {card: '0'}}});
+  assert.match(ui.content(), /Restart the agent session/);
+  assert.match(ui.content(), /aria-label="verbose of beta" disabled/);
 });
 
 test('turning a plugin off removes every instance of it, with the scope and the withdraw choice', async () => {
@@ -222,7 +248,7 @@ test('no agents and a failing server are said plainly', async () => {
 test('every name a log or an agent carries is escaped before it is put in the page', async () => {
   const hostile = '<img src=x onerror=alert(1)>';
   const diff = {
-    block_type: hostile, role: hostile, added: 1, removed: 1, unchanged: false, omitted_lines: 0,
+    block_type: hostile, role: hostile, added: 1, removed: 1, unchanged: false,
     hunks: [{header: hostile, lines: [
       {kind: 'remove', old: 1, new: null, text: hostile, marks: [[0, 4]]},
       {kind: 'add', old: null, new: 1, text: hostile},
@@ -297,7 +323,7 @@ test('a row opens to its details and diffs and closes again when it is clicked a
 });
 
 const diffOf = (overrides = {}) => ({
-  block_type: 'tool_result', role: 'tool', added: 1, removed: 1, unchanged: false, omitted_lines: 0,
+  block_type: 'tool_result', role: 'tool', added: 1, removed: 1, unchanged: false,
   hunks: [{header: '@@ -3,3 +3,3 @@', lines: [
     {kind: 'context', old: 3, new: 3, text: 'same line'},
     {kind: 'remove', old: 4, new: null, text: 'total: 10  ', marks: [[9, 11]]},
@@ -311,18 +337,18 @@ test('a context edit is drawn as a diff with line numbers, signs, added and remo
   const ui = await open({routes: [agentsRoute(), stateRoute(), logsRoute({entries: [entry], next_before: null, plugins: ['beta']})], location: '?view=Logs'});
   await openRow(ui, '2');
   const html = ui.content();
-  assert.match(html, /<div class="diff-head"><span>tool_result · tool<\/span><span class="diff-stat"><b class="added">\+1<\/b> <b class="removed">-1<\/b><\/span><\/div>/);
+  assert.match(html, /<details class="diff" data-log="2:diff:0"><summary class="diff-head"><span>tool_result · tool<\/span><span class="diff-stat"><b class="added">\+1<\/b> <b class="removed">-1<\/b><\/span><\/summary>/);
   assert.match(html, /<tr class="diff-hunk"><td colspan="4">@@ -3,3 \+3,3 @@<\/td><\/tr>/);
   assert.match(html, /<tr class="diff-line context"><td class="diff-number">3<\/td><td class="diff-number">3<\/td><td class="diff-sign"><\/td><td class="diff-code">same line<\/td><\/tr>/);
   assert.match(html, /<tr class="diff-line remove"><td class="diff-number">4<\/td><td class="diff-number"><\/td><td class="diff-sign">-<\/td><td class="diff-code">total: 10<mark>  <\/mark><\/td><\/tr>/);
   assert.match(html, /<tr class="diff-line add"><td class="diff-number"><\/td><td class="diff-number">4<\/td><td class="diff-sign">\+<\/td><td class="diff-code">total: 10<\/td><\/tr>/);
 });
 
-test('a patch with no readable blocks, no text change or lines left out says so', async () => {
+test('a patch with no readable blocks, no text change says so', async () => {
   const diffs = [
     {unavailable: 'the blocks of this patch are not in the data log'},
-    {block_type: 'text', role: 'user', unchanged: true, added: 0, removed: 0, hunks: [], omitted_lines: 0},
-    diffOf({omitted_lines: 41}),
+    {block_type: 'text', role: 'user', unchanged: true, added: 0, removed: 0, hunks: []},
+    diffOf(),
   ];
   const entry = {id: '2', type: 'plugin_applied', timestamp: 2, plugin: 'beta', diffs, payload: {point: 'llm_egress'}};
   const ui = await open({routes: [agentsRoute(), stateRoute(), logsRoute({entries: [entry], next_before: null, plugins: ['beta']})], location: '?view=Logs'});
@@ -330,7 +356,6 @@ test('a patch with no readable blocks, no text change or lines left out says so'
   const html = ui.content();
   assert.match(html, /<p class="diff-note">the blocks of this patch are not in the data log<\/p>/);
   assert.match(html, /<p class="diff-note">The text of this block is unchanged\.<\/p>/);
-  assert.match(html, /<p class="diff-note">41 more changed lines are not shown\.<\/p>/);
   assert.equal([...html.matchAll(/class="diff-head"/g)].length, 3);
 });
 
@@ -496,4 +521,20 @@ test('the plugin filter applies to the rounds that ask for new rows', async () =
   const ui = await open({routes: [agentsRoute(), stateRoute(), growingLog([logRow('2')], {entries: []})], location: '?view=Logs&plugin=alpha'});
   await ui.tick();
   assert.match(ui.server.calls.filter(call => afterUrl(call.url)).at(-1).url, /plugin=alpha/);
+});
+
+test('an edit made in steps shows the diff of each step in order before the whole change', async () => {
+  const entry = {id: '2', type: 'plugin_applied', timestamp: 2, plugin: 'beta', diffs: [diffOf()],
+    step_diffs: [diffOf({name: 'M1 layout cleanup'}), diffOf({name: 'M3 repeated multi-line blocks'})],
+    payload: {point: 'tool_output', handler: 'beta.shrink'}};
+  const ui = await open({routes: [agentsRoute(), stateRoute(), logsRoute({entries: [entry], next_before: null, plugins: ['beta']})], location: '?view=Logs'});
+  await openRow(ui, '2');
+  const heads = [...ui.content().matchAll(/class="diff-head"><span>([^<]+)<\/span>/g)].map(match => match[1]);
+  assert.deepEqual(heads, ['Step 1: M1 layout cleanup', 'Step 2: M3 repeated multi-line blocks', 'All steps together']);
+  assert.match(ui.content(), /<details class="diff" data-log="2:step:0"><summary/);
+  ui.node('plugins-content').handlers.toggle({target: {dataset: {log: '2:step:0'}, open: true}});
+  await openRow(ui, '2');
+  await openRow(ui, '2');
+  assert.match(ui.content(), /<details class="diff" data-log="2:step:0" open>/);
+  assert.match(ui.content(), /<details class="diff" data-log="2:step:1"><summary/);
 });
