@@ -1,4 +1,4 @@
-"""Tool-output compaction: the rule library gives the measured results, and the plugin applies them
+"""Cross tool output pointers: the rule library gives the measured results, and the plugin applies them
 to the tool results of a run, once each, as message patches."""
 
 from __future__ import annotations
@@ -6,11 +6,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
 
-import plugins.cost_optimization.plugin_tool_output_compaction as plugin_module
+import plugins.cost_optimization.plugin_cross_tool_output_pointers as plugin_module
 from agency.llm.message_store import split_request_envelope, with_tool_schema
 from agency.plugin_infra import PluginRegistry, PluginRuntime, load_plugin_type
 from plugins.cost_optimization._tool_output_compaction import (
@@ -22,10 +24,10 @@ from plugins.cost_optimization._tool_output_compaction import (
     classify,
     compact_text,
 )
-from plugins.cost_optimization.plugin_tool_output_compaction import (
+from plugins.cost_optimization.plugin_cross_tool_output_pointers import (
     POINTERS_KEY,
-    ToolOutputCompaction,
-    ToolOutputCompactionOptions,
+    CrossToolOutputPointers,
+    CrossToolOutputPointersOptions,
     command_of,
     rewrap,
     unwrap,
@@ -128,6 +130,14 @@ def test_a_technique_step_that_does_not_shorten_the_text_is_discarded(monkeypatc
     assert result.text == case["text"]
 
 
+def test_run_output_compaction_keeps_distinct_lines_however_large_the_output_is():
+    words = ["".join(chr(ord("a") + (n // 26**d) % 26) for d in range(3)) for n in range(400)]
+    text = "\n".join(f"host {word} reports its own separate result" for word in words)
+    assert len(text) > 6000
+    ctx = Ctx(tool="bash", command="python probe.py", kind="script run")
+    assert REGISTRY["M7"].fn(text, ctx) == text
+
+
 def test_techniques_are_gated_by_the_kind_of_output():
     text = samples.python_module()
     result = compact_text(text, Ctx(tool="bash", command="cat x.py", kind="table"), "heavy")
@@ -204,7 +214,7 @@ def make_server(plugin=None, harness="native"):
     backend = RecordingBackend([GOOD_TOOL])
     server._backend = backend
     runtime = PluginRuntime(
-        [plugin or ToolOutputCompaction()],
+        [plugin or CrossToolOutputPointers()],
         registry=PluginRegistry(),
         harness=harness,
         llm_handler_server=server,
@@ -322,13 +332,13 @@ def test_the_plugin_is_logged_once_with_what_it_did():
     server.dispatch({"messages": messages})
     server.dispatch({"messages": messages})
     [event] = applied_events(server)
-    assert event["plugin"] == "tool_output_compaction"
+    assert event["plugin"] == "cross_tool_output_pointers"
     details = event["details"]
     assert details["tool"] == "Bash" and details["kind"] == "test run"
     assert details["tool_call_id"] == "call_1"
     assert details["chars_before"] == len(samples.pytest_run())
     assert details["chars_after"] < details["chars_before"] / 10
-    assert details["techniques"] == ["M1", "M8"]
+    assert details["techniques"] == ["M1 layout cleanup", "M8 test-summary compactor"]
 
 
 def test_the_compaction_is_the_same_on_every_later_request_and_made_once():
@@ -541,7 +551,7 @@ def test_the_command_and_kind_of_a_result_are_decided_when_it_is_first_seen():
     server, _backend, runtime = make_server()
     first = turn([("call_1", "Bash", {"command": "ls"})], [("call_1", "a.py")], "List.")
     server.dispatch({"messages": conversation([first])})
-    meta = runtime.state.plugin_run_state("tool_output_compaction")["meta"]
+    meta = runtime.state.plugin_run_state("cross_tool_output_pointers")["meta"]
     assert list(meta.values()) == [["ls", "file listing"]]
 
 
@@ -590,7 +600,7 @@ def test_each_pointer_is_recorded_with_the_output_it_names_and_the_lines_it_stan
         for block_hash, payload in server.message_store.payloads(digest)
         if payload.get("type") == "tool_result"
     }
-    pointers = runtime.state.plugin_run_state("tool_output_compaction")[POINTERS_KEY]
+    pointers = runtime.state.plugin_run_state("cross_tool_output_pointers")[POINTERS_KEY]
     assert list(pointers) == [hash_of_call["call_2"]]
     recorded = pointers[hash_of_call["call_2"]]
     assert set(recorded) == {match.group(0) for match in POINTER.finditer(second)}
@@ -623,7 +633,7 @@ def test_a_result_that_repeats_a_result_of_an_earlier_turn_points_at_it():
 
 
 def test_a_delay_leaves_a_result_as_it_arrived_until_that_many_turns_have_passed():
-    plugin = ToolOutputCompaction({"delay_in_turns": 2})
+    plugin = CrossToolOutputPointers({"delay_in_turns": 2})
     server, backend, _runtime = make_server(plugin)
     first = pytest_turn()
     filler = turn([("call_2", "Bash", {"command": "ls"})], [("call_2", "a.py")], "List.")
@@ -641,18 +651,18 @@ def test_a_delay_leaves_a_result_as_it_arrived_until_that_many_turns_have_passed
 
 
 def test_a_result_is_offered_once_when_the_delay_is_zero_and_on_every_request_otherwise():
-    assert ToolOutputCompaction().hooks()[0].arrival_only is True
-    assert ToolOutputCompaction({"delay_in_turns": 1}).hooks()[0].arrival_only is False
+    assert CrossToolOutputPointers().hooks()[0].arrival_only is True
+    assert CrossToolOutputPointers({"delay_in_turns": 1}).hooks()[0].arrival_only is False
 
 
 def test_a_result_is_never_retried_once_it_has_had_its_chance():
-    plugin = ToolOutputCompaction({"delay_in_turns": 1})
+    plugin = CrossToolOutputPointers({"delay_in_turns": 1})
     server, _backend, runtime = make_server(plugin)
     short = turn([("call_1", "Bash", {"command": "ls"})], [("call_1", "a.py")], "List.")
     other = turn([("call_2", "Bash", {"command": "pwd"})], [("call_2", "/w")], "Where.")
     server.dispatch({"messages": conversation([short])})
     server.dispatch({"messages": conversation([short, other])})
-    done = runtime.state.plugin_run_state("tool_output_compaction")["done"]
+    done = runtime.state.plugin_run_state("cross_tool_output_pointers")["done"]
     assert len(done) == 1
     server.dispatch({"messages": conversation([short, other])})
     assert len(done) == 2
@@ -661,10 +671,10 @@ def test_a_result_is_never_retried_once_it_has_had_its_chance():
 
 def test_results_from_before_the_plugin_was_added_are_not_taken_for_new_ones():
     server, backend, runtime = make_server()
-    runtime.remove_plugin("tool_output_compaction")
+    runtime.remove_plugin("cross_tool_output_pointers")
     first = pytest_turn()
     server.dispatch({"messages": conversation([first])})
-    runtime.add_plugin(ToolOutputCompaction())
+    runtime.add_plugin(CrossToolOutputPointers())
     newer = pytest_turn(call_id="call_2", said="Again.")
     server.dispatch({"messages": conversation([first, newer])})
     old, new = sent_results(backend)
@@ -673,7 +683,7 @@ def test_results_from_before_the_plugin_was_added_are_not_taken_for_new_ones():
 
 
 def test_the_level_option_chooses_the_techniques():
-    plugin = ToolOutputCompaction({"level": "light"})
+    plugin = CrossToolOutputPointers({"level": "light"})
     server, backend, _runtime = make_server(plugin)
     server.dispatch({"messages": conversation([pytest_turn()])})
     [shown] = sent_results(backend)
@@ -713,35 +723,59 @@ def test_a_technique_that_raises_is_logged_and_the_other_techniques_still_apply(
     assert "[240 passing-test lines omitted]" not in shown
     assert any("M8 failed: RuntimeError: boom" in record.getMessage() for record in caplog.records)
     assert runtime.state.event_count("plugin_error") == 0
-    assert applied_events(server)[0]["details"]["techniques"] == ["M1", "M7"]
+    assert applied_events(server)[0]["details"]["techniques"] == [
+        "M1 layout cleanup",
+        "M7 run-output compaction",
+    ]
 
 
 # -- options and naming -----------------------------------------------------------------------
 
 
 def test_the_defaults_are_the_heavy_level_with_no_delay():
-    options = ToolOutputCompactionOptions()
+    options = CrossToolOutputPointersOptions()
     assert (options.level, options.delay_in_turns) == ("heavy", 0)
-    assert ToolOutputCompaction().options == options
+    assert CrossToolOutputPointers().options == options
 
 
 def test_options_are_checked_when_the_plugin_is_built():
     with pytest.raises(ValueError, match="level"):
-        ToolOutputCompaction({"level": "extreme"})
+        CrossToolOutputPointers({"level": "extreme"})
     with pytest.raises(ValueError, match="negative"):
-        ToolOutputCompaction({"delay_in_turns": -1})
+        CrossToolOutputPointers({"delay_in_turns": -1})
     with pytest.raises(ValueError, match="integer"):
-        ToolOutputCompaction({"delay_in_turns": 1.5})
+        CrossToolOutputPointers({"delay_in_turns": 1.5})
     with pytest.raises(ValueError, match="integer"):
-        ToolOutputCompaction({"delay_in_turns": True})
+        CrossToolOutputPointers({"delay_in_turns": True})
 
 
 def test_the_plugin_is_found_by_import_reference_and_by_file_reference():
     by_import = PluginRegistry().create(
-        "plugins.cost_optimization.plugin_tool_output_compaction:ToolOutputCompaction"
+        "plugins.cost_optimization.plugin_cross_tool_output_pointers:CrossToolOutputPointers"
     )
     by_file = load_plugin_type(
-        "plugins/cost_optimization/plugin_tool_output_compaction.py:ToolOutputCompaction"
+        "plugins/cost_optimization/plugin_cross_tool_output_pointers.py:CrossToolOutputPointers"
     )
-    assert type(by_import) is ToolOutputCompaction
-    assert by_file.__name__ == "ToolOutputCompaction" and by_file.name == "tool_output_compaction"
+    assert type(by_import) is CrossToolOutputPointers
+    assert (
+        by_file.__name__ == "CrossToolOutputPointers"
+        and by_file.name == "cross_tool_output_pointers"
+    )
+
+
+def test_loading_the_plugin_file_again_reads_the_changed_technique_library(tmp_path):
+    folder = Path(plugin_module.__file__).parent
+    shutil.copy(plugin_module.__file__, tmp_path)
+    library = tmp_path / "_tool_output_compaction"
+    shutil.copytree(folder / library.name, library, ignore=shutil.ignore_patterns("__pycache__"))
+    reference = f"{tmp_path / Path(plugin_module.__file__).name}:CrossToolOutputPointers"
+
+    def technique_names():
+        module = sys.modules[load_plugin_type(reference).__module__]
+        return {key: technique.name for key, technique in module.REGISTRY.items()}
+
+    assert technique_names()["M1"] == "layout cleanup"
+    source = library / "layout_repeats.py"
+    source.write_text(source.read_text().replace('"layout cleanup"', '"layout cleanup changed"'))
+    assert technique_names()["M1"] == "layout cleanup changed"
+    assert REGISTRY["M1"].name == "layout cleanup"

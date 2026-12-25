@@ -1,4 +1,4 @@
-"""Tool-output compaction: shorten each tool result with rule-based techniques.
+"""Cross tool output pointers: shorten each tool result with rule-based techniques.
 
 A tool result is replaced by a shorter text (long logs trimmed to their failures and totals,
 file reads elided to an outline, repeated lines pointing at the earlier output that holds them,
@@ -28,8 +28,10 @@ from typing import NamedTuple
 
 from agency.plugin_infra import HookPoint, Plugin
 
-from plugins.cost_optimization._tool_output_compaction import (
+# A relative import, so that loading this file again also reads the technique library again.
+from ._tool_output_compaction import (
     LEVELS,
+    REGISTRY,
     TEXT_FIELDS,
     Ctx,
     classify,
@@ -55,7 +57,7 @@ FALLBACK_COMMAND_FIELDS = ("file_path", "path", "pattern", "url")
 
 
 @dataclass
-class ToolOutputCompactionOptions:
+class CrossToolOutputPointersOptions:
     level: str = "heavy"
     """The technique level: ``light``, ``medium`` or ``heavy`` (each includes the one before)."""
 
@@ -127,9 +129,10 @@ def arguments_of(tool_use: dict) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
-class ToolOutputCompaction(Plugin):
-    name = "tool_output_compaction"
-    options_type = ToolOutputCompactionOptions
+class CrossToolOutputPointers(Plugin):
+    name = "cross_tool_output_pointers"
+    display_name = "Cross Tool Output Pointers"
+    options_type = CrossToolOutputPointersOptions
 
     def __init__(self, options=None, *, instance_name=None) -> None:
         super().__init__(options, instance_name=instance_name)
@@ -174,7 +177,7 @@ class ToolOutputCompaction(Plugin):
                 "kind": history.kind,
                 "chars_before": len(text),
                 "chars_after": len(outcome.text),
-                "techniques": outcome.applied,
+                "techniques": [f"{key} {REGISTRY[key].name}" for key in outcome.applied],
             }
         )
 

@@ -1,7 +1,8 @@
 import {escapeHTML as esc} from './event-details.js';
 import {
-  LOG_COLUMNS, SCOPES, addBody, agentOption, canControl, controlServerNotice, formatTimestamp, logCells,
-  logDetails, logDiffs, optionHint, parseOptions, pluginRows, removeBody, whereOn,
+  EFFECT_COLUMN, LOG_COLUMNS, SCOPES, addBody, agentOption, canControl, controlServerNotice, formatTimestamp, logCells,
+  logDetails, logDiffs, logEffectSegments, optionHint, parseOptions, pendingLogIds, pluginLabel, pluginRows, removeBody,
+  whereOn,
 } from './plugins-model.js';
 
 const $ = id => document.getElementById(id);
@@ -10,13 +11,17 @@ const params = new URLSearchParams(location.search);
 const state = {
   agents: [], agname: params.get('agent') || '', view: VIEWS.includes(params.get('view')) ? params.get('view') : 'Plugins',
   scope: 'agent', agentState: null, rows: [], optionText: {}, rowErrors: {}, busy: false,
-  logs: {entries: [], next_before: null, plugins: []}, logPlugin: params.get('plugin') || '', loaded: false,
-  openLogs: new Set(), arrivedLogs: new Set(),
+  logs: {entries: [], next_before: null, plugins: [], display_names: {}}, logPlugin: params.get('plugin') || '', loaded: false,
+  openLogs: new Set(), arrivedLogs: new Set(), pendingRounds: new Map(),
 };
 let generation = 0;
 let logGeneration = 0;
 // How often the shown log asks for rows newer than the newest one it has.
 const LIVE_REFRESH_MS = 1500;
+// A row whose diff waits for blocks that the data log stores when a model response ends is asked
+// for again each round, for at most this many rounds and this many rows per round.
+const MAXIMUM_PENDING_ROUNDS = 400;
+const PENDING_ROWS_PER_ROUND = 50;
 let liveRefreshBusy = false;
 
 const agentURL = suffix => `/api/plugins/agents/${encodeURIComponent(state.agname)}${suffix}`;
@@ -65,7 +70,7 @@ function optionsMarkup(row, index) {
     ? `<ul>${row.options.map(option => `<li>${esc(optionHint(option))}</li>`).join('')}</ul>`
     : '<p>This plugin has no options.</p>';
   const entry = row.enabled ? '' : `<label>Options as JSON, used when turning it on
-    <textarea data-options="${index}" spellcheck="false" placeholder="{}" aria-label="Options of ${esc(row.name)}">${esc(state.optionText[row.key] ?? '')}</textarea></label>`;
+    <textarea data-options="${index}" spellcheck="false" placeholder="{}" aria-label="Options of ${esc(row.displayName)}">${esc(state.optionText[row.key] ?? '')}</textarea></label>`;
   return `<details class="plugin-options"><summary>Options</summary>${listed}${entry}</details>`;
 }
 
@@ -77,9 +82,9 @@ function pluginsMarkup() {
     const disabled = !row.canToggle || state.busy;
     const error = state.rowErrors[row.key];
     return `<li class="plugin-card ${row.enabled ? 'on' : 'off'}">
-      <h3>${esc(row.name)}</h3>
+      <h3>${esc(row.displayName)}</h3>
       <button class="plugin-switch" role="switch" aria-checked="${row.enabled}" data-index="${index}"${disabled ? ' disabled' : ''}
-        aria-label="${esc(row.name)} ${row.enabled ? 'is on; turn it off' : 'is off; turn it on'}">${row.enabled ? 'On' : 'Off'}</button>
+        aria-label="${esc(row.displayName)} ${row.enabled ? 'is on; turn it off' : 'is off; turn it on'}">${row.enabled ? 'On' : 'Off'}</button>
       <div class="plugin-summary">${esc(row.summary)}</div>
       <div class="plugin-where">${esc(whereOn(row))}</div>
       ${optionsMarkup(row, index)}
@@ -131,20 +136,25 @@ function logDetailMarkup(entry) {
   return `<tr class="log-detail"><td colspan="${LOG_COLUMNS.length}"><div class="log-body">${facts}${diffs}${record}</div></td></tr>`;
 }
 
+const effectMarkup = entry => logEffectSegments(entry)
+  .map(part => (part.kind ? `<b class="${part.kind}">${esc(part.text)}</b>` : esc(part.text))).join('');
+
 function logEntryMarkup(entry) {
   const opened = state.openLogs.has(entry.id);
   const classes = `log-row${entry.type === 'plugin_error' ? ' error' : ''}${state.arrivedLogs.has(entry.id) ? ' arrived' : ''}`;
-  const cells = logCells(entry);
+  const cells = logCells(entry, state.logs.display_names);
   const first = `<button class="log-toggle" aria-expanded="${opened}" aria-label="${opened ? 'Hide' : 'Show'} what this entry did">${opened ? '▾' : '▸'}</button>${esc(cells[0])}`;
   const row = `<tr class="${classes}" data-log-row="${esc(entry.id)}"><td title="${esc(formatTimestamp(entry.timestamp))}">${first}</td>`
-    + cells.slice(1).map(cell => `<td title="${esc(cell)}">${esc(cell)}</td>`).join('') + '</tr>';
+    + cells.slice(1).map((cell, position) => `<td title="${esc(cell)}">${position + 1 === EFFECT_COLUMN ? effectMarkup(entry) : esc(cell)}</td>`).join('') + '</tr>';
   return row + (opened ? logDetailMarkup(entry) : '');
 }
 
 function logsMarkup() {
-  const names = [...new Set([...state.logs.plugins, ...(state.logPlugin ? [state.logPlugin] : [])])].sort();
+  const displayNames = state.logs.display_names;
+  const names = [...new Set([...state.logs.plugins, ...(state.logPlugin ? [state.logPlugin] : [])])]
+    .sort((a, b) => pluginLabel(a, displayNames).localeCompare(pluginLabel(b, displayNames)));
   const filter = `<div class="log-toolbar"><label>Plugin<select id="log-plugin"><option value="">All plugins</option>${names.map(name =>
-    `<option value="${esc(name)}"${name === state.logPlugin ? ' selected' : ''}>${esc(name)}</option>`).join('')}</select></label></div>`;
+    `<option value="${esc(name)}"${name === state.logPlugin ? ' selected' : ''}>${esc(pluginLabel(name, displayNames))}</option>`).join('')}</select></label></div>`;
   const entries = state.logs.entries;
   const table = entries.length
     ? `<table class="log-table"><thead><tr>${LOG_COLUMNS.map(name => `<th scope="col">${esc(name)}</th>`).join('')}</tr></thead><tbody>${entries.map(logEntryMarkup).join('')}</tbody></table>`
@@ -191,8 +201,50 @@ function newestLogParameters() {
   return query;
 }
 
-// Brings the shown log up to date without a click. Rows already shown stay as they are, so an
-// entry the reader has opened stays open.
+// Puts the rows newer than the newest shown row first. Answers whether the shown log changed.
+async function bringInNewLogs(mine) {
+  const result = await request(agentURL(`/logs?${newestLogParameters()}`));
+  if (mine !== logGeneration || !result.ok) return false;
+  if (result.data.next_before) {
+    await loadLogs();
+    return false;
+  }
+  const shown = new Set(state.logs.entries.map(entry => entry.id));
+  const fresh = result.data.entries.filter(entry => !shown.has(entry.id));
+  const namesChanged = result.data.plugins.join('\n') !== state.logs.plugins.join('\n');
+  if (!fresh.length && !namesChanged) return false;
+  state.arrivedLogs = new Set(fresh.map(entry => entry.id));
+  state.logs = {
+    ...state.logs, entries: [...fresh, ...state.logs.entries], plugins: result.data.plugins,
+    display_names: result.data.display_names ?? state.logs.display_names,
+  };
+  return true;
+}
+
+// Reads again the shown rows whose diffs wait for blocks and swaps in the rows that changed.
+// Answers whether the shown log changed.
+async function refetchPendingLogs(mine) {
+  const ids = pendingLogIds(state.logs.entries)
+    .filter(id => (state.pendingRounds.get(id) ?? 0) < MAXIMUM_PENDING_ROUNDS)
+    .slice(0, PENDING_ROWS_PER_ROUND);
+  if (!ids.length || mine !== logGeneration) return false;
+  for (const id of ids) state.pendingRounds.set(id, (state.pendingRounds.get(id) ?? 0) + 1);
+  const result = await request(agentURL(`/logs?${new URLSearchParams({ids: ids.join(',')})}`));
+  if (mine !== logGeneration || !result.ok) return false;
+  const answered = new Map(result.data.entries.map(entry => [entry.id, entry]));
+  let changed = false;
+  const entries = state.logs.entries.map(entry => {
+    const next = answered.get(entry.id);
+    if (!next || JSON.stringify(next.diffs) === JSON.stringify(entry.diffs)) return entry;
+    changed = true;
+    return next;
+  });
+  if (changed) state.logs = {...state.logs, entries};
+  return changed;
+}
+
+// Brings the shown log up to date without a click. Rows already shown stay as they are, except
+// rows whose diffs wait for blocks, and an entry the reader has opened stays open.
 async function refreshLogs() {
   if (!state.agname || !state.agentState || liveRefreshBusy || document.hidden) return;
   if (!state.logs.entries.length) {
@@ -202,19 +254,9 @@ async function refreshLogs() {
   liveRefreshBusy = true;
   const mine = logGeneration;
   try {
-    const result = await request(agentURL(`/logs?${newestLogParameters()}`));
-    if (mine !== logGeneration || !result.ok) return;
-    if (result.data.next_before) {
-      await loadLogs();
-      return;
-    }
-    const shown = new Set(state.logs.entries.map(entry => entry.id));
-    const fresh = result.data.entries.filter(entry => !shown.has(entry.id));
-    const namesChanged = result.data.plugins.join('\n') !== state.logs.plugins.join('\n');
-    if (!fresh.length && !namesChanged) return;
-    state.arrivedLogs = new Set(fresh.map(entry => entry.id));
-    state.logs = {...state.logs, entries: [...fresh, ...state.logs.entries], plugins: result.data.plugins};
-    if (state.view === 'Logs') render();
+    const arrived = await bringInNewLogs(mine);
+    const resolved = await refetchPendingLogs(mine);
+    if ((arrived || resolved) && state.view === 'Logs') render();
   } finally {
     liveRefreshBusy = false;
   }
@@ -236,9 +278,10 @@ async function loadAgent() {
   ++logGeneration;
   state.agentState = null;
   state.rows = [];
-  state.logs = {entries: [], next_before: null, plugins: []};
+  state.logs = {entries: [], next_before: null, plugins: [], display_names: {}};
   state.openLogs = new Set();
   state.arrivedLogs = new Set();
+  state.pendingRounds = new Map();
   render();
   if (!state.agname) return;
   setStatus('Reading plugins…');
@@ -299,11 +342,11 @@ async function toggle(index) {
   }
   state.busy = true;
   render();
-  setStatus(`${row.enabled ? 'Turning off' : 'Turning on'} ${row.name}…`);
+  setStatus(`${row.enabled ? 'Turning off' : 'Turning on'} ${row.displayName}…`);
   const result = await perform();
   state.busy = false;
   if (!result.ok) state.rowErrors[row.key] = failure(result);
-  setStatus(result.ok ? `${row.name} is now ${row.enabled ? 'off' : 'on'}` : `${row.name} did not change`);
+  setStatus(result.ok ? `${row.displayName} is now ${row.enabled ? 'off' : 'on'}` : `${row.displayName} did not change`);
   const errors = {...state.rowErrors};
   await loadAgent();
   state.rowErrors = errors;

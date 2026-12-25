@@ -193,12 +193,14 @@ class PluginSpec:
 class Plugin:
     """Base class of every plugin.
 
-    Subclasses set ``name`` (the registered type name) and may set ``options_type`` (a
-    dataclass the spec's options are loaded into). ``instance_name`` tells two instances of
-    one type apart; it names the plugin's patches, events and private state.
+    Subclasses set ``name`` (the registered type name) and ``display_name`` (the public name a
+    user interface shows for the plugin), and may set ``options_type`` (a dataclass the spec's
+    options are loaded into). ``instance_name`` tells two instances of one type apart; it names
+    the plugin's patches, events and private state.
     """
 
     name: ClassVar[str] = ""
+    display_name: ClassVar[str] = ""
     options_type: ClassVar["type | None"] = None
     error_policy: ClassVar[ErrorPolicy] = ErrorPolicy.CONTINUE
     replay_on_retry: ClassVar[bool] = True

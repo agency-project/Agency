@@ -44,6 +44,7 @@ class Example(Plugin):
     It has a second paragraph."""
 
     name = "example"
+    display_name = "Example Plugin"
     options_type = ExampleOptions
 
 
@@ -92,6 +93,16 @@ def test_plugin_classes_are_found_by_their_base_and_their_name(plugins_directory
     found = by_name(discover_plugins(plugins_directory))
     assert sorted(found) == ["example", "named_variant"]
     assert found["example"].class_name == "Example"
+
+
+def test_a_plugin_shows_the_display_name_its_class_gives(plugins_directory):
+    assert by_name(discover_plugins(plugins_directory))["example"].display_name == "Example Plugin"
+
+
+def test_a_plugin_that_gives_no_display_name_shows_its_registered_name(plugins_directory):
+    found = by_name(discover_plugins(plugins_directory))
+    assert found["named_variant"].display_name == "named_variant"
+    assert found["named_variant"].to_dict()["display_name"] == "named_variant"
 
 
 def test_a_subclass_without_a_name_of_its_own_is_not_listed(plugins_directory):
@@ -229,12 +240,25 @@ def test_the_default_directory_is_the_repository_plugins_directory_unless_the_en
 
 def test_the_repository_plugins_are_all_found_with_their_options():
     found = by_name(discover_plugins())
-    assert {"batched_tool_calls", "tool_output_compaction"} <= set(found)
-    level = {o.name: o for o in found["tool_output_compaction"].options}["level"]
+    assert {"batched_tool_calls", "cross_tool_output_pointers"} <= set(found)
+    level = {o.name: o for o in found["cross_tool_output_pointers"].options}["level"]
     assert level.default == "heavy"
-    assert found["tool_output_compaction"].import_reference == (
-        "plugins.cost_optimization.plugin_tool_output_compaction:ToolOutputCompaction"
+    assert found["cross_tool_output_pointers"].import_reference == (
+        "plugins.cost_optimization.plugin_cross_tool_output_pointers:CrossToolOutputPointers"
     )
+
+
+def test_the_repository_plugins_give_the_display_names_the_interface_shows():
+    found = by_name(discover_plugins())
+    assert found["batched_tool_calls"].display_name == "Batched Tool Calls"
+    assert found["cross_tool_output_pointers"].display_name == "Cross Tool Output Pointers"
+
+
+def test_a_discovered_display_name_is_the_one_the_loaded_class_declares():
+    from agency.plugin_infra import load_plugin_type
+
+    for plugin in discover_plugins():
+        assert load_plugin_type(plugin.reference).display_name == plugin.display_name
 
 
 def test_a_discovered_reference_loads_the_class_it_names():

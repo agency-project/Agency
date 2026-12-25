@@ -7,13 +7,17 @@ about the request changes, and the harness keeps its own tools and system prompt
 The rules are a message patch on the block that ends the first user message. The patch applies to
 every later request of the run, so the prompt prefix is identical from request to request and the
 harness's own record of the conversation is untouched.
+
+Each model response that makes tool calls is also logged, with the names of the tools it called in
+call order, how many calls it made and whether they are batched (more than one call in the one
+response). The response itself is delivered unchanged.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from agency.plugin_infra import Plugin, llm_egress
+from agency.plugin_infra import Plugin, llm_egress, llm_ingress
 
 CALLING_RULES = (
     "Calling tools:\n"
@@ -50,6 +54,7 @@ class BatchedToolCallsOptions:
 
 class BatchedToolCalls(Plugin):
     name = "batched_tool_calls"
+    display_name = "Batched Tool Calls"
     options_type = BatchedToolCallsOptions
 
     @llm_egress()
@@ -68,6 +73,17 @@ class BatchedToolCalls(Plugin):
         else:
             context.insert_after(last, {"type": "text", "text": rules})
         context.report["message_index"] = first_user.message_index
+
+    @llm_ingress()
+    def record_tool_calls(self, context) -> None:
+        tools = [
+            str(block.get("name") or "")
+            for block in context.blocks
+            if block.get("type") == "tool_use"
+        ]
+        if not tools:
+            return
+        context.report.update(tools=tools, tool_call_count=len(tools), batched=len(tools) > 1)
 
     def _joins(self, context) -> bool:
         placement = self.options.placement

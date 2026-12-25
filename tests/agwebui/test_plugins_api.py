@@ -47,6 +47,7 @@ class Tagger(Plugin):
     """Adds a tag."""
 
     name = "tagger"
+    display_name = "Tag Adder"
     options_type = TaggerOptions
 
 
@@ -125,6 +126,8 @@ def test_available_plugins_are_the_plugins_found_in_the_directory(client, plugin
     tagger = body["plugins"][1]
     assert tagger["reference"] == tagger_reference(plugins_directory)
     assert tagger["summary"] == "Adds a tag."
+    assert tagger["display_name"] == "Tag Adder"
+    assert body["plugins"][0]["display_name"] == "other_plugin"
     assert tagger["options"][0]["name"] == "tag" and tagger["options"][0]["default"] == "default"
 
 
@@ -425,6 +428,11 @@ def test_logs_are_plugin_rows_newest_first_with_their_fields(client, logged):
     assert ids == sorted(ids, reverse=True)
 
 
+def test_logs_come_with_the_display_name_of_each_available_plugin(client, logged):
+    page = client.get(url(logged, "/logs")).json()
+    assert page["display_names"] == {"other_plugin": "other_plugin", "tagger": "Tag Adder"}
+
+
 def test_a_plugin_filter_keeps_its_rows_including_errors_named_by_handler(client, logged):
     alpha = client.get(url(logged, "/logs"), params={"plugin": "alpha"}).json()
     assert [entry["type"] for entry in alpha["entries"]] == [
@@ -489,6 +497,30 @@ def test_a_row_with_patches_carries_a_diff_of_each_patch(client, served_agent):
     first, second = applied["diffs"]
     assert (first["added"], first["removed"], first["block_type"]) == (1, 1, "tool_result")
     assert "unavailable" in second
+
+
+def test_rows_asked_for_by_id_come_again_with_their_diffs_once_their_blocks_are_stored(
+    client, served_agent
+):
+    waiting_patch = {"original_block_hash": "before", "replacement_block_hashes": ["after"]}
+    record(served_agent, "plugin_applied", {"plugin": "alpha", "patches": [waiting_patch]})
+    record(served_agent, "plugin_applied", {"plugin": "alpha", "point": "llm_egress"})
+    served_agent.data_logger.flush()
+    other, waiting = client.get(url(served_agent, "/logs")).json()["entries"]
+    assert waiting["diffs"][0]["pending"] is True
+    store_block(served_agent, "before", {"role": "tool", "type": "tool_result", "text": "a  \nb"})
+    store_block(served_agent, "after", {"role": "tool", "type": "tool_result", "text": "a\nb"})
+    page = client.get(url(served_agent, "/logs"), params={"ids": waiting["id"]}).json()
+    assert [entry["id"] for entry in page["entries"]] == [waiting["id"]]
+    (diff,) = page["entries"][0]["diffs"]
+    assert (diff["added"], diff["removed"]) == (1, 1) and "pending" not in diff
+    both = client.get(url(served_agent, "/logs"), params={"ids": f"{waiting['id']},{other['id']}"})
+    assert [entry["id"] for entry in both.json()["entries"]] == [other["id"], waiting["id"]]
+
+
+def test_ids_that_name_no_log_row_give_no_rows(client, logged):
+    assert client.get(url(logged, "/logs"), params={"ids": "nothing,,else"}).json()["entries"] == []
+    assert len(client.get(url(logged, "/logs"), params={"ids": ""}).json()["entries"]) == 8
 
 
 def test_only_rows_newer_than_the_after_row_are_returned(client, logged):

@@ -16,7 +16,6 @@ SMALL_LINES = 60
 SMALL_CHARS = 4000
 HEAD_LINES = 5
 TAIL_LINES = 12
-MAX_CHARS = 6000
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _NUM_RE = re.compile(r"[-+]?\d[\d_]*(?:\.\d+)?(?:[eE][-+]?\d+)?")
@@ -95,10 +94,6 @@ def canonicalize_run(output: str) -> tuple[str, dict]:
         middle = set(range(start + p, end - p))
         drop |= middle - keep
     selected = [i for i in range(len(lines)) if i not in drop]
-
-    # Still large: keep only the must-keep lines.
-    if sum(len(lines[i]) + 1 for i in selected) > MAX_CHARS:
-        selected = sorted(keep)
     out, prev = [], -1
     for i in selected:
         if i > prev + 1:

@@ -3,8 +3,9 @@ export const SCOPES = [
   ['agent', 'This run and later runs'],
   ['run', 'This run only'],
 ];
-export const LOG_COLUMNS = ['Time', 'Plugin', 'Action', 'Inject location', 'Event', 'Time taken'];
+export const LOG_COLUMNS = ['Time', 'Plugin', 'Action', 'Inject location', 'Event', 'Effect', 'Time taken'];
 export const NOT_RECORDED = '—';
+export const EFFECT_COLUMN = LOG_COLUMNS.indexOf('Effect');
 export const CONTROL_SERVER_LABELS = {
   available: 'Plugin control server reachable',
   not_enabled: 'Plugin control server not enabled',
@@ -33,6 +34,7 @@ export function pluginRows(agentState) {
     kind: 'available',
     key: plugin.reference,
     name: plugin.name,
+    displayName: plugin.display_name || plugin.name,
     summary: plugin.summary || '',
     options: plugin.options ?? [],
     enabled: Boolean(plugin.enabled),
@@ -48,6 +50,7 @@ export function pluginRows(agentState) {
       kind: 'other',
       key: name,
       name,
+      displayName: name,
       summary: 'Not one of the plugins in the plugins directory.',
       options: [],
       enabled: true,
@@ -128,11 +131,14 @@ export function formatDuration(seconds) {
 
 export const logTimeTaken = entry => formatDuration(entry.payload?.duration_s);
 
+// The name shown for a plugin instance: its public name when its type gives one, else the instance name.
+export const pluginLabel = (instanceName, displayNames) => displayNames?.[instanceName] || instanceName;
+
 // The cells of a row, in the order of LOG_COLUMNS.
-export function logCells(entry) {
+export function logCells(entry, displayNames = {}) {
   return [
-    formatClock(entry.timestamp), entry.plugin ?? NOT_RECORDED, logAction(entry),
-    logInjectLocation(entry), entry.type, logTimeTaken(entry),
+    formatClock(entry.timestamp), pluginLabel(entry.plugin, displayNames) ?? NOT_RECORDED, logAction(entry),
+    logInjectLocation(entry), entry.type, logEffect(entry), logTimeTaken(entry),
   ];
 }
 
@@ -144,6 +150,33 @@ export function logDetails(entry) {
 }
 
 export const logDiffs = entry => (Array.isArray(entry.diffs) ? entry.diffs : []);
+
+// The ids of the rows with a diff whose blocks the data log does not hold yet.
+export const pendingLogIds = entries => entries
+  .filter(entry => logDiffs(entry).some(diff => diff.pending))
+  .map(entry => entry.id);
+
+// What a row did, as pieces of text: the tools a model response called and whether they were
+// batched, or the lines a context edit added and removed. A piece of kind 'added' or 'removed' is
+// drawn green or red.
+export function logEffectSegments(entry) {
+  const details = entry.payload?.details ?? {};
+  if (Array.isArray(details.tools) && details.tools.length) {
+    const count = details.tools.length;
+    return [{text: `${count} ${count === 1 ? 'call' : 'calls'}, ${details.batched ? 'batched' : 'not batched'}: ${details.tools.join(', ')}`}];
+  }
+  const diffs = logDiffs(entry).filter(diff => !diff.unavailable);
+  if (!diffs.length) return [{text: NOT_RECORDED}];
+  const total = key => diffs.reduce((sum, diff) => sum + (diff[key] ?? 0), 0);
+  const patches = entry.payload?.patch_count;
+  const partial = Number.isFinite(patches) && patches > diffs.length ? ` (first ${diffs.length} of ${patches} patches)` : '';
+  return [
+    {text: `+${total('added')}`, kind: 'added'}, {text: ' '}, {text: `-${total('removed')}`, kind: 'removed'},
+    {text: ` lines${partial}`},
+  ];
+}
+
+export const logEffect = entry => logEffectSegments(entry).map(part => part.text).join('');
 
 export function formatTimestamp(seconds) {
   return Number.isFinite(seconds) ? new Date(seconds * 1000).toISOString().replace('T', ' ').replace('Z', ' UTC') : '';

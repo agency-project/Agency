@@ -114,10 +114,12 @@ directory (set `AGENCY_PLUGINS_DIRECTORY`, or pass `--plugins-dir` to the standa
 read another directory) and, for the agent chosen at the top, which of them are on. The switch
 of a plugin turns it on (with options typed as a JSON object) or off for the agent; a selector
 chooses whether the change applies to the run in progress and later runs, or to the run in
-progress only. The Logs tab shows one agent's plugin rows newest first, for all plugins or one,
+progress only. The page shows each plugin by the `display_name` that its class sets, and by its registered name when the class sets none. The Logs tab shows one agent's plugin rows newest first, for all plugins or one,
 as a table with one row per entry. The columns are Time, Plugin, Action (the handler that ran),
 Inject location (the hook point), Event (`plugin_applied`, `plugin_error`, `plugin_added`,
-`plugin_removed` or `plugin_replaced`) and Time taken. New rows appear without a click, and a row
+`plugin_removed` or `plugin_replaced`), Effect and Time taken. Effect says which tools a model
+response called and whether the calls were batched, or the lines a context edit added and removed. New rows appear without a click. The blocks that a diff
+is made from reach the data log only when the model response that follows the edit ends, so the page asks again, every 1.5 seconds and for at most 10 minutes, for each row whose diff still waits for its blocks. A row
 opens to show its details and, for a plugin that changed the conversation, a line diff of each
 block it changed, drawn like a GitHub diff with removed lines in red, added lines in green and
 the line numbers of both versions. Every page carries the bird logo as its favicon.

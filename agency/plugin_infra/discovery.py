@@ -2,7 +2,8 @@
 
 Only a file whose name starts with ``plugin_`` is read. A plugin is a top-level class in such a file
 that subclasses ``Plugin`` (directly, or through another plugin class of the same file) and gives
-itself, in its own body, a ``name`` string. A module, directory or class whose name starts with an
+itself, in its own body, a ``name`` string. The class may also give itself a ``display_name``
+string, the public name a user interface shows, which is the ``name`` when the class gives none. A module, directory or class whose name starts with an
 underscore is private and is not listed. Each plugin comes with the references that load it, its
 option fields as its options dataclass declares them, and the first paragraph of its description.
 """
@@ -47,6 +48,9 @@ class DiscoveredOption:
 class DiscoveredPlugin:
     name: str
     """The plugin type's registered name, which is also its default instance name."""
+    display_name: str
+    """The public name a user interface shows for the plugin: the class's ``display_name``, or
+    ``name`` when the class gives none."""
     class_name: str
     file: str
     reference: str
@@ -60,6 +64,7 @@ class DiscoveredPlugin:
     def to_dict(self) -> dict:
         return {
             "name": self.name,
+            "display_name": self.display_name,
             "class_name": self.class_name,
             "file": self.file,
             "reference": self.reference,
@@ -210,9 +215,16 @@ def _plugins_of_file(directory: Path, file: Path) -> "list[DiscoveredPlugin]":
         registered_name = registered.get(name)
         if not registered_name:
             continue
+        displayed = _class_attribute(node, "display_name")
+        display_name = (
+            displayed.value
+            if isinstance(displayed, ast.Constant) and isinstance(displayed.value, str)
+            else ""
+        )
         found.append(
             DiscoveredPlugin(
                 name=registered_name,
+                display_name=display_name or registered_name,
                 class_name=name,
                 file=str(file),
                 reference=f"{file}:{name}",

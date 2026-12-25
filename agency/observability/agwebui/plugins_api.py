@@ -196,6 +196,11 @@ def available_plugins(directory: Path) -> "list[dict]":
     return [plugin.to_dict() for plugin in discover_plugins(directory)]
 
 
+def display_names(available: "list[dict]") -> "dict[str, str]":
+    """Each available plugin's registered name with the public name the plugins view shows."""
+    return {plugin["name"]: plugin["display_name"] for plugin in available}
+
+
 def _with_enablement(available: "list[dict]", active: "list[str]", configured: "list[str]") -> list:
     names = set(active) | set(configured)
     return [
@@ -283,12 +288,18 @@ def plugin_logs(
     limit: int = DEFAULT_LOG_PAGE_SIZE,
     before: "str | None" = None,
     after: "str | None" = None,
+    ids: "list[str] | None" = None,
 ) -> dict:
     """A page of plugin log rows of one agent, newest first. *plugin* keeps only that plugin
     instance's rows; *before* is the ``next_before`` of the page before; *after* keeps only the
-    rows newer than that row id, so a page that is already shown can be brought up to date. A
-    ``plugin_applied`` row that lists patches also carries ``diffs``, one line diff per patch."""
+    rows newer than that row id, so a page that is already shown can be brought up to date; *ids*
+    keeps only the rows with those ids (at most one page of them), so rows already shown can be
+    read again. A ``plugin_applied`` row that lists patches also carries ``diffs``, one line diff
+    per patch."""
     limit = max(1, min(int(limit), MAXIMUM_LOG_PAGE_SIZE))
+    wanted = list(ids)[:MAXIMUM_LOG_PAGE_SIZE] if ids else []
+    if wanted:
+        limit = MAXIMUM_LOG_PAGE_SIZE
     if not Path(database).is_file():
         return {"entries": [], "next_before": None, "plugins": []}
     marks = ",".join("?" for _ in LOG_EVENT_TYPES)
@@ -298,8 +309,14 @@ def plugin_logs(
             f"SELECT id, type, timestamp, payload FROM events WHERE type IN ({marks}) "
             + ("AND id < ? " if before else "")
             + ("AND id > ? " if after else "")
+            + (f"AND id IN ({','.join('?' for _ in wanted)}) " if wanted else "")
             + "ORDER BY id DESC",
-            (*LOG_EVENT_TYPES, *((before,) if before else ()), *((after,) if after else ())),
+            (
+                *LOG_EVENT_TYPES,
+                *((before,) if before else ()),
+                *((after,) if after else ()),
+                *wanted,
+            ),
         )
         entries: "list[dict]" = []
         more = False
@@ -486,10 +503,12 @@ def create_router(
         limit: int = DEFAULT_LOG_PAGE_SIZE,
         before: "str | None" = None,
         after: "str | None" = None,
+        ids: "str | None" = None,
     ) -> JSONResponse:
         database = database_of(agname)
         if database is None:
             return unknown_agent(agname)
+        directory = _plugins_directory(plugins_directory)
         page = await asyncio.to_thread(
             plugin_logs,
             database,
@@ -497,7 +516,9 @@ def create_router(
             limit=limit,
             before=before or None,
             after=after or None,
+            ids=[part for part in (ids or "").split(",") if part] or None,
         )
-        return JSONResponse({"agname": agname, **page})
+        names = await asyncio.to_thread(lambda: display_names(available_plugins(directory)))
+        return JSONResponse({"agname": agname, **page, "display_names": names})
 
     return router

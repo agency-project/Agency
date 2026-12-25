@@ -114,6 +114,36 @@ test('the page lists agents, selects one with a control server and draws every p
   assert.equal(ui.node('plugins-status').textContent, 'Plugins of worker');
 });
 
+test('a plugin card shows the public name its plugin gives and the switch is named after it', async () => {
+  const state = stateOf({available: [plugin('batched_tool_calls', {display_name: 'Batched Tool Calls'}), plugin('plain')]});
+  const ui = await open({routes: [agentsRoute(), stateRoute(state), logsRoute()]});
+  const html = ui.content();
+  assert.match(html, /<h3>Batched Tool Calls<\/h3>/);
+  assert.doesNotMatch(html, /<h3>batched_tool_calls<\/h3>/);
+  assert.match(html, /aria-label="Batched Tool Calls is off; turn it on"/);
+  assert.match(html, /aria-label="Options of Batched Tool Calls"/);
+  assert.match(html, /<h3>plain<\/h3>/);
+});
+
+test('the log table and the plugin filter show public names while the filter still sends the registered name', async () => {
+  const names = {batched_tool_calls: 'Batched Tool Calls', cross_tool_output_pointers: 'Cross Tool Output Pointers'};
+  const entries = [
+    {id: '2', type: 'plugin_applied', timestamp: 2, plugin: 'cross_tool_output_pointers', payload: {point: 'tool_output', handler: 'cross_tool_output_pointers.shrink'}},
+    {id: '1', type: 'plugin_applied', timestamp: 1, plugin: 'batched_tool_calls', payload: {point: 'llm_egress', handler: 'batched_tool_calls.add_calling_rules'}},
+  ];
+  const ui = await open({
+    routes: [agentsRoute(), stateRoute(), logsRoute({entries, next_before: null, plugins: ['batched_tool_calls', 'cross_tool_output_pointers'], display_names: names})],
+    location: '?view=Logs',
+  });
+  const html = ui.content();
+  assert.match(html, /<td title="Cross Tool Output Pointers">Cross Tool Output Pointers<\/td>/);
+  assert.match(html, /<td title="Batched Tool Calls">Batched Tool Calls<\/td>/);
+  assert.match(html, /<option value="batched_tool_calls">Batched Tool Calls<\/option><option value="cross_tool_output_pointers">Cross Tool Output Pointers<\/option>/);
+  ui.node('plugins-content').handlers.change({target: {id: 'log-plugin', value: 'cross_tool_output_pointers'}});
+  await settle();
+  assert.match(ui.server.calls.filter(call => /\/logs\?/.test(call.url)).at(-1).url, /plugin=cross_tool_output_pointers/);
+});
+
 test('turning a plugin on sends its reference, its options and the scope, then shows the new state', async () => {
   let on = false;
   const routes = [
@@ -222,9 +252,9 @@ test('the log view is a table with one row per entry, filters by plugin and page
   });
   let html = ui.content();
   assert.deepEqual([...html.matchAll(/<th scope="col">([^<]+)<\/th>/g)].map(match => match[1]),
-    ['Time', 'Plugin', 'Action', 'Inject location', 'Event', 'Time taken']);
+    ['Time', 'Plugin', 'Action', 'Inject location', 'Event', 'Effect', 'Time taken']);
   assert.match(html, /<tr class="log-row error" data-log-row="3">/);
-  assert.match(html, /<td title="shrink">shrink<\/td><td title="tool_output">tool_output<\/td><td title="plugin_applied">plugin_applied<\/td><td title="3.8 ms">3.8 ms<\/td>/);
+  assert.match(html, /<td title="shrink">shrink<\/td><td title="tool_output">tool_output<\/td><td title="plugin_applied">plugin_applied<\/td><td title="—">—<\/td><td title="3.8 ms">3.8 ms<\/td>/);
   assert.match(html, /<td title="on_request">on_request<\/td>/);
   assert.doesNotMatch(html, /class="log-detail"/);
   assert.match(html, /id="log-older"/);
@@ -238,6 +268,19 @@ test('the log view is a table with one row per entry, filters by plugin and page
   const filtered = ui.server.calls.filter(call => /\/logs\?/.test(call.url)).at(-1);
   assert.match(filtered.url, /plugin=beta/);
   assert.match(ui.page.location.href, /plugin=beta/);
+});
+
+test('the effect column names the tools a response called and the lines a context edit added and removed', async () => {
+  const entries = [
+    {id: '3', type: 'plugin_applied', timestamp: 3, plugin: 'batched_tool_calls', payload: {point: 'llm_ingress', handler: 'batched_tool_calls.record_tool_calls', details: {tools: ['Read', 'Grep'], tool_call_count: 2, batched: true}}},
+    {id: '2', type: 'plugin_applied', timestamp: 2, plugin: 'batched_tool_calls', payload: {point: 'llm_ingress', handler: 'batched_tool_calls.record_tool_calls', details: {tools: ['Bash'], tool_call_count: 1, batched: false}}},
+    {id: '1', type: 'plugin_applied', timestamp: 1, plugin: 'beta', diffs: [{added: 2, removed: 17, unchanged: false, hunks: []}], payload: {point: 'tool_output', handler: 'beta.shrink', patch_count: 1}},
+  ];
+  const ui = await open({routes: [agentsRoute(), stateRoute(), logsRoute({entries, next_before: null, plugins: ['batched_tool_calls', 'beta']})], location: '?view=Logs'});
+  const html = ui.content();
+  assert.match(html, /<td title="2 calls, batched: Read, Grep">2 calls, batched: Read, Grep<\/td>/);
+  assert.match(html, /<td title="1 call, not batched: Bash">1 call, not batched: Bash<\/td>/);
+  assert.match(html, /<td title="\+2 -17 lines"><b class="added">\+2<\/b> <b class="removed">-17<\/b> lines<\/td>/);
 });
 
 test('a row opens to its details and diffs and closes again when it is clicked again', async () => {
@@ -395,6 +438,58 @@ test('a refused or failing refresh leaves the log as it was and tries again on t
   later.entries = [logRow('3')];
   await ui.tick();
   assert.deepEqual(shownLogIds(ui.content()), ['3', '2']);
+});
+
+const idsUrl = url => /[?&]ids=/.test(url);
+const waitingDiff = {unavailable: 'the blocks of this patch are not in the data log', pending: true};
+
+// A route that answers a read of rows by id with `rows.current` at that moment.
+const rowsByIdRoute = rows => ({method: 'GET', match: idsUrl, answer: () => ({
+  status: 200, data: {entries: rows.current, next_before: null, plugins: ['alpha', 'beta']},
+})});
+
+test('a row whose diff waits for blocks is read again until the blocks are there, and an open row stays open', async () => {
+  const waiting = logRow('2', {diffs: [waitingDiff]});
+  const rows = {current: [waiting]};
+  const ui = await open({routes: [agentsRoute(), stateRoute(), rowsByIdRoute(rows), growingLog([waiting, logRow('1')], {entries: []})], location: '?view=Logs'});
+  await openRow(ui, '2');
+  assert.doesNotMatch(ui.content(), /<b class="added">/);
+  await ui.tick();
+  assert.match(ui.server.calls.filter(call => idsUrl(call.url)).at(-1).url, /ids=2$/);
+  assert.doesNotMatch(ui.content(), /<b class="added">/);
+  rows.current = [logRow('2', {diffs: [diffOf()]})];
+  await ui.tick();
+  assert.match(ui.content(), /<td title="\+1 -1 lines"><b class="added">\+1<\/b> <b class="removed">-1<\/b> lines<\/td>/);
+  assert.match(ui.content(), /class="diff-head"/);
+  assert.doesNotMatch(ui.content(), /not in the data log/);
+  assert.match(ui.content(), /data-log-row="2"><td[^>]*><button class="log-toggle" aria-expanded="true"/);
+  const asked = ui.server.calls.filter(call => idsUrl(call.url)).length;
+  await ui.tick();
+  assert.equal(ui.server.calls.filter(call => idsUrl(call.url)).length, asked);
+});
+
+test('rows with nothing pending cause no read by id', async () => {
+  const ui = await open({routes: [agentsRoute(), stateRoute(), growingLog([logRow('2', {diffs: [diffOf()]}), logRow('1')], {entries: []})], location: '?view=Logs'});
+  await ui.tick();
+  await ui.tick();
+  assert.equal(ui.server.calls.some(call => idsUrl(call.url)), false);
+});
+
+test('only the rows that wait are read again, and a failed read leaves the log as it was', async () => {
+  const failing = {method: 'GET', match: idsUrl, answer: () => ({status: 500, data: {error: 'broken'}})};
+  const ui = await open({routes: [agentsRoute(), stateRoute(), failing, growingLog([logRow('3', {diffs: [waitingDiff]}), logRow('2', {diffs: [diffOf()]}), logRow('1', {diffs: [waitingDiff]})], {entries: []})], location: '?view=Logs'});
+  const before = ui.content();
+  await ui.tick();
+  assert.match(ui.server.calls.filter(call => idsUrl(call.url)).at(-1).url, /ids=3%2C1$/);
+  assert.equal(ui.content(), before);
+});
+
+test('a row whose blocks never arrive is read again only a bounded number of times', async () => {
+  const waiting = logRow('2', {diffs: [waitingDiff]});
+  const rows = {current: [waiting]};
+  const ui = await open({routes: [agentsRoute(), stateRoute(), rowsByIdRoute(rows), growingLog([waiting], {entries: []})], location: '?view=Logs'});
+  for (let round = 0; round < 450; round += 1) await ui.tick();
+  assert.equal(ui.server.calls.filter(call => idsUrl(call.url)).length, 400);
 });
 
 test('the plugin filter applies to the rounds that ask for new rows', async () => {

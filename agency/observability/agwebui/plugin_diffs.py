@@ -176,7 +176,9 @@ def lines_diff(old_lines: "list[str]", new_lines: "list[str]") -> dict:
 
 def patch_diffs(connection: sqlite3.Connection, patches: "list") -> "list[dict]":
     """One diff per patch, in order. A patch whose blocks are not in the data log, or that is not
-    a patch at all, gets an ``unavailable`` reason instead of hunks."""
+    a patch at all, gets an ``unavailable`` reason instead of hunks. A patch whose blocks are not
+    in the data log yet also has ``pending`` set, because the blocks are stored when the model
+    response that used them ends, after the row that lists the patch is written."""
     wanted: "list[str]" = []
     for patch in patches:
         if isinstance(patch, dict):
@@ -196,7 +198,9 @@ def patch_diffs(connection: sqlite3.Connection, patches: "list") -> "list[dict]"
             blocks.get(str(item)) for item in patch.get("replacement_block_hashes") or []
         ]
         if original is None or any(item is None for item in replacements):
-            diffs.append({"unavailable": "the blocks of this patch are not in the data log"})
+            diffs.append(
+                {"unavailable": "the blocks of this patch are not in the data log", "pending": True}
+            )
             continue
         new_lines = [line for item in replacements for line in block_text(item).split("\n")]
         diff = lines_diff(block_text(original).split("\n"), new_lines)

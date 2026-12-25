@@ -650,6 +650,23 @@ def test_ingress_returns_the_same_object_when_no_hook_changed_anything():
     assert runtime().apply_llm_ingress(original) is original
 
 
+def test_an_ingress_hook_that_only_reports_is_logged_and_the_response_is_left_as_it_was():
+    class Reporter(Plugin):
+        name = "reporter"
+
+        @llm_ingress()
+        def count(self, context):
+            context.report["blocks"] = len(context.blocks)
+
+    logger = FakeLogger()
+    original = response()
+    rt = runtime(Reporter(), data_logger=logger)
+    assert rt.apply_llm_ingress(original) is original
+    (row,) = logger.of("plugin_applied")
+    assert row["plugin"] == "reporter" and row["point"] == "llm_ingress"
+    assert row["details"]["blocks"] == 2 and row["patch_count"] == 0
+
+
 def test_a_direct_edit_of_the_message_counts_as_a_change():
     class Direct(Plugin):
         name = "direct"

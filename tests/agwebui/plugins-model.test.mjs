@@ -3,8 +3,8 @@ import {test} from 'node:test';
 import {loadModule} from './module-loader.mjs';
 const {
   LOG_COLUMNS, addBody, agentOption, canControl, controlServerNotice, formatClock, formatDuration,
-  formatTimestamp, logAction, logCells, logDetails, logDiffs, logInjectLocation, optionHint,
-  parseOptions, pluginRows, removeBody, whereOn,
+  formatTimestamp, logAction, logCells, logDetails, logDiffs, logEffect, logEffectSegments, logInjectLocation, optionHint,
+  parseOptions, pendingLogIds, pluginLabel, pluginRows, removeBody, whereOn,
 } = await loadModule('plugins-model.js');
 
 const available = (name, extra = {}) => ({
@@ -46,6 +46,16 @@ test('rows list every available plugin with its state and add the instances noth
   assert.deepEqual(pluginRows(null), []);
 });
 
+test('a row shows the public name its plugin gives, else the registered name, and an unexplained instance shows its own name', () => {
+  const rows = pluginRows(agentState({
+    available: [available('alpha', {display_name: 'Alpha Plugin'}), available('beta')],
+    active: ['mystery'],
+  }));
+  assert.deepEqual(rows.map(row => [row.name, row.displayName]), [
+    ['alpha', 'Alpha Plugin'], ['beta', 'beta'], ['mystery', 'mystery'],
+  ]);
+});
+
 test('where a plugin is on is said in words', () => {
   assert.match(whereOn({inRun: true, inConfiguration: true}), /running run and in the agent configuration/);
   assert.match(whereOn({inRun: true, inConfiguration: false}), /running run only/);
@@ -79,8 +89,8 @@ test('option hints say the type, the default and the description', () => {
   assert.match(optionHint({...base, has_default: false, default: null}), /default required/);
 });
 
-test('the log table has the six columns in the order a reader scans a row', () => {
-  assert.deepEqual(LOG_COLUMNS, ['Time', 'Plugin', 'Action', 'Inject location', 'Event', 'Time taken']);
+test('the log table has the seven columns in the order a reader scans a row', () => {
+  assert.deepEqual(LOG_COLUMNS, ['Time', 'Plugin', 'Action', 'Inject location', 'Event', 'Effect', 'Time taken']);
 });
 
 test('an applied row names its handler, its hook point, its event and how long it took', () => {
@@ -93,16 +103,60 @@ test('an applied row names its handler, its hook point, its event and how long i
   const cells = logCells(applied);
   assert.equal(cells.length, LOG_COLUMNS.length);
   assert.match(cells[0], /^\d\d:\d\d:\d\d\.\d{3}$/);
-  assert.deepEqual(cells.slice(1), ['batched_tool_calls', 'add_calling_rules', 'llm_egress', 'plugin_applied', '1.9 ms']);
+  assert.deepEqual(cells.slice(1), ['batched_tool_calls', 'add_calling_rules', 'llm_egress', 'plugin_applied', '—', '1.9 ms']);
+});
+
+test('the plugin column shows the public name of the plugin type when the server gave one', () => {
+  const row = {type: 'plugin_applied', plugin: 'batched_tool_calls', payload: {handler: 'add_calling_rules'}};
+  const names = {batched_tool_calls: 'Batched Tool Calls'};
+  assert.equal(logCells(row, names)[1], 'Batched Tool Calls');
+  assert.equal(logCells(row, {})[1], 'batched_tool_calls');
+  assert.equal(logCells(row)[1], 'batched_tool_calls');
+  assert.equal(logCells({type: 'plugin_applied'}, names)[1], '—');
+  assert.equal(pluginLabel('custom_instance', names), 'custom_instance');
+  assert.equal(pluginLabel('batched_tool_calls', names), 'Batched Tool Calls');
+  assert.equal(pluginLabel('batched_tool_calls', undefined), 'batched_tool_calls');
 });
 
 test('an error row names the handler that failed and a row about the plugin set runs no handler', () => {
   const failed = {type: 'plugin_error', plugin: 'alpha', payload: {plugin: 'alpha.on_request', point: 'llm_egress', error: 'boom'}};
-  assert.deepEqual(logCells(failed).slice(1), ['alpha', 'on_request', 'llm_egress', 'plugin_error', '—']);
+  assert.deepEqual(logCells(failed).slice(1), ['alpha', 'on_request', 'llm_egress', 'plugin_error', '—', '—']);
   const added = {type: 'plugin_added', plugin: 'alpha', payload: {plugin: 'alpha', plugin_type: 'T', position: 1}};
-  assert.deepEqual(logCells(added).slice(1), ['alpha', '—', '—', 'plugin_added', '—']);
+  assert.deepEqual(logCells(added).slice(1), ['alpha', '—', '—', 'plugin_added', '—', '—']);
   assert.equal(logCells({type: 'plugin_applied'})[1], '—');
   assert.equal(logAction({type: 'plugin_applied', payload: {handler: 'bare'}}), 'bare');
+});
+
+test('the effect of a row says which tools a response called and whether they were batched', () => {
+  const calls = tools => ({type: 'plugin_applied', payload: {details: {tools, tool_call_count: tools.length, batched: tools.length > 1}}});
+  assert.equal(logEffect(calls(['Read', 'Grep', 'Read'])), '3 calls, batched: Read, Grep, Read');
+  assert.equal(logEffect(calls(['Bash'])), '1 call, not batched: Bash');
+  assert.equal(logCells(calls(['Bash']))[5], '1 call, not batched: Bash');
+});
+
+test('the effect of a context edit is the lines it added and removed, summed over its diffs', () => {
+  const diff = (added, removed, extra = {}) => ({added, removed, unchanged: false, hunks: [], ...extra});
+  assert.equal(logEffect({type: 'plugin_applied', diffs: [diff(2, 17)], payload: {patch_count: 1}}), '+2 -17 lines');
+  assert.equal(logEffect({type: 'plugin_applied', diffs: [diff(2, 17), diff(1, 4)], payload: {patch_count: 2}}), '+3 -21 lines');
+  assert.equal(logEffect({type: 'plugin_applied', diffs: [diff(3, 0)], payload: {patch_count: 1}}), '+3 -0 lines');
+  assert.equal(logEffect({type: 'plugin_applied', diffs: [diff(0, 0, {unchanged: true})], payload: {patch_count: 1}}), '+0 -0 lines');
+  assert.equal(logEffect({type: 'plugin_applied', diffs: [diff(2, 17), {unavailable: 'blocks missing'}], payload: {patch_count: 2}}), '+2 -17 lines');
+  assert.equal(logEffect({type: 'plugin_applied', diffs: [diff(2, 17)], payload: {patch_count: 25}}), '+2 -17 lines (first 1 of 25 patches)');
+});
+
+test('the added and removed line counts of a context edit are marked so the page can draw them green and red', () => {
+  const entry = {type: 'plugin_applied', diffs: [{added: 2, removed: 17, unchanged: false, hunks: []}], payload: {patch_count: 1}};
+  assert.deepEqual(logEffectSegments(entry), [
+    {text: '+2', kind: 'added'}, {text: ' '}, {text: '-17', kind: 'removed'}, {text: ' lines'},
+  ]);
+  const calls = {type: 'plugin_applied', payload: {details: {tools: ['Bash'], batched: false}}};
+  assert.ok(logEffectSegments(calls).every(part => part.kind === undefined));
+});
+
+test('a row with neither tool calls nor diffs has no effect to show', () => {
+  assert.equal(logEffect({type: 'plugin_added', payload: {plugin_type: 'T'}}), '—');
+  assert.equal(logEffect({type: 'plugin_applied', diffs: [{unavailable: 'x'}], payload: {}}), '—');
+  assert.equal(logEffect({type: 'plugin_applied'}), '—');
 });
 
 test('durations are in milliseconds below one second and in seconds from there', () => {
@@ -121,6 +175,14 @@ test('details are read only when the row carries them and diffs only when the se
   assert.deepEqual(logDiffs({diffs: [{added: 1}]}), [{added: 1}]);
   assert.deepEqual(logDiffs({}), []);
   assert.deepEqual(logDiffs({diffs: 'no'}), []);
+});
+
+test('the rows whose diffs wait for blocks are the rows with a pending diff', () => {
+  const waiting = {id: '3', diffs: [{added: 1, removed: 0}, {unavailable: 'x', pending: true}]};
+  const missing = {id: '2', diffs: [{unavailable: 'the patch record is not readable'}]};
+  const done = {id: '1', diffs: [{added: 1, removed: 1}]};
+  assert.deepEqual(pendingLogIds([waiting, missing, done, {id: '0'}]), ['3']);
+  assert.deepEqual(pendingLogIds([]), []);
 });
 
 test('times and agents are shown plainly', () => {

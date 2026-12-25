@@ -714,6 +714,8 @@ class PluginRuntime:
                 changed = True
                 _renumber(delivered)
                 self._record_applied(hook, context, started, call_label=call_label)
+            elif context.report:
+                self._record_applied(hook, context, started, call_label=call_label)
         for block in delivered.get("blocks") or []:
             if block.get("type") != "tool_use":
                 continue

@@ -171,6 +171,20 @@ def test_blocks_missing_from_the_data_log_and_unreadable_patches_say_so(connecti
     assert all("unavailable" in diff and "hunks" not in diff for diff in diffs)
 
 
+def test_only_a_patch_whose_blocks_are_not_stored_yet_is_pending(connection):
+    store(connection, "present", {"role": "user", "type": "text", "text": "x"})
+    waiting, unreadable, removal = patch_diffs(
+        connection,
+        [
+            {"original_block_hash": "present", "replacement_block_hashes": ["absent"]},
+            "not a patch",
+            {"original_block_hash": "absent", "replacement_block_hashes": []},
+        ],
+    )
+    assert waiting["pending"] is True and removal["pending"] is True
+    assert "pending" not in unreadable
+
+
 def test_a_data_log_without_the_block_table_gives_unavailable_diffs():
     bare = sqlite3.connect(":memory:")
     try:

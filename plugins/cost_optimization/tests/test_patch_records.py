@@ -11,11 +11,13 @@ from plugins.cost_optimization.tests.test_stack import (
 )
 
 
-def applied_by(server, plugin):
+def applied_by(server, plugin, handler=None):
     return [
         payload
         for kind, payload, _label in server._data_logger.events
-        if kind == "plugin_applied" and payload["plugin"] == plugin
+        if kind == "plugin_applied"
+        and payload["plugin"] == plugin
+        and (handler is None or payload["handler"] == f"{plugin}.{handler}")
     ]
 
 
@@ -32,7 +34,7 @@ def finished_session(*, length=24):
 def test_every_listed_patch_names_blocks_the_message_store_holds():
     server = finished_session()
     lookup = server.message_store.message_block_lookup
-    for plugin in ("batched_tool_calls", "tool_output_compaction"):
+    for plugin in ("batched_tool_calls", "cross_tool_output_pointers"):
         events = applied_by(server, plugin)
         assert events, plugin
         assert sum(event["patch_count"] for event in events) >= 1, plugin
@@ -45,7 +47,7 @@ def test_every_listed_patch_names_blocks_the_message_store_holds():
 
 def test_batched_tool_calls_lists_the_one_patch_that_adds_the_rules_after_the_task_block():
     server = finished_session()
-    (event,) = applied_by(server, "batched_tool_calls")
+    (event,) = applied_by(server, "batched_tool_calls", "add_calling_rules")
     (patch,) = event["patches"]
     original, rules = patch["original_block_hash"], patch["replacement_block_hashes"]
     assert event["patch_count"] == 1 and event["identity_patch_count"] == 0
@@ -54,9 +56,9 @@ def test_batched_tool_calls_lists_the_one_patch_that_adds_the_rules_after_the_ta
     assert event["details"]["message_index"] >= 0
 
 
-def test_tool_output_compaction_lists_a_shorter_text_for_the_result_it_compacted():
+def test_cross_tool_output_pointers_lists_a_shorter_text_for_the_result_it_compacted():
     server = finished_session()
-    events = applied_by(server, "tool_output_compaction")
+    events = applied_by(server, "cross_tool_output_pointers")
     assert len(events) >= 2
     for event in events:
         (patch,) = event["patches"]

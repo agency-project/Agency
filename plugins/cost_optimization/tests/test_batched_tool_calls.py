@@ -12,9 +12,12 @@ from plugins.cost_optimization.plugin_batched_tool_calls import (
     BatchedToolCallsOptions,
 )
 from tests.engine.host_servers_tests.test_llm_handler_unusable_responses import (
+    GOOD_TEXT,
     GOOD_TOOL,
+    end,
     run_stream,
     server_with,
+    tool,
 )
 from tests.plugin_infra.test_wiring import RecordingBackend
 from tests.product_space import EXTERNAL_HARNESSES
@@ -33,9 +36,9 @@ VERBATIM_RULES = (
 TASK = "Fix the failing test in the repository."
 
 
-def make_server(plugin=None, harness="claude_code"):
+def make_server(plugin=None, harness="claude_code", script=GOOD_TOOL):
     server, _ = server_with([[]])
-    backend = RecordingBackend([GOOD_TOOL])
+    backend = RecordingBackend([script])
     server._backend = backend
     runtime = PluginRuntime(
         [plugin or BatchedToolCalls()],
@@ -50,6 +53,23 @@ def make_server(plugin=None, harness="claude_code"):
 
 def text_block(text):
     return {"type": "text", "text": text}
+
+
+def rows_of(server, handler):
+    """The plugin_applied rows of the plugin's handler *handler*, oldest first."""
+    return [
+        payload
+        for kind, payload, _label in server._data_logger.events
+        if kind == "plugin_applied" and payload["handler"] == f"batched_tool_calls.{handler}"
+    ]
+
+
+def several_calls(*names):
+    calls = [
+        tool('{"x": 1}', call_id=f"call_{number}", name=name, index=number)
+        for number, name in enumerate(names)
+    ]
+    return [*calls, *end("tool_calls", {"prompt_tokens": 9, "completion_tokens": 3})]
 
 
 def first_request(task=TASK):
@@ -154,7 +174,7 @@ def test_a_request_with_no_user_message_is_left_alone():
     server.dispatch({"messages": [{"role": "system", "blocks": [text_block("only system")]}]})
     assert [texts(message) for message in sent_messages(backend)] == [["only system"]]
     assert server.message_store.message_patch_lookup == {}
-    assert runtime.state.event_count("plugin_applied") == 0
+    assert rows_of(server, "add_calling_rules") == []
 
 
 # -- over a run -------------------------------------------------------------------------------
@@ -205,16 +225,71 @@ def test_a_cli_that_adds_a_block_to_its_first_message_later_still_gets_the_rules
     assert sent[0] == TASK and "<system-reminder>added later</system-reminder>" in sent
 
 
-def test_the_plugin_is_logged_once_when_it_changed_something_and_not_again():
+def test_the_rules_are_logged_once_when_they_were_added_and_not_again():
     server, _backend, runtime = make_server()
     server.dispatch({"messages": first_request()})
     server.dispatch({"messages": later_request()})
-    applied = [
-        payload for kind, payload, _label in server._data_logger.events if kind == "plugin_applied"
-    ]
+    applied = rows_of(server, "add_calling_rules")
     assert len(applied) == 1
     assert applied[0]["plugin"] == "batched_tool_calls"
     assert applied[0]["details"]["message_index"] == 1
+
+
+# -- the tool calls the model made -------------------------------------------------------------
+
+
+def test_a_response_with_several_tool_calls_is_logged_as_batched_with_the_names_in_call_order():
+    server, _backend, _runtime = make_server(script=several_calls("Read", "Grep", "Read"))
+    server.dispatch({"messages": first_request()})
+    (row,) = rows_of(server, "record_tool_calls")
+    assert row["point"] == "llm_ingress"
+    assert row["details"]["tools"] == ["Read", "Grep", "Read"]
+    assert row["details"]["tool_call_count"] == 3
+    assert row["details"]["batched"] is True
+    assert row["patch_count"] == 0
+
+
+def test_a_response_with_one_tool_call_is_logged_as_not_batched():
+    server, _backend, _runtime = make_server(script=several_calls("Bash"))
+    server.dispatch({"messages": first_request()})
+    (row,) = rows_of(server, "record_tool_calls")
+    assert row["details"]["tools"] == ["Bash"]
+    assert row["details"]["tool_call_count"] == 1
+    assert row["details"]["batched"] is False
+
+
+def test_every_response_that_calls_tools_is_logged_in_its_turn():
+    server, _backend, _runtime = make_server(script=several_calls("Read", "Grep"))
+    server.dispatch({"messages": first_request()})
+    server.dispatch({"messages": later_request()})
+    assert [row["details"]["batched"] for row in rows_of(server, "record_tool_calls")] == [
+        True,
+        True,
+    ]
+
+
+def test_a_response_with_no_tool_call_is_not_logged():
+    server, _backend, _runtime = make_server(script=GOOD_TEXT)
+    server.dispatch({"messages": first_request()})
+    assert rows_of(server, "record_tool_calls") == []
+
+
+def test_logging_the_tool_calls_leaves_the_response_the_model_gave_unchanged():
+    script = several_calls("Read", "Grep")
+    with_plugin, _backend, _runtime = make_server(script=script)
+    without_plugin, _backend, runtime = make_server(script=script)
+    runtime.remove_plugin("batched_tool_calls")
+    delivered = with_plugin.dispatch({"messages": first_request()})["message"]["blocks"]
+    original = without_plugin.dispatch({"messages": first_request()})["message"]["blocks"]
+    for block in (*delivered, *original):
+        block.pop("ttft_ms", None)
+    assert delivered == original
+
+
+def test_a_request_agency_makes_itself_is_not_logged_as_tool_calls():
+    server, _backend, _runtime = make_server(script=several_calls("Read", "Grep"))
+    server.dispatch_internal(with_tool_schema(first_request()), [], kind="plugin_summary")
+    assert rows_of(server, "record_tool_calls") == []
 
 
 def test_a_streamed_request_is_patched_the_same_way():
