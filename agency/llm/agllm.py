@@ -550,10 +550,6 @@ class agllm:
         shape a single content string can carry without loss."""
         return all(b.get("type") == "text" and set(b) <= {"type", "index", "text"} for b in blocks)
 
-    def _recall_tool_call_extra(self, call_id: str):
-        """The provider extras this backend saw on tool call *call_id*, for a
-        harness that sent the call back without them; None if it kept none."""
-
     def build_kwargs(self, messages: list[dict], openai_tools: "list | None" = None) -> dict:
 
         _OPENAI_GEN_PARAMS = {
@@ -649,12 +645,6 @@ class agllm:
                         wire_call["extra_content"] = {
                             "google": {"thought_signature": _gemini_wire_signature(b["signature"])}
                         }
-                    if "extra_content" not in wire_call:
-                        # A harness that rebuilt the conversation dropped the
-                        # call's extras; restore what the backend saw for this id.
-                        extra = self._recall_tool_call_extra(b["id"])
-                        if extra:
-                            wire_call["extra_content"] = extra
                     tool_calls.append(wire_call)
                 # Chat Completions permits null assistant content only when
                 # the same message carries a tool call. Responses-style

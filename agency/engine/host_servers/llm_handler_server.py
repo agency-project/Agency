@@ -1278,6 +1278,21 @@ class LlmHandlerServer:
             return
         replace_envelope_headers(messages, {**envelope["headers"], **headers})
 
+    def _restore_tool_call_extras(self, messages: "list[dict]") -> None:
+        """Put a tool call's ``extra_content`` back when the harness left it out.
+
+        OpenCode and Antigravity rebuild the conversation and send earlier tool
+        calls back without it, and Gemini rejects a request whose function
+        calls lost their thought signature. The recorded response still has it,
+        in this skill run and in later ones."""
+        extras = self._message_store.tool_call_extras()
+        if not extras:
+            return
+        for message in messages:
+            for block in message.get("blocks") or []:
+                if block.get("type") == "tool_use" and block.get("id") in extras:
+                    block.setdefault("extra_content", extras[block["id"]])
+
     # ------------------------------------------------------------------
     # Message hashing and the persistent message_patch_lookup (llm/message_store.py)
     # ------------------------------------------------------------------
@@ -1296,11 +1311,12 @@ class LlmHandlerServer:
             patched_messages = self._message_store.materialize(
                 harness_message_hashes, applied_patch_keys
             )
-            # Affinity injection on the patched copy, after the harness-side
-            # hashing: the headers are agency's addition, not the harness's
-            # emission, so the harness's recorded messages stay exactly what
-            # it sent and the patched hashes match what the backend sees.
+            # Agency's own additions go on the patched copy, after the
+            # harness-side hashing: they are not the harness's emission, so
+            # its recorded messages stay exactly what it sent and the patched
+            # hashes match what the backend sees.
             self._inject_session_affinity_messages(patched_messages)
+            self._restore_tool_call_extras(patched_messages)
             patched_message_hashes = self._message_store.add_messages(patched_messages)
         prepared["messages"] = patched_messages
         with self._call_messages_lock:

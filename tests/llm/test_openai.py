@@ -381,55 +381,6 @@ class TestToolCallFieldsBeyondTheBlockSlotsAreKept:
         assert sent["extra_content"] == _SIGNATURE_FIELDS
 
 
-class TestToolCallExtrasSurviveAHarnessThatDropsThem:
-    """OpenCode and Antigravity rebuild the conversation in plain Chat
-    Completions form and send earlier tool calls back without extra_content;
-    Gemini then 400s on the missing thought signature. The backend restores
-    the extras it saw for that tool call id."""
-
-    def _sent_back_bare(self, backend, call_id):
-        tool_use = {
-            "type": "tool_use",
-            "index": 0,
-            "id": call_id,
-            "name": "write_file",
-            "arguments": "{}",
-        }
-        kwargs = backend.build_kwargs([{"role": "assistant", "blocks": [tool_use]}])
-        (sent,) = kwargs["messages"][0]["tool_calls"]
-        return sent
-
-    def test_restored_after_a_whole_response(self):
-        function = _ev(name="write_file", arguments="{}")
-        tool_call = _ev(id="call_whole", function=function, extra_content=_SIGNATURE_FIELDS)
-        raw = _ev(
-            usage=None,
-            choices=[
-                _ev(
-                    message=_SdkObj(content=None, tool_calls=[tool_call]),
-                    finish_reason="tool_calls",
-                )
-            ],
-        )
-        backend = _OpenAICompatibleBackend(_cfg())
-        backend._format_context_backend_to_agency(raw)
-        assert self._sent_back_bare(backend, "call_whole")["extra_content"] == _SIGNATURE_FIELDS
-
-    def test_restored_after_a_stream_whose_extra_arrives_without_the_id(self):
-        first = _tool_call_chunk(index=0, id="call_stream")
-        later = _tool_call_chunk(
-            index=0, id=None, finish_reason="stop", extra_content=_SIGNATURE_FIELDS
-        )
-        backend = _OpenAICompatibleBackend(_cfg())
-        list(backend._format_stream_to_agency(iter([first, later])))
-        assert self._sent_back_bare(backend, "call_stream")["extra_content"] == _SIGNATURE_FIELDS
-
-    def test_an_unknown_id_gets_no_extra(self):
-        assert "extra_content" not in self._sent_back_bare(
-            _OpenAICompatibleBackend(_cfg()), "call_never_seen"
-        )
-
-
 class TestSignedThinking:
     def test_message_thinking_blocks_signature_lands_on_thinking_block(self):
         message = _SdkObj(
