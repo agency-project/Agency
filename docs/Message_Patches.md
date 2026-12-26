@@ -27,7 +27,10 @@ A runnable walkthrough is `examples/13_context_manipulation.py`.
   of its row in `message_block_lookup`; `.role`, `.type`, `.to_dict()` (the block
   without its role) and `.payload` (the stored row) read it back. Two `MessageBlock`s are equal
   when their hashes are. A `tool_use` block has `id`, `name` and `arguments`; a
-  `tool_result` block has `tool_call_id` and `text`. `agent.history` still returns
+  `tool_result` block has `tool_call_id` and either `text` or, for a result that is
+  not plain text (an image, say), `raw_content`: the list of parts as the harness sent
+  them. It never has both, and a replacement with both is a `ValueError`: to edit such a
+  result, replace `raw_content`, or drop it and give `text`. `agent.history` still returns
   plain message dicts; build the block to patch from one with
   `MessageBlock(message["role"], block)`.
 * `patch_history(old_block, new_blocks) -> key`
@@ -169,10 +172,8 @@ Native requests use one provider attempt; the CLI owns retries. Retry response
 headers and native response envelopes, including refusal details and context
 management edits, survive the host/daemon relay.
 
-On that native path, a tool result whose content is a string exposes `text`;
-structured content exposes `raw_content` without a duplicate text copy. Patch
-that structured value to edit it. This avoids an unchanged copy of the original
-content silently overriding the replacement.
+On that native path, a tool result whose content is a string exposes `text`, and any
+structured content, plain text parts included, exposes `raw_content`.
 
 An exchange that fails or is cancelled is recorded as one `assistant` response message
 whose single block is `{"type": "error", "error": "<Type: message>"}` or `{"type": "cancelled"}`.

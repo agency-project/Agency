@@ -15,6 +15,8 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+from ...llm.portable_content import tool_result_text
+
 ROOT = Path(__file__).resolve().parents[3]
 EPISODE_TITLES = {
     "search": "Explore the repository",
@@ -228,7 +230,10 @@ def context_blocks(raw, previous):
         for block in content:
             if not isinstance(block, dict):
                 continue
-            text = block.get("text") or block.get("content") or block.get("arguments") or ""
+            if block.get("raw_content") is not None:
+                text = tool_result_text(block)
+            else:
+                text = block.get("text") or block.get("content") or block.get("arguments") or ""
             if not isinstance(text, str):
                 text = json.dumps(text)
             if not text:

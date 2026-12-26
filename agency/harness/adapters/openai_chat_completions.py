@@ -342,7 +342,8 @@ class ChatCompletionsProtocol:
         """One agency tool_result block from a Chat Completions tool message.
 
         Multipart tool output (image parts and other structured content) is
-        kept as raw_content, rather than flattened to text alone."""
+        kept as raw_content instead of text: one copy, so an edit cannot miss
+        the other."""
         content = message.get("content")
         tool_result_block = {
             **_wire_fields_to_agency_block(
@@ -359,8 +360,8 @@ class ChatCompletionsProtocol:
             content, marker = lift_cache_marker(content)
             tool_result_block = {**marker, **tool_result_block}
             text_parts = []
-            # A part the flattened text cannot stand for -- not text, or text
-            # with fields beside it -- keeps the whole list as raw_content.
+            # A part plain text cannot stand for -- not text, or text with
+            # fields beside it -- keeps the whole list as raw_content.
             content_rides_whole = False
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "text":
@@ -370,9 +371,11 @@ class ChatCompletionsProtocol:
                     )
                 else:
                     content_rides_whole = True
-            tool_result_block["text"] = "".join(text_parts)
             if content_rides_whole:
+                del tool_result_block["text"]
                 tool_result_block["raw_content"] = content
+            else:
+                tool_result_block["text"] = "".join(text_parts)
         return tool_result_block
 
     def _format_context_harness_to_agency(

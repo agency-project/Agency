@@ -626,6 +626,23 @@ def _portable_part(part) -> "dict | None":
     return convert(part) if convert is not None else None
 
 
+def tool_result_text(block: dict) -> str:
+    """What a tool_result block says, for a reader that shows text only: every
+    part that is not text is named in its place."""
+    raw_content = block.get("raw_content")
+    if raw_content is None:
+        return block.get("text") or ""
+    shown = []
+    for part in raw_content if isinstance(raw_content, list) else [raw_content]:
+        portable = _portable_part(part)
+        if portable is not None and portable["type"] == "text":
+            shown.append(portable["text"])
+        else:
+            kind = part.get("type") if isinstance(part, dict) else None
+            shown.append(f"[{(portable or {}).get('type') or kind or 'content'}]")
+    return "\n".join(shown)
+
+
 def tool_result_parts_from_agency(
     block: dict, wire: str, *, text, image=None, document=None, other=None
 ) -> "list | None":

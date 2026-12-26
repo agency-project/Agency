@@ -194,6 +194,17 @@ def test_an_edit_and_its_id_survive_the_harness_moving_its_cache_marker(run):
     assert run.tools.revert_context_edit(id=block_id)["reverted"] == block_id
 
 
+def test_a_tool_result_that_is_not_plain_text_cannot_be_edited(run):
+    """It has no text to replace: an edit would leave its content in place."""
+    image = {"type": "image", "media_type": "image/png", "data": "AA"}
+    result = {"type": "tool_result", "tool_call_id": "c1", "raw_content": [image]}
+    run.server.dispatch(
+        {"messages": [_tool_use("c1", "shot"), {"role": "tool", "blocks": [result]}]}
+    )
+    entry = run.view.entries()[-1]
+    assert "not plain text" in run.tools.edit_context(id=entry.id, delete=True)["error"]
+
+
 def test_an_unknown_or_missing_id_is_an_error(run):
     run.server.dispatch({"messages": _history()})
     assert "no block" in run.tools.read_context_block(id="zzzzzzzz")["error"]
