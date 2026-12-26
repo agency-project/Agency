@@ -173,6 +173,12 @@ def current_dispatch_attempt() -> "dict | None":
 _WARNED_ONCE: "set[tuple]" = set()
 
 
+# Providers that take images in a Chat Completions tool message, which the
+# format itself does not allow. LiteLLM converts them for the model behind it,
+# and a model that takes no images answers with an error.
+_TOOL_RESULT_IMAGE_PROVIDERS = {"litellm"}
+
+
 def _warn_once(key: tuple, message: str) -> None:
     """A harness that keeps the offending message in its history would
     otherwise repeat the warning on every call of an agent loop; one per
@@ -685,14 +691,25 @@ class agllm:
                     ]
             elif role == "tool":
                 result_block = next((b for b in blocks if b["type"] == "tool_result"), None)
-                # Chat Completions tool messages accept text parts only: any
-                # other part is an error, never silently left out.
+                # Chat Completions tool messages accept text parts only (plus
+                # images on some providers): any other part is an error, never
+                # silently left out.
                 content = ""
                 if result_block:
-                    texts = portable_content.tool_result_parts_from_agency(
-                        result_block, "Chat Completions", text=lambda part: part["text"]
+                    parts = portable_content.tool_result_parts_from_agency(
+                        result_block,
+                        "Chat Completions",
+                        text=lambda part: {"type": "text", "text": part["text"]},
+                        image=portable_content.image_to_chatcompletions
+                        if self.agconfig.llm.provider in _TOOL_RESULT_IMAGE_PROVIDERS
+                        else None,
                     )
-                    content = result_block.get("text", "") if texts is None else "".join(texts)
+                    if parts is None:
+                        content = result_block.get("text", "")
+                    elif all(part["type"] == "text" for part in parts):
+                        content = "".join(part["text"] for part in parts)
+                    else:
+                        content = parts
                 wire_msg = {
                     "role": "tool",
                     "tool_call_id": result_block.get("tool_call_id", "") if result_block else "",

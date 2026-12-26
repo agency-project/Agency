@@ -652,6 +652,48 @@ def test_a_tool_results_image_or_document_is_sent_once_in_the_wires_own_shape(
     assert _wire_text(request).count("sunny, 18C") == 1
 
 
+def _litellm_chat_backend():
+    fields = dict(provider="litellm", base_url="http://x/v1", api_key="k", model="m")
+    return agllm.for_config(agconfig(llmconfig(**fields)))
+
+
+@pytest.mark.parametrize("source_dialect", ["A", "R", "C"])
+@pytest.mark.parametrize("suffix", ["_WIRE", "_URL_WIRE"])
+def test_litellm_takes_a_tool_results_image_over_chat_completions(source_dialect, suffix):
+    """LiteLLM is the exception to the Chat Completions row of the policy: it
+    converts the image for the model behind it."""
+    from tests.llm import corpus
+
+    shapes = getattr(corpus, f"NATIVE_IMAGE{suffix}")
+    text_type = "input_text" if source_dialect == "R" else "text"
+    raw_content = [{"type": text_type, "text": "sunny, 18C"}, shapes[source_dialect]]
+    messages = [corpus.assistant_tool_call(), corpus.tool_result_message(raw_content=raw_content)]
+    (tool_message,) = [
+        m
+        for m in _egress_request(_litellm_chat_backend(), messages)["messages"]
+        if m["role"] == "tool"
+    ]
+    assert tool_message == {
+        "role": "tool",
+        "tool_call_id": "call1",
+        "content": [{"type": "text", "text": "sunny, 18C"}, shapes["C"]],
+    }
+
+
+def test_litellm_still_refuses_what_was_not_an_image_and_sends_text_as_a_string():
+    from tests.llm import corpus
+
+    def sent(*parts):
+        result = corpus.tool_result_message(raw_content=list(parts))
+        request = _egress_request(_litellm_chat_backend(), [corpus.assistant_tool_call(), result])
+        return request["messages"][-1]["content"]
+
+    for part in (corpus.NATIVE_DOCUMENT_WIRE["A"], {"type": "hologram"}):
+        with pytest.raises(UnsupportedContentError, match="'call1'"):
+            sent(part)
+    assert sent({"type": "text", "text": "a", "extra": 1}, {"type": "text", "text": "b"}) == "ab"
+
+
 @pytest.mark.parametrize(
     "part", [{"type": "hologram", "depth_mm": 42}, {"fileData": {"fileUri": "x"}}, "a bare string"]
 )

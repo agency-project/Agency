@@ -26,7 +26,8 @@ Policy values per (family, dialect, direction):
     NATIVE        bypasses translation entirely (native request path)
     REJECTED      the request fails with an error that names the content: the
                   wire has no slot for it, and leaving it out would hide from
-                  everyone that the model never saw it
+                  everyone that the model never saw it (LiteLLM takes images
+                  in a Chat Completions tool result and is tested on its own)
 """
 
 from __future__ import annotations
