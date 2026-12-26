@@ -1187,6 +1187,100 @@ def test_a_tool_result_the_provider_cannot_carry_fails_the_call_without_a_retry(
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    "usage",
+    [
+        # Anthropic: prompt_tokens and total_tokens leave the cached part out.
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 5,
+            "total_tokens": 105,
+            "cache_read_tokens": 800,
+            "cache_write_tokens": 100,
+        },
+        # OpenAI: the cached part is inside prompt_tokens.
+        {
+            "prompt_tokens": 1000,
+            "completion_tokens": 5,
+            "total_tokens": 1005,
+            "cached_tokens": 800,
+            "cache_write_tokens": 100,
+        },
+    ],
+    ids=["anthropic", "openai"],
+)
+def test_profiled_tokens_count_the_whole_prompt_for_every_provider(usage):
+    metadata = mod._response_profile_metadata({"blocks": []}, usage, "stop")
+    assert {key: value for key, value in metadata.items() if key.endswith("_tokens")} == {
+        "input_tokens": 1000,
+        "output_tokens": 5,
+        "total_tokens": 1005,
+        "cache_read_tokens": 800,
+        "cache_write_tokens": 100,
+    }
+
+
+def test_profiled_tokens_are_unknown_when_the_provider_reports_no_usage():
+    metadata = mod._response_profile_metadata({"blocks": []}, None, "stop")
+    assert all(value is None for key, value in metadata.items() if key.endswith("_tokens"))
+
+
+_GEMINI_EXTRA = {"google": {"thought_signature": "c2lnbmVk"}}
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_tool_calls_extra_content_is_restored_from_the_recorded_response(streaming):
+    """A harness that rebuilds the conversation (OpenCode, Antigravity) sends the
+    call back bare. The next skill run is a new server with the same history."""
+    from agency.agcontext import agcontext
+
+    function = {"name": "bash", "arguments": "{}"}
+    call = {"index": 0, "id": "call_1", "function": function, "extra_content": _GEMINI_EXTRA}
+
+    def create(**kwargs):
+        if streaming:
+            chunk = _FakeChunk([_FakeChoice(delta=_FakeDelta(tool_calls=[call]))])
+            return iter([chunk, _finish("tool_calls")])
+        message = _FakeMessage(tool_calls=[call])
+        return _FakeResult([_FakeChoice(message=message, finish_reason="tool_calls")])
+
+    server, _ = _make_server(create_fn=create)
+    ask = {"role": "user", "blocks": [{"type": "text", "index": 0, "text": "go"}]}
+    if streaming:
+        handle = server.start_stream({"messages": [ask]})
+        _drain(handle)
+        handle._thread.join(timeout=2.0)
+    else:
+        server.dispatch({"messages": [ask]})
+
+    saved = json.loads(json.dumps(agcontext(message_store=server.message_store).message_state()))
+    sent = []
+
+    def answer(**kwargs):
+        sent.append(kwargs)
+        return _FakeResult(
+            [_FakeChoice(message=_FakeMessage(content="done"), finish_reason="stop")]
+        )
+
+    later, _ = _make_server(create_fn=answer)
+    later._message_store = agcontext(**agcontext.message_state_fields(saved)).message_store
+    bare = {"type": "tool_use", "index": 0, "name": "bash", "arguments": "{}"}
+    calls = [{**bare, "id": "call_1"}, {**bare, "index": 1, "id": "call_unknown"}]
+    result = {"type": "tool_result", "tool_call_id": "call_1", "text": "ok"}
+    later.dispatch(
+        {
+            "messages": [
+                ask,
+                {"role": "assistant", "blocks": calls},
+                {"role": "tool", "blocks": [result]},
+            ]
+        }
+    )
+    known, unknown = sent[0]["messages"][1]["tool_calls"]
+    assert known["extra_content"] == _GEMINI_EXTRA
+    assert "extra_content" not in unknown
+
+
 def test_native_stream_interruption_is_returned_without_host_regeneration():
     calls = []
 

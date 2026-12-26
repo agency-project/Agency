@@ -83,13 +83,18 @@ class _AnthropicModelInfo:
 # /v1/models endpoint; where the first-party Models API lists a model, the
 # value here is its max_input_tokens. The restriction fields were verified
 # against the live API on 2026-09-29 (Mythos entries: Anthropic's docs, same
-# surface as their Fable counterparts). Update when new models ship.
+# surface as their Fable counterparts; Fable 5.2 and the 5.6 models: Anthropic's
+# docs, 2026-12-25). Update when new models ship.
 _ANTHROPIC_MODELS: "dict[str, _AnthropicModelInfo]" = {
+    "claude-fable-5-2": _AnthropicModelInfo(1_000_000, False, "none", _EFFORT_ALL, True, True),
     "claude-fable-5-1": _AnthropicModelInfo(1_000_000, False, "none", _EFFORT_ALL, True, True),
     "claude-mythos-5-1": _AnthropicModelInfo(1_000_000, False, "none", _EFFORT_ALL, True),
     "claude-fable-5": _AnthropicModelInfo(1_000_000, True, "none", _EFFORT_ALL, True),
     "claude-mythos-5": _AnthropicModelInfo(1_000_000, True, "none", _EFFORT_ALL, True),
     "claude-mythos-preview": _AnthropicModelInfo(1_000_000),
+    "claude-opus-5-6": _AnthropicModelInfo(
+        1_000_000, False, "none", _EFFORT_ALL, preserved_thinking=True
+    ),
     "claude-opus-5-5": _AnthropicModelInfo(1_000_000, False, "none", _EFFORT_ALL, True, True),
     "claude-opus-5": _AnthropicModelInfo(1_000_000, True, "none", _EFFORT_ALL, True),
     "claude-opus-4-8": _AnthropicModelInfo(1_000_000, True, "none", _EFFORT_ALL, True),
@@ -98,6 +103,9 @@ _ANTHROPIC_MODELS: "dict[str, _AnthropicModelInfo]" = {
     "claude-opus-4-5": _AnthropicModelInfo(200_000, True, "exclusive", _EFFORT_BASIC, False),
     "claude-opus-4-1": _AnthropicModelInfo(1_000_000),
     "claude-opus-4-0": _AnthropicModelInfo(1_000_000),
+    "claude-sonnet-5-6": _AnthropicModelInfo(
+        1_000_000, False, "none", _EFFORT_ALL, preserved_thinking=True
+    ),
     "claude-sonnet-5-5": _AnthropicModelInfo(1_000_000, False, "none", _EFFORT_ALL, True, True),
     "claude-sonnet-5": _AnthropicModelInfo(1_000_000, True, "none", _EFFORT_ALL, True),
     "claude-sonnet-4-6": _AnthropicModelInfo(1_000_000, True, "exclusive", _EFFORT_NO_XHIGH, False),

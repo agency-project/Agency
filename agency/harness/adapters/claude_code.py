@@ -964,6 +964,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         argv_extra: "list[str]" = []
         env.update(
             ANTHROPIC_AUTH_TOKEN=runtime.token,
+            CLAUDE_CODE_ATTRIBUTION_HEADER="0",  # see prepare_pty
             CLAUDE_CODE_USE_BEDROCK="0",
             CLAUDE_CODE_USE_VERTEX="0",
         )
@@ -1053,6 +1054,12 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 "AGENCY_CLAUDE_STATE": str(config_home),
                 "ANTHROPIC_BASE_URL": runtime.harness_base_url,
                 "ANTHROPIC_AUTH_TOKEN": runtime.token,
+                # No x-anthropic-billing-header block at the start of the system
+                # prompt: it differs per conversation, every provider but
+                # Anthropic reads it as prompt text, and Anthropic removes it
+                # only when it arrives unchanged, which a translated system
+                # prompt does not.
+                "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
                 "AGPOLICY_BASE_URL": runtime.harness_base_url,
                 "AGPOLICY_TOKEN": runtime.token,
                 "AGPOLICY_STATE_DIR": str(config_home),

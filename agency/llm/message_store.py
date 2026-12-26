@@ -595,6 +595,16 @@ class MessageStore:
         return {h: key for h, key in keys.items() if key in self.message_patch_lookup}
 
     @_exclusive
+    def tool_call_extras(self) -> "dict[str, dict]":
+        """The ``extra_content`` a provider attached to its tool calls (Gemini's
+        thought signature), by tool call id."""
+        return {
+            block["id"]: copy.deepcopy(block["extra_content"])
+            for block in self.message_block_lookup.values()
+            if block.get("type") == "tool_use" and block.get("id") and block.get("extra_content")
+        }
+
+    @_exclusive
     def outdated_patch_keys(self) -> "list[str]":
         """Patches made on a tool result stored the old way, as raw_content plus a
         text copy. The adapters now keep only one of them, so such a block no

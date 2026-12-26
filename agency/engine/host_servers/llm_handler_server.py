@@ -114,14 +114,18 @@ def _blocks_to_agency_message(blocks: "dict[int, dict]") -> dict:
 
 
 def _response_profile_metadata(message: dict, usage: "dict | None", stop_reason) -> dict:
+    from ...native_harness.usage import prompt_tokens
     from ...observability.profiler import agprof
 
     usage = usage or {}
-    input_tokens = usage.get("prompt_tokens")
+    # The whole prompt, whichever way the provider counts its cached part.
+    prompt = prompt_tokens(usage) if usage.get("prompt_tokens") is not None else None
+    input_tokens = prompt.total if prompt is not None else None
     output_tokens = usage.get("completion_tokens")
     total_tokens = usage.get("total_tokens")
-    if total_tokens is None and input_tokens is not None and output_tokens is not None:
-        total_tokens = input_tokens + output_tokens
+    if input_tokens is not None and output_tokens is not None:
+        # Anthropic's own total leaves the cached part out too.
+        total_tokens = max(total_tokens or 0, input_tokens + output_tokens)
     response = {
         **message,
         "blocks": [block for block in message.get("blocks", []) if block.get("type") != "metadata"],
@@ -130,6 +134,9 @@ def _response_profile_metadata(message: dict, usage: "dict | None", stop_reason)
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
+        # Parts of input_tokens.
+        "cache_read_tokens": prompt.cache_read if prompt is not None else None,
+        "cache_write_tokens": prompt.cache_write if prompt is not None else None,
         "stop_reason": stop_reason,
         **agprof.detail_metadata("llm.response", response),
     }
@@ -1274,6 +1281,21 @@ class LlmHandlerServer:
             return
         replace_envelope_headers(messages, {**envelope["headers"], **headers})
 
+    def _restore_tool_call_extras(self, messages: "list[dict]") -> None:
+        """Put a tool call's ``extra_content`` back when the harness left it out.
+
+        OpenCode and Antigravity rebuild the conversation and send earlier tool
+        calls back without it, and Gemini rejects a request whose function
+        calls lost their thought signature. The recorded response still has it,
+        in this skill run and in later ones."""
+        extras = self._message_store.tool_call_extras()
+        if not extras:
+            return
+        for message in messages:
+            for block in message.get("blocks") or []:
+                if block.get("type") == "tool_use" and block.get("id") in extras:
+                    block.setdefault("extra_content", extras[block["id"]])
+
     # ------------------------------------------------------------------
     # Message hashing and the persistent message_patch_lookup (llm/message_store.py)
     # ------------------------------------------------------------------
@@ -1292,11 +1314,12 @@ class LlmHandlerServer:
             patched_messages = self._message_store.materialize(
                 harness_message_hashes, applied_patch_keys
             )
-            # Affinity injection on the patched copy, after the harness-side
-            # hashing: the headers are agency's addition, not the harness's
-            # emission, so the harness's recorded messages stay exactly what
-            # it sent and the patched hashes match what the backend sees.
+            # Agency's own additions go on the patched copy, after the
+            # harness-side hashing: they are not the harness's emission, so
+            # its recorded messages stay exactly what it sent and the patched
+            # hashes match what the backend sees.
             self._inject_session_affinity_messages(patched_messages)
+            self._restore_tool_call_extras(patched_messages)
             patched_message_hashes = self._message_store.add_messages(patched_messages)
         prepared["messages"] = patched_messages
         with self._call_messages_lock:

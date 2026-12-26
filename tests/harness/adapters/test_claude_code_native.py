@@ -77,6 +77,8 @@ def test_claude_native_cli_mode_overlay_preserves_home_settings_and_omits_model_
         ]
         assert "ANTHROPIC_API_KEY" not in launch.env
         assert "ANTHROPIC_AUTH_TOKEN" not in launch.env
+        # Claude's own login keeps its attribution header.
+        assert "CLAUDE_CODE_ATTRIBUTION_HEADER" not in launch.env
     finally:
         launch.cleanup()
 
