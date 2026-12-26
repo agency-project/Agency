@@ -3,6 +3,7 @@ AWS" backend (agency.llm.bedrock)."""
 
 from __future__ import annotations
 
+import base64
 import os
 from unittest.mock import MagicMock, patch
 
@@ -295,6 +296,43 @@ class TestAnthropicAWSBackend:
     def test_known_context_limit_delegates_to_lookup(self):
         backend = _AnthropicAWSBackend(_cfg())
         assert backend.known_context_limit("claude-sonnet-5") == 1_000_000
+
+
+def converse_schema_errors(request: dict) -> str:
+    """What AWS's own request schema has against a Converse request."""
+    import boto3
+    from botocore.validate import ParamValidator
+
+    client = boto3.client(
+        "bedrock-runtime", region_name="us-east-2", aws_access_key_id="x", aws_secret_access_key="x"
+    )
+    shape = client.meta.service_model.operation_model("Converse").input_shape
+    return ParamValidator().validate(request, shape).generate_report()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_images_and_documents_reach_converse_as_bytes_its_schema_accepts(stream):
+    from tests.llm.corpus import IMAGE_PNG_B64, PDF_B64, user_document_b64, user_image_b64
+
+    backend = _BedrockConverseBackend(_cfg(model="us.openai.gpt-oss", region="us-east-2"))
+    blocks = [
+        block
+        for message in (user_image_b64(), user_document_b64(), user_document_b64(title=""))
+        for block in message["blocks"]
+    ]
+    request = backend._format_context_agency_to_backend(
+        {"messages": [{"role": "user", "blocks": blocks}]}
+    )
+    with patch.object(backend, "make_client") as make_client:
+        (backend._call_backend_stream if stream else backend._call_backend)(request)
+    client = make_client.return_value
+    (_, sent) = (client.converse_stream if stream else client.converse).call_args
+
+    assert converse_schema_errors(sent) == ""
+    image, document, untitled = sent["messages"][0]["content"][:3]
+    assert image["image"]["source"] == {"bytes": base64.b64decode(IMAGE_PNG_B64)}
+    assert document["document"]["source"] == {"bytes": base64.b64decode(PDF_B64)}
+    assert untitled["document"]["name"]
 
 
 class TestConverseSystemClassRoles:

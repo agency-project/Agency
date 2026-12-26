@@ -48,6 +48,16 @@ DIALECT_PREFIXES = (
 )
 
 
+# Converse takes a payload as raw bytes, which no JSON message can hold: it is
+# carried as base64 under this key until the request is sent (llm/bedrock.py).
+BLOB_B64_KEY = "__bedrock_blob_b64__"
+
+
+def _converse_bytes(value):
+    """The base64 payload of a Converse ``bytes`` source, out of its carrier."""
+    return value[BLOB_B64_KEY] if isinstance(value, dict) and BLOB_B64_KEY in value else value
+
+
 # Fields the host adds to a block while assembling a response; they describe
 # the assembly, not the content, so a wire never carries them.
 BLOCK_BOOKKEEPING_FIELDS = ("ts_start", "ts_end")
@@ -346,14 +356,15 @@ def image_from_converse(content_block: dict) -> "dict | None":
     image = content_block.get("image") or {}
     source = image.get("source") or {}
     rest = remainder(content_block, "image")
-    if source.get("type") == "bytes":
+    if "bytes" in source:
         image_rest = _nested_remainder(
             remainder(image, "format", "source"),
             "source",
             remainder(source, "type", "bytes"),
         )
         carry = _native_carry(_CONVERSE_DIALECT, _nested_remainder(rest, "image", image_rest))
-        return _image_block(f"image/{image.get('format', 'png')}", source.get("bytes"), None, carry)
+        data = _converse_bytes(source["bytes"])
+        return _image_block(f"image/{image.get('format', 'png')}", data, None, carry)
     if source.get("type") == "url":
         # The url carrier has no media type, so the format is unconsumed and
         # rides the carry.
@@ -372,7 +383,7 @@ def image_to_converse(block: dict) -> dict:
     if block.get("url"):
         source.update({"type": "url", "url": block["url"]})
     else:
-        source.update({"type": "bytes", "bytes": block.get("data", "")})
+        source["bytes"] = {BLOB_B64_KEY: block.get("data", "")}
         image["format"] = (block.get("media_type") or "image/png").removeprefix("image/")
     image["source"] = source
     return {**carried, "image": image}
@@ -516,7 +527,7 @@ def document_from_converse(content_block: dict) -> "dict | None":
     document = content_block.get("document") or {}
     source = document.get("source") or {}
     rest = remainder(content_block, "document")
-    if source.get("type") == "bytes":
+    if "bytes" in source:
         document_rest = _nested_remainder(
             remainder(document, "format", "source", "name"),
             "source",
@@ -524,7 +535,11 @@ def document_from_converse(content_block: dict) -> "dict | None":
         )
         carry = _native_carry(_CONVERSE_DIALECT, _nested_remainder(rest, "document", document_rest))
         return _document_block(
-            document.get("format"), source.get("bytes"), None, document.get("name"), carry
+            document.get("format"),
+            _converse_bytes(source["bytes"]),
+            None,
+            document.get("name"),
+            carry,
         )
     if source.get("type") == "url":
         # The url carrier has no media type, so the format is unconsumed and
@@ -544,13 +559,12 @@ def document_to_converse(block: dict) -> dict:
     if block.get("url"):
         source.update({"type": "url", "url": block["url"]})
     else:
-        source.update({"type": "bytes", "bytes": block.get("data", "")})
+        source["bytes"] = {BLOB_B64_KEY: block.get("data", "")}
     # A format carried from Converse is the document's own; the portable
     # media type stands in only where there is none.
     document.setdefault("format", (block.get("media_type") or "pdf").removeprefix("application/"))
     document["source"] = source
-    if block.get("title"):
-        document["name"] = block["title"]
+    document["name"] = block.get("title") or "document"  # Converse requires a name
     return {**carried, "document": document}
 
 

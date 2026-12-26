@@ -233,7 +233,7 @@ def _converse_native_block_type(native_type: str) -> str:
     return f"{_CONVERSE_TYPE_PREFIX}{native_type}"
 
 
-_BLOB_B64_KEY = "__bedrock_blob_b64__"
+_BLOB_B64_KEY = portable_content.BLOB_B64_KEY
 
 
 def _bytes_to_jsonable(value):
@@ -830,7 +830,7 @@ class _BedrockConverseBackend(agllm):
 
     def _call_backend(self, backend_request: dict):
         client = self.make_client(self._client_timeout())
-        return client.converse(**backend_request)
+        return client.converse(**_jsonable_to_bytes(backend_request))
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
         usage_dict, stop_reason = _converse_usage_and_stop_reason(raw_result)
@@ -932,7 +932,7 @@ class _BedrockConverseBackend(agllm):
         client = self.make_client(self._client_timeout())
         if on_client is not None:
             on_client(client)
-        raw_stream = client.converse_stream(**backend_request)["stream"]
+        raw_stream = client.converse_stream(**_jsonable_to_bytes(backend_request))["stream"]
         return raw_stream, client
 
     def _format_stream_to_agency(self, raw_stream):

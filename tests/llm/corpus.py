@@ -11,6 +11,7 @@ from __future__ import annotations
 from agency.llm.agllm import _UNKNOWN_FIELD_PREFIXES
 from agency.llm.anthropic import _ANTHROPIC_TYPE_PREFIX
 from agency.llm.openai_responses import ENCRYPTED_REASONING_TAG, _RESPONSES_TYPE_PREFIX
+from agency.llm.portable_content import BLOB_B64_KEY
 
 CHATCOMPLETIONS_PREFIX = _UNKNOWN_FIELD_PREFIXES[0]
 
@@ -210,7 +211,7 @@ NATIVE_IMAGE_WIRE = {
     },
     "R": {"type": "input_image", "image_url": f"data:image/png;base64,{IMAGE_PNG_B64}"},
     "C": {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{IMAGE_PNG_B64}"}},
-    "B": {"image": {"format": "png", "source": {"type": "bytes", "bytes": IMAGE_PNG_B64}}},
+    "B": {"image": {"format": "png", "source": {"bytes": {BLOB_B64_KEY: IMAGE_PNG_B64}}}},
 }
 
 NATIVE_IMAGE_URL_WIRE = {
@@ -239,7 +240,7 @@ NATIVE_DOCUMENT_WIRE = {
         "document": {
             "format": "pdf",
             "name": DOC_TITLE,
-            "source": {"type": "bytes", "bytes": PDF_B64},
+            "source": {"bytes": {BLOB_B64_KEY: PDF_B64}},
         }
     },
 }

@@ -15,6 +15,7 @@ of what may be lost.
 
 from __future__ import annotations
 
+import base64
 import json
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -404,8 +405,12 @@ def test_change_config_and_get_config_copy_are_clones(backend):
 
 
 def _wire_text(backend_request: dict) -> str:
-    """Every string a backend request carries, for presence/absence scans."""
-    return json.dumps(backend_request, default=str)
+    """Every string a backend request carries, for presence/absence scans.
+    Raw bytes (Converse) read as the base64 they were decoded from."""
+    return json.dumps(
+        backend_request,
+        default=lambda v: base64.b64encode(v).decode() if isinstance(v, bytes) else str(v),
+    )
 
 
 def _egress_request(backend, messages) -> dict:
