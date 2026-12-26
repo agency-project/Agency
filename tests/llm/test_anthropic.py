@@ -285,6 +285,8 @@ class TestKnownAnthropicContextWindow:
             ("claude-haiku-4-5", 200_000),
             ("claude-fable-5-2", 1_000_000),
             ("claude-fable-5-1", 1_000_000),
+            ("claude-opus-5-6", 1_000_000),
+            ("claude-sonnet-5-6", 1_000_000),
             ("claude-opus-5-5", 1_000_000),
             ("claude-sonnet-5-5", 1_000_000),
             ("claude-opus-5", 1_000_000),
@@ -957,7 +959,15 @@ class TestFormatContextAgencyToBackend:
 
     @pytest.mark.parametrize(
         "model",
-        ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+        [
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ],
     )
     def test_replayed_thinking_drops_instead_of_400_on_preserved_thinking_models(self, model):
         """A message patch, or a harness rewriting its own history, changes the
@@ -1536,6 +1546,9 @@ class TestFormatStreamToAgency:
 
 # Reject tool_choice {"type": "any"} / {"type": "tool"} with a 400.
 _NO_FORCED_CHOICE = [
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-fable-5-1",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -1560,6 +1573,9 @@ _FORCED_CHOICE_OK = [
 _UNVERIFIED = ["m", "claude-future-9", "claude-opus-4-1", "claude-sonnet-4-0"]
 # 400 on temperature != 1.0 and on any top_p / top_k.
 _NO_SAMPLING = [
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-fable-5-1",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
