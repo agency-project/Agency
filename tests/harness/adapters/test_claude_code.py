@@ -30,6 +30,7 @@ def test_native_launch_uses_attempt_credential_and_lifecycle_hooks(tmp_path, mon
     assert env["ANTHROPIC_AUTH_TOKEN"] == env["AGPOLICY_TOKEN"] == "attempt-key"
     assert env["CLAUDE_CONFIG_DIR"] == str(config_home)
     assert env["IS_SANDBOX"] == "1"
+    assert env["CLAUDE_CODE_ATTRIBUTION_HEADER"] == "0"
     settings = json.loads(argv[argv.index("--settings") + 1])
     # Claude Code >= 2.1.3xx takes bypass-mode consent from settings, not .claude.json.
     assert settings["skipDangerousModePermissionPrompt"] is True

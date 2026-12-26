@@ -357,27 +357,6 @@ class TestAgencyMessagesToAnthropic:
         assert system == "You are helpful."
         assert msgs == [{"role": "user", "content": "hi"}]
 
-    def test_claude_code_billing_header_is_stripped(self):
-        # Sent with Agency's own API key, the header would bill the request to
-        # the Claude Code subscription instead ("credit balance is too low").
-        system, _ = _agency_messages_to_anthropic(
-            [
-                _text_msg(
-                    "system",
-                    "x-anthropic-billing-header: cc_version=2.1.311.c1d; cc_entrypoint=cli;\nYou are Claude Code.",
-                ),
-                _text_msg("user", "hi"),
-            ]
-        )
-        assert system == "You are Claude Code."
-
-    def test_billing_header_text_elsewhere_is_kept(self):
-        text = "Quote: x-anthropic-billing-header: a=b;"
-        system, _ = _agency_messages_to_anthropic(
-            [_text_msg("system", text), _text_msg("user", "hi")]
-        )
-        assert system == text
-
     def test_multiple_system_messages_joined(self):
         system, _ = _agency_messages_to_anthropic(
             [
