@@ -528,6 +528,16 @@ def test_a_patch_made_on_a_marked_block_is_removed_by_that_blocks_hash(marked):
     assert store.message_patch_lookup == {}
 
 
+def test_patches_on_tool_results_stored_with_two_copies_are_reported_as_outdated():
+    store = MessageStore()
+    raw = {"type": "tool_result", "tool_call_id": "c1", "raw_content": [{"type": "image"}]}
+    old, current = MessageBlock("tool", {**raw, "text": "x"}), MessageBlock("tool", raw)
+    plain = MessageBlock("tool", {"type": "tool_result", "tool_call_id": "c1", "text": "x"})
+    for block in (old, current, plain):
+        store.add_patch(store.add_block(block), [])
+    assert store.outdated_patch_keys() == [old.hash]
+
+
 def test_a_marker_the_replacement_chose_itself_is_kept():
     store = MessageStore()
     chosen = {"type": "text", "text": "short", "cache_control": {"type": "ephemeral", "ttl": "1h"}}

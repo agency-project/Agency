@@ -114,7 +114,9 @@ call it, so a rebuilt history always shows the patches; mutating the result chan
 nothing. `agent.history = ...` replaces `message_hash_list` with the hashes of the
 messages given. `agent.save()` writes `message_hash_list`, `message_structure_lookup`,
 `message_block_lookup` and `message_patch_lookup` into `state.json`, and
-`agent.load()` still reads the old `history` message list.
+`agent.load()` still reads the old `history` message list. A saved patch on a tool
+result stored the old way, as `raw_content` plus a `text` copy, no longer matches;
+`agent.load()` prints a warning with its key, so it can be made again.
 
 Access to a `MessageStore` is exclusive: every method holds one reentrant lock, so a
 patch added, withdrawn or cleared from another thread (for example `patch_history`

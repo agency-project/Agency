@@ -594,6 +594,17 @@ class MessageStore:
         keys = {h: self.patch_key(h) for h in block_hashes}
         return {h: key for h, key in keys.items() if key in self.message_patch_lookup}
 
+    @_exclusive
+    def outdated_patch_keys(self) -> "list[str]":
+        """Patches made on a tool result stored the old way, as raw_content plus a
+        text copy. The adapters now keep only one of them, so such a block no
+        longer has the hash its patch is matched by."""
+        return [
+            key
+            for key in self.message_patch_lookup
+            if {"text", "raw_content"} <= set(self.message_block_lookup.get(key, ()))
+        ]
+
     # -- reading -----------------------------------------------------------
 
     @_exclusive
