@@ -1434,6 +1434,15 @@ def test_tracer_thread_crash_unblocks_wait_for_root_exit(monkeypatch):
     assert handle.wait_for_root_exit(timeout=10) == -1
 
 
+def _is_running(pid):
+    """A killed process stays a zombie until its new parent collects it."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as stat:
+            return stat.read().rsplit(") ", 1)[1][0] not in "ZX"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
 @ptrace
 def test_wait_for_root_exit_returns_while_a_process_the_root_started_still_runs(tmp_path):
     child_pid_file = tmp_path / "child_pid"
@@ -1451,8 +1460,7 @@ raise SystemExit(5)
         os.kill(child_pid, 0)  # still running, so wait() would still be blocked
         assert handle.wait(timeout=0)[2] == -1
         handle.close()
-        with pytest.raises(ProcessLookupError):
-            os.kill(child_pid, 0)
+        assert not _is_running(child_pid)
     finally:
         handle.kill()
 

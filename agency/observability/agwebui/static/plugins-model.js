@@ -209,7 +209,8 @@ export function logEffectSegments(entry) {
   if (!diffs.length) return [{text: NOT_RECORDED}];
   const total = key => diffs.reduce((sum, diff) => sum + (diff[key] ?? 0), 0);
   const patches = entry.payload?.patch_count;
-  const partial = Number.isFinite(patches) && patches > diffs.length ? ` (first ${diffs.length} of ${patches} patches)` : '';
+  const sent = logDiffs(entry).length;
+  const partial = Number.isFinite(patches) && patches > sent ? ` (first ${sent} of ${patches} patches)` : '';
   return [
     {text: `+${total('added')}`, kind: 'added'}, {text: ' '}, {text: `-${total('removed')}`, kind: 'removed'},
     {text: ` lines${partial}`},

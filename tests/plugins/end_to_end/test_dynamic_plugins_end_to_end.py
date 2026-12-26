@@ -89,6 +89,7 @@ def test_a_plugin_is_added_replaced_and_removed_in_the_run_in_progress(
             "persisted": False,
             "active": [],
             "configured": [],
+            "options": {},
         }
         handle = start_run(agent, make_skill())
 
@@ -339,6 +340,7 @@ def test_the_control_server_changes_plugins_of_a_run_in_progress_and_is_closed_t
             "persisted": False,
             "active": [],
             "configured": [],
+            "options": {},
         }
         assert add(client, "NO-RUN:", scope="run").status_code == 409
         persisted = add(client, "NEXT-RUN:", instance_name="persisted_patch", scope="agent")
