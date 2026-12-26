@@ -37,7 +37,7 @@ from ...llm.anthropic_translator import (
 from ...llm.anthropic import ANTHROPIC_TOOL_CHOICE_FIELDS
 from ..native_auth import AGENCY_NATIVE_TOKEN_HEADER, NATIVE_PROVIDER, authenticate_request
 from ...llm.message_store import with_tool_schema
-from ...llm.portable_content import block_remainder, remainder
+from ...llm.portable_content import block_remainder, lift_cache_marker, remainder
 from ...native_harness.usage import prompt_tokens
 from ..executable import HARNESS_PATH
 
@@ -1255,14 +1255,18 @@ class ClaudeCodeAdapter(HarnessAdapter):
                             emit({"role": "user", "blocks": blocks})
                             blocks = []
                         result_content = block.get("content")
+                        marker = {}
+                        if isinstance(result_content, list):
+                            result_content, marker = lift_cache_marker(result_content)
                         tool_result_block = {
+                            **marker,
                             "type": "tool_result",
                             "index": 0,
                             "tool_call_id": block.get("tool_use_id", ""),
-                            "text": _stringify_anthropic_content(result_content),
                         }
-                        # A part the flattened text cannot stand for -- not
-                        # text, or text with fields beside it -- rides whole.
+                        # A part plain text cannot stand for -- not text, or
+                        # text with fields beside it -- keeps the whole list,
+                        # and only that: one copy, so an edit cannot miss one.
                         if isinstance(result_content, list) and any(
                             not isinstance(result_part, dict)
                             or result_part.get("type") != "text"
@@ -1270,6 +1274,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
                             for result_part in result_content
                         ):
                             tool_result_block["raw_content"] = result_content
+                        else:
+                            tool_result_block["text"] = _stringify_anthropic_content(result_content)
                         # Every other field of the native block rides on the
                         # agency block (cache_control and future fields).
                         for key, value in block.items():

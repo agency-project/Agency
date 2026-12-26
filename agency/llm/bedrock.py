@@ -233,7 +233,7 @@ def _converse_native_block_type(native_type: str) -> str:
     return f"{_CONVERSE_TYPE_PREFIX}{native_type}"
 
 
-_BLOB_B64_KEY = "__bedrock_blob_b64__"
+_BLOB_B64_KEY = portable_content.BLOB_B64_KEY
 
 
 def _bytes_to_jsonable(value):
@@ -462,6 +462,18 @@ def _converse_blocks_with_cache_points(blocks: "list[dict]") -> "list[dict]":
     return out
 
 
+# The kinds of content Converse's own toolResult takes, each a one-key object.
+_CONVERSE_TOOL_RESULT_KINDS = {"text", "json", "image", "document", "video", "searchResult"}
+
+
+def _converse_tool_result_part(part) -> "dict | None":
+    """*part* if it is already in Converse's shape (from a history patch)."""
+    is_converse = (
+        isinstance(part, dict) and len(part) == 1 and set(part) < _CONVERSE_TOOL_RESULT_KINDS
+    )
+    return part if is_converse else None
+
+
 def _agency_messages_to_converse(messages: list[dict]) -> "tuple[object | None, list[dict]]":
     system_parts: "list" = []
     out: list[dict] = []
@@ -596,55 +608,40 @@ def _agency_messages_to_converse(messages: list[dict]) -> "tuple[object | None, 
             pending_tool_ids = {c["toolUse"]["toolUseId"] for c in content if "toolUse" in c}
         elif role == "tool":
             result_block = next((b for b in blocks if b["type"] == "tool_result"), None)
-            raw_content = result_block.get("raw_content") if result_block else None
-            if raw_content is not None:
-                # Structured content rides as its parts: each raw part is
-                # already in the dialect's own wire shape (it came from an
-                # ingress), so text parts become text blocks and every other
-                # part rides verbatim.
-                parts = raw_content if isinstance(raw_content, list) else [raw_content]
-                content_blocks = []
-                for part in parts:
-                    if isinstance(part, dict) and part.get("type") == "text":
-                        content_blocks.append({"text": part.get("text", "")})
-                    elif isinstance(part, dict) and (
-                        "text" in part or "image" in part or "document" in part
-                    ):
-                        content_blocks.append(part)
-                    else:
-                        content_blocks.append({"text": _jsonable_to_bytes(part).__repr__()})
-            else:
-                content_blocks = [{"text": result_block.get("text", "") if result_block else ""}]
+            result_block = result_block or {}
+            parts = portable_content.tool_result_parts_from_agency(
+                result_block,
+                "Bedrock Converse",
+                text=lambda part: {"text": part["text"]},
+                # Converse takes bytes, not a URL.
+                image=lambda part: (
+                    None if part.get("url") else portable_content.image_to_converse(part)
+                ),
+                document=lambda part: (
+                    None if part.get("url") else portable_content.document_to_converse(part)
+                ),
+                other=_converse_tool_result_part,
+            )
+            # toolResult is a closed schema (toolUseId/content/status): any
+            # other field of the block stays recorded, never sent.
             tool_result = {
-                "toolUseId": result_block.get("tool_call_id", "") if result_block else "",
-                "content": content_blocks or [{"text": ""}],
-                "status": "error" if result_block and result_block.get("is_error") else "success",
+                "toolUseId": result_block.get("tool_call_id", ""),
+                "content": parts or [{"text": result_block.get("text", "")}],
+                "status": "error" if result_block.get("is_error") else "success",
             }
-            if result_block and result_block.get("text") and raw_content is not None:
-                # The block's own text rides beside the structured content
-                # so neither form is lost.
-                tool_result["agency_text"] = result_block["text"]
-            if result_block:
-                # Every other field of the result block rides on the wire
-                # block: error flags and future fields alike.
-                for key, value in result_block.items():
-                    if key not in ("type", "index", "text", "tool_call_id", "raw_content"):
-                        tool_result[key] = value
             result = {"toolResult": tool_result}
-            cache_point = prompt_cache.converse_cache_point(result_block) if result_block else None
+            cache_point = prompt_cache.converse_cache_point(result_block)
             prev = out[-1] if out and out[-1]["role"] == "user" else None
             if prev is not None:
                 prev["content"].append(result)
             else:
                 out.append({"role": "user", "content": [result]})
             if cache_point is not None:
-                # The marker rides the result block (charged there by the
-                # catch-all loop above); its wire form is positional.
+                # The marker rides the result block; its wire form is positional.
                 if prev is not None:
                     prev["content"].append(cache_point)
                 else:
                     out[-1]["content"].append(cache_point)
-                tool_result.pop("cache_control", None)
             pending_tool_ids.discard(result["toolResult"]["toolUseId"])
             if not pending_tool_ids:
                 _flush_deferred_converse_text(out, deferred_text)
@@ -830,7 +827,7 @@ class _BedrockConverseBackend(agllm):
 
     def _call_backend(self, backend_request: dict):
         client = self.make_client(self._client_timeout())
-        return client.converse(**backend_request)
+        return client.converse(**_jsonable_to_bytes(backend_request))
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
         usage_dict, stop_reason = _converse_usage_and_stop_reason(raw_result)
@@ -932,7 +929,7 @@ class _BedrockConverseBackend(agllm):
         client = self.make_client(self._client_timeout())
         if on_client is not None:
             on_client(client)
-        raw_stream = client.converse_stream(**backend_request)["stream"]
+        raw_stream = client.converse_stream(**_jsonable_to_bytes(backend_request))["stream"]
         return raw_stream, client
 
     def _format_stream_to_agency(self, raw_stream):

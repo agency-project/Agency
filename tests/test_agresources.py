@@ -695,6 +695,102 @@ def test_acquire_cpu_mem_floors_below_minimum():
     assert sandbox._memory_acquired_mb == MIN_MEMORY_MB
 
 
+def test_reservations_add_up_and_the_limit_matches_the_records():
+    """The first reservation replaces the idle limit (it counts from zero); a later one
+    raises the limit by what it asks for rather than replacing it."""
+    pool = agResourcePool(gpus=[], total_cpus=16, total_memory_mb=16384, idle_cpus=8.0)
+    sandbox = _sandbox()
+    pool.acquire_cpu_mem(sandbox, cpus=2.0, memory_mb=2048)
+    sandbox.update_limits.assert_called_with(cpus=2.0, memory="2048m")
+    pool.acquire_cpu_mem(sandbox, cpus=4.0)
+    sandbox.update_limits.assert_called_with(cpus=6.0, memory=None)
+    pool.acquire_cpu_mem(sandbox, memory_mb=1024)
+    sandbox.update_limits.assert_called_with(cpus=None, memory="3072m")
+    assert (sandbox._cpu_acquired, sandbox._memory_acquired_mb) == (6.0, 3072)
+    assert (pool.cpus_acquired, pool.memory_acquired_mb) == (6.0, 3072)
+
+    pool.release_cpu_mem(sandbox, cpu=True, memory=True)
+    pool.acquire_cpu_mem(sandbox, cpus=3.0)
+    sandbox.update_limits.assert_called_with(cpus=3.0, memory=None)
+    pool.acquire_cpu_mem(sandbox, cpus=0.5)  # the 1 CPU floor is for the total
+    sandbox.update_limits.assert_called_with(cpus=3.5, memory=None)
+
+
+@pytest.mark.parametrize(
+    "extra", [{"cpus": 7.0}, {"memory_mb": 9000}, {"cpus": 1, "memory_mb": 9000}]
+)
+def test_a_total_above_the_pool_is_rejected_and_changes_nothing(extra):
+    pool = agResourcePool(gpus=[], total_cpus=16, total_memory_mb=16384)
+    sandbox = _sandbox()
+    pool.acquire_cpu_mem(sandbox, cpus=10.0, memory_mb=8192)
+    sandbox.update_limits.reset_mock()
+    with pytest.raises(ValueError, match="already holds"):
+        pool.acquire_cpu_mem(sandbox, **extra)
+    sandbox.update_limits.assert_not_called()
+    assert (sandbox._cpu_acquired, sandbox._memory_acquired_mb) == (10.0, 8192)
+    assert (pool.cpus_acquired, pool.memory_acquired_mb) == (10.0, 8192)
+
+    # What is left can still be reserved, exactly.
+    pool.acquire_cpu_mem(sandbox, cpus=6.0, memory_mb=8192)
+    sandbox.update_limits.assert_called_once_with(cpus=16.0, memory="16384m")
+
+
+def test_parallel_reservations_on_one_sandbox_all_count():
+    pool = agResourcePool(gpus=[], total_cpus=64, total_memory_mb=65536)
+    sandbox = _sandbox()
+    sandbox._limits_lock = threading.RLock()
+    applied = []
+
+    def update_limits(cpus=None, memory=None):
+        time.sleep(0.005)  # long enough for another reservation to read the old total
+        applied.append(cpus)
+
+    sandbox.update_limits = update_limits
+    threads = [
+        threading.Thread(target=pool.acquire_cpu_mem, args=(sandbox, 2.0), daemon=True)
+        for _ in range(8)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert applied == [2.0 * n for n in range(1, 9)]
+    assert sandbox._cpu_acquired == pool.cpus_acquired == 16.0
+
+
+def test_a_release_waits_for_a_reservation_in_progress_on_the_same_sandbox():
+    """Applying a limit and recording it are one step: a release that lands between the
+    two would reset the limit while the reservation is still added to the records."""
+    pool = agResourcePool(gpus=[], total_cpus=8, total_memory_mb=16384, idle_cpus=8.0)
+    sandbox = _sandbox()
+    sandbox._limits_lock = threading.RLock()
+    applying, finish = threading.Event(), threading.Event()
+    applied = []
+
+    def update_limits(cpus=None, memory=None):
+        if cpus == 2.0:
+            applying.set()
+            assert finish.wait(5)
+        applied.append(cpus)
+
+    sandbox.update_limits = update_limits
+    reserve = threading.Thread(target=pool.acquire_cpu_mem, args=(sandbox, 2.0), daemon=True)
+    release = threading.Thread(
+        target=pool.release_cpu_mem, args=(sandbox,), kwargs={"cpu": True}, daemon=True
+    )
+    reserve.start()
+    assert applying.wait(5)
+    release.start()
+    release.join(timeout=0.2)
+    assert release.is_alive() and applied == []
+
+    finish.set()
+    reserve.join(timeout=5)
+    release.join(timeout=5)
+    assert applied == [2.0, 8.0]
+    assert sandbox._cpu_acquired == pool.cpus_acquired == 0.0
+
+
 def test_notify_thread_safe():
     pool = agResourcePool(gpus=[], total_cpus=32, total_memory_mb=65536)
     errors = []

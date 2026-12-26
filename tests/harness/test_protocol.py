@@ -22,6 +22,7 @@ def test_harness_attempt_request_round_trips_through_json():
         prior_session_blob_b64="cHJpb3I=",
         attempt_token="attempt-123",
         sandbox_mcp_tools_b64="cGF5bG9hZA==",
+        tool_timeout_s=1800,
         prompt=PromptPayload(
             system_instruction="system",
             user_content="fix the bug",
@@ -43,6 +44,7 @@ def test_harness_attempt_request_round_trips_through_json():
         "prior_session_blob_b64": "cHJpb3I=",
         "attempt_token": "attempt-123",
         "sandbox_mcp_tools_b64": "cGF5bG9hZA==",
+        "tool_timeout_s": 1800,
         "syscall_default_to_deny": False,
         "syscall_hooked_names": None,
     }

@@ -612,6 +612,12 @@ class agent:
             isinstance(block, MessageBlock) for block in new_blocks
         ):
             raise TypeError("new_blocks must be a list of MessageBlock")
+        for block in new_blocks:
+            if block.type == "tool_result" and {"text", "raw_content"} <= set(block.to_dict()):
+                raise ValueError(
+                    "a tool_result holds either text or raw_content, never both: drop the one "
+                    "the edit replaces, or the original would still be sent"
+                )
         self._orchestrator.submit_context_patch(
             self,
             {"op": "add", "old": old_block, "new": list(new_blocks)},
@@ -923,6 +929,14 @@ class agent:
             retained_messages=state.get("retained_messages", []),
             harness_message_cursors=state.get("harness_message_cursors", {}),
         )
+        outdated = ag.context.message_store.outdated_patch_keys()
+        if outdated:
+            print(
+                f"[agent] WARNING: {len(outdated)} saved history patch(es) of {ag.agname} no longer "
+                "apply, and the ORIGINAL content will be sent to the model: they edit tool results "
+                "in a format this version does not use. Make them again with patch_history(). "
+                f"Patch keys: {', '.join(outdated)}"
+            )
         _out_dir = _resolve_agent_directory(ag.agconfig, "output_dir", cls.output_dir)
         _out = Path(_out_dir) / ag.agname if _out_dir else None
         sb_cfg = ag.agconfig.clone()

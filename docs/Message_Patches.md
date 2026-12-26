@@ -27,7 +27,10 @@ A runnable walkthrough is `examples/13_context_manipulation.py`.
   of its row in `message_block_lookup`; `.role`, `.type`, `.to_dict()` (the block
   without its role) and `.payload` (the stored row) read it back. Two `MessageBlock`s are equal
   when their hashes are. A `tool_use` block has `id`, `name` and `arguments`; a
-  `tool_result` block has `tool_call_id` and `text`. `agent.history` still returns
+  `tool_result` block has `tool_call_id` and either `text` or, for a result that is
+  not plain text (an image, say), `raw_content`: the list of parts as the harness sent
+  them. It never has both, and a replacement with both is a `ValueError`: to edit such a
+  result, replace `raw_content`, or drop it and give `text`. `agent.history` still returns
   plain message dicts; build the block to patch from one with
   `MessageBlock(message["role"], block)`.
 * `patch_history(old_block, new_blocks) -> key`
@@ -37,14 +40,18 @@ A runnable walkthrough is `examples/13_context_manipulation.py`.
   * `new_blocks` is the list of replacement blocks, in order. They are spliced into
     the message as separate, consecutive blocks, not joined. An empty list removes
     the block, and a message left with no blocks is dropped.
-  * `key` is `old_block.hash`; pass it to `remove_history_patch`.
+  * `key` is `old_block.hash`; pass it to `remove_history_patch`. For a block with a
+    cache marker the patch is stored under the hash of the block without the marker
+    (`MessageStore.patch_key`), and either hash removes it.
 * `remove_history_patch(key)` removes one patch. `clear_history_patches()` removes
   all of them.
 
 Calling `patch_history` again with the same `old_block` replaces the earlier link.
 A patch matches the block as the harness sends it, wherever it is in its message,
 so a block the harness inserts in front of it (a Claude Code `<system-reminder>`,
-say) does not break the match. It replaces every
+say) does not break the match. Neither does a cache marker (`cache_control`), which a
+harness moves to its newest message on every call: a block is matched without it, and
+its replacement takes the marker the block has in that request. It replaces every
 such block, two identical blocks of one message included (a tool call or result is
 unique by id). Patches are not applied
 recursively.
@@ -107,7 +114,9 @@ call it, so a rebuilt history always shows the patches; mutating the result chan
 nothing. `agent.history = ...` replaces `message_hash_list` with the hashes of the
 messages given. `agent.save()` writes `message_hash_list`, `message_structure_lookup`,
 `message_block_lookup` and `message_patch_lookup` into `state.json`, and
-`agent.load()` still reads the old `history` message list.
+`agent.load()` still reads the old `history` message list. A saved patch on a tool
+result stored the old way, as `raw_content` plus a `text` copy, no longer matches;
+`agent.load()` prints a warning with its key, so it can be made again.
 
 Access to a `MessageStore` is exclusive: every method holds one reentrant lock, so a
 patch added, withdrawn or cleared from another thread (for example `patch_history`
@@ -165,10 +174,8 @@ Native requests use one provider attempt; the CLI owns retries. Retry response
 headers and native response envelopes, including refusal details and context
 management edits, survive the host/daemon relay.
 
-On that native path, a tool result whose content is a string exposes `text`;
-structured content exposes `raw_content` without a duplicate text copy. Patch
-that structured value to edit it. This avoids an unchanged copy of the original
-content silently overriding the replacement.
+On that native path, a tool result whose content is a string exposes `text`, and any
+structured content, plain text parts included, exposes `raw_content`.
 
 An exchange that fails or is cancelled is recorded as one `assistant` response message
 whose single block is `{"type": "error", "error": "<Type: message>"}` or `{"type": "cancelled"}`.

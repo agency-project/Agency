@@ -15,7 +15,12 @@ import uuid
 from fastapi import Request
 
 from ...llm.message_store import request_envelope_parts, with_tool_schema
-from ...llm.portable_content import BLOCK_BOOKKEEPING_FIELDS, block_remainder, remainder
+from ...llm.portable_content import (
+    BLOCK_BOOKKEEPING_FIELDS,
+    block_remainder,
+    lift_cache_marker,
+    remainder,
+)
 from ..common import extract_bearer_token
 from .streaming import start_streaming_response, stream_response, upstream_error
 from ...native_harness.usage import prompt_tokens
@@ -337,7 +342,8 @@ class ChatCompletionsProtocol:
         """One agency tool_result block from a Chat Completions tool message.
 
         Multipart tool output (image parts and other structured content) is
-        kept as raw_content, rather than flattened to text alone."""
+        kept as raw_content instead of text: one copy, so an edit cannot miss
+        the other."""
         content = message.get("content")
         tool_result_block = {
             **_wire_fields_to_agency_block(
@@ -351,9 +357,11 @@ class ChatCompletionsProtocol:
         if isinstance(content, str):
             tool_result_block["text"] = content
         elif isinstance(content, list):
+            content, marker = lift_cache_marker(content)
+            tool_result_block = {**marker, **tool_result_block}
             text_parts = []
-            # A part the flattened text cannot stand for -- not text, or text
-            # with fields beside it -- keeps the whole list as raw_content.
+            # A part plain text cannot stand for -- not text, or text with
+            # fields beside it -- keeps the whole list as raw_content.
             content_rides_whole = False
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "text":
@@ -363,9 +371,11 @@ class ChatCompletionsProtocol:
                     )
                 else:
                     content_rides_whole = True
-            tool_result_block["text"] = "".join(text_parts)
             if content_rides_whole:
+                del tool_result_block["text"]
                 tool_result_block["raw_content"] = content
+            else:
+                tool_result_block["text"] = "".join(text_parts)
         return tool_result_block
 
     def _format_context_harness_to_agency(

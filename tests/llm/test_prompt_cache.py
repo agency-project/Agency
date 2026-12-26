@@ -11,14 +11,20 @@ from __future__ import annotations
 
 import json
 
+import pytest
 
 from agency.agcontext import agcontext
 from agency.configs.agconfig import agconfig, llmconfig
 from agency.engine.host_servers.llm_handler_server import LlmHandlerServer
+from agency.harness.adapters.base import HarnessAdapter
 from agency.llm import prompt_cache
 from agency.llm.agllm import agllm
+from agency.llm.anthropic import _agency_messages_to_anthropic
+from agency.llm.bedrock import _agency_messages_to_converse
 from agency.llm.message_store import with_tool_schema
+from agency.llm.openai_responses import _agency_messages_to_responses_input
 from agency.llm.usage_tracker import LlmUsageTracker
+from tests.product_space import harnesses_speaking, wire_dialect
 
 
 def _anthropic_backend(**fields):
@@ -726,3 +732,68 @@ def test_native_react_loop_marks_tail_and_last_tool_on_copies():
     assert json.dumps(again_messages).count('"cache_control"') == json.dumps(marked_messages).count(
         '"cache_control"'
     )
+
+
+# -- a harness's marker inside a tool result's content -----------------------
+
+_MARKER = {"type": "ephemeral"}
+# Chat Completions and Anthropic: a tool result's content parts can carry a marker.
+_MARKING_HARNESSES = harnesses_speaking("C") + harnesses_speaking("A")
+
+
+def _tool_result_from_harness(harness: str, parts: "list[dict]") -> "list[dict]":
+    """The agency messages of one tool result a harness sent with *parts*."""
+    if wire_dialect(harness) == "A":
+        block = {"type": "tool_result", "tool_use_id": "t1", "content": parts}
+        message = {"role": "user", "content": [block]}
+    else:
+        message = {"role": "tool", "tool_call_id": "t1", "content": parts}
+    adapter = HarnessAdapter.for_config(harness, agconfig())
+    request = adapter._format_context_harness_to_agency({"model": "m", "messages": [message]})
+    return [m for m in request["messages"] if m["role"] == "tool"]
+
+
+@pytest.mark.parametrize("harness", _MARKING_HARNESSES)
+def test_a_marked_text_tool_result_is_sent_once_as_text(harness):
+    """The native harness marks its newest tool result on the text part. The
+    marker moves to the tool_result, so each wire gets the text once, the marker
+    where it accepts one, and no agency_text field, which it would reject."""
+    parts = [{"type": "text", "text": "500 rows", "cache_control": _MARKER}]
+    messages = _tool_result_from_harness(harness, parts)
+    assert parts[0]["cache_control"] == _MARKER  # the harness's own request is not changed
+
+    _, anthropic = _agency_messages_to_anthropic(messages)
+    assert anthropic[0]["content"] == [
+        {
+            "type": "tool_result",
+            "tool_use_id": "t1",
+            "content": "500 rows",
+            "cache_control": _MARKER,
+        }
+    ]
+    assert _agency_messages_to_responses_input(messages) == [
+        {"type": "function_call_output", "call_id": "t1", "output": "500 rows"}
+    ]
+    _, converse = _agency_messages_to_converse(messages)
+    assert converse[0]["content"] == [
+        {
+            "toolResult": {
+                "toolUseId": "t1",
+                "content": [{"text": "500 rows"}],
+                "status": "success",
+            }
+        },
+        {"cachePoint": {"type": "default"}},
+    ]
+
+
+@pytest.mark.parametrize("harness", _MARKING_HARNESSES)
+def test_a_marked_image_in_a_tool_result_keeps_the_image(harness):
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}}
+    messages = _tool_result_from_harness(harness, [{**image, "cache_control": _MARKER}])
+
+    _, out = _agency_messages_to_anthropic(messages)
+    (result,) = out[0]["content"]
+    assert image in result["content"]
+    assert all("cache_control" not in part for part in result["content"])
+    assert result["cache_control"] == _MARKER

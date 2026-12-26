@@ -105,6 +105,8 @@ class _FakeSandbox:
         self.commit_error = None
         self.discard_error = None
         self.commit_callback = None
+        self._cpu_acquired = 0.0
+        self._memory_acquired_mb = 0
 
     def commit(self):
         assert self._lock.held
@@ -403,6 +405,27 @@ def test_missing_output_fields_diffs_against_collected_output():
 # ---------------------------------------------------------------------------
 # execute()
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_execute_drops_reservations_only_with_a_discarded_container(monkeypatch, failed):
+    agent = _FakeAgent()
+    agent.sandbox._cpu_acquired = 2.0
+    engine = AgentEngine(agent)
+    result = agerror("failed") if failed else agdata(result="done")
+    monkeypatch.setattr(engine, "_execute_harness", lambda *_args, **_kwargs: result)
+    released = []
+    pool = SimpleNamespace(
+        release_cpu_mem=lambda sandbox, cpu, memory: released.append(
+            (sandbox, cpu, memory, list(sandbox.events))
+        )
+    )
+
+    engine.execute(SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), pool, agent.sandbox)
+
+    # Released after the container is gone and before the session lock is.
+    expected = [(agent.sandbox, True, True, ["acquire", "discard"])] if failed else []
+    assert released == expected
 
 
 def test_execute_uses_only_the_explicit_sandbox(monkeypatch):

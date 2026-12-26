@@ -1166,6 +1166,27 @@ def test_start_stream_no_chunks_at_all_is_an_error_not_a_finished_turn():
     assert client.closed is True
 
 
+def test_a_tool_result_the_provider_cannot_carry_fails_the_call_without_a_retry():
+    """Chat Completions tool results are text only. The provider is never asked,
+    and the harness gets a permanent error that names the tool result."""
+    calls = []
+    server, _ = _make_server(create_fn=lambda **kwargs: calls.append(kwargs))
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+    result = {"type": "tool_result", "tool_call_id": "call_1", "raw_content": [image]}
+    request = {"messages": [{"role": "tool", "blocks": [result]}]}
+
+    with pytest.raises(mod._DispatchError, match="'call_1'.*image/png.*Chat Completions") as raised:
+        server.dispatch(request)
+    assert raised.value.status_code == 400 and raised.value.transient is False
+
+    handle = server.start_stream(request)
+    (item,) = _drain(handle)
+    handle._thread.join(timeout=2.0)
+    assert item["type"] == "error" and "'call_1'" in item["message"]
+    assert item["status_code"] == 400 and item["transient"] is False
+    assert calls == []
+
+
 def test_native_stream_interruption_is_returned_without_host_regeneration():
     calls = []
 

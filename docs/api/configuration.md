@@ -24,10 +24,10 @@ Installation and provider/harness setup are in [getting started](../getting-star
 | `sandbox.gpu_passthrough`, `cpuset_cpus`, `cpuset_mems` | GPU visibility policy and initial container limits. GPU passthrough defaults true; disable for an explicit CPU-only application. CPU/node affinity constraints default None; idle resource limits set initial CPU/memory caps. |
 | `sandbox.mounts` | Named host-to-sandbox mappings; fresh dict by default. Mounted writes survive rollback/save. Use add_mount/remove_mount before starting sandbox. |
 | `orchestrator.max_concurrent_engines` | Process admission ceiling, default None (unbounded admission). Positive int required if supplied. Configure before first orchestrator initialization. |
-| `resources.idle_cpus`, `idle_memory` | Idle sandbox limits (8.0 CPUs, no memory cap). These are per-sandbox resting limits, not spare host capacity. See the initial resource-pool issue below. |
+| `resources.idle_cpus`, `idle_memory` | Idle sandbox limits (8.0 CPUs, no memory cap). These are per-sandbox resting limits, not spare host capacity: a CPU/memory reservation replaces them rather than adding to them. See the initial resource-pool issue below. |
 | `skill.react_max_turns` | Default turn budget (most model calls one harness invocation may make), 4096; per-run positive max_turns overrides. |
 | `agent.log_dir`, `output_dir`; logger/orchestrator `db_path` | Host artifacts and SQLite destinations, defaults computed by owning objects when None. Configure before construction. |
-| `tool.timeout_s` | Advertised default 1800 seconds; **direct agtool timeout is not enforced**, nor is this a universal MCP execution deadline. |
+| `tool.timeout_s` | Time limit on one call by a harness to an Agency tool, on the host or in the sandbox; default 1800 seconds, None or 0 for none. The call returns an error, but the tool may keep running. A tool's own `timeout_s` overrides it. Does not apply to a harness's built-in tools (native bash defaults to 120 seconds) and is off in CLI mode. |
 
 ## Mutation and scope
 
@@ -233,7 +233,7 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 
 | Field | Type | Default |
 | --- | --- | --- |
-| `timeout_s` | `float` | `1800` |
+| `timeout_s` | `float &#124; None` | `1800` |
 | `output_offload_chars` | `int` | `40000` |
 | `offload_id_prefix_len` | `int` | `12` |
 

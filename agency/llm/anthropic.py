@@ -453,30 +453,29 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None,
             pending_tool_ids = {b["id"] for b in anthropic_blocks if b["type"] == "tool_use"}
         elif role == "tool":
             result_block = next((b for b in blocks if b["type"] == "tool_result"), None)
-            content = result_block.get("text", "") if result_block else ""
-            raw_content = result_block.get("raw_content") if result_block else None
+            result_block = result_block or {}
+            parts = portable_content.tool_result_parts_from_agency(
+                result_block,
+                "Anthropic Messages",
+                text=_text_block_to_anthropic,
+                image=portable_content.image_to_anthropic,
+                document=portable_content.document_to_anthropic,
+                # Anthropic checks the type of every part itself.
+                other=copy.deepcopy,
+            )
             result = {
                 "type": "tool_result",
-                "tool_use_id": result_block.get("tool_call_id", "") if result_block else "",
+                "tool_use_id": result_block.get("tool_call_id", ""),
+                "content": result_block.get("text", "") if parts is None else parts,
             }
-            if raw_content is not None:
-                # Structured content rides in the content slot, with the
-                # block's own text as a leading text part so neither is lost.
-                parts = raw_content if isinstance(raw_content, list) else [raw_content]
-                result["content"] = ([{"type": "text", "text": content}] if content else []) + list(
-                    parts
-                )
-            else:
-                result["content"] = content
-            if result_block:
-                # Anthropic's tool_result content block is a closed schema
-                # (type/tool_use_id/content/is_error/cache_control), like
-                # tool_use above: a field carried from another dialect (e.g.
-                # Codex's responses_item_id) is a real 400 ("Extra inputs are
-                # not permitted") -- it stays recorded on the block, never sent.
-                for key in ("is_error", "cache_control"):
-                    if key in result_block:
-                        result[key] = copy.deepcopy(result_block[key])
+            # Anthropic's tool_result content block is a closed schema
+            # (type/tool_use_id/content/is_error/cache_control), like
+            # tool_use above: a field carried from another dialect (e.g.
+            # Codex's responses_item_id) is a real 400 ("Extra inputs are
+            # not permitted") -- it stays recorded on the block, never sent.
+            for key in ("is_error", "cache_control"):
+                if key in result_block:
+                    result[key] = copy.deepcopy(result_block[key])
             prev_content = out[-1]["content"] if out and out[-1]["role"] == "user" else None
             if isinstance(prev_content, list):
                 prev_content.append(result)

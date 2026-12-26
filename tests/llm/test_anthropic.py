@@ -646,7 +646,7 @@ class TestAgencyMessagesToAnthropic:
         assert result["is_error"] is True
         assert result["cache_control"] == {"type": "ephemeral"}
 
-    def test_tool_result_raw_content_takes_priority_over_text(self):
+    def test_tool_result_raw_content_is_the_only_copy_sent(self):
         _, msgs = _agency_messages_to_anthropic(
             [
                 _text_msg("user", "x"),
@@ -664,16 +664,11 @@ class TestAgencyMessagesToAnthropic:
                 },
             ]
         )
-        # The structured content rides in the content slot; the block's own
-        # text rides as a leading text part so neither form is lost.
         assert msgs[1]["content"] == [
             {
                 "type": "tool_result",
                 "tool_use_id": "c1",
-                "content": [
-                    {"type": "text", "text": "a photo"},
-                    {"type": "image", "source": {"data": "abc"}},
-                ],
+                "content": [{"type": "image", "source": {"data": "abc"}}],
             }
         ]
 
