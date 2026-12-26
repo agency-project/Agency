@@ -1417,6 +1417,69 @@ def test_tracer_thread_crash_unblocks_wait(monkeypatch):
 
 
 @ptrace
+def test_tracer_thread_crash_unblocks_wait_for_root_exit(monkeypatch):
+    from agency.harness.ptrace._tracer_loop import TracerLoop
+
+    dispatch = TracerLoop._dispatch
+    launched = []
+
+    def crash_after_launch(self, pid, status):
+        if launched:
+            raise RuntimeError("injected tracer crash")
+        dispatch(self, pid, status)
+
+    monkeypatch.setattr(TracerLoop, "_dispatch", crash_after_launch)
+    handle = agProxyPtrace().launch(["/bin/sleep", "1"], {}, cwd="/tmp", policy=_AllowPolicy())
+    launched.append(True)
+    assert handle.wait_for_root_exit(timeout=10) == -1
+
+
+def _is_running(pid):
+    """A killed process stays a zombie until its new parent collects it."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as stat:
+            return stat.read().rsplit(") ", 1)[1][0] not in "ZX"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+@ptrace
+def test_wait_for_root_exit_returns_while_a_process_the_root_started_still_runs(tmp_path):
+    child_pid_file = tmp_path / "child_pid"
+    script = """import pathlib, subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+pathlib.Path(sys.argv[1]).write_text(str(child.pid))
+raise SystemExit(5)
+"""
+    handle = agProxyPtrace().launch(
+        [sys.executable, "-c", script, str(child_pid_file)], {}, cwd="/tmp", policy=_AllowPolicy()
+    )
+    try:
+        assert handle.wait_for_root_exit(timeout=30) == 5
+        child_pid = int(child_pid_file.read_text())
+        os.kill(child_pid, 0)  # still running, so wait() would still be blocked
+        assert handle.wait(timeout=0)[2] == -1
+        handle.close()
+        assert not _is_running(child_pid)
+    finally:
+        handle.kill()
+
+
+@ptrace
+def test_wait_for_root_exit_gives_up_at_its_timeout_while_the_root_runs():
+    handle = agProxyPtrace().launch(
+        [sys.executable, "-c", "import signal; signal.pause()"],
+        {},
+        cwd="/tmp",
+        policy=_AllowPolicy(),
+    )
+    try:
+        assert handle.wait_for_root_exit(timeout=0.2) is None
+    finally:
+        handle.close()
+
+
+@ptrace
 def test_pause_stops_every_harness_thread_and_resume_restores_activity(tmp_path):
     script = """import threading, time
 from pathlib import Path

@@ -78,7 +78,35 @@ whose main thread hands the terminal back and stops the whole job, so the
 shell sees its child stop. `fg` continues the job and the CLI is foreground
 again.
 
+## When the CLI ends
+
+The session ends when the CLI process itself ends, whether it exits, is killed
+by a signal or crashes. Agency then kills any process the CLI left running,
+restores the terminal, stops the harness daemon and the dashboard, removes the
+session's private files and exits with the CLI's exit status, or 128 plus the
+signal number when a signal ended it. A process the CLI left running does not
+keep the session open.
+
+As each part stops, Agency prints one line for it to your terminal and to the
+session log, under an "Agency shutdown" heading: the CLI (how it ended), the
+processes it left running, the session files made for the launch, the host
+services, the harness daemon, the profiler and the dashboard. The profiler
+reports each of its steps (loading the samples, writing the trace, writing the
+summaries) with the time each step took. A part that could not be stopped says so
+and why.
+
+A CLI session serves the plugin control API, so the dashboard's Plugins page can
+turn plugins on and off. Passing `--plugin.server_enabled=false` before the
+command turns the server off.
+
+A CLI session samples resources once per second. Setting
+`AGENCY_PROFILE_SAMPLE_HZ` before launching `agency` chooses another rate.
+
 ## Where things are written
+
+Before the CLI starts, Agency prints the model, backend, dashboard link, session
+log and working directory to your terminal, then waits 5
+seconds before launching the CLI so the notice can be read.
 
 Run state goes to `~/.local/share/agency/runs`, not the project. The launching
 process's output is `interactive-<command>-<time>.log` in the run's `logs/`;

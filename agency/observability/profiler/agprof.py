@@ -41,6 +41,7 @@ import copy
 import importlib.util
 import itertools
 import json
+import math
 import os
 import re
 import signal
@@ -115,6 +116,17 @@ _auto_dropped = 0
 _auto_filtered = Counter()
 _auto_tool_in_use = False
 
+# Samples per second of the resource sampler. Environment profiling reads
+# PROFILE_SAMPLE_HZ_ENV; 0 turns the sampler off.
+_DEFAULT_SAMPLE_HZ = 10.0
+PROFILE_SAMPLE_HZ_ENV = "AGENCY_PROFILE_SAMPLE_HZ"
+_PROFILER_ENVIRONMENT_KEYS = (
+    "AGENCY_PROFILE",
+    "AGENCY_PROFILE_DIR",
+    "AGENCY_PROFILE_SCOPE",
+    PROFILE_SAMPLE_HZ_ENV,
+)
+
 _DEFAULT_AUTO_MIN_DURATION_MS = 1.0
 _DEFAULT_AUTO_MAX_DEPTH = 32
 _DEFAULT_AUTO_MAX_EVENTS = 250_000
@@ -151,6 +163,15 @@ _DERIVED_TID = -1
 def _agprof_print(message: str) -> None:
     """Emit shutdown diagnostics promptly even when stdout is redirected."""
     print(message, flush=True)
+
+
+def _announce_profiler_progress(status: str) -> None:
+    """Report a profiler shutdown step to a launcher that shows shutdown status lines."""
+    try:
+        from ...interactive.shutdown_notices import announce_shutdown
+    except ImportError:
+        return
+    announce_shutdown("Profiler", status)
 
 
 def _require_linux() -> None:
@@ -210,9 +231,7 @@ def _cgroup_reexec_command(slice_name: str, cgroup_dir: str) -> list[str]:
     original_argv = [sys.executable, *orig_argv[1:]] if orig_argv else [sys.executable, *sys.argv]
     scope_name = slice_name.removesuffix(".slice") + ".scope"
     profiler_environment = [
-        f"{key}={os.environ[key]}"
-        for key in ("AGENCY_PROFILE", "AGENCY_PROFILE_DIR", "AGENCY_PROFILE_SCOPE")
-        if key in os.environ
+        f"{key}={os.environ[key]}" for key in _PROFILER_ENVIRONMENT_KEYS if key in os.environ
     ]
     return [
         "sudo",
@@ -265,9 +284,7 @@ def _user_cgroup_reexec_command() -> list[str]:
     run_id = f"{os.getpid():x}{uuid.uuid4().hex[:8]}"
     scope_name = f"agprof-{run_id}.scope"
     profiler_environment = [
-        f"{key}={os.environ[key]}"
-        for key in ("AGENCY_PROFILE", "AGENCY_PROFILE_DIR", "AGENCY_PROFILE_SCOPE")
-        if key in os.environ
+        f"{key}={os.environ[key]}" for key in _PROFILER_ENVIRONMENT_KEYS if key in os.environ
     ]
     return [
         "systemd-run",
@@ -2077,7 +2094,7 @@ def start(
     *,
     all_threads: bool = True,
     worker_name: "str | None" = None,
-    sample_hz: float = 10.0,
+    sample_hz: float = _DEFAULT_SAMPLE_HZ,
     sample_gpu: bool = True,
     auto_functions: bool = True,
     auto_include_dependencies: bool = False,
@@ -2251,6 +2268,8 @@ def stop():
             _leases.append((gpu_id, t0, t_end, label))
         _leases_open.clear()
     prof.stop()
+    shutdown_began = time.monotonic()
+    _announce_profiler_progress("loading the recorded samples")
     records = _load_profile_records(profile_session_id)
     _last_profile_records = list(records)
     if profile_data_logger is not None:
@@ -2270,11 +2289,17 @@ def stop():
         observations = _resource_observations(samples, process_info=process_info)
     except Exception as _e:
         observations_error = _e
+    _announce_profiler_progress(
+        f"loaded {len(records)} records and {len(samples)} resource values "
+        f"in {time.monotonic() - shutdown_began:.1f} s"
+    )
 
     # The raw timestamps needed by the trace only live in this process. Write
     # that irreplaceable artifact before spending shutdown time on summaries.
     if out_dir is not None:
         _agprof_print(f"[agprof] writing trace: {out_dir / 'agprof.trace.json'}")
+        _announce_profiler_progress("writing the trace")
+        trace_began = time.monotonic()
         try:
             from .agprof_trace import write_trace
 
@@ -2292,11 +2317,18 @@ def stop():
                 profile_root_pid=_profile_root_pid,
             )
             _agprof_print(f"[agprof] trace: {trace_path}")
+            _announce_profiler_progress(
+                f"trace written, {Path(trace_path).stat().st_size / 2**20:.0f} MB "
+                f"in {time.monotonic() - trace_began:.1f} s"
+            )
         except BaseException as _e:  # signals/SystemExit must be visible too
             _agprof_print(f"[agprof] WARNING: trace output failed: {_e}")
+            _announce_profiler_progress(f"trace failed: {_e}")
             if not isinstance(_e, Exception):
                 raise
 
+    _announce_profiler_progress("building the summaries")
+    summaries_began = time.monotonic()
     _last_summary = _build_summary(records)
     try:
         if observations_error is not None:
@@ -2328,11 +2360,16 @@ def stop():
     except Exception as _e:  # never let reporting kill the run
         _last_run_summary = None
         _agprof_print(f"[agprof] WARNING: summary generation failed: {_e}")
+        _announce_profiler_progress(f"summaries failed: {_e}")
     if out_dir is not None and _last_run_summary is not None:
         try:
             _write_summary_files(out_dir, _last_run_summary)
+            _announce_profiler_progress(
+                f"summaries written in {time.monotonic() - summaries_began:.1f} s"
+            )
         except Exception as _e:  # never let reporting kill the run
             _agprof_print(f"[agprof] WARNING: summary output failed: {_e}")
+            _announce_profiler_progress(f"summaries failed: {_e}")
     return prof
 
 
@@ -3502,7 +3539,7 @@ def session(
     *,
     all_threads: bool = True,
     worker_name: "str | None" = None,
-    sample_hz: float = 10.0,
+    sample_hz: float = _DEFAULT_SAMPLE_HZ,
     sample_gpu: bool = True,
     auto_functions: bool = True,
     auto_include_dependencies: bool = False,
@@ -3547,6 +3584,25 @@ def _env_enabled() -> bool:
     return os.environ["AGENCY_PROFILE"].strip().lower() in ("1", "true")
 
 
+def _env_sample_hz() -> float:
+    """Samples per second for environment profiling: PROFILE_SAMPLE_HZ_ENV when it
+    holds a finite number of at least 0, the default otherwise."""
+    raw = os.environ.get(PROFILE_SAMPLE_HZ_ENV)
+    if raw is None or not raw.strip():
+        return _DEFAULT_SAMPLE_HZ
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        _agprof_print(
+            f"[agprof] WARNING: ignoring {PROFILE_SAMPLE_HZ_ENV}={raw!r}, a rate must be a "
+            f"number of at least 0, using {_DEFAULT_SAMPLE_HZ:g} samples per second"
+        )
+        return _DEFAULT_SAMPLE_HZ
+    return value
+
+
 def _env_out_dir() -> str:
     # Lazy import: agutil is a low-level, widely-imported module and agprof
     # is imported from many places (container.py, agsandbox.py, ...);
@@ -3575,7 +3631,10 @@ def workload(*, out_dir=None):
     if _env_enabled() and profile_scope() == "workload" and not enabled():
         try:
             prof = start(
-                _env_out_dir() if out_dir is None else os.environ.get("AGENCY_PROFILE_DIR", out_dir)
+                _env_out_dir()
+                if out_dir is None
+                else os.environ.get("AGENCY_PROFILE_DIR", out_dir),
+                sample_hz=_env_sample_hz(),
             )
             owns_session = True
         except RuntimeError as exc:
@@ -3596,7 +3655,7 @@ def _maybe_autostart() -> None:
     global _process_shutdown_started
     with _process_shutdown_lock:
         _process_shutdown_started = False
-    start(_env_out_dir())
+    start(_env_out_dir(), sample_hz=_env_sample_hz())
     _install_process_profile_signal_handlers()
     atexit.register(_shutdown_process_profile)
 
