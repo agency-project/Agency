@@ -24,6 +24,9 @@ Policy values per (family, dialect, direction):
                   defined way)
     DROPPED       not sent on that dialect (the wire format has no slot)
     NATIVE        bypasses translation entirely (native request path)
+    REJECTED      the request fails with an error that names the content: the
+                  wire has no slot for it, and leaving it out would hide from
+                  everyone that the model never saw it
 """
 
 from __future__ import annotations
@@ -41,6 +44,7 @@ PRESERVED = "preserved"
 TRANSLATED = "translated"
 DROPPED = "dropped"
 NATIVE = "native"
+REJECTED = "rejected"
 
 # The block-type prefix each dialect's unknown-content blocks carry. Blocks
 # whose prefix is not the egress dialect's own are foreign and never sent.
@@ -123,11 +127,26 @@ POLICY: "dict[tuple[str, str], str]" = {
     },
     ("tool result text", "egress"): {d: PRESERVED for d in DIALECTS},
     ("tool result text", "ingress"): {d: PRESERVED for d in DIALECTS},
-    ("tool result raw content", "egress"): {
+    # A tool result is sent once, each part in the wire's own shape. What a wire
+    # cannot carry inside a tool result fails the request. A part of a type no
+    # converter knows is sent as it came on A and R, whose APIs check part types.
+    ("tool result image or document (base64)", "egress"): {
+        "A": TRANSLATED,
+        "R": TRANSLATED,
+        "C": REJECTED,
+        "B": TRANSLATED,
+    },
+    ("tool result image or document (url)", "egress"): {
+        "A": TRANSLATED,
+        "R": TRANSLATED,
+        "C": REJECTED,
+        "B": REJECTED,
+    },
+    ("tool result part (unknown type)", "egress"): {
         "A": PRESERVED,
         "R": PRESERVED,
-        "C": TRANSLATED,
-        "B": TRANSLATED,
+        "C": REJECTED,
+        "B": REJECTED,
     },
     ("tool result raw content", "ingress"): {
         "A": PRESERVED,

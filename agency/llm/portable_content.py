@@ -588,3 +588,75 @@ def document_from_prefixed(block: dict) -> "dict | None":
 def portable_from_prefixed(block: dict) -> "dict | None":
     """A first-class image or document block from a legacy prefixed one."""
     return image_from_prefixed(block) or document_from_prefixed(block)
+
+
+# ---------------------------------------------------------------------------
+# Tool results that are not plain text
+# ---------------------------------------------------------------------------
+
+
+class UnsupportedContentError(ValueError):
+    """A tool result holds content the provider's tool results cannot carry. The
+    model must not miss it without anyone knowing, so the request fails."""
+
+
+# The parts a harness puts in a tool result, by their wire type. ``image`` and
+# ``document`` are Anthropic's; the other names each belong to one dialect too.
+_PART_INGRESS_BY_TYPE = {
+    "image": image_from_anthropic,
+    "image_url": image_from_chatcompletions,
+    "input_image": image_from_responses,
+    "document": document_from_anthropic,
+    "file": document_from_chatcompletions,
+    "input_file": document_from_responses,
+}
+_TEXT_PART_TYPES = ("text", "input_text", "output_text")
+
+
+def _portable_part(part) -> "dict | None":
+    """One part of a tool result as a text, image or document block, whichever
+    harness wrote it, or None for a part of any other kind."""
+    if not isinstance(part, dict):
+        return None
+    if part.get("type") in _TEXT_PART_TYPES and isinstance(part.get("text"), str):
+        return {**part, "type": "text"}
+    if part.get("type") in ("image", "document") and "source" not in part:
+        return part  # already Agency's own, from a history patch
+    convert = _PART_INGRESS_BY_TYPE.get(part.get("type"))
+    return convert(part) if convert is not None else None
+
+
+def tool_result_parts_from_agency(
+    block: dict, wire: str, *, text, image=None, document=None, other=None
+) -> "list | None":
+    """The ``raw_content`` of a tool_result block as the parts of a provider's
+    *wire*, or None for a plain-text result.
+
+    Each part goes to the converter for its kind; *other* gets the parts no
+    kind here fits, as the harness sent them. A missing converter, or one that
+    returns None, means the wire cannot carry the part."""
+    raw_content = block.get("raw_content")
+    if raw_content is None:
+        return None
+    converters = {"text": text, "image": image, "document": document}
+    parts = []
+    for part in raw_content if isinstance(raw_content, list) else [raw_content]:
+        portable = _portable_part(part)
+        convert = other if portable is None else converters[portable["type"]]
+        converted = None if convert is None else convert(part if portable is None else portable)
+        if converted is None:
+            raise UnsupportedContentError(_unsupported_part_message(block, wire, portable or part))
+        parts.append(converted)
+    return parts
+
+
+def _unsupported_part_message(block: dict, wire: str, part) -> str:
+    kind = part.get("type") if isinstance(part, dict) else type(part).__name__
+    detail = ""
+    if isinstance(part, dict) and (part.get("media_type") or part.get("url")):
+        detail = f" ({part.get('media_type') or 'by URL'})"
+    return (
+        f"Tool result {block.get('tool_call_id')!r} contains content of type {kind!r}{detail}, "
+        f"which {wire} tool results cannot carry. Use a provider that accepts it in a tool "
+        "result, or replace this tool result with agent.patch_history()."
+    )

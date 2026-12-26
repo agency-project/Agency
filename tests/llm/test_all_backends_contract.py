@@ -35,10 +35,12 @@ from agency.llm.bedrock import (
 from agency.llm.gemini import _GeminiBackend
 from agency.llm.openai import _OpenAICompatibleBackend
 from agency.llm.openai_responses import _OpenAIResponsesBackend
+from agency.llm.portable_content import UnsupportedContentError
 from agency.llm.zai import _ZaiBackend
 from tests.preservation_policy import (
     DROPPED,
     PRESERVED,
+    REJECTED,
     TRANSLATED,
     dialect_of,
     policy,
@@ -616,19 +618,76 @@ def test_unsigned_thinking_follows_the_dialect_policy(backend):
     assert carries == (expected in (PRESERVED, TRANSLATED))
 
 
-def test_tool_result_families_follow_the_preservation_policy(backend):
-    from tests.llm.corpus import TOOL_RESULT_RAW_CONTENT, assistant_tool_call, tool_result_message
+@pytest.mark.parametrize("source_dialect", ["A", "R", "C"])
+@pytest.mark.parametrize("carrier", ["base64", "url"])
+@pytest.mark.parametrize("modality", ["image", "document"])
+def test_a_tool_results_image_or_document_is_sent_once_in_the_wires_own_shape(
+    backend, source_dialect, modality, carrier
+):
+    """Whichever harness wrote the part, a wire gets its own shape of it beside
+    the text, once, or the request fails and says why."""
+    from tests.llm import corpus
 
-    messages = [
-        assistant_tool_call(),
-        tool_result_message(text="sunny, 18C", raw_content=TOOL_RESULT_RAW_CONTENT),
+    suffix = "_URL_WIRE" if carrier == "url" else "_WIRE"
+    shapes = getattr(corpus, f"NATIVE_{modality.upper()}{suffix}")
+    text_type = "input_text" if source_dialect == "R" else "text"
+    raw_content = [{"type": text_type, "text": "sunny, 18C"}, shapes[source_dialect]]
+    messages = [corpus.assistant_tool_call(), corpus.tool_result_message(raw_content=raw_content)]
+
+    dialect = dialect_of(type(backend))
+    if policy(f"tool result image or document ({carrier})", "egress", dialect) == REJECTED:
+        with pytest.raises(UnsupportedContentError, match=f"'call1'.*'{modality}'.*patch_history"):
+            _egress_request(backend, messages)
+        return
+    request = _egress_request(backend, messages)
+    if dialect == "A":
+        (result,) = request["messages"][-1]["content"]
+        content, text = result["content"], {"type": "text", "text": "sunny, 18C"}
+    elif dialect == "R":
+        content, text = request["input"][-1]["output"], {"type": "input_text", "text": "sunny, 18C"}
+    else:
+        result = next(b for b in request["messages"][-1]["content"] if "toolResult" in b)
+        content, text = result["toolResult"]["content"], {"text": "sunny, 18C"}
+    assert content == [text, shapes[dialect]]
+    assert _wire_text(request).count("sunny, 18C") == 1
+
+
+@pytest.mark.parametrize(
+    "part", [{"type": "hologram", "depth_mm": 42}, {"fileData": {"fileUri": "x"}}, "a bare string"]
+)
+def test_a_tool_result_part_of_unknown_type_is_never_silently_dropped(backend, part):
+    from tests.llm.corpus import assistant_tool_call, tool_result_message
+
+    messages = [assistant_tool_call(), tool_result_message(raw_content=[part])]
+    dialect = dialect_of(type(backend))
+    if policy("tool result part (unknown type)", "egress", dialect) == REJECTED:
+        with pytest.raises(UnsupportedContentError):
+            _egress_request(backend, messages)
+        return
+    request = _egress_request(backend, messages)
+    sent = (
+        request["messages"][-1]["content"][0]["content"]
+        if dialect == "A"
+        else request["input"][-1]["output"]
+    )
+    assert sent == [part]
+
+
+def test_text_parts_with_extra_fields_are_sent_as_their_text(backend):
+    from tests.llm.corpus import assistant_tool_call, tool_result_message
+
+    raw_content = [
+        {"type": "text", "text": "sunny", "xyz_extra": 1},
+        {"type": "text", "text": "18C"},
     ]
+    messages = [assistant_tool_call(), tool_result_message(raw_content=raw_content)]
     rendered = _wire_text(_egress_request(backend, messages))
-    # Raw content: A sends it in the tool_result content, R as structured
-    # output, C/B carry it as message/item fields beside the text slot
-    # (their content slots are text-only). Zero dropped information.
-    assert "abc123" in rendered
-    assert "sunny, 18C" in rendered
+    assert rendered.count("sunny") == rendered.count("18C") == 1
+    assert "xyz_extra" not in rendered and "raw_content" not in rendered
+
+
+def test_the_tool_result_error_flag_follows_the_preservation_policy(backend):
+    from tests.llm.corpus import assistant_tool_call, tool_result_message
 
     dialect = dialect_of(type(backend))
     expected = policy("tool result error flag", "egress", dialect)

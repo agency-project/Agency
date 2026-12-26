@@ -234,21 +234,22 @@ def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
                 continue
             # Multipart results (image parts and other structured content)
             # ride as structured output parts; text-only stays a plain string.
-            raw_content = result.get("raw_content")
+            parts = portable_content.tool_result_parts_from_agency(
+                result,
+                "OpenAI Responses",
+                text=lambda part: {"type": "input_text", "text": part["text"]},
+                image=portable_content.image_to_responses,
+                document=portable_content.document_to_responses,
+                # The Responses API checks the type of every part itself.
+                other=copy.deepcopy,
+            )
             item = {
                 "type": "function_call_output",
                 "call_id": result.get("tool_call_id", ""),
+                "output": result.get("text", "") if parts is None else parts,
             }
-            if raw_content is not None:
-                item["output"] = raw_content
-                # The block's own text rides beside the structured output so
-                # neither form is lost.
-                if result.get("text"):
-                    item["agency_text"] = result["text"]
-            else:
-                item["output"] = result.get("text", "")
             # function_call_output's real schema is exactly type/call_id/
-            # output (plus agency_text, above): no other field has a slot
+            # output: no other field has a slot
             # here, not even is_error -- the real API 400s on one
             # ("Unknown parameter"). A cache marker (this wire has no slot;
             # implicit prefix caching) and anything else on the result block

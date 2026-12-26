@@ -15,12 +15,6 @@ from agency.llm.portable_content import BLOB_B64_KEY
 
 CHATCOMPLETIONS_PREFIX = _UNKNOWN_FIELD_PREFIXES[0]
 
-# A tool result whose content is a multipart list (text plus an image part).
-TOOL_RESULT_RAW_CONTENT = [
-    {"type": "text", "text": "the screenshot shows the error"},
-    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "abc123"}},
-]
-
 
 def user_text(text: str) -> dict:
     return {"role": "user", "blocks": [{"type": "text", "index": 0, "text": text}]}

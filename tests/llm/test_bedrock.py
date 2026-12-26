@@ -312,7 +312,15 @@ def converse_schema_errors(request: dict) -> str:
 
 @pytest.mark.parametrize("stream", [False, True])
 def test_images_and_documents_reach_converse_as_bytes_its_schema_accepts(stream):
-    from tests.llm.corpus import IMAGE_PNG_B64, PDF_B64, user_document_b64, user_image_b64
+    from tests.llm.corpus import (
+        IMAGE_PNG_B64,
+        NATIVE_IMAGE_WIRE,
+        PDF_B64,
+        assistant_tool_call,
+        tool_result_message,
+        user_document_b64,
+        user_image_b64,
+    )
 
     backend = _BedrockConverseBackend(_cfg(model="us.openai.gpt-oss", region="us-east-2"))
     blocks = [
@@ -320,8 +328,9 @@ def test_images_and_documents_reach_converse_as_bytes_its_schema_accepts(stream)
         for message in (user_image_b64(), user_document_b64(), user_document_b64(title=""))
         for block in message["blocks"]
     ]
+    call, result = assistant_tool_call(), tool_result_message(raw_content=[NATIVE_IMAGE_WIRE["A"]])
     request = backend._format_context_agency_to_backend(
-        {"messages": [{"role": "user", "blocks": blocks}]}
+        {"messages": [{"role": "user", "blocks": blocks}, call, result]}
     )
     with patch.object(backend, "make_client") as make_client:
         (backend._call_backend_stream if stream else backend._call_backend)(request)
@@ -333,6 +342,7 @@ def test_images_and_documents_reach_converse_as_bytes_its_schema_accepts(stream)
     assert image["image"]["source"] == {"bytes": base64.b64decode(IMAGE_PNG_B64)}
     assert document["document"]["source"] == {"bytes": base64.b64decode(PDF_B64)}
     assert untitled["document"]["name"]
+    assert sent["messages"][-1]["content"][0]["toolResult"]["content"] == [image]
 
 
 class TestConverseSystemClassRoles:
