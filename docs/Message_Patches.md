@@ -37,14 +37,18 @@ A runnable walkthrough is `examples/13_context_manipulation.py`.
   * `new_blocks` is the list of replacement blocks, in order. They are spliced into
     the message as separate, consecutive blocks, not joined. An empty list removes
     the block, and a message left with no blocks is dropped.
-  * `key` is `old_block.hash`; pass it to `remove_history_patch`.
+  * `key` is `old_block.hash`; pass it to `remove_history_patch`. For a block with a
+    cache marker the patch is stored under the hash of the block without the marker
+    (`MessageStore.patch_key`), and either hash removes it.
 * `remove_history_patch(key)` removes one patch. `clear_history_patches()` removes
   all of them.
 
 Calling `patch_history` again with the same `old_block` replaces the earlier link.
 A patch matches the block as the harness sends it, wherever it is in its message,
 so a block the harness inserts in front of it (a Claude Code `<system-reminder>`,
-say) does not break the match. It replaces every
+say) does not break the match. Neither does a cache marker (`cache_control`), which a
+harness moves to its newest message on every call: a block is matched without it, and
+its replacement takes the marker the block has in that request. It replaces every
 such block, two identical blocks of one message included (a tool call or result is
 unique by id). Patches are not applied
 recursively.

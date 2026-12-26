@@ -173,6 +173,27 @@ def test_ids_are_stable_from_call_to_call(run):
     assert _id_of(run.tools.list_context()["context"], FACTS) == first
 
 
+def test_an_edit_and_its_id_survive_the_harness_moving_its_cache_marker(run):
+    """The native harness marks its newest message, so a tool result is marked in
+    the request that first carries it and not in the next one."""
+    marked = _tool_result("c1", "a long log")
+    marked["blocks"][0]["cache_control"] = {"type": "ephemeral"}
+    call = [_text("user", "go"), _tool_use("c1", "bash")]
+    run.server.dispatch({"messages": [*call, marked]})
+    block_id = _id_of(run.tools.list_context()["context"], "a long log")
+
+    later = [*call, _tool_result("c1", "a long log"), _text("user", "more")]
+    run.server.dispatch({"messages": later})
+    assert _id_of(run.tools.list_context()["context"], "a long log") == block_id
+    assert run.tools.edit_context(id=block_id, text="short")["edited"] == block_id
+
+    for messages in ([*call, marked], later):
+        run.server.dispatch({"messages": messages})
+        assert "short" in _sent(run.backend)[2]
+        assert "warning" not in run.tools.list_context()
+    assert run.tools.revert_context_edit(id=block_id)["reverted"] == block_id
+
+
 def test_an_unknown_or_missing_id_is_an_error(run):
     run.server.dispatch({"messages": _history()})
     assert "no block" in run.tools.read_context_block(id="zzzzzzzz")["error"]

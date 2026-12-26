@@ -75,6 +75,36 @@ def block_of(payload: dict) -> dict:
     return {key: value for key, value in payload.items() if key != "role"}
 
 
+# Where a natively translated Claude block (llm/anthropic_translator.py) keeps the
+# wire fields Agency's own block has no slot for, its cache marker included.
+_NATIVE_FIELDS = "anthropic_fields"
+
+
+def split_cache_marker(block: dict) -> "tuple[dict, dict]":
+    """*block* without its cache marker, and that marker as the fields that
+    ``with_cache_marker`` puts back (empty if it has none)."""
+    rest, marker = dict(block), {}
+    if "cache_control" in rest:
+        marker["cache_control"] = rest.pop("cache_control")
+    native = rest.get(_NATIVE_FIELDS)
+    if isinstance(native, dict) and "cache_control" in native:
+        native = dict(native)
+        marker[_NATIVE_FIELDS] = {"cache_control": native.pop("cache_control")}
+        if native:
+            rest[_NATIVE_FIELDS] = native
+        else:
+            del rest[_NATIVE_FIELDS]
+    return rest, marker
+
+
+def with_cache_marker(block: dict, marker: dict) -> dict:
+    """*block* with a *marker* that ``split_cache_marker`` took off another."""
+    marked = {**block, **marker}
+    if _NATIVE_FIELDS in marker:
+        marked[_NATIVE_FIELDS] = {**(block.get(_NATIVE_FIELDS) or {}), **marker[_NATIVE_FIELDS]}
+    return marked
+
+
 # Who made a patch (``MessageStore.message_patch_origin``). A patch with no entry
 # was made by the operator, through ``agent.patch_history``.
 OPERATOR_ORIGIN = "operator"
@@ -401,6 +431,7 @@ class MessageStore:
       the blocks of one message in order (the structure);
     * ``message_patch_lookup``: original block hash -> ordered list of the
       hashes of the blocks that replace it (an empty list removes the block).
+      A block is matched without its cache marker (``patch_key``).
 
     ``message_patch_origin`` says who made a patch (patch key -> ``"model"``);
     a key it does not name was made by the operator.
@@ -486,6 +517,26 @@ class MessageStore:
 
     # -- patches -----------------------------------------------------------
 
+    def _unmarked(self, block_hash: str) -> "tuple[str, dict]":
+        """The hash of a block without its cache marker, and that marker."""
+        payload = self.message_block_lookup.get(block_hash)
+        if payload is None:
+            return block_hash, {}
+        block, marker = split_cache_marker(block_of(payload))
+        if not marker:
+            return block_hash, {}
+        return content_hash(block_payload(payload["role"], block)), marker
+
+    @_exclusive
+    def patch_key(self, block_hash: str) -> str:
+        """The key of a patch on this block: its hash without a cache marker. A
+        harness moves its marker to the newest message on every call, so the
+        marker says nothing about which block this is. A patch saved under a
+        marked block's own hash still matches that exact block."""
+        if block_hash in self.message_patch_lookup:
+            return block_hash
+        return self._unmarked(block_hash)[0]
+
     @_exclusive
     def add_patch(
         self, old_hash: str, new_hashes: "list[str]", *, origin: str = OPERATOR_ORIGIN
@@ -494,21 +545,36 @@ class MessageStore:
         in order (none removes it). Both sides are rows of ``message_block_lookup``;
         *old_hash* need not be there yet, but every hash in *new_hashes* must be
         (``add_block`` stores a new one). *origin* records who made the patch.
-        Returns *old_hash*, the key."""
+        Returns the key (``patch_key``): *old_hash*, unless that block carries a
+        cache marker. A marker the new blocks copied from it is left out, because
+        a replacement takes the marker its original has in each request."""
         if not isinstance(old_hash, str) or not all(isinstance(h, str) for h in new_hashes):
             raise TypeError("a patch links a block hash to a list of block hashes")
         missing = [h for h in new_hashes if h not in self.message_block_lookup]
         if missing:
             raise KeyError(f"not in message_block_lookup (add_block them first): {missing}")
-        self.message_patch_lookup[old_hash] = list(new_hashes)
+        key, marker = self._unmarked(old_hash)
+        if marker:
+            self.remove_patch(old_hash)
+            new_hashes = [self._without_marker(h, marker) for h in new_hashes]
+        self.message_patch_lookup[key] = list(new_hashes)
         if origin == OPERATOR_ORIGIN:
-            self.message_patch_origin.pop(old_hash, None)
+            self.message_patch_origin.pop(key, None)
         else:
-            self.message_patch_origin[old_hash] = origin
-        return old_hash
+            self.message_patch_origin[key] = origin
+        return key
+
+    def _without_marker(self, block_hash: str, marker: dict) -> str:
+        """The hash of the stored block without its cache marker, if that is *marker*."""
+        payload = self.message_block_lookup[block_hash]
+        block, own_marker = split_cache_marker(block_of(payload))
+        if own_marker != marker:
+            return block_hash
+        return self.add_block(MessageBlock(payload["role"], block))
 
     @_exclusive
     def remove_patch(self, key: str) -> bool:
+        key = self.patch_key(key)
         self.message_patch_origin.pop(key, None)
         return self.message_patch_lookup.pop(key, None) is not None
 
@@ -525,7 +591,8 @@ class MessageStore:
     def patch_keys_for(self, block_hashes: "Iterable[str]") -> "dict[str, str]":
         """block hash -> the key of the patch that replaces it, for each of
         *block_hashes* that some patch matches."""
-        return {h: h for h in block_hashes if h in self.message_patch_lookup}
+        keys = {h: self.patch_key(h) for h in block_hashes}
+        return {h: key for h, key in keys.items() if key in self.message_patch_lookup}
 
     # -- reading -----------------------------------------------------------
 
@@ -556,14 +623,19 @@ class MessageStore:
         blocks: "list[dict]" = []
         patched = False
         for block_hash in record["blocks"]:
-            replacement = self.message_patch_lookup.get(block_hash)
+            key = self.patch_key(block_hash)
+            replacement = self.message_patch_lookup.get(key)
             if replacement is None:
                 blocks.append(block_of(self.message_block_lookup[block_hash]))
             else:
                 patched = True
                 if applied is not None:
-                    applied.add(block_hash)
-                blocks.extend(block_of(self.message_block_lookup[h]) for h in replacement)
+                    applied.add(key)
+                new_blocks = [block_of(self.message_block_lookup[h]) for h in replacement]
+                marker = self._unmarked(block_hash)[1]
+                if marker and new_blocks and not any(split_cache_marker(b)[1] for b in new_blocks):
+                    new_blocks[-1] = with_cache_marker(new_blocks[-1], marker)
+                blocks.extend(new_blocks)
         if patched and not blocks and record["blocks"]:
             return None
         message = {"role": record["role"], **record.get("extra", {}), "blocks": blocks}

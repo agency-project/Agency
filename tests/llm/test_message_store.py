@@ -488,6 +488,68 @@ def test_materialize_reports_the_patches_it_applied_and_patch_keys_for_finds_the
     assert store.patch_keys_for(block_hashes) == {block_hashes[1]: used}
 
 
+_MARKER = {"type": "ephemeral"}
+# Where a block keeps its cache marker: on itself, or (the native Claude path)
+# with the wire fields Agency's block has no slot for.
+_MARKED = pytest.mark.parametrize(
+    "marked", [{"cache_control": _MARKER}, {"anthropic_fields": {"cache_control": _MARKER}}]
+)
+
+
+@_MARKED
+@pytest.mark.parametrize("patched_while_marked", [True, False])
+def test_a_patch_follows_its_block_when_the_cache_marker_moves(marked, patched_while_marked):
+    """A harness marks its newest message, so the block a patch was made on is
+    marked in one request and not in the next."""
+    store = MessageStore()
+    plain, with_marker = text("user", "long"), text("user", "long", **marked)
+    old = (with_marker if patched_while_marked else plain)["blocks"][0]
+    key = store.add_patch(
+        store.add_block(MessageBlock("user", old)),
+        # The replacement is made from the block, marker and all.
+        [store.add_block(MessageBlock("user", {**old, "text": "short"}))],
+    )
+
+    assert store.materialize(store.add_messages([plain])) == [text("user", "short")]
+    applied = set()
+    # Where the block is marked now, its replacement is marked the same way.
+    assert store.materialize(store.add_messages([with_marker]), applied) == [
+        text("user", "short", **marked)
+    ]
+    assert applied == {key}
+
+
+@_MARKED
+def test_a_patch_made_on_a_marked_block_is_removed_by_that_blocks_hash(marked):
+    store = MessageStore()
+    old = MessageBlock("user", {"type": "text", "text": "long", **marked})
+    store.add_patch(store.add_block(old), [])
+    assert store.remove_patch(old.hash)
+    assert store.message_patch_lookup == {}
+
+
+def test_a_marker_the_replacement_chose_itself_is_kept():
+    store = MessageStore()
+    chosen = {"type": "text", "text": "short", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+    store.add_patch(
+        store.add_block(MessageBlock("user", {"type": "text", "text": "long"})),
+        [store.add_block(MessageBlock("user", chosen))],
+    )
+    marked = text("user", "long", cache_control=_MARKER)
+    assert store.materialize(store.add_messages([marked])) == [{"role": "user", "blocks": [chosen]}]
+
+
+def test_other_native_fields_still_tell_two_blocks_apart():
+    store = MessageStore()
+    old = {"type": "text", "text": "x", "anthropic_fields": {"cache_control": _MARKER, "a": 1}}
+    store.add_patch(store.add_block(MessageBlock("user", old)), [])
+    other = text("user", "x", anthropic_fields={"a": 2})
+    assert store.materialize(store.add_messages([other])) == [other]
+    assert (
+        store.materialize(store.add_messages([text("user", "x", anthropic_fields={"a": 1})])) == []
+    )
+
+
 def test_a_patch_records_its_origin_and_removing_or_clearing_forgets_it():
     store = MessageStore()
     by_model = _add_patch(store, "user", {"type": "text", "text": "m"}, [], origin="model")
