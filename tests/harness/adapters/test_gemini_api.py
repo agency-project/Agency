@@ -119,6 +119,36 @@ def test_calls_without_ids_are_answered_by_name_in_order():
     assert json.loads(messages[1]["blocks"][0]["text"]) == {"x": 1}
 
 
+def test_media_a_function_returned_is_kept_with_its_text():
+    parts = [
+        {"inlineData": {"mimeType": "image/png", "data": "AAAA", "displayName": "a.png"}},
+        {"inlineData": {"mimeType": "application/pdf", "data": "BBBB"}},
+        {"inlineData": {"mimeType": "audio/wav", "data": "CCCC"}},
+        {"fileData": {"fileUri": "gs://x"}},
+    ]
+    response = {"name": "view_file", "id": "c1", "response": {"output": "ok"}, "parts": parts}
+    messages, *_ = split_tool_schema(
+        _adapter()._format_context_harness_to_agency(
+            {"contents": [{"role": "user", "parts": [{"functionResponse": response}]}]}
+        )["messages"]
+    )
+    (block,) = messages[0]["blocks"]
+    assert "text" not in block and "function_extra" not in block
+    assert block["raw_content"] == [
+        {"type": "text", "text": "ok"},
+        {
+            "type": "image",
+            "media_type": "image/png",
+            "data": "AAAA",
+            "native_dialect": "gemini",
+            "native_fields": {"inlineData": {"displayName": "a.png"}},
+        },
+        {"type": "document", "media_type": "application/pdf", "data": "BBBB"},
+        {"type": "gemini_inlineData", "data": parts[2]},
+        {"type": "gemini_fileData", "data": parts[3]},
+    ]
+
+
 def test_unknown_parts_round_trip_verbatim():
     part = {"inlineData": {"mimeType": "image/png", "data": "AAAA"}}
     messages, *_ = split_tool_schema(

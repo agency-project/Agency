@@ -173,6 +173,12 @@ def current_dispatch_attempt() -> "dict | None":
 _WARNED_ONCE: "set[tuple]" = set()
 
 
+# Providers that take images in a Chat Completions tool message, which the
+# format itself does not allow. LiteLLM converts them for the model behind it,
+# and a model that takes no images answers with an error.
+_TOOL_RESULT_IMAGE_PROVIDERS = {"litellm"}
+
+
 def _warn_once(key: tuple, message: str) -> None:
     """A harness that keeps the offending message in its history would
     otherwise repeat the warning on every call of an agent loop; one per
@@ -685,30 +691,44 @@ class agllm:
                     ]
             elif role == "tool":
                 result_block = next((b for b in blocks if b["type"] == "tool_result"), None)
-                # Chat Completions tool messages accept text parts only, so
-                # multipart raw content degrades to its text.
+                # Chat Completions tool messages accept text parts only (plus
+                # images on some providers): any other part is an error, never
+                # silently left out.
                 content = ""
                 if result_block:
-                    content = result_block.get("text", "")
-                    if not content and result_block.get("raw_content"):
-                        content = "".join(
-                            part.get("text", "")
-                            for part in result_block["raw_content"]
-                            if isinstance(part, dict) and part.get("type") == "text"
-                        )
+                    parts = portable_content.tool_result_parts_from_agency(
+                        result_block,
+                        "Chat Completions",
+                        text=lambda part: {"type": "text", "text": part["text"]},
+                        image=portable_content.image_to_chatcompletions
+                        if self.agconfig.llm.provider in _TOOL_RESULT_IMAGE_PROVIDERS
+                        else None,
+                    )
+                    if parts is None:
+                        content = result_block.get("text", "")
+                    elif all(part["type"] == "text" for part in parts):
+                        content = "".join(part["text"] for part in parts)
+                    else:
+                        content = parts
                 wire_msg = {
                     "role": "tool",
                     "tool_call_id": result_block.get("tool_call_id", "") if result_block else "",
                     "content": content,
                 }
                 if result_block:
-                    # The whole result block rides as message fields for
-                    # everything the text slot cannot carry (raw content,
-                    # error flags): nothing about it is lost -- except a
-                    # cache marker, which this wire has no slot for
-                    # (implicit prefix caching; stays recorded in the store).
+                    # The block's other fields (error flags) ride as message
+                    # fields -- except a cache marker, which this wire has no
+                    # slot for (implicit prefix caching; stays recorded in
+                    # the store).
                     for key, value in result_block.items():
-                        if key not in ("type", "index", "text", "tool_call_id", "cache_control"):
+                        if key not in (
+                            "type",
+                            "index",
+                            "text",
+                            "raw_content",
+                            "tool_call_id",
+                            "cache_control",
+                        ):
                             wire_msg[key] = value
             elif is_system_class and (conversation_started or system_class_used):
                 # The wire schema itself allows this role anywhere in the
@@ -774,7 +794,7 @@ class agllm:
 
 # Exception-translation tuples so callers (e.g. LlmHandlerServer) can catch
 # both backend families without importing the anthropic package directly.
-BAD_REQUEST_EXCS: tuple = (openai.BadRequestError,) + (
+BAD_REQUEST_EXCS: tuple = (openai.BadRequestError, portable_content.UnsupportedContentError) + (
     (_anthropic_sdk.BadRequestError,) if _anthropic_sdk else ()
 )
 API_CONN_EXCS: tuple = (openai.APIConnectionError,) + (

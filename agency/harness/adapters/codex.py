@@ -167,17 +167,15 @@ def _tool_result_block_to_agency(call_id: str, content) -> dict:
     """One agency tool_result block from a Responses function_call_output.
 
     Multipart output (image parts and other structured content) is kept as
-    raw_content the same way the Claude adapter keeps it, rather than
-    flattened to text alone."""
+    raw_content instead of text, the same way the Claude adapter keeps it."""
     block = {
         "type": "tool_result",
         "index": 0,
         "tool_call_id": call_id,
-        "text": _responses_content_to_text(content),
     }
     if isinstance(content, list):
-        # A part the flattened text cannot stand for -- not text, or text with
-        # fields beside it -- keeps the whole list.
+        # A part plain text cannot stand for -- not text, or text with fields
+        # beside it -- keeps the whole list.
         if any(
             not isinstance(part, dict)
             or part.get("type") not in _TEXT_PART_TYPES
@@ -185,6 +183,8 @@ def _tool_result_block_to_agency(call_id: str, content) -> dict:
             for part in content
         ):
             block["raw_content"] = content
+            return block
+    block["text"] = _responses_content_to_text(content)
     return block
 
 

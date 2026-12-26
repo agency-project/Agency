@@ -48,6 +48,16 @@ DIALECT_PREFIXES = (
 )
 
 
+# Converse takes a payload as raw bytes, which no JSON message can hold: it is
+# carried as base64 under this key until the request is sent (llm/bedrock.py).
+BLOB_B64_KEY = "__bedrock_blob_b64__"
+
+
+def _converse_bytes(value):
+    """The base64 payload of a Converse ``bytes`` source, out of its carrier."""
+    return value[BLOB_B64_KEY] if isinstance(value, dict) and BLOB_B64_KEY in value else value
+
+
 # Fields the host adds to a block while assembling a response; they describe
 # the assembly, not the content, so a wire never carries them.
 BLOCK_BOOKKEEPING_FIELDS = ("ts_start", "ts_end")
@@ -66,6 +76,20 @@ def block_remainder(block: dict, *consumed: str) -> dict:
     """The fields of an Agency block that belong on a wire: *remainder* of the
     block, its index and the host's bookkeeping."""
     return remainder(block, "index", *BLOCK_BOOKKEEPING_FIELDS, *consumed)
+
+
+def lift_cache_marker(parts: list) -> "tuple[list, dict]":
+    """A tool result's content parts without their ``cache_control``, and that
+    marker as a field for the tool_result block, where every backend looks for
+    it. Left on a part, it keeps plain text from being sent as plain text, and
+    Bedrock rejects it inside a tool_result's content."""
+    lifted, marker = [], {}
+    for part in parts:
+        if isinstance(part, dict) and "cache_control" in part:
+            marker = {"cache_control": part["cache_control"]}
+            part = remainder(part, "cache_control")
+        lifted.append(part)
+    return lifted, marker
 
 
 def provider_envelope(message: dict) -> dict:
@@ -332,14 +356,15 @@ def image_from_converse(content_block: dict) -> "dict | None":
     image = content_block.get("image") or {}
     source = image.get("source") or {}
     rest = remainder(content_block, "image")
-    if source.get("type") == "bytes":
+    if "bytes" in source:
         image_rest = _nested_remainder(
             remainder(image, "format", "source"),
             "source",
             remainder(source, "type", "bytes"),
         )
         carry = _native_carry(_CONVERSE_DIALECT, _nested_remainder(rest, "image", image_rest))
-        return _image_block(f"image/{image.get('format', 'png')}", source.get("bytes"), None, carry)
+        data = _converse_bytes(source["bytes"])
+        return _image_block(f"image/{image.get('format', 'png')}", data, None, carry)
     if source.get("type") == "url":
         # The url carrier has no media type, so the format is unconsumed and
         # rides the carry.
@@ -358,7 +383,7 @@ def image_to_converse(block: dict) -> dict:
     if block.get("url"):
         source.update({"type": "url", "url": block["url"]})
     else:
-        source.update({"type": "bytes", "bytes": block.get("data", "")})
+        source["bytes"] = {BLOB_B64_KEY: block.get("data", "")}
         image["format"] = (block.get("media_type") or "image/png").removeprefix("image/")
     image["source"] = source
     return {**carried, "image": image}
@@ -502,7 +527,7 @@ def document_from_converse(content_block: dict) -> "dict | None":
     document = content_block.get("document") or {}
     source = document.get("source") or {}
     rest = remainder(content_block, "document")
-    if source.get("type") == "bytes":
+    if "bytes" in source:
         document_rest = _nested_remainder(
             remainder(document, "format", "source", "name"),
             "source",
@@ -510,7 +535,11 @@ def document_from_converse(content_block: dict) -> "dict | None":
         )
         carry = _native_carry(_CONVERSE_DIALECT, _nested_remainder(rest, "document", document_rest))
         return _document_block(
-            document.get("format"), source.get("bytes"), None, document.get("name"), carry
+            document.get("format"),
+            _converse_bytes(source["bytes"]),
+            None,
+            document.get("name"),
+            carry,
         )
     if source.get("type") == "url":
         # The url carrier has no media type, so the format is unconsumed and
@@ -530,13 +559,12 @@ def document_to_converse(block: dict) -> dict:
     if block.get("url"):
         source.update({"type": "url", "url": block["url"]})
     else:
-        source.update({"type": "bytes", "bytes": block.get("data", "")})
+        source["bytes"] = {BLOB_B64_KEY: block.get("data", "")}
     # A format carried from Converse is the document's own; the portable
     # media type stands in only where there is none.
     document.setdefault("format", (block.get("media_type") or "pdf").removeprefix("application/"))
     document["source"] = source
-    if block.get("title"):
-        document["name"] = block["title"]
+    document["name"] = block.get("title") or "document"  # Converse requires a name
     return {**carried, "document": document}
 
 
@@ -560,3 +588,92 @@ def document_from_prefixed(block: dict) -> "dict | None":
 def portable_from_prefixed(block: dict) -> "dict | None":
     """A first-class image or document block from a legacy prefixed one."""
     return image_from_prefixed(block) or document_from_prefixed(block)
+
+
+# ---------------------------------------------------------------------------
+# Tool results that are not plain text
+# ---------------------------------------------------------------------------
+
+
+class UnsupportedContentError(ValueError):
+    """A tool result holds content the provider's tool results cannot carry. The
+    model must not miss it without anyone knowing, so the request fails."""
+
+
+# The parts a harness puts in a tool result, by their wire type. ``image`` and
+# ``document`` are Anthropic's; the other names each belong to one dialect too.
+_PART_INGRESS_BY_TYPE = {
+    "image": image_from_anthropic,
+    "image_url": image_from_chatcompletions,
+    "input_image": image_from_responses,
+    "document": document_from_anthropic,
+    "file": document_from_chatcompletions,
+    "input_file": document_from_responses,
+}
+_TEXT_PART_TYPES = ("text", "input_text", "output_text")
+
+
+def _portable_part(part) -> "dict | None":
+    """One part of a tool result as a text, image or document block, whichever
+    harness wrote it, or None for a part of any other kind."""
+    if not isinstance(part, dict):
+        return None
+    if part.get("type") in _TEXT_PART_TYPES and isinstance(part.get("text"), str):
+        return {**part, "type": "text"}
+    if part.get("type") in ("image", "document") and "source" not in part:
+        return part  # already Agency's own, from a history patch
+    convert = _PART_INGRESS_BY_TYPE.get(part.get("type"))
+    return convert(part) if convert is not None else None
+
+
+def tool_result_text(block: dict) -> str:
+    """What a tool_result block says, for a reader that shows text only: every
+    part that is not text is named in its place."""
+    raw_content = block.get("raw_content")
+    if raw_content is None:
+        return block.get("text") or ""
+    shown = []
+    for part in raw_content if isinstance(raw_content, list) else [raw_content]:
+        portable = _portable_part(part)
+        if portable is not None and portable["type"] == "text":
+            shown.append(portable["text"])
+        else:
+            kind = part.get("type") if isinstance(part, dict) else None
+            shown.append(f"[{(portable or {}).get('type') or kind or 'content'}]")
+    return "\n".join(shown)
+
+
+def tool_result_parts_from_agency(
+    block: dict, wire: str, *, text, image=None, document=None, other=None
+) -> "list | None":
+    """The ``raw_content`` of a tool_result block as the parts of a provider's
+    *wire*, or None for a plain-text result.
+
+    Each part goes to the converter for its kind; *other* gets the parts no
+    kind here fits, as the harness sent them. A missing converter, or one that
+    returns None, means the wire cannot carry the part."""
+    raw_content = block.get("raw_content")
+    if raw_content is None:
+        return None
+    converters = {"text": text, "image": image, "document": document}
+    parts = []
+    for part in raw_content if isinstance(raw_content, list) else [raw_content]:
+        portable = _portable_part(part)
+        convert = other if portable is None else converters[portable["type"]]
+        converted = None if convert is None else convert(part if portable is None else portable)
+        if converted is None:
+            raise UnsupportedContentError(_unsupported_part_message(block, wire, portable or part))
+        parts.append(converted)
+    return parts
+
+
+def _unsupported_part_message(block: dict, wire: str, part) -> str:
+    kind = part.get("type") if isinstance(part, dict) else type(part).__name__
+    detail = ""
+    if isinstance(part, dict) and (part.get("media_type") or part.get("url")):
+        detail = f" ({part.get('media_type') or 'by URL'})"
+    return (
+        f"Tool result {block.get('tool_call_id')!r} contains content of type {kind!r}{detail}, "
+        f"which {wire} tool results cannot carry. Use a provider that accepts it in a tool "
+        "result, or replace this tool result with agent.patch_history()."
+    )

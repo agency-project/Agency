@@ -21,7 +21,7 @@ import copy
 
 from . import portable_content
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
-from .openai import _OpenAICompatibleBackend, _serialize_sdk_object
+from .openai import _CHATCOMPLETIONS_TYPE_PREFIX, _OpenAICompatibleBackend, _serialize_sdk_object
 from .responses_translator import (
     NATIVE_REQUEST,
     NativeRequest,
@@ -121,9 +121,48 @@ def tool_use_block_to_function_call_item(block: dict) -> dict:
     return item
 
 
+# A Chat Completions harness (native.py, openai_chat_completions.py) gets a
+# text or thinking block's Responses bookkeeping as fields of its assistant
+# message (content_block_message_fields) and echoes them back, so they return
+# as openai_chatcompletions_<field> blocks, merged across the turn's blocks and
+# no longer tied to one item. Replayed through the catch-all they would become
+# input items of an unknown type, a 400 ("Invalid value"). The ids, item
+# fields and sequence numbers are dropped (a merged id is not a valid id);
+# phase is restored on the turn's text.
+_ECHOED_RESPONSES_FIELDS = tuple(
+    f"{_CHATCOMPLETIONS_TYPE_PREFIX}{field}"
+    for field in (
+        "responses_item_id",
+        "responses_item_fields",
+        "responses_part_fields",
+        "responses_sequence_numbers",
+    )
+)
+_ECHOED_PHASE = f"{_CHATCOMPLETIONS_TYPE_PREFIX}phase"
+
+
+def _without_echoed_responses_fields(blocks: "list[dict]") -> "list[dict]":
+    phase = next(
+        (
+            b.get("data")
+            for b in blocks
+            if b["type"] == _ECHOED_PHASE and isinstance(b.get("data"), str)
+        ),
+        None,
+    )
+    kept = []
+    for block in blocks:
+        if block["type"] in _ECHOED_RESPONSES_FIELDS or block["type"] == _ECHOED_PHASE:
+            continue
+        if phase and block["type"] == "text" and not block.get("phase"):
+            block = {**block, "phase": phase}
+        kept.append(block)
+    return kept
+
+
 def _assistant_blocks_to_responses_items(blocks: "list[dict]") -> "list[dict]":
     items = []
-    for block in blocks:
+    for block in _without_echoed_responses_fields(blocks):
         if block["type"] == "metadata":
             # Host bookkeeping (usage, response ids, raw envelopes), not
             # model-visible content: never replayed into the request.
@@ -195,21 +234,22 @@ def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
                 continue
             # Multipart results (image parts and other structured content)
             # ride as structured output parts; text-only stays a plain string.
-            raw_content = result.get("raw_content")
+            parts = portable_content.tool_result_parts_from_agency(
+                result,
+                "OpenAI Responses",
+                text=lambda part: {"type": "input_text", "text": part["text"]},
+                image=portable_content.image_to_responses,
+                document=portable_content.document_to_responses,
+                # The Responses API checks the type of every part itself.
+                other=copy.deepcopy,
+            )
             item = {
                 "type": "function_call_output",
                 "call_id": result.get("tool_call_id", ""),
+                "output": result.get("text", "") if parts is None else parts,
             }
-            if raw_content is not None:
-                item["output"] = raw_content
-                # The block's own text rides beside the structured output so
-                # neither form is lost.
-                if result.get("text"):
-                    item["agency_text"] = result["text"]
-            else:
-                item["output"] = result.get("text", "")
             # function_call_output's real schema is exactly type/call_id/
-            # output (plus agency_text, above): no other field has a slot
+            # output: no other field has a slot
             # here, not even is_error -- the real API 400s on one
             # ("Unknown parameter"). A cache marker (this wire has no slot;
             # implicit prefix caching) and anything else on the result block

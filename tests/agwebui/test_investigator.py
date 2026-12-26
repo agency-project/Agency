@@ -75,6 +75,17 @@ def test_context_hashes_track_repetition_addition_and_drop_per_prompt():
     assert context["chars"] == len("Be preciseNew output")
 
 
+def test_context_shows_a_tool_result_that_is_not_plain_text():
+    parts = [
+        {"type": "text", "text": "the screenshot"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+    ]
+    result = {"type": "tool_result", "tool_call_id": "c1", "raw_content": parts}
+    prompt = json.dumps([{"role": "tool", "blocks": [result]}])
+    context, _ = investigator.context_blocks(prompt, {})
+    assert "the screenshot\\n[image]" in json.dumps(context)
+
+
 def test_truncated_prompt_recovers_only_complete_messages_without_false_drops():
     complete = json.dumps(
         [{"role": "system", "content": "Instructions"}, {"role": "user", "content": "Task"}]
