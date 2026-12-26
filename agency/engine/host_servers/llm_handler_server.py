@@ -114,14 +114,18 @@ def _blocks_to_agency_message(blocks: "dict[int, dict]") -> dict:
 
 
 def _response_profile_metadata(message: dict, usage: "dict | None", stop_reason) -> dict:
+    from ...native_harness.usage import prompt_tokens
     from ...observability.profiler import agprof
 
     usage = usage or {}
-    input_tokens = usage.get("prompt_tokens")
+    # The whole prompt, whichever way the provider counts its cached part.
+    prompt = prompt_tokens(usage) if usage.get("prompt_tokens") is not None else None
+    input_tokens = prompt.total if prompt is not None else None
     output_tokens = usage.get("completion_tokens")
     total_tokens = usage.get("total_tokens")
-    if total_tokens is None and input_tokens is not None and output_tokens is not None:
-        total_tokens = input_tokens + output_tokens
+    if input_tokens is not None and output_tokens is not None:
+        # Anthropic's own total leaves the cached part out too.
+        total_tokens = max(total_tokens or 0, input_tokens + output_tokens)
     response = {
         **message,
         "blocks": [block for block in message.get("blocks", []) if block.get("type") != "metadata"],
@@ -130,10 +134,9 @@ def _response_profile_metadata(message: dict, usage: "dict | None", stop_reason)
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
-        # Prompt-cache traffic. For Anthropic, prompt_tokens excludes both, so without these a cached session
-        # reports almost no input; for OpenAI-style usage cache_read is a subset of prompt_tokens.
-        "cache_read_tokens": usage.get("cache_read_tokens"),
-        "cache_write_tokens": usage.get("cache_write_tokens"),
+        # Parts of input_tokens.
+        "cache_read_tokens": prompt.cache_read if prompt is not None else None,
+        "cache_write_tokens": prompt.cache_write if prompt is not None else None,
         "stop_reason": stop_reason,
         **agprof.detail_metadata("llm.response", response),
     }

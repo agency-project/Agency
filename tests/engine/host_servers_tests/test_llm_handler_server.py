@@ -1187,6 +1187,44 @@ def test_a_tool_result_the_provider_cannot_carry_fails_the_call_without_a_retry(
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    "usage",
+    [
+        # Anthropic: prompt_tokens and total_tokens leave the cached part out.
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 5,
+            "total_tokens": 105,
+            "cache_read_tokens": 800,
+            "cache_write_tokens": 100,
+        },
+        # OpenAI: the cached part is inside prompt_tokens.
+        {
+            "prompt_tokens": 1000,
+            "completion_tokens": 5,
+            "total_tokens": 1005,
+            "cached_tokens": 800,
+            "cache_write_tokens": 100,
+        },
+    ],
+    ids=["anthropic", "openai"],
+)
+def test_profiled_tokens_count_the_whole_prompt_for_every_provider(usage):
+    metadata = mod._response_profile_metadata({"blocks": []}, usage, "stop")
+    assert {key: value for key, value in metadata.items() if key.endswith("_tokens")} == {
+        "input_tokens": 1000,
+        "output_tokens": 5,
+        "total_tokens": 1005,
+        "cache_read_tokens": 800,
+        "cache_write_tokens": 100,
+    }
+
+
+def test_profiled_tokens_are_unknown_when_the_provider_reports_no_usage():
+    metadata = mod._response_profile_metadata({"blocks": []}, None, "stop")
+    assert all(value is None for key, value in metadata.items() if key.endswith("_tokens"))
+
+
 _GEMINI_EXTRA = {"google": {"thought_signature": "c2lnbmVk"}}
 
 
