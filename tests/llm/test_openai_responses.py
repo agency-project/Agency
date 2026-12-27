@@ -996,7 +996,7 @@ def test_chat_completions_backend_says_when_it_cannot_send_reasoning_state(capsy
         }
     ]
     wire = backend.build_kwargs(history)["messages"]
-    assert wire == [{"type": "message", "role": "assistant", "content": "ok"}]
+    assert wire == [{"role": "assistant", "content": "ok"}]
     assert "provider='openai_responses'" in capsys.readouterr().out
 
 

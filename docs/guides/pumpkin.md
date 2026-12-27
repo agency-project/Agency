@@ -17,8 +17,13 @@ from agency.configs.agconfig import (
 
 model_url, model = sys.argv[1:]
 config = agconfig(
-    # Pumpkin's route adds the real key.
-    llmconfig(provider="openai_responses", base_url=model_url, model=model, api_key="unused"),
+    llmconfig(
+        provider="openai_responses",
+        base_url=model_url,
+        model=model,
+        api_key="unused",  # Pumpkin's route adds the real key
+        context_limit=200_000,  # the model's own; the route serves no model list to read it from
+    ),
     sandboxconfig(backend="host", gpu_passthrough=False),
     resourcesconfig(idle_cpus=None),
     harnessadapterconfig(codex_web_search="disabled"),
