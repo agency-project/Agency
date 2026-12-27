@@ -465,7 +465,7 @@ def _schema_block(arr, key) -> list[str] | None:
         head += [f"#{i}: {_compact(arr[i])}" for i in flagged]
     head.append("last 1:")
     head += [" " + r for r in show(arr[-1:])]
-    head.append(f"[{n - 4} more elements omitted]")
+    head.append(f"[{n - 4 - len(flagged)} more elements omitted]")
     return head
 
 

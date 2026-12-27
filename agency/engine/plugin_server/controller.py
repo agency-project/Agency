@@ -14,10 +14,12 @@ import dataclasses
 import json
 import threading
 import weakref
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...plugin_infra import (
     PluginNameConflictError,
+    PluginSpec,
     UnknownPluginError,
     default_registry,
     normalize_reference,
@@ -55,6 +57,7 @@ class PluginController:
         self._agent_ref = weakref.ref(agent)
         self._registry = registry if registry is not None else default_registry()
         self._lock = threading.RLock()
+        self._file_names: dict[tuple, str] = {}
 
     # -- what is there --------------------------------------------------------------
 
@@ -75,11 +78,29 @@ class PluginController:
 
     def _configured_names(self) -> "list[str | None]":
         names: "list[str | None]" = []
-        for entry in self._configured():
+        # Bare file references can also come directly from agconfig. Remember only
+        # names of currently configured, unchanged files. Actual loads still reload.
+        current = {}
+        for raw in self._configured():
             try:
-                names.append(plugin_instance_name(normalize_reference(entry), self._registry))
+                entry = normalize_reference(raw)
+                key = None
+                if isinstance(entry, PluginSpec) and not entry.instance_name:
+                    path = entry.name.rpartition(":")[0]
+                    if (
+                        path.endswith(".py") or "/" in path
+                    ) and entry.name not in self._registry.plugin_type_names():
+                        stat = Path(path).expanduser().stat()
+                        key = (entry.name, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+                name = self._file_names.get(key) if key is not None else None
+                if name is None:
+                    name = plugin_instance_name(entry, self._registry)
+                if key is not None:
+                    current[key] = name
+                names.append(name)
             except Exception:  # noqa: BLE001 - an entry that does not resolve has no name to list
                 names.append(None)
+        self._file_names = current
         return names
 
     def _options(self, runtime: "PluginRuntime | None") -> "dict[str, dict]":
@@ -147,20 +168,21 @@ class PluginController:
         order, or right behind the plugin *after* names."""
         self._check_scope(scope)
         entry = with_instance_name(normalize_reference(reference), instance_name)
-        name = plugin_instance_name(entry, self._registry)
         with self._lock:
             runtime = self._runtime_for(scope)
+            # A file reference runs module code each time it resolves. Build it once,
+            # then keep the name on the spec so status polls never load it again.
+            plugin = self._registry.create(entry)
+            name = plugin.instance_name
+            entry = with_instance_name(entry, name)
             configured_names = self._configured_names()
             if scope == "agent" and name in configured_names:
                 raise PluginNameConflictError(
                     f"a plugin named {name!r} is already in the agent's configuration"
                 )
             applied = False
-            if runtime is None:
-                # No run builds the plugin now, so building it here rejects bad options.
-                self._registry.create(entry)
             if runtime is not None:
-                runtime.add_plugin(entry, after=after)
+                runtime.add_plugin(plugin, after=after)
                 applied = True
             persisted = False
             if scope == "agent":

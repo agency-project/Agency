@@ -166,3 +166,16 @@ def test_a_file_whose_sibling_import_fails_leaves_nothing_behind(tmp_path):
     with pytest.raises(PluginReferenceError, match="_missing"):
         load_plugin_type(f"{tmp_path / 'needs_missing.py'}:Anything")
     assert set(sys.modules) == before
+
+
+def test_a_failed_import_leaves_another_load_with_a_shared_prefix_alone(tmp_path, monkeypatch):
+    from agency.plugin_infra import references
+
+    monkeypatch.setattr(references, "_file_load_counter", iter([10, 1]))
+    path = tmp_path / "example.py"
+    write_plugin_file(path, "ok")
+    first = load_plugin_type(f"{path}:FromFile")
+    path.write_text("raise RuntimeError('broken on import')\n")
+    with pytest.raises(PluginReferenceError, match="broken on import"):
+        load_plugin_type(f"{path}:FromFile")
+    assert sys.modules[first.__module__].FromFile is first

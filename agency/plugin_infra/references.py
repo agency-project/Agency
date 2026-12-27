@@ -61,8 +61,9 @@ def _load_module_from_file(path: Path):
     try:
         spec.loader.exec_module(module)
     except BaseException:
-        for name in [name for name in sys.modules if name.startswith(package_name)]:
-            del sys.modules[name]
+        for name in tuple(sys.modules):
+            if name == package_name or name.startswith(package_name + "."):
+                sys.modules.pop(name, None)
         raise
     return module
 

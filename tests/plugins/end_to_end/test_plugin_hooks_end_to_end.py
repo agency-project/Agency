@@ -402,13 +402,6 @@ def test_a_cancelled_run_resolves_as_cancelled_and_stops_its_tool_calls(
         print("CANCELLED RUN TURN OUTCOMES", [p["outcome"] for p in watcher.payloads("turn_end")])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "a run cancelled while the harness is attempting ends with the agent_end outcome error: "
-        "the engine only reports cancelled when it notices the cancellation between attempts"
-    ),
-)
 def test_a_cancelled_run_publishes_the_cancelled_agent_end_outcome(
     tmp_path, monkeypatch, product_sandbox, golden_image
 ):

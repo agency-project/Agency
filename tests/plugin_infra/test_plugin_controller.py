@@ -237,3 +237,46 @@ def test_the_controller_does_not_keep_its_agent_alive(registry):
     gc.collect()
     with pytest.raises(RuntimeError, match="no longer exists"):
         controller.names()
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_status_does_not_reload_a_file_added_without_an_instance_name(
+    tmp_path, controller, agent, registry, live
+):
+    if live:
+        start_run(agent, registry)
+    count = tmp_path / "loads"
+    path = tmp_path / "plugin_example.py"
+    path.write_text(
+        "from agency.plugin_infra import Plugin\n"
+        f"with open({str(count)!r}, 'a') as out: out.write('x')\n"
+        "class Example(Plugin):\n"
+        "    name = 'example'\n"
+    )
+    reference = f"{path}:Example"
+    controller.add(reference)
+    assert controller.names()["configured"] == ["example"]
+    assert controller.names()["options"] == {"example": {}}
+    assert count.read_text() == "x"
+    # An explicit replacement must still load the file afresh.
+    controller.replace("example", reference)
+    assert count.read_text() == "xx"
+
+
+def test_status_reuses_a_configured_file_name_until_the_file_changes(tmp_path, controller, agent):
+    count = tmp_path / "loads"
+    path = tmp_path / "plugin_example.py"
+    source = (
+        "from agency.plugin_infra import Plugin\n"
+        f"with open({str(count)!r}, 'a') as out: out.write('x')\n"
+        "class Example(Plugin):\n"
+        "    name = 'example'\n"
+    )
+    path.write_text(source)
+    agent.agconfig.plugin.specs = [f"{path}:Example"]
+    assert controller.names()["configured"] == ["example"]
+    assert controller.names()["configured"] == ["example"]
+    assert count.read_text() == "x"
+    path.write_text(source.replace("example", "new_name"))
+    assert controller.names()["configured"] == ["new_name"]
+    assert count.read_text() == "xx"

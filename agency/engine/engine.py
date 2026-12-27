@@ -322,7 +322,9 @@ class AgentEngine:
                 request_id=request_id,
                 plugin_runtime=runtime,
             )
-            if isinstance(result, agcanceled):
+            # An attempt interrupted by cancellation can return a generic harness
+            # error. Match execute()'s cancellation check before publishing agent_end.
+            if isinstance(result, agcanceled) or (runtime is not None and is_cancelled()):
                 outcome = "cancelled"
             elif not isinstance(result, agerror):
                 outcome = "ok"

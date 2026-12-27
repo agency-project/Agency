@@ -988,3 +988,13 @@ def test_the_content_of_a_file_is_left_alone_unless_it_is_a_log():
     text = "t.py::a PASSED\nt.py::b PASSED\nt.py::c PASSED\n=== 3 passed in 0.1s ==="
     assert run_test_and_build(text, "cat notes.md") == text
     assert "omitted" in run_test_and_build(text, "cat run.log")
+
+
+def test_json_sample_omission_count_excludes_retained_errors():
+    case = CASES["json_records"]
+    records = json.loads(case["text"])
+    for i in range(10, 17):
+        records[i]["error"] = "timeout"
+    text = compact_text(json.dumps(records), library_context(case, "network"), "heavy").text
+    assert "#10:" in text and "#14:" in text and "#15:" not in text
+    assert "[111 more elements omitted]" in text
