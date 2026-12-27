@@ -89,6 +89,7 @@ def test_claude_runs_in_the_workspace_with_the_callers_own_settings(tmp_path, mo
         assert "ANTHROPIC_API_KEY" not in launch.env
         assert launch.env["ANTHROPIC_BASE_URL"] == BASE_URL
         assert launch.env["ANTHROPIC_AUTH_TOKEN"] == TOKEN
+        assert launch.env["CLAUDE_CODE_ATTRIBUTION_HEADER"] == "0"
         assert launch.env["AGPOLICY_BASE_URL"] == BASE_URL
         assert launch.env["AGPOLICY_TOKEN"] == TOKEN
         assert launch.env["AGPOLICY_NATIVE_APPROVALS"] == "1"

@@ -188,6 +188,14 @@ def test_a_patch_made_during_a_failed_skill_run_is_kept(monkeypatch, tmp_path):
     assert key in ag.context.message_store.message_patch_lookup  # and it is not lost
 
 
+def test_a_replacement_with_both_text_and_raw_content_is_refused(tmp_path):
+    """Written as ``{**block, "text": ...}`` on a tool result that is not plain
+    text, the edit would leave the original content in place."""
+    old = {"type": "tool_result", "tool_call_id": "c1", "raw_content": [{"type": "x"}]}
+    with pytest.raises(ValueError, match="never both"):
+        patch_history(_agent(tmp_path), "tool", old, [{**old, "text": "[redacted]"}])
+
+
 def test_a_patch_made_with_no_skill_run_is_only_queued(monkeypatch, tmp_path):
     ag = _agent(tmp_path)
     key = patch_history(ag, "user", _block("secret"), [_block("[redacted]")])

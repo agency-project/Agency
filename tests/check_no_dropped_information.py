@@ -161,7 +161,7 @@ ALLOWED_NAMED_READS: "dict[tuple[str, str], str]" = {
     (
         "agency/harness/adapters/claude_code.py",
         "_stringify_anthropic_content",
-    ): "the text of a tool result, whose whole content rides beside it as raw_content",
+    ): "the text of a plain-text tool result; any other result keeps its whole content as raw_content",
     (
         "agency/harness/adapters/codex.py",
         "_responses_content_to_text",

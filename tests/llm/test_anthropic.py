@@ -283,7 +283,10 @@ class TestKnownAnthropicContextWindow:
             ("claude-opus-4-5-20251101", 200_000),
             ("claude-sonnet-5", 1_000_000),  # bare first-party ID, no Bedrock prefix
             ("claude-haiku-4-5", 200_000),
+            ("claude-fable-5-2", 1_000_000),
             ("claude-fable-5-1", 1_000_000),
+            ("claude-opus-5-6", 1_000_000),
+            ("claude-sonnet-5-6", 1_000_000),
             ("claude-opus-5-5", 1_000_000),
             ("claude-sonnet-5-5", 1_000_000),
             ("claude-opus-5", 1_000_000),
@@ -624,7 +627,7 @@ class TestAgencyMessagesToAnthropic:
         assert result["is_error"] is True
         assert result["cache_control"] == {"type": "ephemeral"}
 
-    def test_tool_result_raw_content_takes_priority_over_text(self):
+    def test_tool_result_raw_content_is_the_only_copy_sent(self):
         _, msgs = _agency_messages_to_anthropic(
             [
                 _text_msg("user", "x"),
@@ -642,16 +645,11 @@ class TestAgencyMessagesToAnthropic:
                 },
             ]
         )
-        # The structured content rides in the content slot; the block's own
-        # text rides as a leading text part so neither form is lost.
         assert msgs[1]["content"] == [
             {
                 "type": "tool_result",
                 "tool_use_id": "c1",
-                "content": [
-                    {"type": "text", "text": "a photo"},
-                    {"type": "image", "source": {"data": "abc"}},
-                ],
+                "content": [{"type": "image", "source": {"data": "abc"}}],
             }
         ]
 
@@ -961,7 +959,15 @@ class TestFormatContextAgencyToBackend:
 
     @pytest.mark.parametrize(
         "model",
-        ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+        [
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ],
     )
     def test_replayed_thinking_drops_instead_of_400_on_preserved_thinking_models(self, model):
         """A message patch, or a harness rewriting its own history, changes the
@@ -1540,6 +1546,9 @@ class TestFormatStreamToAgency:
 
 # Reject tool_choice {"type": "any"} / {"type": "tool"} with a 400.
 _NO_FORCED_CHOICE = [
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-fable-5-1",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -1564,6 +1573,9 @@ _FORCED_CHOICE_OK = [
 _UNVERIFIED = ["m", "claude-future-9", "claude-opus-4-1", "claude-sonnet-4-0"]
 # 400 on temperature != 1.0 and on any top_p / top_k.
 _NO_SAMPLING = [
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-fable-5-1",
     "claude-opus-5-5",
     "claude-sonnet-5-5",

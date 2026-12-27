@@ -232,6 +232,36 @@ def _response_text(response) -> str:
     return json.dumps(response)
 
 
+def _response_content(response, parts) -> dict:
+    """The content of a tool result: its text or, when the function also returned
+    media (*parts*), the text and the media as raw_content."""
+    text = _response_text(response)
+    if not parts:
+        return {"text": text}
+    media = [_media_part_to_agency(p) for p in (parts if isinstance(parts, list) else [parts])]
+    return {"raw_content": [{"type": "text", "text": text}, *media]}
+
+
+def _media_part_to_agency(part) -> dict:
+    """An image or PDF a function returned as Agency's own block; anything else
+    whole, under its Gemini name."""
+    inline = part.get("inlineData") if isinstance(part, dict) else None
+    media_type = inline.get("mimeType") if isinstance(inline, dict) else None
+    if isinstance(media_type, str) and isinstance(inline.get("data"), str):
+        kind = "document" if media_type == "application/pdf" else media_type.partition("/")[0]
+        if kind in ("image", "document"):
+            block = {"type": kind, "media_type": media_type, "data": inline["data"]}
+            native = copy.deepcopy(remainder(part, "inlineData"))
+            nested = copy.deepcopy(remainder(inline, "mimeType", "data"))
+            if nested:
+                native["inlineData"] = nested
+            if native:
+                block.update(native_dialect="gemini", native_fields=native)
+            return block
+    kind = next((k for k in part), "part") if isinstance(part, dict) else "part"
+    return {"type": f"{_NATIVE_PREFIX}{kind}", "data": copy.deepcopy(part)}
+
+
 def _usage_to_gemini(usage: "dict | None", scale: float = 1.0) -> dict:
     """Gemini's ``usageMetadata``: ``promptTokenCount`` is the whole prompt (cache
     reads included, whatever convention the backend reported in) and
@@ -409,11 +439,15 @@ class GeminiApiProtocol:
                                         "functionResponse",
                                         "thoughtSignature",
                                     ),
-                                    **_function_object_extra(response, "id", "name", "response"),
+                                    **_function_object_extra(
+                                        response, "id", "name", "response", "parts"
+                                    ),
                                     "type": "tool_result",
                                     "index": 0,
                                     "tool_call_id": call_id,
-                                    "text": _response_text(response.get("response")),
+                                    **_response_content(
+                                        response.get("response"), response.get("parts")
+                                    ),
                                 }
                             ],
                         }

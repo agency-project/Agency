@@ -13,7 +13,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Sequence
 
-from ..llm.message_store import REQUEST_ENVELOPE_ROLE, MessageBlock, block_of
+from ..llm.message_store import REQUEST_ENVELOPE_ROLE, MessageBlock, block_of, split_cache_marker
 
 if TYPE_CHECKING:
     from ..llm.message_store import MessageStore
@@ -121,7 +121,9 @@ class BlockView:
 
     ``original`` is the block the harness sent; ``shown`` is what the patches made so far
     (by earlier plugins or the operator) leave in its place. A patch replaces every copy of
-    a block that appears more than once in a request.
+    a block that appears more than once in a request. Views use patch keys, so moving
+    a cache marker does not make a tool result new. The store restores the marker
+    when it builds the outgoing messages.
     """
 
     message_index: int
@@ -155,6 +157,12 @@ class LlmRequestView:
 
     def _view(self, message_index: int, block_index: int, role: str, block_hash: str) -> BlockView:
         store = self.store
+        key = store.patch_key(block_hash)
+        if key != block_hash and key not in store.message_block_lookup:
+            # A marked result can be the only copy we have seen so far.
+            original, _ = split_cache_marker(block_of(store.message_block_lookup[block_hash]))
+            store.add_block(MessageBlock(role, original))
+        block_hash = key
         shown_hashes = store.message_patch_lookup.get(block_hash)
         patched = shown_hashes is not None
         return BlockView(

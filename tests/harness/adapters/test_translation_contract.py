@@ -58,6 +58,8 @@ def _adapter(harness: str):
 
 
 def _backend(dialect: str):
+    if dialect == "B":  # for_config routes this model to the Responses API
+        return _BedrockConverseBackend(agconfig(llmconfig(**BACKEND_DIALECT_CONFIGS[dialect])))
     return agllm.for_config(agconfig(llmconfig(**BACKEND_DIALECT_CONFIGS[dialect])))
 
 
@@ -460,6 +462,61 @@ def test_harness_modality_emission_reaches_every_backend_wire(harness, carrier, 
     wire = backend._format_context_agency_to_backend(agency_context)
     rendered = json.dumps(wire, default=str)
     assert marker in rendered, f"{backend_dialect} wire lost {harness} {carrier}"
+
+
+def _request_with_image_tool_result(harness: str, text: str) -> dict:
+    """The harness's request with *text* and an image as its tool result."""
+    from tests.llm.corpus import IMAGE_PNG_B64, NATIVE_IMAGE_WIRE
+
+    body, dialect = _harness_request(harness), HARNESS_DIALECT[harness]
+    if dialect == "G":
+        (part,) = [p for c in body["contents"] for p in c["parts"] if "functionResponse" in p]
+        media = {"inlineData": {"mimeType": "image/png", "data": IMAGE_PNG_B64}}
+        part["functionResponse"].update(response={"result": text}, parts=[media])
+        return body
+    content = [
+        {"type": "input_text" if dialect == "R" else "text", "text": text},
+        NATIVE_IMAGE_WIRE[dialect],
+    ]
+    if dialect == "A":
+        body["messages"][-1]["content"][0]["content"] = content
+    elif dialect == "R":
+        body["input"][-1]["output"] = content
+    else:
+        body["messages"][-1]["content"] = content
+    return body
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize("backend_dialect", ["A", "R", "C", "B"])
+def test_an_image_in_a_tool_result_is_kept_once_and_reaches_the_backend_or_fails(
+    harness, backend_dialect
+):
+    """From any harness to any backend: one copy in Agency, and on the wire the
+    text once beside the image in that wire's own shape, or an error."""
+    from agency.llm.portable_content import UnsupportedContentError
+    from tests.llm.corpus import NATIVE_IMAGE_WIRE
+    from tests.preservation_policy import REJECTED, policy
+
+    context = _adapter(harness)._format_context_harness_to_agency(
+        _request_with_image_tool_result(harness, "the screenshot")
+    )
+    (result,) = [
+        b for m in context["messages"] for b in m.get("blocks", []) if b["type"] == "tool_result"
+    ]
+    assert "text" not in result
+    assert json.dumps(result).count("the screenshot") == 1
+
+    backend = _backend(backend_dialect)
+    expected = policy("tool result image or document (base64)", "egress", backend_dialect)
+    if expected == REJECTED:
+        with pytest.raises(UnsupportedContentError, match="call1"):
+            backend._format_context_agency_to_backend(context)
+        return
+    request = backend._format_context_agency_to_backend(context)
+    wire = json.dumps(request, sort_keys=True, default=str)
+    assert wire.count("the screenshot") == 1
+    assert json.dumps(NATIVE_IMAGE_WIRE[backend_dialect], sort_keys=True) in wire
 
 
 @pytest.mark.parametrize(

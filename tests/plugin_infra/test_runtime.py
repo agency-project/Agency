@@ -529,6 +529,45 @@ def test_a_tool_result_is_offered_once_on_arrival_with_its_tool_call_and_the_pat
     assert len([h for h in rt.state.plugin_run_state("compactor")]) == 0
 
 
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("marked_first", [True, False])
+def test_moving_cache_markers_preserve_tool_age_patch_and_withdrawal(native, marked_first):
+    arrivals, views = [], []
+
+    class Shorten(Plugin):
+        name = "shorten"
+
+        @tool_output()
+        def compact(self, context):
+            arrivals.append(context.age_in_turns)
+            context.replace_text("short")
+
+        @llm_egress()
+        def inspect_result(self, context):
+            view = context.blocks()[-1]
+            views.append((view.block_hash, view.shown_text, view.patch_origin))
+            if len(views) == 2:
+                assert context.withdraw(view)
+
+    store = MessageStore()
+    rt = runtime(Shorten())
+    marker = {"cache_control": {"type": "ephemeral"}}
+    for label, marked_now in [("a", marked_first), ("b", not marked_first)]:
+        messages = conversation()
+        result = messages[-1]["blocks"][0]
+        if marked_now:
+            result.update({"anthropic_fields": marker} if native else marker)
+        hashes = store.add_messages(messages)
+        rt.begin_turn(label)
+        egress(rt, store, messages, hashes, label=label)
+        expected = {**result, "text": "short"} if label == "a" else result
+        assert shown(store, hashes)[-1]["blocks"] == [expected]
+    assert arrivals == [0]
+    assert len(views) == 2 and views[0] == views[1]
+    assert views[0][1:] == ("short", "plugin:shorten")
+    assert not store.message_patch_lookup
+
+
 def test_an_arrival_hook_is_not_offered_a_result_that_first_arrived_in_an_earlier_turn():
     seen = []
 

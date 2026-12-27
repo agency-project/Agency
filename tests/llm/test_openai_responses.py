@@ -222,6 +222,35 @@ def test_reasoning_summary_text_is_replayed_as_summary():
     ]
 
 
+def test_joined_signatures_are_replayed_as_separate_reasoning_items():
+    # Chat Completions harness adapters (native.py, openai_chat_completions.py)
+    # fold every thinking block of a turn into one reasoning_signature string.
+    # Replaying that string as one encrypted_content is a 400 ("could not be
+    # decrypted or parsed"), so each tagged piece must become its own item.
+    messages = [
+        {
+            "role": "assistant",
+            "blocks": [
+                {
+                    "type": "thinking",
+                    "index": 0,
+                    "text": "plan",
+                    "signature": _tagged("enc-1") + _tagged("enc-2"),
+                },
+            ],
+        }
+    ]
+    kwargs = _backend()._format_context_agency_to_backend({"messages": messages})
+    assert kwargs["input"] == [
+        {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "plan"}],
+            "encrypted_content": "enc-1",
+        },
+        {"type": "reasoning", "summary": [], "encrypted_content": "enc-2"},
+    ]
+
+
 def test_thinking_without_encrypted_content_and_foreign_blocks_follow_policy():
     messages = [
         {
@@ -1017,3 +1046,45 @@ def test_stream_carries_upstream_call_ids_and_attaches_them_to_a_failure():
     with pytest.raises(StreamInterruptedError) as raised:
         list(backend.dispatch_stream({"messages": []}))
     assert raised.value.response_ids == ids
+
+
+def test_a_turn_echoed_by_a_chat_completions_harness_replays_as_valid_items():
+    """The native harness gets a turn's Responses bookkeeping (item ids,
+    sequence numbers, phase) as fields of its Chat Completions message and
+    echoes them back, so they return as openai_chatcompletions_* blocks.
+    They must not become input items of an unknown type (a 400); phase is
+    kept on the message."""
+    from agency.harness.adapters.base import HarnessAdapter
+
+    turn = {
+        "role": "assistant",
+        "blocks": [
+            {
+                "type": "thinking",
+                "index": 0,
+                "text": "",
+                "signature": _tagged("enc-1"),
+                "responses_item_id": "rs_1",
+                "responses_sequence_numbers": [3, 6],
+            },
+            {
+                "type": "text",
+                "index": 1,
+                "text": "Looking first.",
+                "phase": "commentary",
+                "responses_item_id": "msg_1",
+                "responses_item_fields": {"role": "assistant", "status": "completed"},
+                "responses_part_fields": {"annotations": [], "logprobs": []},
+            },
+            {"type": "tool_use", "index": 2, "id": "call_1", "name": "bash", "arguments": "{}"},
+        ],
+    }
+    native = HarnessAdapter.for_config("native", agconfig())
+    wire = native._format_context_agency_to_harness({"message": turn}, "gpt-6-astra")
+    echoed = native._format_context_harness_to_agency({"messages": [wire["choices"][0]["message"]]})
+    messages = [m for m in echoed["messages"] if m["role"] == "assistant"]
+    assert any(b["type"].startswith("openai_chatcompletions_") for b in messages[0]["blocks"])
+
+    items = _backend()._format_context_agency_to_backend({"messages": messages})["input"]
+    assert [item.get("type") for item in items] == ["reasoning", "message", "function_call"]
+    assert items[1]["phase"] == "commentary"

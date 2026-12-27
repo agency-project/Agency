@@ -388,7 +388,7 @@ def test_harness_to_agency_tool_result_with_image_content_preserves_raw():
     }
     agency = _backend()._format_context_harness_to_agency(body)
     tool_result_block = _chat_of(agency)[0]["blocks"][0]
-    assert tool_result_block["text"] == ""
+    assert "text" not in tool_result_block
     assert tool_result_block["raw_content"] == [
         {"type": "image", "source": {"type": "base64", "data": "abc"}}
     ]
