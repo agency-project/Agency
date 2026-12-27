@@ -208,6 +208,25 @@ class LlmEgressContext(PluginContext):
     def __init__(self, run: RunHandle, plugin: "Plugin", request: LlmRequestView) -> None:
         super().__init__(run, plugin)
         self.request = request
+        self._undo: dict[str, tuple] = {}
+
+    def _remember(self, key: str) -> None:
+        # Called under the store lock. Keep the first patch this handler saw.
+        self._undo.setdefault(
+            key, (self.store.message_patch_lookup.get(key), self.store.patch_origin(key))
+        )
+
+    def _rollback(self) -> None:
+        """Undo edits made through this context without reverting another writer."""
+        store = self.store
+        with store:
+            for key, (previous, origin) in self._undo.items():
+                if key in store.message_patch_lookup and store.patch_origin(key) != self.origin:
+                    continue
+                if previous is None:
+                    store.remove_patch(key)
+                else:
+                    store.add_patch(key, previous, origin=origin)
 
     @property
     def store(self) -> "MessageStore":
@@ -252,6 +271,7 @@ class LlmEgressContext(PluginContext):
         store = self.store
         with store:
             hashes = [store.add_block(MessageBlock(view.role, new)) for new in blocks]
+            self._remember(view.block_hash)
             store.add_patch(view.block_hash, hashes, origin=self.origin)
         self.modified = True
 
@@ -281,7 +301,11 @@ class LlmEgressContext(PluginContext):
         view = self._view(block)
         store = self.store
         with store:
-            if view.block_hash in store.message_patch_lookup and view.patch_origin == self.origin:
+            if (
+                view.block_hash in store.message_patch_lookup
+                and store.patch_origin(view.block_hash) == self.origin
+            ):
+                self._remember(view.block_hash)
                 store.remove_patch(view.block_hash)
                 self.modified = True
                 return True

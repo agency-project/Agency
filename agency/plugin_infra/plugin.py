@@ -11,6 +11,8 @@ Every handler takes one argument, the context of its hook point (contexts.py).
 from __future__ import annotations
 
 import dataclasses
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, ClassVar
@@ -21,6 +23,20 @@ from .triggers import Trigger
 if TYPE_CHECKING:
     from .contexts import RunHandle
     from .tools import PluginTool
+
+
+_WORKING_FOR: "ContextVar[tuple[Plugin, RunHandle] | None]" = ContextVar(
+    "plugin_working_for", default=None
+)
+"""The plugin whose code the runtime is calling in this thread, and the run it calls it for."""
+
+
+@dataclass(eq=False)
+class _Attachment:
+    """One run a plugin object is attached to, with the hooks it bound for that run."""
+
+    handle: "RunHandle"
+    bound: "list[Hook]" = field(default_factory=list)
 
 
 class ErrorPolicy(Enum):
@@ -64,6 +80,11 @@ class Hook:
     @property
     def label(self) -> str:
         return f"{self.plugin.instance_name}.{getattr(self.handler, '__name__', 'handler')}"
+
+    @property
+    def key(self) -> "tuple[str, int]":
+        """Tells this hook from every other of its run; two lambdas of one plugin share a label."""
+        return self.plugin.instance_name, self.declaration_order
 
 
 def _declare(
@@ -197,6 +218,11 @@ class Plugin:
     user interface shows for the plugin), and may set ``options_type`` (a dataclass the spec's
     options are loaded into). ``instance_name`` tells two instances of one type apart; it names
     the plugin's patches, events and private state.
+
+    One object may be attached to several runs at once. Its events, its data logger and the
+    hooks it binds in ``attach`` then belong to the run whose handler is being called. Code the
+    plugin runs on a thread of its own is not tied to a run; there it should use the run handle
+    or context it was given. What the object keeps on ``self`` is shared by all its runs.
     """
 
     name: ClassVar[str] = ""
@@ -216,14 +242,46 @@ class Plugin:
             )
         self.options = self._coerce_options(options)
         self._bound: "list[Hook]" = []
+        self._bound_count = 0
+        self._attachments: "list[_Attachment]" = []
 
     @property
     def origin(self) -> str:
         """The tag this plugin's message patches carry in the message store."""
         return f"plugin:{self.instance_name}"
 
-    # Set by the runtime for as long as the plugin is attached to a run.
-    _run_handle: "RunHandle | None" = None
+    @contextmanager
+    def _working_for(self, handle: "RunHandle"):
+        """The runtime calls this plugin's code inside this, so the plugin knows for which run."""
+        token = _WORKING_FOR.set((self, handle))
+        try:
+            yield
+        finally:
+            _WORKING_FOR.reset(token)
+
+    def _attachment_to(self, handle: "RunHandle | None") -> "_Attachment | None":
+        return next((a for a in list(self._attachments) if a.handle is handle), None)
+
+    def _join_run(self, handle: "RunHandle") -> None:
+        if self._attachment_to(handle) is None:
+            self._attachments.append(_Attachment(handle))
+
+    def _leave_run(self, handle: "RunHandle") -> None:
+        attachment = self._attachment_to(handle)
+        if attachment is not None:
+            self._attachments.remove(attachment)
+
+    @property
+    def _run_handle(self) -> "RunHandle | None":
+        """The run this plugin is working for: the one the runtime is calling it for, otherwise
+        the one it was attached to last, or None when it is not attached."""
+        working_for = _WORKING_FOR.get()
+        if working_for is not None:
+            plugin, handle = working_for
+            if plugin is self or self._attachment_to(handle) is not None:
+                return handle
+        attachments = list(self._attachments)
+        return attachments[-1].handle if attachments else None
 
     @property
     def data_logger(self) -> Any:
@@ -274,12 +332,16 @@ class Plugin:
         arrival_only: bool = True,
         syscalls: "str | tuple[str, ...]" = (),
     ) -> None:
-        """Bind a handler at run time, typically from ``attach``."""
+        """Bind a handler at run time, typically from ``attach``. A handler bound while the plugin
+        is attached to a run belongs to that run and is dropped when the run detaches it."""
         if point is HookPoint.EVENT and not event_name:
             raise ValueError("an EVENT hook needs an event_name")
         if point is HookPoint.SYSCALL_ADMISSION:
             syscalls = _syscall_names(syscalls)
-        self._bound.append(
+        attachment = self._attachment_to(self._run_handle)
+        bound = self._bound if attachment is None else attachment.bound
+        self._bound_count += 1
+        bound.append(
             Hook(
                 self,
                 point,
@@ -289,7 +351,7 @@ class Plugin:
                 tuple(after),
                 include_internal,
                 event_name,
-                declaration_order=1_000_000 + len(self._bound),
+                declaration_order=1_000_000 + self._bound_count,
                 arrival_only=arrival_only,
                 syscalls=tuple(syscalls),
             )
@@ -306,7 +368,7 @@ class Plugin:
                 else:
                     decorated.pop(member_name, None)
         hooks: "list[Hook]" = []
-        for order, member_name in enumerate(decorated):
+        for member_name in decorated:
             handler = getattr(self, member_name)
             for declaration in reversed(decorated[member_name]._plugin_hook_declarations):
                 hooks.append(
@@ -317,10 +379,11 @@ class Plugin:
                             for field_ in dataclasses.fields(declaration)
                         },
                         handler=handler,
-                        declaration_order=order,
+                        declaration_order=len(hooks),
                     )
                 )
-        return hooks + list(self._bound)
+        attachment = self._attachment_to(self._run_handle)
+        return hooks + list(self._bound) + (list(attachment.bound) if attachment else [])
 
     def host_tools(self) -> "list[PluginTool]":
         """The host tools this plugin contributes to the run: its methods declared with

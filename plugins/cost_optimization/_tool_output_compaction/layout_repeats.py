@@ -72,7 +72,9 @@ def _short(cmd: str, n: int = 50) -> str:
 )
 def cross_repeats(text: str, ctx: Ctx) -> str:
     prior = ctx.prior[-40:] if ctx.prior else []
-    if not prior or not text or len(text) > MAX_CHARS:
+    # Do not reinterpret literal markers or generate pointers to other pointers.
+    # The plugin must be able to restore a range verbatim when history shrinks.
+    if not prior or not text or len(text) > MAX_CHARS or "[same " in text:
         return text
     base = len(ctx.prior) - len(prior)
     protect = _kind(ctx) != "file_read" and not READ_CMD.match(ctx.command or "")

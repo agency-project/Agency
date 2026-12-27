@@ -117,8 +117,6 @@ class PluginRuntime:
             interaction_server=interaction_server,
             data_logger=data_logger,
         )
-        for plugin in self.plugins:
-            plugin._run_handle = self.handle
         self._sequence = 0
         self._sequence_lock = threading.Lock()
         self._observer_depth = threading.local()
@@ -126,14 +124,11 @@ class PluginRuntime:
         self._handled_requests: "set[tuple]" = set()
         self._handled_outputs: "set[tuple]" = set()
         self._first_seen_turn: "dict[str, int]" = {}
-        self._turns_in_flight: "dict[str, tuple[float, int]]" = {}
+        self._turns_in_flight: "dict[str, tuple[float, RunEvent]]" = {}
         self._turns_lock = threading.Lock()
         self._attached = False
         # Set once the host MCP server has taken the plugins' host tools: later plugins cannot add any.
         self._host_tools_frozen = False
-        # How many hooks each plugin had bound before attach(); detach() drops the ones attach()
-        # bound, so a plugin object reused by a later run does not bind them twice.
-        self._bound_before_attach: "dict[int, int]" = {}
         # Origins of patches left in the message store by plugins removed during the run.
         self._orphan_origins: "set[str]" = set()
         self._hooks: "dict[HookPoint, list[Hook]]" = {}
@@ -145,7 +140,10 @@ class PluginRuntime:
         """The ordered hooks of *plugins*, checked against the registries. Raises on a hook that
         names an unknown plugin, counter, metric or event, and on a cycle in the ordering."""
         position = {plugin.instance_name: i for i, plugin in enumerate(plugins)}
-        every: "list[Hook]" = [hook for plugin in plugins for hook in plugin.hooks()]
+        every: "list[Hook]" = []
+        for plugin in plugins:
+            with plugin._working_for(self.handle):
+                every += plugin.hooks()
         for hook in every:
             unknown = [name for name in hook.after if name not in position]
             if unknown:
@@ -219,9 +217,11 @@ class PluginRuntime:
         if self._attached:
             return
         self._attached = True
-        self._bound_before_attach = {id(plugin): len(plugin._bound) for plugin in self.plugins}
         for plugin in self.plugins:
-            plugin.attach(self.handle)
+            plugin._join_run(self.handle)
+        for plugin in self.plugins:
+            with plugin._working_for(self.handle):
+                plugin.attach(self.handle)
         # Hooks a plugin bound from attach() join the ordering now.
         self._collect_hooks()
 
@@ -237,11 +237,12 @@ class PluginRuntime:
 
     def _detach_one(self, plugin: Plugin) -> None:
         try:
-            plugin.detach(self.handle)
+            with plugin._working_for(self.handle):
+                plugin.detach(self.handle)
         except Exception as exc:  # noqa: BLE001 - one plugin must not keep the rest attached
             self._record_error(plugin.instance_name, "detach", exc)
-        del plugin._bound[self._bound_before_attach.get(id(plugin), len(plugin._bound)) :]
-        plugin._run_handle = None
+        # The hooks it bound for this run go with it, so a later run does not bind them twice.
+        plugin._leave_run(self.handle)
 
     def withdraw_patches(self, origins: "set[str] | None" = None) -> int:
         """Remove the patches in the message store tagged with *origins*: by default the origins
@@ -290,12 +291,12 @@ class PluginRuntime:
 
     def _attach_new(self, plugin: Plugin) -> bool:
         """Attach a plugin joining a run already attached. Returns whether it did."""
-        plugin._run_handle = self.handle
         if not self._attached:
             return False
-        self._bound_before_attach[id(plugin)] = len(plugin._bound)
+        plugin._join_run(self.handle)
         try:
-            plugin.attach(self.handle)
+            with plugin._working_for(self.handle):
+                plugin.attach(self.handle)
         except BaseException:
             self._detach_one(plugin)
             raise
@@ -304,9 +305,8 @@ class PluginRuntime:
     def _forget_handled(self, instance_name: str, *, keep_state: bool) -> None:
         """Drop what the runtime remembers about the hooks of *instance_name*, so a plugin that
         takes the name later handles requests and results afresh."""
-        prefix = f"{instance_name}."
-        self._handled_requests = {m for m in self._handled_requests if not m[0].startswith(prefix)}
-        self._handled_outputs = {m for m in self._handled_outputs if not m[0].startswith(prefix)}
+        self._handled_requests = {m for m in self._handled_requests if m[0] != instance_name}
+        self._handled_outputs = {m for m in self._handled_outputs if m[0] != instance_name}
         if not keep_state:
             self.state.drop_plugin_run_state(instance_name)
 
@@ -362,7 +362,6 @@ class PluginRuntime:
             if self._attached:
                 self._detach_one(plugin)
             self.plugins, self._hooks = candidate, hooks
-            plugin._run_handle = None
             self._forget_handled(instance_name, keep_state=False)
             self._orphan_origins.add(plugin.origin)
             withdrawn = self.withdraw_patches({plugin.origin}) if withdraw_patches else 0
@@ -384,6 +383,8 @@ class PluginRuntime:
                 raise PluginReferenceError(
                     f"the replacement is named {new.instance_name!r}, not {instance_name!r}"
                 )
+            if new is old:
+                raise PluginReferenceError("replacement must be a distinct plugin instance")
             self._check_host_tools_allowed(new, replacing=old)
             index = self.plugins.index(old)
             candidate = [*self.plugins[:index], new, *self.plugins[index + 1 :]]
@@ -397,7 +398,6 @@ class PluginRuntime:
             if self._attached:
                 self._detach_one(old)
             self.plugins, self._hooks = candidate, hooks
-            old._run_handle = None
             self._forget_handled(instance_name, keep_state=True)
             self._orphan_origins.add(old.origin)
             withdrawn = self.withdraw_patches({old.origin}) if withdraw_patches else 0
@@ -422,9 +422,8 @@ class PluginRuntime:
         kind = self.registry.events.get(name)
         with self._sequence_lock:
             self._sequence += 1
-            sequence = self._sequence
-        event = RunEvent(kind, dict(payload or {}), sequence)
-        self.state.apply_event(event, indexes)
+            event = RunEvent(kind, dict(payload or {}), self._sequence)
+            self.state.apply_event(event, indexes)
         if kind.recorded:
             self.handle.record_event(kind.name, event.payload)
         self._observe(event)
@@ -460,8 +459,13 @@ class PluginRuntime:
             if not fires:
                 return False
         try:
-            hook.handler(context)
+            with hook.plugin._working_for(self.handle):
+                hook.handler(context)
         except Exception as exc:  # noqa: BLE001 - the plugin's error policy decides
+            if isinstance(context, ToolOutputContext):
+                context.egress._rollback()
+            elif isinstance(context, LlmEgressContext):
+                context._rollback()
             self._record_error(hook.label, hook.point.value, exc)
             if hook.plugin.error_policy is ErrorPolicy.RAISE:
                 raise
@@ -577,7 +581,7 @@ class PluginRuntime:
             TURN_START.name, {"call_label": call_label}, indexes={"turn_index": "turns"}
         )
         with self._turns_lock:
-            self._turns_in_flight[call_label] = (time.monotonic(), event.payload["turn_index"])
+            self._turns_in_flight[call_label] = (time.monotonic(), event)
 
     def end_turn(
         self, call_label: str, outcome: str, response_message: "dict | None" = None
@@ -587,7 +591,8 @@ class PluginRuntime:
             started = self._turns_in_flight.pop(call_label, None)
         if started is None:
             return
-        began, index = started
+        began, turn_start = started
+        index = turn_start.payload["turn_index"]
         if outcome == "ok":
             usage = _usage_of(response_message)
             if usage:
@@ -617,40 +622,61 @@ class PluginRuntime:
         """Run the tool output hooks and then the LLM egress hooks on a request, before the
         request is rebuilt through the message store's patches. Hooks of one run are
         serialized: they patch one shared store."""
-        output_hooks = self._hooks[HookPoint.TOOL_OUTPUT]
-        egress_hooks = self._hooks[HookPoint.LLM_EGRESS]
         internal = internal_kind is not None
         key = tuple(harness_message_hashes)
         request = LlmRequestView(store, harness_messages, key, call_label, internal_kind)
+        # Another request may start a turn or publish events while this one waits for its hooks,
+        # so what they are told of the turn is this request's own.
+        turn_start = self._turn_start_of(call_label)
+        turns_now = (
+            turn_start.payload["turn_index"] + 1
+            if turn_start is not None
+            else self.state.counter("turns")
+        )
         if not internal:
             # Noted even when no hook wants results yet: a plugin added later must not take
             # the results of earlier turns for ones that just arrived.
-            self._note_arrivals(request)
-        if not output_hooks and not egress_hooks:
+            self._note_arrivals(request, turns_now)
+        if not self.has_hooks(HookPoint.TOOL_OUTPUT) and not self.has_hooks(HookPoint.LLM_EGRESS):
             return
         with self._egress_lock:
+            # Read under the lock: a plugin may have been added or removed while this waited.
+            output_hooks = self._hooks[HookPoint.TOOL_OUTPUT]
             if output_hooks and not internal:
-                self._apply_tool_outputs(request, output_hooks)
-            for hook in egress_hooks:
-                if internal and not hook.include_internal:
+                self._apply_tool_outputs(request, output_hooks, turns_now, turn_start)
+            for hook in self._hooks[HookPoint.LLM_EGRESS]:
+                if (internal and not hook.include_internal) or not self._is_attached(hook.plugin):
                     continue
-                memo = (hook.label, key)
+                memo = (*hook.key, key)
                 if hook.plugin.replay_on_retry and memo in self._handled_requests:
                     continue
                 context = LlmEgressContext(self.handle, hook.plugin, request)
-                if self._run(hook, context, call_label=call_label):
+                if self._run(hook, context, event=turn_start, call_label=call_label):
                     self._handled_requests.add(memo)
 
-    def _note_arrivals(self, request: LlmRequestView) -> None:
-        turns_now = self.state.counter("turns")
+    def _turn_start_of(self, call_label: str) -> "RunEvent | None":
+        with self._turns_lock:
+            started = self._turns_in_flight.get(call_label)
+        return started[1] if started is not None else None
+
+    def _is_attached(self, plugin: Plugin) -> bool:
+        """Whether *plugin* is still of the run: a handler may remove another plugin."""
+        return any(other is plugin for other in self.plugins)
+
+    def _note_arrivals(self, request: LlmRequestView, turns_now: int) -> None:
         for view in request.blocks():
             block = view.original
             if block.get("type") == "tool_result" and isinstance(block.get("text"), str):
                 self._first_seen_turn.setdefault(view.block_hash, turns_now)
 
-    def _apply_tool_outputs(self, request: LlmRequestView, hooks: "list[Hook]") -> None:
+    def _apply_tool_outputs(
+        self,
+        request: LlmRequestView,
+        hooks: "list[Hook]",
+        turns_now: int,
+        turn_start: "RunEvent | None",
+    ) -> None:
         views = request.blocks()
-        turns_now = self.state.counter("turns")
         tool_uses: "dict[str, dict]" = {}
         for view in views:
             block = view.original
@@ -661,10 +687,13 @@ class PluginRuntime:
             if block.get("type") != "tool_result" or not isinstance(block.get("text"), str):
                 continue
             first = self._first_seen_turn.setdefault(view.block_hash, turns_now)
-            age = turns_now - first
+            # A request that started earlier may come after the one that was first to carry it.
+            age = max(0, turns_now - first)
             current = view
             for hook in hooks:
-                handled = (hook.label, view.block_hash)
+                if not self._is_attached(hook.plugin):
+                    continue
+                handled = (*hook.key, view.block_hash)
                 # An arrival-only hook is offered a result on the first request that carries
                 # it, and once: a retry of that request or a later request skips it.
                 if hook.arrival_only and (age > 0 or handled in self._handled_outputs):
@@ -674,7 +703,11 @@ class PluginRuntime:
                     egress, current, tool_uses.get(str(block.get("tool_call_id"))), age
                 )
                 ran = self._run(
-                    hook, context, call_label=request.call_label, tool_call_id=context.tool_call_id
+                    hook,
+                    context,
+                    event=turn_start,
+                    call_label=request.call_label,
+                    tool_call_id=context.tool_call_id,
                 )
                 if ran and hook.arrival_only:
                     self._handled_outputs.add(handled)

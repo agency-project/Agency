@@ -208,7 +208,7 @@ function render() {
   }
 }
 
-async function loadLogs(older = false) {
+async function loadLogs({older = false, onlyIfChanged = false} = {}) {
   if (!state.agname) return;
   const mine = older ? logGeneration : ++logGeneration;
   const query = new URLSearchParams({limit: '50'});
@@ -220,10 +220,14 @@ async function loadLogs(older = false) {
     setStatus(failure(result));
     return;
   }
+  const unchanged = !result.data.entries.length && !state.logs.entries.length
+    && result.data.plugins.join('\n') === state.logs.plugins.join('\n');
+  if (onlyIfChanged && unchanged) return;
   state.logs = older
     ? {...result.data, entries: [...state.logs.entries, ...result.data.entries]}
     : result.data;
-  render();
+  // The Plugins view shows nothing of the log, and drawing it again would close what the reader opened.
+  if (state.view === 'Logs') render();
 }
 
 function newestLogParameters() {
@@ -279,7 +283,7 @@ async function refetchPendingLogs(mine) {
 async function refreshLogs() {
   if (!state.agname || !state.agentState || liveRefreshBusy || document.hidden) return;
   if (!state.logs.entries.length) {
-    await loadLogs();
+    await loadLogs({onlyIfChanged: true});
     return;
   }
   liveRefreshBusy = true;
@@ -434,7 +438,7 @@ $('plugins-content').addEventListener('click', event => {
   // A click anywhere on a plugin's card, outside its switch and its options, opens or closes it.
   const card = event.target.closest('[data-card]');
   if (card && !switchButton && !optionSwitch && !event.target.closest('.plugin-config')) toggleCard(Number(card.dataset.card));
-  if (event.target.closest('#log-older')) loadLogs(true);
+  if (event.target.closest('#log-older')) loadLogs({older: true});
   const logRow = event.target.closest('tr[data-log-row]');
   if (logRow) {
     const key = logRow.dataset.logRow;

@@ -12,6 +12,7 @@ appears in a response.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import sqlite3
@@ -19,9 +20,10 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal
+from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
@@ -50,6 +52,10 @@ STOPPED_MESSAGE = "This agent's plugin control server is no longer running."
 UNTRUSTED_MESSAGE = (
     "This agent's plugin control server socket or token file is not owner-only, so the webui "
     "does not use it."
+)
+NOT_LOCAL_MESSAGE = (
+    "Plugins can only be changed from this machine: open the webui at http://localhost, for "
+    "example through an SSH tunnel to its port."
 )
 UNREACHABLE_MESSAGE = "This agent's plugin control server did not answer."
 
@@ -415,6 +421,36 @@ def _problem_response(problem: ControlServerProblem) -> JSONResponse:
     )
 
 
+def _is_this_machine(host: "str | None") -> bool:
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
+
+
+def _refuse_a_change_from_elsewhere(request: Request) -> "JSONResponse | None":
+    """The webui has no login and may listen on every interface, while a plugin runs on the host as
+    the agent's user. So a change is taken only from a browser on this machine that was pointed at
+    this machine by name: not through a proxy, and not from a page of another site."""
+    try:
+        host = urlsplit(f"//{request.headers.get('host', '')}")
+        origin = request.headers.get("origin")
+        local = (
+            _is_this_machine(request.client.host if request.client else None)
+            and _is_this_machine(host.hostname)
+            and not {"forwarded", "x-forwarded-for", "x-real-ip"} & set(request.headers)
+            and (origin is None or urlsplit(origin).netloc == host.netloc)
+        )
+    except ValueError:
+        local = False
+    return None if local else JSONResponse({"error": NOT_LOCAL_MESSAGE}, status_code=403)
+
+
 def create_router(
     known_agents: "Callable[[], dict[str, str]]",
     plugins_directory: "Callable[[], Path | None]" = lambda: None,
@@ -485,7 +521,10 @@ def create_router(
         return JSONResponse({"agname": agname, **result})
 
     @router.post("/agents/{agname}/add")
-    async def add(agname: str, request: _AddRequest) -> JSONResponse:
+    async def add(agname: str, request: _AddRequest, http: Request) -> JSONResponse:
+        refusal = _refuse_a_change_from_elsewhere(http)
+        if refusal is not None:
+            return refusal
         reference = reference_of(request.plugin, request.options)
         if isinstance(reference, JSONResponse):
             return reference
@@ -495,11 +534,17 @@ def create_router(
         return await asyncio.to_thread(mutate, agname, "/plugins/add", body)
 
     @router.post("/agents/{agname}/remove")
-    async def remove(agname: str, request: _RemoveRequest) -> JSONResponse:
+    async def remove(agname: str, request: _RemoveRequest, http: Request) -> JSONResponse:
+        refusal = _refuse_a_change_from_elsewhere(http)
+        if refusal is not None:
+            return refusal
         return await asyncio.to_thread(mutate, agname, "/plugins/remove", request.model_dump())
 
     @router.post("/agents/{agname}/replace")
-    async def replace(agname: str, request: _ReplaceRequest) -> JSONResponse:
+    async def replace(agname: str, request: _ReplaceRequest, http: Request) -> JSONResponse:
+        refusal = _refuse_a_change_from_elsewhere(http)
+        if refusal is not None:
+            return refusal
         reference = reference_of(request.plugin, request.options)
         if isinstance(reference, JSONResponse):
             return reference

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import textwrap
+import time
 
 import pytest
 
@@ -37,6 +38,10 @@ LOST_RESPONSE_LOG = "/tmp/sandbox_exec_lost_response.log"
 COMMAND_WITH_LOST_RESPONSE = f"echo ran >> {LOST_RESPONSE_LOG}; echo visible_in_the_report"
 COMMAND_TO_READ_LOST_RESPONSE_LOG = f"cat {LOST_RESPONSE_LOG}"
 COMMAND_WITH_FAILING_REPORT = "echo report_will_fail; exit 6"
+COMMAND_LEAVING_A_PROCESS = "sleep 300 & echo $! > /tmp/left_running; echo went_on"
+COMMAND_CHECKING_THE_PROCESS = (
+    "kill -0 $(cat /tmp/left_running) && echo still_running; kill $(cat /tmp/left_running)"
+)
 COMMAND_THROUGH_DAEMON = "echo through_the_daemon"
 COMMAND_PRINTING_ENVIRONMENT = "env | sort"
 DAEMON_OUTPUT_CAP_BYTES = 8192
@@ -228,6 +233,39 @@ def test_every_host_command_is_recorded_once_with_the_transport_that_ran_it(
         if serving == TRANSPORT_HARNESS_DAEMON:
             assert counts.get(TRANSPORT_HARNESS_DAEMON, 0) >= 2
         assert {row["transport"] for row in rows} <= {fallback, TRANSPORT_HARNESS_DAEMON}
+
+
+def run_and_time(command, durations):
+    def step(plugin, context):
+        started = time.monotonic()
+        run_plain(command)(plugin, context)
+        durations[command] = time.monotonic() - started
+
+    return step
+
+
+@pytest.mark.timeout(600)
+def test_a_process_left_in_the_background_neither_holds_the_command_nor_is_killed_with_it(
+    tmp_path, monkeypatch, product_sandbox, golden_image
+):
+    durations: "dict[str, float]" = {}
+    steps = [run_and_time(COMMAND_LEAVING_A_PROCESS, durations)]
+    if product_sandbox in CONTAINER_SANDBOXES:
+        # A chroot jail's commands do not share a view of each other's process ids.
+        steps.append(run_plain(COMMAND_CHECKING_THE_PROCESS))
+    plugin = HostCommands(at_first_turn=steps)
+    model = ScriptedModel(one_turn_then_answer)
+    with real_agent(tmp_path, monkeypatch, product_sandbox, golden_image, model) as agent:
+        run_to_completion(agent, make_skill(plugins=[plugin]))
+        assert plugin.failures == []
+        left = without_trailing_newlines(plugin.results[COMMAND_LEAVING_A_PROCESS])
+        assert left == ("went_on", 0)
+        assert durations[COMMAND_LEAVING_A_PROCESS] < 30
+        if len(steps) > 1:
+            output, _status = plugin.results[COMMAND_CHECKING_THE_PROCESS]
+            assert output.startswith("still_running")
+        (row,) = rows_of(agent, COMMAND_LEAVING_A_PROCESS)
+        assert row["transport"] == transport_once_the_daemon_is_up(product_sandbox)
 
 
 def lose_the_next_response(host_reports):

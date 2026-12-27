@@ -58,7 +58,8 @@ class RunState:
         self.last_event: "RunEvent | None" = None
         # Per-trigger memory (edge detection, cooldowns), keyed by trigger identity, so a
         # trigger object holds no state of its own and can be reused across runs.
-        self.trigger_memory: "dict[int, dict]" = {}
+        self.trigger_lock = threading.Lock()
+        self.trigger_memory: "dict[object, dict]" = {}
 
     # -- counters -------------------------------------------------------------------
 

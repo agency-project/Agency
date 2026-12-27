@@ -41,7 +41,7 @@ class Trigger:
         return Not(self)
 
     def _memory(self, state: "RunState") -> dict:
-        return state.trigger_memory.setdefault(id(self), {})
+        return state.trigger_memory.setdefault(self, {})
 
 
 def _merge(parts: "list[dict[str, set[str]]]") -> "dict[str, set[str]]":
@@ -61,9 +61,9 @@ class Always(Trigger):
 
 
 class OnEvent(Trigger):
-    """True when the event under evaluation is *name*. At a hook point that runs right after
-    an event (the LLM egress after ``turn_start``), the latest event is the one under
-    evaluation."""
+    """True when the event under evaluation is *name*. For the LLM egress and tool output hooks
+    of a turn that is the turn's own ``turn_start``, whatever else happened since. At the other
+    hook points that are not about an event, it is the run's latest event."""
 
     def __init__(self, name: str) -> None:
         self.name = name
@@ -79,6 +79,18 @@ class OnEvent(Trigger):
         return {"counters": set(), "metrics": set(), "events": {self.name}}
 
 
+def _count(state, event, name):
+    # An overlapping request may already have advanced the run counter.
+    if (
+        name == "turns"
+        and event is not None
+        and event.name == "turn_start"
+        and "turn_index" in event.payload
+    ):
+        return event.payload["turn_index"] + 1
+    return state.counter(name)
+
+
 class EveryN(Trigger):
     """True when *counter* is a positive multiple of *n*, optionally only from *start* on."""
 
@@ -88,7 +100,7 @@ class EveryN(Trigger):
         self.n, self.counter, self.start = n, counter, start
 
     def evaluate(self, state, event=None) -> bool:
-        value = state.counter(self.counter)
+        value = _count(state, event, self.counter)
         return value >= self.start and value > 0 and value % self.n == 0
 
     def describe(self) -> str:
@@ -103,7 +115,7 @@ class AtCount(Trigger):
         self.n, self.counter = n, counter
 
     def evaluate(self, state, event=None) -> bool:
-        return state.counter(self.counter) == self.n
+        return _count(state, event, self.counter) == self.n
 
     def describe(self) -> str:
         return f"{self.counter} == {self.n}"
@@ -117,7 +129,7 @@ class AfterCount(Trigger):
         self.n, self.counter = n, counter
 
     def evaluate(self, state, event=None) -> bool:
-        return state.counter(self.counter) > self.n
+        return _count(state, event, self.counter) > self.n
 
     def describe(self) -> str:
         return f"{self.counter} > {self.n}"
@@ -139,8 +151,9 @@ class MetricAtLeast(Trigger):
         if not self.edge:
             return reached
         memory = self._memory(state)
-        was = memory.get("reached", False)
-        memory["reached"] = reached
+        with state.trigger_lock:
+            was = memory.get("reached", False)
+            memory["reached"] = reached
         return reached and not was
 
     def describe(self) -> str:
@@ -176,7 +189,11 @@ class Once(Trigger):
         if memory.get("fired"):
             return False
         if self.inner.evaluate(state, event):
-            memory["fired"] = True
+            # Evaluate user predicates outside the lock. Claim the firing only once.
+            with state.trigger_lock:
+                if memory.get("fired"):
+                    return False
+                memory["fired"] = True
             return True
         return False
 
@@ -196,12 +213,16 @@ class Cooldown(Trigger):
 
     def evaluate(self, state, event=None) -> bool:
         memory = self._memory(state)
-        value = state.counter(self.counter)
+        value = _count(state, event, self.counter)
         last = memory.get("last")
         if last is not None and value - last < self.minimum_gap:
             return False
         if self.inner.evaluate(state, event):
-            memory["last"] = value
+            with state.trigger_lock:
+                last = memory.get("last")
+                if last is not None and value - last < self.minimum_gap:
+                    return False
+                memory["last"] = value
             return True
         return False
 

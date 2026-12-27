@@ -69,8 +69,8 @@ ORDER = [
     "OM7",
     "OM14",
     "OM13",
-    "OM15",
     "OM16",
+    "OM15",
     "OM17",
     "OM18",
     "OM19",
@@ -105,8 +105,15 @@ def compact_text(text: str, ctx: Ctx, level: str, skip: "tuple[str, ...]" = ()) 
         kinds = APPLIES[technique_id]
         if kinds is not None and ctx.kind not in kinds:
             continue
+        # Structural move detection needs the original hunk offsets. Only remove
+        # context with it when zero-context diffs were also requested.
+        if technique_id == "OM15" and "OM16" in applied:
+            continue
         try:
-            out = REGISTRY[technique_id].fn(text, ctx)
+            if technique_id == "OM16" and "OM15" not in enabled:
+                out = code_diff.structural_diff(text, ctx, strip_context=False)
+            else:
+                out = REGISTRY[technique_id].fn(text, ctx)
         except Exception as exc:  # noqa: BLE001 - see the docstring
             failures.append((technique_id, f"{type(exc).__name__}: {exc}"))
             continue

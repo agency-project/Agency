@@ -12,6 +12,7 @@ import hmac
 import os
 import secrets
 import socket
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -141,6 +142,7 @@ class HostPluginServer:
         self._startup_timeout_s = startup_timeout_s
         self._shutdown_timeout_s = shutdown_timeout_s
         self._lifecycle_lock = threading.RLock()
+        self._published_token = False
         self._server: "uvicorn.Server | None" = None
         self._thread: "threading.Thread | None" = None
 
@@ -251,12 +253,20 @@ class HostPluginServer:
                 thread.join(timeout=self._shutdown_timeout_s)
                 self._server = self._thread = None
                 raise RuntimeError("the plugin server did not start within the configured timeout")
-            os.chmod(self._uds_path, 0o600)
-            descriptor = os.open(
-                token_file_path(self._uds_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
-            )
-            with os.fdopen(descriptor, "w") as handle:
-                handle.write(self._token)
+            try:
+                os.chmod(self._uds_path, 0o600)
+                # A stale token may have the wrong mode. Publish a fresh owner-only
+                # file atomically, without following or truncating the old path.
+                with tempfile.NamedTemporaryFile(
+                    mode="w", dir=Path(self._uds_path).parent, delete_on_close=False
+                ) as handle:
+                    handle.write(self._token)
+                    handle.close()
+                    os.replace(handle.name, token_file_path(self._uds_path))
+                    self._published_token = True
+            except BaseException:
+                self.stop()
+                raise
             return self._uds_path
 
     def stop(self) -> None:
@@ -276,7 +286,11 @@ class HostPluginServer:
             # Only what this server made: a server that never started owns no files, and a
             # path someone else listens on is not ours to remove.
             if server is not None and self._uds_path is not None:
-                for path in (token_file_path(self._uds_path), self._uds_path):
+                paths = [self._uds_path]
+                if self._published_token:
+                    paths.insert(0, token_file_path(self._uds_path))
+                    self._published_token = False
+                for path in paths:
                     try:
                         os.unlink(path)
                     except FileNotFoundError:

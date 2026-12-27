@@ -425,3 +425,27 @@ def test_plugin_state_that_belongs_to_the_agent_survives_the_next_run_which_has_
     assert runtimes[0].state.agent_state is runtimes[1].state.agent_state
     assert runtimes[1].state.counter("agent_runs_total") == 2
     assert runtimes[1].state.counter("steps") == 1
+
+
+def test_restarting_with_a_stale_token_publishes_a_private_file(fake_agent, registry, tmp_path):
+    path = str(tmp_path / "plugin.sock")
+    token = tmp_path / "plugin.sock.token"
+    token.write_text("stale")
+    token.chmod(0o644)
+    server = HostPluginServer(PluginController(fake_agent, registry), uds_path=path)
+    server.start()
+    try:
+        assert stat.S_IMODE(token.stat().st_mode) == 0o600
+        assert token.read_text() == server.token
+    finally:
+        server.stop()
+
+
+def test_token_write_failure_stops_the_listener(fake_agent, registry, tmp_path):
+    path = str(tmp_path / "plugin.sock")
+    (tmp_path / "plugin.sock.token").mkdir()
+    server = HostPluginServer(PluginController(fake_agent, registry), uds_path=path)
+    with pytest.raises(OSError):
+        server.start()
+    assert not server.running and not os.path.exists(path)
+    assert (tmp_path / "plugin.sock.token").is_dir()

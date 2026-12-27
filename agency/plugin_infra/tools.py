@@ -117,7 +117,8 @@ def tool_as_agtool(runtime: "PluginRuntime", tool: PluginTool) -> agtool:
             return agerror(f"the plugin {instance_name!r} no longer provides {name!r}")
         context = HostToolContext(runtime.handle, plugin, name)
         try:
-            return _as_result(current.handler(context, dict(arg._data)))
+            with plugin._working_for(runtime.handle):
+                return _as_result(current.handler(context, dict(arg._data)))
         except Exception as exc:  # noqa: BLE001 - a tool's failure is its result, not the run's
             runtime._record_error(instance_name, f"host_tool:{name}", exc)
             return agerror(f"{type(exc).__name__}: {exc}")

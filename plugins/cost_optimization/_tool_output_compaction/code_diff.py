@@ -230,10 +230,9 @@ def _license_end(contents):
     "OM13",
     "code-read compaction",
     note=(
-        "Lossy but code-preserving: strips a leading license/copyright block (only when the read starts at line 1), "
-        "collapses blank-line runs to one (also inside multi-line strings) and strips trailing whitespace. Line numbers, "
-        "code, comments and indentation are kept; numbered outputs show the removed span as a gap in the numbers. "
-        "Does not fire on non-code extensions or JSON-wrapped outputs."
+        "Strips a leading license/copyright block (only when the read starts at line 1) and leaves a marker with its "
+        "length. Every other line is kept exactly, blank lines and trailing whitespace included: the agent's next edit "
+        "has to match the file. Does not fire on non-code extensions or JSON-wrapped outputs."
     ),
 )
 def code_read_compaction(text: str, ctx: Ctx) -> str:
@@ -248,26 +247,12 @@ def code_read_compaction(text: str, ctx: Ctx) -> str:
     if any(len(c) > MAX_LINE for _, _, c in rows):
         return text
     first = rows[0][0] if numbered else _base(ctx.command, False)
-    rows = [(n, p, c.rstrip(" \t\r")) for n, p, c in rows]
-    contents = [c for _, _, c in rows]
-    out, i = [], 0
-    lic = _license_end(contents) if first == 1 else None
-    prev_blank = False
-    while i < len(rows):
-        if lic and i == lic[0]:
-            k = lic[1] - lic[0]
-            out.append((None, "", f"[license header, {k} lines, removed]"))
-            i = lic[1]
-            prev_blank = False
-            continue
-        blank = rows[i][2] == "" if not numbered else rows[i][2].strip() == ""
-        if blank and prev_blank:
-            i += 1
-            continue
-        prev_blank = blank
-        out.append(rows[i])
-        i += 1
-    res = _join(head, out, tail)
+    lic = _license_end([c.rstrip(" \t\r") for _, _, c in rows]) if first == 1 else None
+    if not lic:
+        return text
+    start, end = lic
+    marker = (None, "", f"[license header, {end - start} lines, removed]")
+    res = _join(head, [*rows[:start], marker, *rows[end:]], tail)
     return res if len(res) < len(text) else text
 
 
@@ -693,6 +678,21 @@ def _diffable(text: str):
     return _parse_diff(text)
 
 
+def _without_context(body: "list[str]") -> "list[str]":
+    """A hunk's lines without the unchanged ones; a run of them between two changes leaves a note."""
+    out, gap, seen_change = [], 0, False
+    for b in body:
+        if b[:1] == " " or b == "":
+            gap += 1
+            continue
+        if gap and seen_change:
+            out.append(f"[{gap} unchanged lines]" if gap > 1 else "[1 unchanged line]")
+        gap = 0
+        seen_change = True
+        out.append(b)
+    return out
+
+
 @technique(
     "OM15",
     "zero-context diffs",
@@ -710,17 +710,7 @@ def zero_context_diff(text: str, ctx: Ctx) -> str:
     for it in items:
         if isinstance(it, str):
             continue
-        out, gap, seen_change = [], 0, False
-        for b in it.body:
-            if b[:1] == " " or b == "":
-                gap += 1
-                continue
-            if gap and seen_change:
-                out.append(f"[{gap} unchanged lines]" if gap > 1 else "[1 unchanged line]")
-            gap = 0
-            seen_change = True
-            out.append(b)
-        it.body = out
+        it.body = _without_context(it.body)
     res = _emit(items)
     return res if len(res) < len(text) else text
 
@@ -866,10 +856,10 @@ def _find_moves(hunks):
         "without quotes on the changed lines, pure line re-wrapping) as `[whitespace-only change in file:lines]`; drops "
         "pure import-reorder hunks; collapses a 3+ line block removed in one place and added verbatim (modulo indentation) "
         "in another into one `[moved N lines from A to B]` at the first occurrence. Hunk header counts no longer match "
-        "after edits. True AST diffing (GumTree/difftastic) needs both file versions, which an offline replay lacks."
+        "after edits, so the hunks cannot be parsed again: this runs before OM15 and drops their context lines itself. True AST diffing (GumTree/difftastic) needs both file versions, which an offline replay lacks."
     ),
 )
-def structural_diff(text: str, ctx: Ctx) -> str:
+def structural_diff(text: str, ctx: Ctx, *, strip_context: bool = True) -> str:
     items = _diffable(text)
     if items is None:
         return text
@@ -911,10 +901,12 @@ def structural_diff(text: str, ctx: Ctx) -> str:
         else:
             i = li[id(it)]
             out.append(it.header)
+            body = []
             for bi, b in enumerate(it.body):
                 if (i, bi) in repl:
-                    out.append(repl[(i, bi)])
+                    body.append(repl[(i, bi)])
                 elif (i, bi) not in drop:
-                    out.append(b)
+                    body.append(b)
+            out.extend(_without_context(body) if strip_context else body)
     res = "\n".join(out)
     return res if len(res) < len(text) else text

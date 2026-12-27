@@ -13,11 +13,16 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import fcntl
 import hmac
 import os
+import selectors
 import signal
+import struct
 import subprocess
 import sys
+import termios
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -34,8 +39,14 @@ ORIGINAL_PYTHONPATH_VARIABLE = "AGENCY_EXEC_ORIGINAL_PYTHONPATH"
 
 # Commands the daemon runs at the same time; a request over the limit waits for a free worker.
 MAXIMUM_CONCURRENT_COMMANDS = 16
-# What a killed command's output collection may take before it is abandoned.
-_AFTER_KILL_COLLECTION_TIMEOUT_S = 5.0
+# What a killed command may take to be reaped before it is abandoned.
+_AFTER_KILL_WAIT_TIMEOUT_S = 5.0
+# How often a silent command is checked for having exited. Once it has, output that a process it
+# left behind still holds open is read until it is quiet for this long, or up to these limits.
+_EXIT_POLL_INTERVAL_S = 0.05
+_AFTER_EXIT_COLLECTION_LIMIT_S = 1.0
+_AFTER_EXIT_COLLECTION_LIMIT_BYTES = 1 << 20
+_READ_SIZE = 65536
 _REPORT_ATTEMPTS = 3
 _REPORT_THREADS = 2
 
@@ -123,6 +134,87 @@ class CommandOutcome:
     process_group: "int | None"
 
 
+def _feed(process: subprocess.Popen, data: bytes) -> None:
+    """Write *data* to the command's input and close it. A command may exit without reading it."""
+    remaining = memoryview(data)
+    try:
+        while remaining:
+            remaining = remaining[os.write(process.stdin.fileno(), remaining) :]
+    except OSError:
+        pass
+    finally:
+        process.stdin.close()
+
+
+def _discard(stream) -> None:
+    """Read *stream* to its end and drop what comes, so a process that still writes to it neither
+    blocks nor is killed for writing to a closed pipe."""
+    with stream:
+        while os.read(stream.fileno(), _READ_SIZE):
+            pass
+
+
+def _unread_bytes(stream) -> int:
+    return struct.unpack("i", fcntl.ioctl(stream.fileno(), termios.FIONREAD, bytes(4)))[0]
+
+
+def _collect_output(process: subprocess.Popen, timeout_s: "float | int | None") -> "bytes | None":
+    """The command's stdout followed by its stderr once it has exited, or None when it is still
+    running after *timeout_s*. A process the command left in the background may hold the pipes open
+    for as long as it lives, so the command's exit ends the wait and not the end of the pipes."""
+    deadline = time.monotonic() + timeout_s if timeout_s is not None else float("inf")
+    collected = {process.stdout: bytearray(), process.stderr: bytearray()}
+    # Per stream, how much must have been read to have all the command wrote before it exited.
+    written_at_exit: "dict | None" = None
+    collection_ends = 0.0
+    with selectors.DefaultSelector() as selector:
+        for stream in collected:
+            selector.register(stream, selectors.EVENT_READ)
+        while selector.get_map():
+            wait_s = max(0.0, min(deadline - time.monotonic(), _EXIT_POLL_INTERVAL_S))
+            ready = selector.select(wait_s if written_at_exit is None else _EXIT_POLL_INTERVAL_S)
+            for key, _events in ready:
+                data = os.read(key.fd, _READ_SIZE)
+                if data:
+                    collected[key.fileobj] += data
+                else:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+            if written_at_exit is not None:
+                complete = all(
+                    stream.closed or len(collected[stream]) >= size
+                    for stream, size in written_at_exit.items()
+                )
+                since_exit = sum(
+                    len(collected[stream]) - size for stream, size in written_at_exit.items()
+                )
+                at_limit = (
+                    since_exit > _AFTER_EXIT_COLLECTION_LIMIT_BYTES
+                    or time.monotonic() > collection_ends
+                )
+                if not ready or (complete and at_limit):
+                    break
+            elif process.poll() is not None:
+                written_at_exit = {
+                    stream: len(data) + _unread_bytes(stream)
+                    for stream, data in collected.items()
+                    if not stream.closed
+                }
+                collection_ends = time.monotonic() + _AFTER_EXIT_COLLECTION_LIMIT_S
+            elif time.monotonic() >= deadline:
+                return None
+        for key in list(selector.get_map().values()):
+            threading.Thread(
+                target=_discard, args=(key.fileobj,), name="exec-discard", daemon=True
+            ).start()
+    # Both pipes may end before the command does.
+    try:
+        process.wait(None if timeout_s is None else max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return None
+    return bytes(collected[process.stdout] + collected[process.stderr])
+
+
 def run_command(
     command: str,
     workdir: str,
@@ -132,7 +224,8 @@ def run_command(
     environment: Mapping[str, str],
 ) -> CommandOutcome:
     """Run ``shell -c command`` in *workdir* and return its stdout followed by its stderr, as the
-    container runtime's exec returns them. A command over *timeout_s* has its process group
+    container runtime's exec returns them. The command is over when the shell exits; a process it
+    left in the background goes on running. A command over *timeout_s* has its process group
     killed and reports the same timeout message and status -1 as the other transports."""
     try:
         process = subprocess.Popen(
@@ -148,21 +241,24 @@ def run_command(
         message = f"cannot start {shell!r} in {workdir!r}: {error}"
         return CommandOutcome(message.encode(), COMMAND_START_FAILURE_RETURN_CODE, None)
     group = process.pid
-    try:
-        stdout, stderr = process.communicate(input=stdin, timeout=timeout_s)
-    except subprocess.TimeoutExpired:
+    if stdin is not None:
+        threading.Thread(
+            target=_feed, args=(process, stdin), name="exec-stdin", daemon=True
+        ).start()
+    output = _collect_output(process, timeout_s)
+    if output is None:
         try:
             os.killpg(group, signal.SIGKILL)
         except ProcessLookupError:
             pass
         try:
-            process.communicate(timeout=_AFTER_KILL_COLLECTION_TIMEOUT_S)
+            process.wait(_AFTER_KILL_WAIT_TIMEOUT_S)
         except subprocess.TimeoutExpired:
-            for stream in (process.stdout, process.stderr, process.stdin):
-                if stream is not None:
-                    stream.close()
+            pass
+        process.stdout.close()
+        process.stderr.close()
         return CommandOutcome(f"Command timed out after {timeout_s}s".encode(), -1, group)
-    return CommandOutcome(stdout + stderr, process.returncode, group)
+    return CommandOutcome(output, process.returncode, group)
 
 
 class ExecService:

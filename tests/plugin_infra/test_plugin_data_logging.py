@@ -125,6 +125,7 @@ def test_a_plugin_that_is_not_attached_or_has_no_data_logger_records_nothing_and
 def test_a_removed_plugin_loses_its_data_logger():
     plugin = Writer()
     server, runtime = make_runtime(plugin)
+    runtime.attach()
     assert plugin.data_logger is server._data_logger
     runtime.remove_plugin("writer")
     assert plugin.data_logger is None

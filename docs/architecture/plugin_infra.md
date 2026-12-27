@@ -66,7 +66,7 @@ Counters and metrics are registered by name like events, and a plugin can regist
 
 A handler can carry a trigger: a condition on the run's state, evaluated right before the handler would run. Built-in triggers are `always`, `on_event`, `every` (every n-th value of a counter, optionally from a start value), `at` and `after` (a counter against a number), `metric_at_least` (an edge, or a level when asked), `when` (a predicate on the state and event), and the wrappers `once` and `cooldown`. Triggers compose with `&`, `|` and `~`.
 
-A trigger holds no state of its own. Edge detection, `once` and `cooldown` keep their memory in the run's state, keyed by the trigger, so one trigger object can serve several handlers and several runs. Every part of a combined trigger is evaluated at each checkpoint so that edge memory does not go stale. A trigger that names an unregistered counter, metric or event is rejected when the runtime is built.
+A trigger holds no state of its own. Edge detection, `once` and `cooldown` keep their memory in the run's state, keyed by the trigger, so one trigger object can serve several handlers and several runs. For the LLM egress and tool output handlers of a turn, the event `on_event` looks at is that turn's own `turn_start`, whatever happened since. Every part of a combined trigger is evaluated at each checkpoint so that edge memory does not go stale. A trigger that names an unregistered counter, metric or event is rejected when the runtime is built.
 
 ## Patches, layering and ordering
 
@@ -104,7 +104,7 @@ A tool call is a tool call like the model's others: the permission policy and th
 
 ## Errors
 
-When a handler raises, the runtime records a `plugin_error` event. The plugin's error policy decides what follows: by default the run goes on as if the handler had not run; a plugin can instead have the exception raised into the code that dispatched the hook. A broken trigger is recorded the same way and the handler does not run.
+When a handler raises, the runtime records a `plugin_error` event. By default execution continues. A plugin can choose to propagate the exception. The runtime rolls back message patches made through the failing egress or tool-output context and discards failed ingress edits. It cannot undo arbitrary Python side effects, direct store mutations, tool execution or changes to plugin state. A broken trigger is recorded the same way and the handler does not run.
 
 ## Plugin references
 
@@ -119,7 +119,7 @@ Everything a reference names must already be on the host, and it runs with the h
 
 ## Attaching plugins
 
-Plugins come from two places, in this order: the agent's configuration (`agconfig.plugin.specs`) and the skill (`agskill(plugins=...)`). Specs, dictionaries and strings build a fresh plugin for every run. A plugin instance in the configuration stays the same object when the configuration is cloned, because it is the program's own and may hold locks or files; the same instance then serves every run, and it is the program's job to keep it fit for that.
+Plugins come from two places, in this order: the agent's configuration (`agconfig.plugin.specs`) and the skill (`agskill(plugins=...)`). Specs, dictionaries and strings build a fresh plugin for every run. A plugin instance in the configuration stays the same object when the configuration is cloned, because it is the program's own and may hold locks or files; the same instance then serves every run, and it is the program's job to keep it fit for that. An instance may serve several runs at the same time: its events, its data logger and the handlers it binds in `attach` belong to the run it is being called for, while what it keeps on `self` is shared. Code it runs on a thread of its own should use the run handle or context it was given.
 
 The engine builds one runtime for each run that has plugins, or that takes plugin changes because `agconfig.plugin.dynamic_updates` or `agconfig.plugin.server_enabled` is set. It attaches the plugins after the host services exist, publishes `agent_start`, runs the sandbox engine-start handlers, and publishes a step's events around each harness invocation. After the host services are closed it detaches the plugins in reverse order, withdraws their patches from the message store, including patches left by plugins removed during the run, and publishes `agent_end`. Handlers bound during `attach` are dropped at detach, so a plugin object reused by a later run does not bind them twice.
 
@@ -181,6 +181,8 @@ The settings are in the plugin namespace of the [configuration](../api/configura
 The webui is a separate process. When an agent starts its control server it records a `plugin_server_started` event (the socket path and the token file path, never the token) in its own data log, and the webui reads the newest one. It uses the socket only if the token file is the one named after the socket and both belong to the webui's user and are owner-only; the token is read from its file for each request and never appears in a response. A socket that is gone means the server stopped; an agent that never recorded the event has no control server.
 
 [discovery.py](../../agency/plugin_infra/discovery.py) finds the plugins in a directory by reading the source with `ast`, without importing it. Only files whose names start with `plugin_` are read, so helper modules and test files that define plugin classes are not listed. In such a file, a plugin is a top-level class that subclasses `Plugin` and sets its own `name`. The class also sets `display_name`, the public name that user interfaces show, which is the `name` when the class sets none. Discovery returns the `display_name` together with the file reference that loads it, its import reference when every directory is a package, the first paragraph of its description and the fields of its options dataclass. The webui lists these and adds a plugin only by one of these references, so a request to it never makes an agent load other code. An option annotated `Literal[...]` is listed with those values as its `choices`, and user interfaces offer them as a drop-down menu, so an option with known values is declared that way.
+
+The webui has no login and can listen on every interface, so it changes plugins only for a browser on the same machine that opened it by a local name (`localhost`, or a loopback address): a change from another address, through a proxy or from a page of another site is refused with 403. From another machine, reach it through an SSH tunnel. Reading the plugins and their logs is not restricted.
 
 ## Sandbox environment
 

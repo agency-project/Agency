@@ -538,3 +538,33 @@ test('an edit made in steps shows the diff of each step in order before the whol
   assert.match(ui.content(), /<details class="diff" data-log="2:step:0" open>/);
   assert.match(ui.content(), /<details class="diff" data-log="2:step:1"><summary/);
 });
+
+test('an agent with an empty log leaves the Plugins view alone while the log refreshes', async () => {
+  const ui = await open({routes: [agentsRoute(), stateRoute(), logsRoute()]});
+  const content = ui.node('plugins-content');
+  let draws = 0;
+  let html = content.innerHTML;
+  Object.defineProperty(content, 'innerHTML', {get: () => html, set: value => {draws += 1; html = value;}});
+  await ui.tick();
+  await ui.tick();
+  assert.equal(draws, 0);
+});
+
+test('an empty log is drawn again only once there is something to show', async () => {
+  let page = {entries: [], next_before: null, plugins: []};
+  const logs = {method: 'GET', match: url => /\/logs\?/.test(url), answer: () => ({status: 200, data: page})};
+  const ui = await open({location: '?view=Logs', routes: [agentsRoute(), stateRoute(), logs]});
+  const content = ui.node('plugins-content');
+  let draws = 0;
+  let html = content.innerHTML;
+  Object.defineProperty(content, 'innerHTML', {get: () => html, set: value => {draws += 1; html = value;}});
+  await ui.tick();
+  assert.equal(draws, 0);
+  page = {
+    entries: [{id: '1', type: 'plugin_added', timestamp: 1, plugin: 'alpha', payload: {plugin: 'alpha'}}],
+    next_before: null, plugins: ['alpha'],
+  };
+  await ui.tick();
+  assert.equal(draws, 1);
+  assert.match(html, /plugin_added/);
+});

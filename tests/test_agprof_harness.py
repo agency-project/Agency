@@ -51,6 +51,10 @@ _BARE_THREAD_ALLOWLIST = {
         "agency/harness/ptrace/_tracer_loop.py",
         "TracerLoop._fork_pty",
     ): (1, "subprocess terminal reader"),
+    # The pipes of a host command the harness daemon runs: one thread feeds its input, the
+    # other drains what a process it left behind still writes.
+    ("agency/harness/daemon_exec.py", "run_command"): (1, "subprocess pipe writer"),
+    ("agency/harness/daemon_exec.py", "_collect_output"): (1, "subprocess pipe drainer"),
     # General background I/O and UI maintenance.
     ("agency/utils/agutil.py", "_iter_batched"): (1, "stream iterator drainer"),
     (

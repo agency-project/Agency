@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import os
+import signal
 import socket
 import threading
 import time
@@ -185,6 +186,53 @@ def test_a_command_over_its_timeout_is_killed_with_its_group_and_reports_the_usu
     assert outcome.output == b"Command timed out after 1s" and outcome.returncode == -1
     assert time.monotonic() - started < 10
     assert outcome.process_group is not None
+
+
+def test_a_background_process_does_not_hold_the_command_open_and_is_left_running(tmp_path):
+    beats = tmp_path / "beats"
+    started = time.monotonic()
+    outcome = run(
+        f"echo before; (while :; do echo beat >> {beats}; echo noise; sleep 0.05; done) & echo $!",
+        timeout=20,
+    )
+    try:
+        assert time.monotonic() - started < 5
+        assert outcome.returncode == 0
+        assert outcome.output.startswith(b"before\n")
+        seen = len(beats.read_text()) if beats.exists() else 0
+        # It still writes to the output it inherited, so a closed pipe would kill it.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if beats.exists() and len(beats.read_text()) >= seen + 50:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("the background process stopped once the command returned")
+    finally:
+        os.killpg(outcome.process_group, signal.SIGKILL)
+
+
+def test_a_background_process_that_never_stops_writing_does_not_hold_the_command_open():
+    started = time.monotonic()
+    outcome = run("yes & echo done >&2", timeout=20)
+    try:
+        assert time.monotonic() - started < 10
+        assert outcome.returncode == 0 and outcome.output.endswith(b"done\n")
+        assert len(outcome.output) < 50_000_000
+    finally:
+        os.killpg(outcome.process_group, signal.SIGKILL)
+
+
+def test_output_and_input_larger_than_a_pipe_go_through_whole():
+    data = os.urandom(3_000_000)
+    outcome = run("cat; head -c 2000000 /dev/zero >&2", stdin=data, timeout=30)
+    assert outcome.returncode == 0
+    assert outcome.output == data + bytes(2_000_000)
+
+
+def test_input_the_command_does_not_read_is_no_error():
+    outcome = run("exit 3", stdin=b"x" * 1_000_000)
+    assert outcome.returncode == 3 and outcome.output == b""
 
 
 def test_a_workdir_that_does_not_exist_is_a_failure_to_start_not_an_exception():

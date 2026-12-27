@@ -32,6 +32,7 @@ import os
 import secrets
 import shlex
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -341,14 +342,42 @@ def _exec_token_file(sandbox_socket: Path) -> Path:
     return sandbox_socket.with_name(f"{sandbox_socket.name}.exec-token")
 
 
-def _write_exec_token_file(path: Path, token: str) -> None:
+def _write_exec_token_file(path: Path, token: str, daemon_uid: "int | None" = None) -> None:
     """Leave *token* where the daemon reads it at start, readable by its owner only. The host
-    removes the file once the daemon is ready (or has failed to start)."""
+    removes the file once the daemon is ready (or has failed to start). With a *daemon_uid* the
+    directory and the file belong to that uid, so the file is put there with sudo."""
+    if daemon_uid is not None:
+        with tempfile.TemporaryDirectory(prefix="agency-exec-token-") as directory:
+            source = Path(directory) / "token"
+            _write_exec_token_file(source, token)
+            owner = str(daemon_uid)
+            result = subprocess.run(
+                ["sudo", "-n", "install", "-T", "-m", "0600", "-o", owner, "-g", owner]
+                + [str(source), str(path)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"could not give the exec token to uid {daemon_uid} "
+                f"(sudo -n install failed: {result.stderr.strip()[:200]})"
+            )
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.unlink(missing_ok=True)
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.write(token)
+
+
+def _remove_exec_token_file(path: Path, daemon_uid: "int | None" = None) -> None:
+    if daemon_uid is None:
+        path.unlink(missing_ok=True)
+    elif path.exists():
+        subprocess.run(
+            ["sudo", "-n", "rm", "-f", str(path)], capture_output=True, text=True, timeout=30
+        )
 
 
 def _register_exec_token(progress_source, handle: DaemonHandle) -> None:
@@ -638,12 +667,12 @@ def ensure_harness_daemon(
             None  # a failure from an earlier launch must not abort this one
         )
     if handle.exec_token:
-        _write_exec_token_file(token_file, handle.exec_token)
+        _write_exec_token_file(token_file, handle.exec_token, daemon_uid)
         _register_exec_token(progress_source, handle)
     try:
         sandbox.exec_detached(command, workdir="/workspace")
     except BaseException:
-        token_file.unlink(missing_ok=True)
+        _remove_exec_token_file(token_file, daemon_uid)
         raise
 
     deadline = time.monotonic() + timeout_s
@@ -655,7 +684,7 @@ def ensure_harness_daemon(
     try:
         while time.monotonic() < deadline:
             if _is_ready(handle, client=poll_client):
-                token_file.unlink(missing_ok=True)
+                _remove_exec_token_file(token_file, daemon_uid)
                 _register_daemon(sandbox, handle)
                 handles[engine_name] = handle
                 return handle
@@ -670,7 +699,7 @@ def ensure_harness_daemon(
             time.sleep(_READY_POLL_INTERVAL_S)
     finally:
         poll_client.close()
-        token_file.unlink(missing_ok=True)
+        _remove_exec_token_file(token_file, daemon_uid)
 
     try:
         # Not through the daemon, which is the thing that failed to start.

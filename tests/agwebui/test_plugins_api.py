@@ -94,7 +94,7 @@ def client_for(plugins_directory, *agents):
     known = {ag.agname: str(ag.data_logger.db_path) for ag in agents}
     app = FastAPI()
     app.include_router(create_router(lambda: known, lambda: plugins_directory))
-    return TestClient(app)
+    return TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 @pytest.fixture
@@ -618,7 +618,7 @@ def webui(tmp_path):
     server._run_dir = tmp_path / "webui_run"
     server._command_dir = server._run_dir / "ui_commands"
     server._command_dir.mkdir(parents=True)
-    with TestClient(server.app) as client:
+    with TestClient(server.app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         yield client, server, (agDataLogger, agconfig, dataloggerconfig)
     server._run_dir, server._command_dir, server._plugins_directory = saved
 
@@ -692,3 +692,73 @@ def test_an_unknown_option_value_is_refused_with_no_run_in_progress(client, serv
             "batched_tool_calls", {"name": reference, "options": {"placement": "nowhere"}}
         )
     assert served_agent.plugins.names()["options"]["batched_tool_calls"] == {}
+
+
+# -- who may change plugins ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("route", ["add", "remove", "replace"])
+@pytest.mark.parametrize(
+    ("peer", "base_url"),
+    [
+        ("192.0.2.7", "http://192.0.2.1:7860"),
+        ("192.0.2.7", "http://localhost:7860"),
+        # A proxy on this machine, or a name a web page rebinds to it.
+        ("127.0.0.1", "http://dashboard.example.com"),
+    ],
+)
+def test_only_a_viewer_on_this_machine_may_change_plugins(
+    served_agent, plugins_directory, route, peer, base_url
+):
+    served_agent.plugin_server._controller.add(MarkerPlugin(), scope="agent")
+    before = served_agent.plugin_server._controller.names()
+    bodies = {
+        "add": {"plugin": tagger_reference(plugins_directory)},
+        "remove": {"instance_name": "sample_marker"},
+        "replace": {
+            "instance_name": "sample_marker",
+            "plugin": tagger_reference(plugins_directory),
+        },
+    }
+    app = client_for(plugins_directory, served_agent).app
+    with TestClient(app, client=(peer, 50000), base_url=base_url) as remote:
+        response = remote.post(url(served_agent, f"/{route}"), json=bodies[route])
+        assert response.status_code == 403
+        assert "this machine" in response.json()["error"]
+        assert remote.get(url(served_agent)).status_code == 200
+    assert served_agent.plugin_server._controller.names() == before
+
+
+@pytest.mark.parametrize(
+    ("peer", "host"),
+    [("127.0.0.1", "localhost:7860"), ("::1", "[::1]:7860"), ("127.0.0.1", "127.0.0.1")],
+)
+def test_a_viewer_on_this_machine_may_change_plugins(served_agent, plugins_directory, peer, host):
+    app = client_for(plugins_directory, served_agent).app
+    with TestClient(app, client=(peer, 50000)) as local:
+        response = local.post(
+            url(served_agent, "/add"),
+            json={"plugin": tagger_reference(plugins_directory)},
+            headers={"Host": host, "Origin": f"http://{host}"},
+        )
+        assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Origin": "http://evil.example.com"},
+        {"Origin": "null"},
+        {"X-Forwarded-For": "192.0.2.7"},
+        {"Host": ""},
+    ],
+)
+def test_another_site_or_a_proxy_may_not_change_plugins(
+    client, served_agent, plugins_directory, headers
+):
+    response = client.post(
+        url(served_agent, "/add"),
+        json={"plugin": tagger_reference(plugins_directory)},
+        headers=headers,
+    )
+    assert response.status_code == 403

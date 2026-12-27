@@ -1,7 +1,7 @@
 """Tool output compaction: shorten each tool result with rule-based techniques.
 
 A tool result is replaced by a shorter text (long logs trimmed to their failures and totals,
-file reads elided to an outline, repeated lines pointing at the earlier output that holds them,
+repeated lines pointing at the earlier output that holds them,
 search hits grouped, JSON arrays reduced to a schema and samples). The techniques are
 deterministic rules, grouped in the levels light, medium and heavy, each containing the one
 before, and each has an option that turns it off. A result is compacted once, ``delay_in_turns`` turns after it arrived (0 compacts it
@@ -13,8 +13,9 @@ text are left alone. The text each technique works on, and the text of the earli
 may point to, is what the model currently sees.
 
 Repeat pointers written into a result are recorded in the plugin's run state (see
-``POINTERS_KEY``) with the lines they stand for, so a later layer that removes or rewrites the
-output a pointer names can put those lines back.
+``POINTERS_KEY``) with the lines they stand for. When a request no longer shows those lines in the
+output a pointer names, because the harness trimmed its history or another plugin rewrote that
+output, the lines are put back in place of the pointer.
 """
 
 from __future__ import annotations
@@ -105,7 +106,7 @@ class ToolOutputCompactionOptions:
     """OM7, medium level and above. Trims the middle of repeating line patterns in run output."""
 
     code_read_compaction: bool = True
-    """OM13, light level and above. Removes license headers and extra blank lines from code reads."""
+    """OM13, light level and above. Removes leading license headers from code reads."""
 
     outline_elision: bool = True
     """OM14, heavy level and above. Replaces long function bodies of code reads with their outline."""
@@ -141,6 +142,9 @@ class ToolOutputCompactionOptions:
             raise ValueError("delay_in_turns must be an integer")
         if self.delay_in_turns < 0:
             raise ValueError("delay_in_turns must not be negative")
+        for option in TECHNIQUE_OPTIONS:
+            if not isinstance(getattr(self, option), bool):
+                raise ValueError(f"{option} must be true or false")
 
 
 class ResultHistory(NamedTuple):
@@ -210,6 +214,7 @@ class ToolOutputCompaction(Plugin):
             self.compact_tool_output,
             arrival_only=self.options.delay_in_turns == 0,
         )
+        self.bind(HookPoint.LLM_EGRESS, self.restore_dangling_pointers)
 
     def compact_tool_output(self, context) -> None:
         state = context.plugin_run_state
@@ -242,7 +247,8 @@ class ToolOutputCompaction(Plugin):
         if not outcome.applied:
             return
         context.replace_text(rewrap(outcome.text, wrapper))
-        self._record_pointers(state, block.block_hash, outcome.text, history)
+        if "OM2" in outcome.applied:
+            self._record_pointers(state, block.block_hash, outcome.text, history)
         names = [f"{key} {REGISTRY[key].name}" for key in outcome.applied]
         context.report.update(
             {
@@ -258,6 +264,34 @@ class ToolOutputCompaction(Plugin):
                 "input": text,
                 "steps": [{"name": n, "text": out} for n, out in zip(names, outcome.outputs)],
             }
+
+    def restore_dangling_pointers(self, context) -> None:
+        """Put back the lines of every pointer whose output this request does not show any more."""
+        pointers = context.plugin_run_state.get(POINTERS_KEY)
+        if not pointers:
+            return
+        restored = 0
+        prior = []
+        # Use the same numbering as _history. An earlier result may still be present
+        # but have moved to a different position or had its lines edited.
+        for view in context.blocks():
+            if not self._is_numbered_result(view.original):
+                continue
+            text, wrapper = unwrap(view.shown_text)
+            original = text
+            recorded = pointers.get(view.block_hash)
+            if recorded and view.patch_origin == context.origin and len(view.shown) == 1:
+                for marker, (target, target_text, lines) in recorded.items():
+                    position = int(POINTER.fullmatch(marker).group(2)) - 1
+                    if position < len(prior) and prior[position] == (target, target_text):
+                        continue
+                    text = text.replace(marker, lines)
+                if text != original:
+                    context.replace_text(view, rewrap(text, wrapper))
+                    restored += 1
+            prior.append((view.block_hash, text))
+        if restored:
+            context.report["restored_results"] = restored
 
     def _history(self, context, meta: dict) -> ResultHistory:
         """What the techniques need to know about the result at hand, read from the request's

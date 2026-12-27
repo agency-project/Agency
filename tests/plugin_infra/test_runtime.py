@@ -1192,3 +1192,43 @@ def test_a_run_with_no_plugins_changes_nothing_and_publishes_events_without_a_lo
     rt.step_end(1, True)
     rt.agent_end("ok")
     assert rt.state.counter("agent_runs_total") == 1
+
+
+def test_failed_handler_restores_the_previous_patch_and_drops_partial_edits():
+    class First(Plugin):
+        name = "first"
+
+        @tool_output()
+        def replace(self, context):
+            context.replace_text("kept")
+
+    class Broken(Plugin):
+        name = "broken"
+
+        @tool_output()
+        def compact(self, context):
+            context.replace_text("partial")
+            raise RuntimeError("failed")
+
+        @llm_egress()
+        def edit(self, context):
+            context.remove_block(context.blocks()[0])
+            context.replace_text(context.blocks()[-1], "partial")
+            raise RuntimeError("failed")
+
+    store, messages, hashes = staged()
+    rt = runtime(First(), Broken())
+    egress(rt, store, messages, hashes)
+    messages[-1]["blocks"][0]["text"] = "kept"
+    assert shown(store, hashes) == messages
+    assert list(store.message_patch_origin.values()) == ["plugin:first"]
+
+
+def test_replacing_a_plugin_with_itself_does_not_detach_it():
+    plugin = Compactor()
+    rt = runtime(plugin)
+    rt.attach()
+    with pytest.raises(ValueError, match="distinct plugin"):
+        rt.replace_plugin(plugin.name, plugin)
+    assert plugin._run_handle is rt.handle
+    rt.detach()

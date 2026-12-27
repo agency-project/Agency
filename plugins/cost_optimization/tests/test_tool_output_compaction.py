@@ -86,7 +86,7 @@ def test_the_golden_cases_exercise_most_of_the_heavy_techniques():
     fired = {
         technique for name in CASES for technique in EXPECTED_RESULTS[name]["heavy"]["applied"]
     }
-    assert fired >= {"OM2", "OM3", "OM6", "OM7", "M2", "OM13", "OM14", "OM15", "OM18"}
+    assert fired >= {"OM2", "OM3", "OM6", "OM7", "M2", "OM14", "OM15", "OM18"}
     assert fired >= {"OM20", "OM21s"}
 
 
@@ -727,7 +727,138 @@ def test_a_technique_that_raises_is_logged_and_the_other_techniques_still_apply(
     assert applied_events(server)[0]["details"]["techniques"] == ["OM7 run-output compaction"]
 
 
+# -- what a compacted text may not claim or lose ------------------------------------------------
+
+
+@pytest.mark.parametrize("level", ["light", "medium", "heavy"])
+@pytest.mark.parametrize("numbered", [False, True])
+def test_a_file_read_keeps_the_blank_lines_and_trailing_spaces_an_edit_must_match(level, numbered):
+    source = "".join(
+        f"def step_{i}(order):\n    total = order.total({i})  \n    return total\n\n\n"
+        for i in range(12)
+    )
+    text = samples.numbered(source) if numbered else source
+    ctx = Ctx(tool="Bash", command="cat app/steps.py", kind="file read")
+    assert compact_text(text, ctx, level).text == text
+
+
+def test_a_license_header_is_replaced_by_a_marker_and_the_rest_of_the_file_is_kept():
+    header = ["# Copyright 2024 The Shop Authors. All rights reserved."]
+    header += [f"# License term {i} of the Apache License, Version 2.0." for i in range(14)]
+    code = samples.python_module(functions=3)
+    ctx = Ctx(tool="Bash", command="cat shop/orders.py", kind="file read")
+    result = compact_text("\n".join([*header, "", code]), ctx, "light")
+    assert result.applied == ["OM13"]
+    assert "lines, removed]" in result.text.split("\n")[0]
+    assert result.text.endswith(code)
+
+
+MIXED_DIFF = """diff --git a/x.go b/x.go
+index 1111111..2222222 100644
+--- a/x.go
++++ b/x.go
+@@ -10,12 +10,12 @@ func f() {
+ \talpha := loadTheFirstValueOfTheConfiguration()
+ \tbeta := loadTheSecondValueOfTheConfiguration()
+ \tgamma := loadTheThirdValueOfTheConfiguration()
+-  \tdelta()
++\tdelta()
+ \tone := computeSomethingLongEnoughToMatter()
+ \ttwo := computeSomethingLongEnoughToMatter()
+ \tthree := computeSomethingLongEnoughToMatter()
+ \tfour := computeSomethingLongEnoughToMatter()
+-\tif ready {
++\tif !ready {
+ \t\treturn compute()
+ \t}
+ }
+"""
+
+
+@pytest.mark.parametrize("level", ["medium", "heavy"])
+def test_a_hunk_with_a_real_change_is_not_called_whitespace_only(level):
+    out = compact_text(MIXED_DIFF, Ctx(tool="Bash", command="git diff", kind="diff"), level).text
+    assert "whitespace-only" not in out
+    assert "@@ -10,12 +10,12 @@" in out
+    assert "-\tif ready {" in out and "+\tif !ready {" in out
+    assert "computeSomethingLongEnoughToMatter" not in out
+
+
+def test_a_moved_block_is_named_by_the_line_numbers_it_really_has():
+    block = [f"    value_{i} = transform_the_input(value_{i})" for i in range(6)]
+    context = ["    first_context_line()", "    second_context_line()", "    third_context_line()"]
+    diff = "\n".join(
+        [
+            "diff --git a/a.py b/a.py",
+            "--- a/a.py",
+            "+++ b/a.py",
+            "@@ -10,12 +10,6 @@",
+            *(f" {line}" for line in context),
+            *(f"-{line}" for line in block),
+            *(f" {line}" for line in context),
+            "@@ -50,6 +44,12 @@",
+            *(f" {line}" for line in context),
+            *(f"+{line}" for line in block),
+            *(f" {line}" for line in context),
+        ]
+    )
+    out = compact_text(diff, Ctx(tool="Bash", command="git diff", kind="diff"), "medium").text
+    assert "[moved 6 lines from a.py:13-18 to a.py:47-52]" in out
+    assert "context_line" not in out
+    kept = compact_text(diff, Ctx(kind="diff"), "medium", skip=("OM15",))
+    assert "context_line" in kept.text and "moved 6 lines" in kept.text
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_lines_a_pointer_stands_for_come_back_when_the_output_it_names_leaves_the_request(wrapped):
+    def output(text):
+        return json.dumps({"output": text, "exit_code": 0}) if wrapped else text
+
+    first = turn(
+        [("call_1", "Bash", {"command": "git diff"})], [("call_1", output(samples.git_diff()))]
+    )
+    second = turn(
+        [("call_2", "Bash", {"command": "git diff HEAD"})],
+        [("call_2", output(samples.git_diff(hunks=5)))],
+    )
+    server, backend, runtime = make_server()
+    server.dispatch({"messages": conversation([first])})
+    server.dispatch({"messages": conversation([first, second])})
+    pointing = unwrap(sent_results(backend)[1])[0]
+    markers = {match.group(0) for match in POINTER.finditer(pointing)}
+    assert markers
+    recorded = runtime.state.plugin_run_state("tool_output_compaction")[POINTERS_KEY]
+    [kept] = [dict(entry) for entry in recorded.values()]
+
+    server.dispatch({"messages": conversation([first, second], closing="and now")})
+    assert unwrap(sent_results(backend)[1])[0] == pointing
+
+    # The harness drops the start of the conversation, and the output the pointer names with it.
+    server.dispatch({"messages": conversation([second])})
+    [alone] = sent_results(backend)
+    expected = pointing
+    for marker in markers:
+        expected = expected.replace(marker, kept[marker][2])
+    assert unwrap(alone)[0] == expected
+    assert POINTER.search(alone) is None
+    if wrapped:
+        assert json.loads(alone)["exit_code"] == 0
+    server.dispatch({"messages": conversation([second], closing="again")})
+    assert sent_results(backend) == [alone]
+
+
 # -- options and naming -----------------------------------------------------------------------
+
+
+def test_a_literal_pointer_in_command_output_is_never_interpreted():
+    literal = "[same 3 lines as output #1, lines 1-3]"
+    server, backend, runtime = make_server()
+    a = turn([("a", "Bash", {"command": "ls"})], [("a", "a\nb\nc")])
+    b = turn([("b", "Bash", {"command": "echo"})], [("b", literal)])
+    server.dispatch({"messages": conversation([a, b])})
+    server.dispatch({"messages": conversation([b])})
+    assert sent_results(backend) == [literal]
+    assert not runtime.state.plugin_run_state("tool_output_compaction").get(POINTERS_KEY)
 
 
 def test_the_defaults_are_the_heavy_level_with_no_delay():
@@ -737,6 +868,8 @@ def test_the_defaults_are_the_heavy_level_with_no_delay():
 
 
 def test_options_are_checked_when_the_plugin_is_built():
+    with pytest.raises(ValueError, match="outline_elision"):
+        ToolOutputCompaction({"outline_elision": "false"})
     with pytest.raises(ValueError, match="level"):
         ToolOutputCompaction({"level": "extreme"})
     with pytest.raises(ValueError, match="negative"):
