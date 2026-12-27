@@ -244,6 +244,7 @@ The tables below list dataclass fields and defaults, including fresh mutable def
 | `session_resume_id` | `str &#124; None` | `None` |
 | `binary_path` | `str &#124; None` | `None` |
 | `allow_subagents` | `bool` | `False` |
+| `codex_web_search` | `str &#124; None` | `None` |
 | `stream_keepalive_s` | `float` | `15.0` |
 
 ### ptraceconfig

@@ -435,6 +435,10 @@ class harnessadapterconfig(confignamespace):
     session_resume_id: "str | None" = None
     binary_path: "str | None" = None
     allow_subagents: bool = False
+    # Codex's `web_search` setting ("disabled" | "cached" | "live"); None leaves
+    # Codex its default. The provider runs this tool, so an endpoint that
+    # accepts client-side tools only refuses every request that offers it.
+    codex_web_search: "str | None" = None
     # Seconds of upstream silence before a streaming route sends its wire's
     # keepalive frame; 0 = never.
     stream_keepalive_s: float = 15.0

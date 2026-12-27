@@ -142,7 +142,7 @@ class NativeAdapter(HarnessAdapter):
         from .. import agharness
         from ..ptrace.supervisor import agProxyPtrace
 
-        from ...utils.agutil import AGENCY_PACKAGE_CONTAINER_MOUNT, ensure_python_packages_locally
+        from ...utils.agutil import agency_package_dir, ensure_python_packages_locally
 
         sandbox = runtime.sandbox
         assert sandbox is not None
@@ -176,7 +176,7 @@ class NativeAdapter(HarnessAdapter):
                 runtime.token,
                 has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
             )
-            pkg_pythonpath = f"{AGENCY_PACKAGE_CONTAINER_MOUNT}/agency"
+            pkg_pythonpath = str(agency_package_dir() / "agency")
 
             argv = [
                 sys.executable,

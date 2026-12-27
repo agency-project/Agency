@@ -7,6 +7,7 @@ the concrete adapters, and skill prompt construction belongs to agskill.
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -47,6 +48,11 @@ def cleanup_config_home(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+# Set for a daemon on the host backend, whose /tmp is the machine's own and may
+# be read-only; in a container or chroot attempt files stay under its /tmp.
+ATTEMPT_ROOT_ENV = "AGENCY_ATTEMPT_ROOT"
+
+
 def materialize_config_home_in_container(ag: "agent | str", sandbox, token: str) -> str:
     """In-container counterpart to `materialize_config_home`: creates the
     directory inside *sandbox*'s own filesystem, since a host tempdir is
@@ -54,7 +60,8 @@ def materialize_config_home_in_container(ag: "agent | str", sandbox, token: str)
     with `cleanup_config_home_in_container` in the caller's `finally`."""
     import shlex
 
-    path = f"/tmp/agharness-{_runtime_name(ag)}-{token}"
+    root = os.environ.get(ATTEMPT_ROOT_ENV, "/tmp")
+    path = f"{root}/agharness-{_runtime_name(ag)}-{token}"
     sandbox.exec(f"mkdir -p {shlex.quote(path)}", workdir="/")
     return path
 

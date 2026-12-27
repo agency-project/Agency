@@ -192,7 +192,7 @@ def _assistant_blocks_to_responses_items(blocks: "list[dict]") -> "list[dict]":
                 # tool call, "final_answer" at the end) and reads the label
                 # back to tell them apart; it only fits the item form, which
                 # also restores every other field of the message item.
-                item = {"role": "assistant", **(item_fields or {})}
+                item = {"type": "message", "role": "assistant", **(item_fields or {})}
                 if block.get("phase"):
                     item["phase"] = block["phase"]
                 items.append(
@@ -205,7 +205,7 @@ def _assistant_blocks_to_responses_items(blocks: "list[dict]") -> "list[dict]":
                     }
                 )
             else:
-                items.append({"role": "assistant", "content": block["text"]})
+                items.append({"type": "message", "role": "assistant", "content": block["text"]})
         elif block["type"] == "thinking":
             # Only this backend's own reasoning is replayed. Anything else --
             # another provider's signature, or a vLLM reasoning_content trace
@@ -246,7 +246,11 @@ def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
             if result is None:
                 # No tool_result block: the message's other blocks still ride.
                 items.append(
-                    {"role": "user", "content": _user_content_parts(blocks, portable_content)}
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": _user_content_parts(blocks, portable_content),
+                    }
                 )
                 continue
             # Multipart results (image parts and other structured content)
@@ -279,9 +283,9 @@ def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
             # `instructions` or rewritten as a user message.
             content = _user_content_parts(blocks, portable_content)
             if len(content) == 1 and content[0].get("type") == "input_text":
-                items.append({"role": role, "content": content[0]["text"]})
+                items.append({"type": "message", "role": role, "content": content[0]["text"]})
             else:
-                items.append({"role": role, "content": content})
+                items.append({"type": "message", "role": role, "content": content})
     return items
 
 

@@ -896,6 +896,9 @@ class CodexAdapter(HarnessAdapter):
                 toml_text += f"{config_name} = {json.dumps(value)}\n"
         if not self.agconfig.harness_adapter.allow_subagents:
             toml_text += "features.multi_agent = false\n"
+        if self.agconfig.harness_adapter.codex_web_search is not None:
+            web_search = json.dumps(self.agconfig.harness_adapter.codex_web_search)
+            toml_text += f"web_search = {web_search}\n"
         if context_limit is not None:
             # Codex only knows the context window for its own house models --
             # for a name it doesn't recognize (any model proxied behind
