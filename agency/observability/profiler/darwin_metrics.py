@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from functools import cache
 
 from ...harness.process_info import darwin_libproc, process_info, related_processes
 
@@ -14,8 +15,8 @@ _RUSAGE_INFO_V4 = 4
 class _RusageV4(ctypes.Structure):
     _fields_ = [
         ("uuid", ctypes.c_uint8 * 16),
-        ("user_ns", ctypes.c_uint64),
-        ("system_ns", ctypes.c_uint64),
+        ("user_ticks", ctypes.c_uint64),
+        ("system_ticks", ctypes.c_uint64),
         ("wakeups_pages_wired", ctypes.c_uint64 * 4),
         ("resident_bytes", ctypes.c_uint64),
         ("footprint_lifetime_child", ctypes.c_uint64 * 9),
@@ -25,6 +26,19 @@ class _RusageV4(ctypes.Structure):
     ]
 
 
+class _MachTimebase(ctypes.Structure):
+    _fields_ = [("numerator", ctypes.c_uint32), ("denominator", ctypes.c_uint32)]
+
+
+@cache
+def _nanoseconds_per_tick() -> float:
+    """Length of the clock tick CPU times are counted in: 1 ns on Intel, 41.67 ns on Apple Silicon."""
+    timebase = _MachTimebase()
+    if ctypes.CDLL(None).mach_timebase_info(ctypes.byref(timebase)) != 0:
+        raise OSError("mach_timebase_info failed")
+    return timebase.numerator / timebase.denominator
+
+
 def _usage(pid):
     lib = darwin_libproc()
     lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
@@ -32,7 +46,7 @@ def _usage(pid):
     if lib.proc_pid_rusage(pid, _RUSAGE_INFO_V4, ctypes.byref(usage)) != 0:
         return None
     return (
-        (usage.user_ns + usage.system_ns) / 1e3,
+        (usage.user_ticks + usage.system_ticks) * _nanoseconds_per_tick() / 1e3,
         usage.resident_bytes / _MIB,
         usage.disk_read_bytes,
         usage.disk_write_bytes,
@@ -57,7 +71,7 @@ class DarwinMetrics:
         current = {}
         for scope, original in roots.items():
             root = process_info(original.pid)
-            if root is None or root.started != original.started:
+            if root is None or root.zombie or root.started != original.started:
                 continue
             totals = self._totals.setdefault(scope, [0.0, 0, 0])
             members = {root.pid: root}
@@ -100,7 +114,8 @@ class DarwinMetrics:
                     prefix = "workload"
                 else:
                     emit(f"sandbox:{scope}:mem_mb", memory)
-                    prefix = f"sandbox:{scope}"
+                    # Cumulative counters use the same "cg" series names as Linux cgroups.
+                    prefix = f"cg:{scope}"
                 for name, value in zip(("cpu_us", "io_r", "io_w"), totals, strict=True):
                     emit(f"{prefix}:{name}", float(value))
         self._previous = current
