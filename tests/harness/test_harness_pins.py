@@ -136,3 +136,149 @@ def test_a_binary_reporting_another_version_is_refused_for_every_harness(
         ),
     )
     assert executable.prepare_harness_executable_local(harness, config) == str(binary)
+
+
+@pytest.mark.parametrize(
+    ("system", "machine", "expected_target", "expected_codex"),
+    [
+        ("Linux", "x86_64", ("linux", "x64"), "package/vendor/x86_64-unknown-linux-musl/bin/codex"),
+        (
+            "Linux",
+            "aarch64",
+            ("linux", "arm64"),
+            "package/vendor/aarch64-unknown-linux-musl/bin/codex",
+        ),
+        ("Darwin", "arm64", ("darwin", "arm64"), "package/vendor/aarch64-apple-darwin/bin/codex"),
+        ("Darwin", "x86_64", ("darwin", "x64"), "package/vendor/x86_64-apple-darwin/bin/codex"),
+        ("Windows", "AMD64", None, "package/vendor/x86_64-unknown-linux-musl/bin/codex"),
+    ],
+)
+def test_host_target_and_codex_binary_relpath(
+    monkeypatch, system, machine, expected_target, expected_codex
+):
+    monkeypatch.setattr(pins.platform, "system", lambda: system)
+    monkeypatch.setattr(pins.platform, "machine", lambda: machine)
+    assert pins.host_target() == expected_target
+    assert pins.binary_relpath("codex") == expected_codex
+
+
+@pytest.mark.parametrize(
+    ("system", "machine", "harness", "expected_url_part"),
+    [
+        ("Linux", "aarch64", "claude_code", "@anthropic-ai/claude-code-linux-arm64"),
+        ("Darwin", "arm64", "claude_code", "@anthropic-ai/claude-code-darwin-arm64"),
+        ("Linux", "aarch64", "codex", "-linux-arm64"),
+        ("Darwin", "arm64", "codex", "-darwin-arm64"),
+        ("Linux", "aarch64", "opencode", "opencode-linux-arm64"),
+        ("Darwin", "arm64", "opencode", "opencode-darwin-arm64"),
+        ("Linux", "aarch64", "kimi", "kimi-code-linux-arm64.tar.gz"),
+        ("Darwin", "arm64", "kimi", "kimi-code-darwin-arm64.tar.gz"),
+        ("Linux", "aarch64", "grok", "linux-aarch64.gz"),
+        ("Darwin", "arm64", "grok", "macos-aarch64.gz"),
+        ("Linux", "aarch64", "antigravity", "linux-arm/cli_linux_arm64.tar.gz"),
+        ("Darwin", "arm64", "antigravity", "darwin-arm/cli_mac_arm64.tar.gz"),
+        ("Darwin", "x86_64", "antigravity", "darwin-x64/cli_mac_x64.tar.gz"),
+    ],
+)
+def test_installer_selects_platform_specific_artifact(
+    monkeypatch, tmp_path, system, machine, harness, expected_url_part
+):
+    import gzip
+    import hashlib
+    import io
+    import tarfile
+
+    monkeypatch.setattr(pins.platform, "system", lambda: system)
+    monkeypatch.setattr(pins.platform, "machine", lambda: machine)
+    monkeypatch.setattr(install.platform, "system", lambda: system)
+    monkeypatch.setattr(install.platform, "machine", lambda: machine)
+
+    seen_urls = []
+    relpath = pins.binary_relpath(harness)
+
+    antigravity_buf = io.BytesIO()
+    with tarfile.open(fileobj=antigravity_buf, mode="w:gz") as tar:
+        payload = b"agy-bin"
+        info = tarfile.TarInfo("antigravity")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    antigravity_bytes = antigravity_buf.getvalue()
+    antigravity_sha512 = hashlib.sha512(antigravity_bytes).hexdigest()
+    target = pins.host_target()
+    monkeypatch.setitem(
+        install._ANTIGRAVITY_BUILDS,
+        pins.harness_pins()["antigravity"],
+        ("1.5.9-test", {target: antigravity_sha512}),
+    )
+
+    def fake_npm(package, version, work, destination):
+        seen_urls.append(f"{package}/{version}")
+        out = destination / relpath
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("#!/bin/sh\n")
+
+    def fake_fetch_json(url):
+        seen_urls.append(url)
+        return {
+            "platforms": {
+                f"{target[0]}-{target[1]}": {"checksum": hashlib.sha256(b"kimi-bin").hexdigest()}
+            }
+        }
+
+    def fake_fetch(url, destination, digest=None):
+        seen_urls.append(url)
+        if harness == "grok":
+            data = gzip.compress(b"grok-bin")
+        elif harness == "antigravity":
+            data = antigravity_bytes
+        else:
+            data = b"kimi-bin"
+        destination.write_bytes(data)
+        if digest is not None:
+            digest.update(data)
+
+    def fake_extract(archive, destination):
+        out = destination / relpath
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(archive.read_bytes())
+
+    monkeypatch.setattr(install, "_npm", fake_npm)
+    monkeypatch.setattr(install, "_fetch_json", fake_fetch_json)
+    monkeypatch.setattr(install, "_fetch", fake_fetch)
+    monkeypatch.setattr(install, "_extract", fake_extract)
+
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    install._INSTALLERS[harness](pins.harness_pins()[harness], tmp_path, dest)
+    assert any(expected_url_part in url for url in seen_urls), seen_urls
+
+
+@pytest.mark.parametrize(("system", "machine"), [("Linux", "aarch64"), ("Darwin", "arm64")])
+def test_install_harnesses_includes_all_pinned_harnesses_on_arm64_and_darwin(
+    monkeypatch, tmp_path, system, machine
+):
+    monkeypatch.setattr(pins.platform, "system", lambda: system)
+    monkeypatch.setattr(pins.platform, "machine", lambda: machine)
+    monkeypatch.setattr(install.platform, "system", lambda: system)
+    monkeypatch.setattr(install.platform, "machine", lambda: machine)
+
+    installed = []
+    with monkeypatch.context() as m:
+        m.setattr(
+            install,
+            "install_harness",
+            lambda name, home=None, force=False: installed.append(name) or (tmp_path / name),
+        )
+        result = install.install_harnesses(home=tmp_path)
+    assert sorted(result) == HARNESSES
+    assert sorted(installed) == HARNESSES
+
+
+def test_install_harnesses_rejects_unsupported_host_platform(monkeypatch, tmp_path):
+    monkeypatch.setattr(pins.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(pins.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(install.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(install.platform, "machine", lambda: "AMD64")
+
+    with pytest.raises(RuntimeError, match="does not support Windows AMD64"):
+        install.install_harnesses(home=tmp_path)
