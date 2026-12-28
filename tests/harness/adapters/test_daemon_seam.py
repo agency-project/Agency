@@ -344,7 +344,7 @@ def test_native_idle_deadline_also_recovers_the_session_for_resume(monkeypatch):
 def test_native_idle_deadline_resets_on_progress_and_still_reaches_real_completion(
     monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(native_module, "_DEFAULT_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(native_module, "_DEFAULT_TIMEOUT_S", 1.0)
     monkeypatch.setattr(native_module, "_PROGRESS_POLL_INTERVAL_S", 0.02)
     monkeypatch.setattr(
         "agency.harness.agharness.materialize_config_home_in_container",
@@ -367,9 +367,9 @@ def test_native_idle_deadline_resets_on_progress_and_still_reaches_real_completi
 
     def advance_progress_then_finish():
         for _ in range(3):
-            time.sleep(0.08)  # well under the 0.2s deadline window
+            time.sleep(0.3)  # well under the 1s deadline, which the whole run outlasts
             Path(progress_path).write_text("{}")
-        time.sleep(0.08)
+        time.sleep(0.3)
         handle.returncode = 0
 
     thread = threading.Thread(target=advance_progress_then_finish)
