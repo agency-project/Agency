@@ -5,6 +5,7 @@ execute() path yet."""
 
 from __future__ import annotations
 
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -133,6 +134,7 @@ def test_ptrace_probe_rejects_non_linux_and_missing_pyseccomp(monkeypatch):
     assert supervisor._probe_ptrace_available() is False
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux syscall ABI")
 @pytest.mark.usefixtures("ptrace_required")
 def test_requested_syscalls_are_validated_against_the_native_filter():
     cfg = agconfig(ptraceconfig(syscalls=("agency_nonexistent_syscall",)))
@@ -140,6 +142,7 @@ def test_requested_syscalls_are_validated_against_the_native_filter():
         validate_supervision(cfg, supervision_capabilities(cfg))
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux syscall ABI")
 @pytest.mark.usefixtures("ptrace_required")
 def test_clock_syscall_policy_cannot_be_shadowed_by_virtualization():
     cfg = agconfig(ptraceconfig(syscalls=("clock_gettime",), time_control=True))

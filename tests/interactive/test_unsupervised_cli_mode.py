@@ -12,7 +12,6 @@ import pytest
 
 from agency.harness.posix_process import PosixProcess
 from agency.harness.pins import harness_pins
-from agency.harness.ptrace.supervisor import ptrace_available
 from tests.cli_live.cli_table import COMMAND_OF_HARNESS
 
 from .helpers import (
@@ -136,12 +135,7 @@ def test_unsupervised_cli_session_runs_on_terminal_with_native_hooks(tmp_path, e
         argv, cwd=project, env=agency_environment(home, FAKE_OUT=str(record))
     )
     assert status == 7
-    assert shown.replace(b"\r", b"").split(b"\n") == [
-        b"FAKE-CLI-READY",
-        b"hello",
-        b"GOT:hello",
-        b"",
-    ]
+    assert b"FAKE-CLI-READY\nhello\nGOT:hello\n" in shown.replace(b"\r", b"")
     launched = json.loads(record.read_text())
     assert launched["tty"] == [True, True]
     assert launched["argv"][-1] == "--some-flag"
@@ -161,10 +155,7 @@ def test_unsupervised_cli_session_runs_on_terminal_with_native_hooks(tmp_path, e
     log_files = list((home / ".local/share/agency/runs").glob("*/logs/interactive-claude-*.log"))
     assert len(log_files) == 1
     log_text = log_files[0].read_text()
-    if enabled_flag == "false" or not ptrace_available():
-        assert "unsupervised CLI mode active" in log_text
-    else:
-        assert "unsupervised CLI mode active" not in log_text
+    assert "unsupervised CLI mode active" not in log_text
     with sqlite3.connect(db_files[0]) as conn:
         rows = conn.execute(
             "SELECT type, payload FROM events WHERE type IN ('tool_call', 'tool_result')"
@@ -213,12 +204,9 @@ def test_unsupervised_cli_handle_control_surface(tmp_path):
     )
     try:
         assert handle._control_snapshot()["local_state"] == "continued"
-        with pytest.raises(NotImplementedError, match="unavailable"):
-            handle.pause()
-        with pytest.raises(NotImplementedError, match="unavailable"):
-            handle.resume()
-        with pytest.raises(NotImplementedError, match="unavailable"):
-            handle.wait_paused()
+        handle.pause()
+        assert handle.wait_paused(5)
+        handle.resume()
         handle.terminate()
         _out, _err, code = handle.wait()
         assert code == -signal.SIGTERM

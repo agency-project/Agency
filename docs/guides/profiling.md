@@ -4,9 +4,12 @@ Use this guide to launch the dashboard, reopen logs, or record a profile.
 The dashboard shows live work, and the execution profiler follows live calls
 and investigates saved activity. Raw trace artifacts remain available for download.
 
-First complete [getting started](../getting-started.md). Profiling requires
-Linux with readable `/proc` and a cgroup v2 hierarchy. OpenTelemetry is a core
-package dependency; no profiling extra is needed.
+First complete [getting started](../getting-started.md). Profiling works on
+Linux and macOS. Linux resource collectors use `/proc` and cgroups. Native
+macOS reports CPU, resident memory and disk I/O from observed processes.
+Memory totals can include shared pages. Docker Desktop reports guest
+cgroup samples separately from Mac process measurements. A missing
+counter stays unavailable. OpenTelemetry is installed with Agency.
 
 ## Open a run
 
@@ -87,7 +90,7 @@ The dashboard stays available until Ctrl+C. If you choose
 `AGENCY_PROFILE_SCOPE=process`, the final trace is written on process exit,
 so reopen the saved run afterward. Use workload scope for this first run.
 If profiling reports that startup failed and continues unprofiled, there will
-be no new completed trace; fix the reported Linux/cgroup or installation issue.
+be no new completed trace. Check the reported startup error.
 
 ## Reopen a saved run
 

@@ -1,10 +1,9 @@
 // Per-agent and host resource series for the Critical Path lanes. Pure
 // projections over recorded counters: no interpolation, no attribution beyond
-// an explicit, sole-owner sandbox cgroup, and no host value assigned to an agent.
+// an explicitly attributed workload, and no host value assigned to an agent.
 import {systemMeasurements} from './investigator-model.js';
 
-// Each metric names its unit honestly. Agent CPU is cgroup CPU time per wall
-// second: 100% is one core fully busy, so values above 100% are valid. Host
+// Agent CPU is sampled CPU time per wall second: 100% is one core fully busy, so values above 100% are valid. Host
 // CPU is normalized to all CPUs and never exceeds 100%.
 export const AGENT_METRICS=[
  {key:'cpu',label:'CPU',unit:'core%',measure:'CPU',combine:'sum',note:'% of one core (100% = 1 core busy)'},
@@ -21,7 +20,7 @@ export const AGENT_METRICS=[
 export const AGENT_DEFAULT=['cpu','memory'];
 export const HOST_METRICS=[
  {key:'cpu',label:'CPU total',unit:'host%',counter:'host:cpu_util_pct',note:'% of all host CPUs'},
- {key:'memory',label:'Memory',unit:'MiB',counter:'host:mem_used_mb',limit:'host:mem_total_mb',note:'MemTotal − MemAvailable'},
+ {key:'memory',label:'Memory',unit:'MiB',counter:'host:mem_used_mb',limit:'host:mem_total_mb',note:'memory in use on the host'},
  {key:'cpu_psi',label:'CPU PSI',unit:'psi%',counter:'host:cpu_psi_some_pct',note:'/proc/pressure/cpu some'},
  {key:'memory_psi',label:'Memory PSI',unit:'psi%',counter:'host:memory_psi_some_pct',note:'/proc/pressure/memory some'},
  {key:'io_psi',label:'I/O PSI',unit:'psi%',counter:'host:io_psi_some_pct',note:'/proc/pressure/io some'},

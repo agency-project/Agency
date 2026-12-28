@@ -1,6 +1,7 @@
 """Local facts must be observed on the exact dispatched attempt, never inferred."""
 
 from types import SimpleNamespace
+import sys
 import threading
 
 import httpx
@@ -10,11 +11,13 @@ from fastapi.testclient import TestClient
 from agency.engine.clients import HarnessInteractionClient
 from agency.harness.control_observation import ControlObservations
 from agency.harness.daemon import HarnessManager
-from agency.harness.ptrace._tracer_loop import TracerLoop
 from agency.harness.servers.harness_interaction_server import HarnessInteractionServer
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux tracer state")
 def test_pause_intent_resume_queue_and_root_exit_are_not_application():
+    from agency.harness.ptrace._tracer_loop import TracerLoop
+
     loop = TracerLoop((), lambda _: None)
     loop._known_pids = {10, 11}
     loop._held_pids = {10, 11}

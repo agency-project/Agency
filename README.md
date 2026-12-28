@@ -48,7 +48,7 @@ Below are the available cost optimization techniques in PR #114. These technique
 
 ### Requirements
 
-- Python 3.12+ on Linux
+- Python 3.12+ on macOS or Linux. Use a local Docker Desktop installation for isolated runs on macOS.
 - Git and [uv](https://docs.astral.sh/uv/getting-started/installation/)
 - API key for your configured model provider
 
@@ -58,7 +58,7 @@ Below are the available cost optimization techniques in PR #114. These technique
 git clone https://github.com/agency-project/Agency.git
 cd agency
 uv sync --locked --python 3.12
-agency install-harnesses
+uv run agency install-harnesses
 ```
 ### Interactive Mode (Unmodified Harness TUI)
 
@@ -83,6 +83,11 @@ export OPENAI_MODEL="your-model-name"
 uv run python examples/quickstart.py
 ```
 
+To run a managed Python workflow directly in a project on either platform,
+select `sandboxconfig(backend="host", host_workspace=...)`. Host runs work on
+your real files. See [running on macOS](docs/getting-started.md#running-on-macos)
+for host and Docker Desktop examples.
+
 ### Using the Web UI
 
 The default Agency Web UI is on port 7860. Open [localhost:7860](http://localhost:7860/) after launching. Agent overview, traces, system metrics, and plugin menu are provided to monitor and control your agent execution.
@@ -95,7 +100,7 @@ The default Agency Web UI is on port 7860. Open [localhost:7860](http://localhos
 | --- | --- |
 | Harnesses | Claude Code, Codex, OpenCode, Grok, Kimi, Antigravity CLI, Native (Lightweight, For workflows) |
 | LLM Backends | OpenAI-compatible Chat Completions (including OpenAI, vLLM, LiteLLM, and OpenRouter), OpenAI Responses, Anthropic, AWS Bedrock, Google Gemini, Z.ai |
-| Sandboxes | Docker, Podman, chroot (Can run inside containers), Host (For interactive) |
+| Sandboxes | Docker and explicit host execution on macOS and Linux, plus Podman and chroot on Linux |
 
 The chroot sandbox requires passwordless root access.
 

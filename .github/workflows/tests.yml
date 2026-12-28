@@ -16,6 +16,36 @@ jobs:
       - name: Run profiler JavaScript tests
         run: node --test tests/agwebui/*.test.mjs tests/agwebui/test_live_follow.cjs tests/harness/*.test.mjs
 
+  macos-native:
+    runs-on: macos-15
+    env:
+      AGENCY_TMP_ROOT: /tmp/agency-ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev --python 3.12
+      - name: Check entry points and run native tests
+        run: |
+          uv run python -c 'import agency'
+          uv run agency --help
+          uv run pytest -rs $(uv run python -c "from tests.ci_shards import MACOS_TEST_FILES; print(' '.join(MACOS_TEST_FILES))")
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - name: Install libseccomp and locked dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libseccomp2
+          uv sync --locked --extra dev --python 3.12
+      - name: Verify native tracing and run supervisor tests
+        run: |
+          uv run python -c 'from agency.harness.ptrace.supervisor import ptrace_available; assert ptrace_available()'
+          uv run pytest -rs $(uv run python -c "from tests.ci_shards import LINUX_ARM64_TEST_FILES; print(' '.join(LINUX_ARM64_TEST_FILES))")
+
   pre-commit:
     runs-on: ubuntu-latest
     steps:

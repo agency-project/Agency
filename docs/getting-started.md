@@ -5,16 +5,12 @@ assertions, and returns a summary. The native harness is included with Agency.
 
 ## Prerequisites
 
-- **Linux x86-64** for agent execution. The harness uses Linux ptrace/seccomp
-  with x86-64 syscall bindings. Run the Python driver on the same Linux host
-  as the containers. macOS Docker Desktop and a remote Docker daemon are not
-  substitutes for this host environment; use a Linux x86-64 machine or VM.
-- **Python 3.12+**, Git, and [uv](https://docs.astral.sh/uv/getting-started/installation/).
-- **A local Docker or Podman engine**, with its CLI available to your user.
-  `docker info` or `podman info` must succeed without adding `sudo` to the
-  example command. Agency detects both and prefers Podman when both work.
-  The Python `podman` dependency is a client library; installing it does not
-  install the engine or CLI. Agency's container backend invokes the CLI.
+- **Python 3.12+** on macOS or Linux, Git, and [uv](https://docs.astral.sh/uv/getting-started/installation/).
+- **A local container runtime for this example.** Start Docker Desktop on
+  macOS. On Linux x86-64 or arm64, use Docker or Podman with a reachable engine.
+  `docker info` or `podman info` should work as your user. If both work on
+  Linux, Agency prefers Podman. Interactive CLIs and explicit host runs can
+  work without a container runtime.
 - **An OpenAI API key and model access**. This example uses Chat Completions
   with function tools, `reasoning_effort="none"`, and a 4096-token completion
   budget. Its default model, `gpt-6-luna`, matches the existing tutorials.
@@ -75,17 +71,65 @@ Logs remain on the host after the sandbox is removed.
 To view this run as it executes, follow [profiler startup](guides/profiling.md).
 For project mounts and other providers, see [configuration](guides/configuration.md).
 
+## Running on macOS
+
+| Workflow | Setup | Execution |
+| --- | --- | --- |
+| Interactive `agency claude`, `agency codex`, or another supported CLI | `uv run agency install-harnesses` | Your terminal and current project with native tool approvals |
+| Managed Python on the Mac | `sandboxconfig(backend="host", host_workspace=...)` | The directory you choose, using your account's filesystem access |
+| Managed Python with isolation | Start local Docker Desktop and run the quickstart | A Linux container with Linux syscall supervision and a separate workspace |
+| Inspect a saved run | Start the [standalone dashboard](guides/profiling.md#reopen-a-saved-run) | Local logs and traces |
+
+To run a Python skill inside an existing project on the Mac, configure a
+model and pass an absolute workspace path to the host backend.
+
+```python
+import os
+from pathlib import Path
+
+from agency import Agent, agconfig, agdata, agskill
+from agency.configs.agconfig import llmconfig, sandboxconfig
+
+config = agconfig(
+    llmconfig(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        model=os.environ["OPENAI_MODEL"],
+        api_key=os.environ["OPENAI_API_KEY"],
+    ),
+    sandboxconfig(backend="host", host_workspace=str(Path.cwd())),
+)
+result = Agent(agconfig=config).run(
+    agskill("inspect_project", "Summarize this project without editing files."),
+    agdata(),
+)
+result.wait()
+print(result.to_dict())
+```
+
+Host runs use the live project. File edits persist even if an attempt fails.
+For filesystem isolation, use `sandboxconfig(backend="docker")`. Managed
+`auto` on a Mac requires Docker Desktop. It never switches the workload to
+the host. Native host pause covers the processes Agency observes, and the
+local clock continues to advance. Policies that require syscall interception,
+hard sandbox limits, and filesystem checkpoints require a supporting backend.
+
+For an external CLI in Docker Desktop, install the guest build separately
+from the Mac build. On Apple Silicon, run
+`uv run agency install-harnesses --target linux-arm64 codex`. On Intel, use
+`--target linux-x64`. Both targets can coexist in the same cache.
+
 ## If setup fails
 
 | Symptom | Check or fix |
 | --- | --- |
-| Python version or dependency installation error | Use Python 3.12+ on Linux; retry `uv sync --locked --python 3.12`. Verify network access to package indexes. |
+| Python version or dependency installation error | Check Python 3.12+ and package index access, then retry `uv sync --locked --python 3.12`. |
 | `No module named agency` | Run from the checkout after syncing, using `uv run python`; check the import path with the command above. |
 | Neither engine is installed, or daemon is unreachable | Check `command -v docker` / `command -v podman`, then the corresponding `info` command as your user. Install/start the engine or fix its access permissions. |
 | Missing key | Export `OPENAI_API_KEY` in the current shell; a key stored only in `.env` is not loaded by this script. |
 | Provider returns 401, 403, 404, or 429 | Verify key, model access, model ID, and account quota. Do not share the key in a bug report. |
 | Provider rejects tools, reasoning effort, or token settings | Use a Chat Completions model accepting this example's settings. For models requiring reasoning with tools, adapt `llmconfig` using the [Responses example](guides/configuration.md#models). |
-| Unsupported architecture, ptrace/seccomp, or `/proc` error | Use Linux x86-64 locally; inspect container/host restrictions. Do not add privileged flags or run host provisioning as a generic fix. |
+| Unsupported architecture, ptrace/seccomp, or `/proc` error | Check the daemon's architecture, libseccomp and tracing permissions. A syscall policy needs a Linux daemon, including the guest daemon on Docker Desktop. |
 | Image pull or daemon dependency setup fails | Verify registry and PyPI access from the host/container. Inspect the run's `logs/` directory, including per-agent daemon logs. |
 | Execution fails after startup | Preserve the run directory and read the logged error. Check the provider response and model settings before retrying. |
 
@@ -102,8 +146,7 @@ uv run agency --llmconfig.model=gpt-6-luna --llmconfig.base_url=https://router.e
 
 After native works, a separate script can select `Agent(agconfig=cfg,
 harness="codex")` or another supported harness. The quickstart always selects
-native; setting `AGENCY_HARNESS` does not change it. External harnesses need
-compatible Linux executables and their runtime dependencies inside the
-sandbox. See the compact [harness setup section](guides/configuration.md#agent-harnesses)
-and its validated image recipe. A host CLI installation alone does not supply
-Node or shared libraries to the default Python image.
+native. Install the external harness for the OS and architecture where it
+will run. For container runs, provide any shared libraries or interpreters
+the executable needs in the guest image. See
+[harness setup](guides/configuration.md#agent-harnesses).

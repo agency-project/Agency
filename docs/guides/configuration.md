@@ -106,12 +106,12 @@ from agency import Agent
 worker = Agent(agconfig=cfg, harness="native")
 ```
 
-| `harness` | Program required in the sandbox |
+| `harness` | Executable for the target environment |
 | --- | --- |
 | `native` | Included with Agency; no separate CLI. |
 | `antigravity` | `antigravity` (Antigravity CLI, `agy`) **1.5.9** |
 | `claude_code` | `claude` **2.1.311** |
-| `codex` | `codex` **0.147.0** |
+| `codex` | `codex` **0.172.0** |
 | `grok` | `grok` **1.0.77** |
 | `kimi` | `kimi` **2.5.2** |
 | `opencode` | `opencode` **1.19.5** |
@@ -121,18 +121,20 @@ Agency is verified with exactly these versions
 another one. Install them with:
 
 ```sh
-agency install-harnesses            # all seven, or name some: agency install-harnesses codex grok
+uv run agency install-harnesses                    # current OS and architecture
+uv run agency install-harnesses --target linux-arm64 codex grok  # Apple Silicon Docker Desktop
 ```
 
-They are self-contained Linux x86-64 executables, put in
-`~/.agency/harnesses/<harness>-<version>` (`$AGENCY_HARNESS_HOME` moves the
-directory). Agency runs them from there and mounts each install read-only into
-the sandbox. Nothing is taken from `PATH`, and nothing is assumed to exist in
-the sandbox image, which needs no harness CLIs. To use a copy elsewhere on the
-host, set `harness_adapter.binary_path` to its absolute path; it is mounted the
-same way and must report the pinned version. If the managed install and the
-path are both missing, starting the agent fails and says to run
-`agency install-harnesses`.
+The cache stores pinned builds by target under
+`~/.agency/harnesses/<os>-<arch>/`. Set `AGENCY_HARNESS_HOME` to move the
+cache. Agency also recognizes previously installed Linux x86-64 builds.
+Containers mount the installation for the guest target read-only. The
+supported target names are `darwin-arm64`, `darwin-x64`, `linux-arm64`
+and `linux-x64`. Asset availability depends on the pinned CLI release.
+
+Set `harness_adapter.binary_path` to an absolute path to use your own copy.
+It must run in the target environment and report the configured version.
+The installer and launch errors identify a missing harness and its target.
 
 These integrations are sensitive to CLI versions; start with native for the
 shortest setup.
@@ -145,6 +147,27 @@ Antigravity checks `--model` against its own catalog, so it is given the model's
 own name when that is a Gemini model (`google/gemini-4-carbon` becomes
 `gemini-4-carbon`) and `gemini-4-carbon` otherwise; `llm.reasoning_effort`
 becomes its `--effort`.
+
+## Execution backends and policy
+
+Use `sandboxconfig(backend="host", host_workspace=...)` for a managed run in
+a real project. If you omit `host_workspace`, Agency resolves the caller's
+current directory when it creates the sandbox. Container mounts, hard
+resource limits, and filesystem checkpoints are unavailable on the live
+host backend. Tool hooks can allow or deny calls reported by the harness.
+
+Managed `auto` uses a supported isolated runtime. On macOS that is Docker
+Desktop with a Linux guest. Use a normal container network so Agency can
+connect to the guest daemon. A GPU reservation requires a backend with
+working GPU enforcement.
+
+The daemon chooses supervision for its own OS. `ptrace.enabled="auto"` uses
+Linux syscall supervision in Linux and native process supervision on macOS.
+Explicit `True` requires ptrace. `ptrace.time_control=None` selects Linux
+clock control for managed runs and leaves it off for interactive and native
+macOS runs. Explicit clock freezing, syscall policy and Linux exec hooks
+require a Linux supervisor. A request for file-access telemetry on a native
+Mac reports that the observation is unavailable.
 
 ## Work on a project
 

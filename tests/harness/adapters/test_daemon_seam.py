@@ -528,6 +528,7 @@ def test_pty_harness_configs_wire_the_agency_mcp_servers(
     monkeypatch.setattr(
         "agency.harness.adapters.kimi.fetch_context_limit", lambda *args, **kwargs: 64_000
     )
+    monkeypatch.setattr(HarnessAdapter, "binary", lambda _self: "/unused/stand-in-cli")
     runtime = replace(_runtime(), has_sandbox_mcp_tools=has_sandbox_tools)
     adapter_cls = HarnessAdapter.for_config(harness, runtime.agconfig).__class__
     driver = _pty_driver(adapter_cls, runtime, tmp_path)
