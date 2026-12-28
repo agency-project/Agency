@@ -98,10 +98,10 @@ class agSandbox:
         # each backend's own business, not the facade's.
         from .base import uses_host_workspace
 
-        host = uses_host_workspace(self.agconfig)
-        if host and self.agconfig.sandbox.mounts:
+        on_host = uses_host_workspace(self.agconfig)
+        if on_host and self.agconfig.sandbox.mounts:
             raise ValueError("The host backend uses real paths and cannot provide sandbox mounts")
-        if not host and self.agconfig.sandbox.host_workspace is not None:
+        if not on_host and self.agconfig.sandbox.host_workspace is not None:
             raise ValueError("sandbox.host_workspace requires the host backend")
         base_image = self.agconfig.sandbox.base_image
         mounts: dict[str, tuple[str, str, str]] = {}
@@ -146,7 +146,7 @@ class agSandbox:
         )
         from ..harness.executable import harness_installation_mounts
 
-        if not host and sys.platform != "darwin":
+        if not on_host and sys.platform != "darwin":
             for name, mount in harness_installation_mounts(self.agconfig).items():
                 for existing in mounts.values():
                     if existing[1] == mount[1] and existing != mount:
@@ -180,7 +180,7 @@ class agSandbox:
 
         self._workspace_directory: "Path | None" = None
         workspace_root = sandbox_workspace_root()
-        if workspace_root is not None and not host:
+        if workspace_root is not None and not on_host:
             self._workspace_directory = workspace_root / f"{self._agname}-workspace"
             mounts["_agency_workspace"] = (
                 str(self._workspace_directory),
