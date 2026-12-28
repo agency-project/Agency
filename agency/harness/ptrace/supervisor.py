@@ -487,6 +487,12 @@ class agProxyPtraceHandle:
             ) + f"[agproxy_ptrace] tracer thread died: {tracer_error!r}"
         return stdout, stderr, (returncode if returncode is not None else -1)
 
+    def wait_for_root_exit(self, timeout: "float | None" = None) -> "int | None":
+        """Block until the root process has exited, even if processes it started
+        are still running (`wait()` also waits for those). Returns its exit code,
+        or None if *timeout* elapsed first."""
+        return self._loop.wait_for_root_exit(timeout)
+
     def write_terminal(self, data: bytes) -> None:
         self._loop.write_terminal(data)
 

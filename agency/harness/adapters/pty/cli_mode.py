@@ -222,12 +222,14 @@ def run_cli_mode_attempt(adapter, runtime) -> AttemptResult:
             on_job_stop=runtime.on_job_stop,
         )
         runtime.register_control_handle(handle)
-        _stdout, _stderr, exit_code = handle.wait()
+        # The CLI's own exit ends the session, not the exit of everything it started.
+        exit_code = handle.wait_for_root_exit()
     except BaseException:
         if handle is not None:
             handle.close()
         launch.cleanup()
         raise
+    leftover_processes = len(handle.pids())
     try:
         # Background processes the CLI left running must not outlive the session.
         handle.close()
@@ -238,4 +240,6 @@ def run_cli_mode_attempt(adapter, runtime) -> AttemptResult:
         ok=ok,
         exit_code=exit_code,
         error_message="" if ok else f"{os.path.basename(launch.argv[0])} exited with {exit_code}",
+        leftover_processes_killed=leftover_processes,
+        launch_files_removed=launch.state_dir is None or not launch.state_dir.exists(),
     )

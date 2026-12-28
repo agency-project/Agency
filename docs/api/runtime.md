@@ -105,7 +105,7 @@ Reader helpers from `agency.observability.agdatalogger`: `read_llm_exchanges(db_
 
 Start/session default options: all_threads=True and worker_name=None retained for compatibility, sample_hz=10.0 (0 disables sampler), sample_gpu=True (optional GPU metrics), auto_functions=True, auto_include_dependencies=False, auto_include=None, auto_exclude=None, auto_min_duration_ms=1.0, auto_max_depth=32, auto_max_events=250000. Automatic Python intervals use sys.monitoring; filters/limits bound capture.
 
-Environment profiling is enabled when AGENCY_PROFILE is unset, or explicitly `1`/`true`; other values disable it. AGENCY_PROFILE_SCOPE defaults workload, process opts into process-lifetime profiling. AGENCY_PROFILE_DIR chooses artifacts; default under the run root's profiler directory. Process-mode initialization can perform host cgroup setup/re-execution: docs tooling therefore never imports Agency.
+Environment profiling is enabled when AGENCY_PROFILE is unset, or explicitly `1`/`true`; other values disable it. AGENCY_PROFILE_SCOPE defaults workload, process opts into process-lifetime profiling. AGENCY_PROFILE_DIR chooses artifacts; default under the run root's profiler directory. AGENCY_PROFILE_SAMPLE_HZ sets the resource sampler's samples per second for the sessions environment profiling starts (default 10, 0 disables the sampler, an unusable value falls back to the default with a warning); explicit `start`/`session` arguments take precedence. Process-mode initialization can perform host cgroup setup/re-execution: docs tooling therefore never imports Agency.
 
 ## Web UI entry point
 

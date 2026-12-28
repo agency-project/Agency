@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -1333,7 +1334,7 @@ def test_workload_scope_owns_session_exactly_around_workload(monkeypatch):
     monkeypatch.setattr(
         agprof,
         "start",
-        lambda out_dir: events.append(("start", out_dir)) or profiler,
+        lambda out_dir, **_options: events.append(("start", out_dir)) or profiler,
     )
     monkeypatch.setattr(agprof, "stop", lambda: events.append(("stop", None)))
 
@@ -1353,7 +1354,7 @@ def test_workload_scope_stops_session_when_workload_raises(monkeypatch):
     monkeypatch.setenv("AGENCY_PROFILE", "true")
     monkeypatch.setenv("AGENCY_PROFILE_SCOPE", "workload")
     monkeypatch.setattr(agprof, "enabled", lambda: False)
-    monkeypatch.setattr(agprof, "start", lambda out_dir: events.append("start"))
+    monkeypatch.setattr(agprof, "start", lambda out_dir, **_options: events.append("start"))
     monkeypatch.setattr(agprof, "stop", lambda: events.append("stop"))
 
     with pytest.raises(RuntimeError, match="boom"):
@@ -1377,7 +1378,7 @@ def test_workload_uses_supplied_output_directory_unless_environment_overrides(
     if override:
         monkeypatch.setenv("AGENCY_PROFILE_DIR", configured)
     monkeypatch.setattr(agprof, "enabled", lambda: False)
-    monkeypatch.setattr(agprof, "start", lambda out_dir: starts.append(out_dir))
+    monkeypatch.setattr(agprof, "start", lambda out_dir, **_options: starts.append(out_dir))
     monkeypatch.setattr(agprof, "stop", lambda: None)
 
     with agprof.workload(out_dir=destination):
@@ -1446,7 +1447,9 @@ def test_process_scope_is_the_only_environment_autostart(monkeypatch):
     monkeypatch.setenv("AGENCY_PROFILE", "1")
     monkeypatch.setenv("AGENCY_PROFILE_SCOPE", "process")
     monkeypatch.setenv("AGENCY_PROFILE_DIR", "process-trace")
-    monkeypatch.setattr(agprof, "start", lambda out_dir: events.append(("start", out_dir)))
+    monkeypatch.setattr(
+        agprof, "start", lambda out_dir, **_options: events.append(("start", out_dir))
+    )
     monkeypatch.setattr(
         agprof,
         "_install_process_profile_signal_handlers",
@@ -1461,6 +1464,118 @@ def test_process_scope_is_the_only_environment_autostart(monkeypatch):
         ("signals", None),
         ("register", agprof._shutdown_process_profile),
     ]
+
+
+@pytest.mark.parametrize(
+    ("environment_value", "expected_rate"),
+    [(None, 10.0), ("", 10.0), ("   ", 10.0), ("1", 1.0), (" 2 ", 2.0), ("0.5", 0.5), ("0", 0.0)],
+)
+def test_environment_sample_rate_is_read_from_its_variable(
+    monkeypatch, environment_value, expected_rate
+):
+    monkeypatch.delenv(agprof.PROFILE_SAMPLE_HZ_ENV, raising=False)
+    if environment_value is not None:
+        monkeypatch.setenv(agprof.PROFILE_SAMPLE_HZ_ENV, environment_value)
+    messages = []
+    monkeypatch.setattr(agprof, "_agprof_print", messages.append)
+
+    assert agprof._env_sample_hz() == expected_rate
+    assert messages == []
+
+
+@pytest.mark.parametrize("environment_value", ["fast", "-1", "nan", "inf", "1,5"])
+def test_an_unusable_sample_rate_falls_back_to_the_default_and_says_so(
+    monkeypatch, environment_value
+):
+    monkeypatch.setenv(agprof.PROFILE_SAMPLE_HZ_ENV, environment_value)
+    messages = []
+    monkeypatch.setattr(agprof, "_agprof_print", messages.append)
+
+    assert agprof._env_sample_hz() == 10.0
+    assert len(messages) == 1
+    assert agprof.PROFILE_SAMPLE_HZ_ENV in messages[0] and repr(environment_value) in messages[0]
+
+
+def test_workload_scope_starts_its_session_at_the_environment_sample_rate(monkeypatch):
+    starts = []
+    monkeypatch.setenv("AGENCY_PROFILE", "1")
+    monkeypatch.setenv("AGENCY_PROFILE_SCOPE", "workload")
+    monkeypatch.setenv(agprof.PROFILE_SAMPLE_HZ_ENV, "2.5")
+    monkeypatch.setattr(agprof, "enabled", lambda: False)
+    monkeypatch.setattr(agprof, "start", lambda out_dir, **options: starts.append(options))
+    monkeypatch.setattr(agprof, "stop", lambda: None)
+
+    with agprof.workload():
+        pass
+
+    assert starts == [{"sample_hz": 2.5}]
+
+
+def test_process_scope_starts_its_session_at_the_environment_sample_rate(monkeypatch):
+    starts = []
+    monkeypatch.setenv("AGENCY_PROFILE", "1")
+    monkeypatch.setenv("AGENCY_PROFILE_SCOPE", "process")
+    monkeypatch.setenv(agprof.PROFILE_SAMPLE_HZ_ENV, "4")
+    monkeypatch.setattr(agprof, "start", lambda out_dir, **options: starts.append(options))
+    monkeypatch.setattr(agprof, "_install_process_profile_signal_handlers", lambda: None)
+    monkeypatch.setattr(agprof.atexit, "register", lambda fn: None)
+
+    agprof._maybe_autostart()
+
+    assert starts == [{"sample_hz": 4.0}]
+
+
+def test_the_sample_rate_variable_follows_a_relaunch_into_a_profiling_cgroup(monkeypatch):
+    monkeypatch.setenv(agprof.PROFILE_SAMPLE_HZ_ENV, "3")
+    command = agprof._user_cgroup_reexec_command()
+    assert f"{agprof.PROFILE_SAMPLE_HZ_ENV}=3" in command
+
+
+def test_profiler_shutdown_reports_each_step_to_a_launcher_that_asks(monkeypatch, tmp_path):
+    from agency.interactive import shutdown_notices
+
+    monkeypatch.setattr(agprof, "_require_linux", lambda: None)
+    announced = []
+    shutdown_notices.set_shutdown_notice_sink(
+        lambda component, status: announced.append((component, status))
+    )
+    try:
+        with agprof.session(tmp_path, sample_hz=0, sample_gpu=False):
+            with agprof.span("one-span"):
+                pass
+    finally:
+        shutdown_notices.set_shutdown_notice_sink(None)
+
+    assert {component for component, _ in announced} == {"Profiler"}
+    statuses = [status for _, status in announced]
+    assert len(statuses) == 6
+    assert statuses[0] == "loading the recorded samples"
+    assert re.fullmatch(r"loaded \d+ records and \d+ resource values in \d+\.\d s", statuses[1])
+    assert statuses[2] == "writing the trace"
+    assert re.fullmatch(r"trace written, \d+ MB in \d+\.\d s", statuses[3])
+    assert statuses[4] == "building the summaries"
+    assert re.fullmatch(r"summaries written in \d+\.\d s", statuses[5])
+
+
+def test_a_failed_trace_is_reported_as_failed_and_the_summaries_still_follow(monkeypatch, tmp_path):
+    from agency.interactive import shutdown_notices
+
+    monkeypatch.setattr(agprof, "_require_linux", lambda: None)
+
+    def failing_trace(*_args, **_options):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(agprof_trace, "write_trace", failing_trace)
+    announced = []
+    shutdown_notices.set_shutdown_notice_sink(lambda component, status: announced.append(status))
+    try:
+        with agprof.session(tmp_path, sample_hz=0, sample_gpu=False):
+            pass
+    finally:
+        shutdown_notices.set_shutdown_notice_sink(None)
+
+    assert "trace failed: disk full" in announced
+    assert any(status.startswith("summaries written in") for status in announced)
 
 
 def test_process_shutdown_stops_profiler_exactly_once(monkeypatch):

@@ -107,6 +107,34 @@ prompts. Composition uses character counts; measured token totals are separate.
 Model-wait wall time unions overlapping intervals rather than adding nested or
 parallel spans. CPU work is not inferred from uninstrumented wall time.
 
+## Plugins
+
+<http://localhost:7860/plugins> lists the plugins found in the repository's `plugins/`
+directory (set `AGENCY_PLUGINS_DIRECTORY`, or pass `--plugins-dir` to the standalone server, to
+read another directory) and, for the agent chosen at the top, which of them are on. The switch
+of a plugin turns it on or off for the agent; a selector
+chooses whether the change applies to the run in progress and later runs, or to the run in
+progress only. Clicking a plugin opens its options, a switch for each boolean, a drop-down menu for
+each option with known values and a box for each other value.
+A change to the options of a plugin that is on replaces it with one that has the new values, and the
+options of a plugin that is off are used when it is turned on. The page shows each plugin by the `display_name` that its class sets, and by its registered name when the class sets none. The Logs tab shows one agent's plugin rows newest first, for all plugins or one,
+as a table with one row per entry. The columns are Time, Plugin, Action (the handler that ran),
+Inject location (the hook point), Event (`plugin_applied`, `plugin_error`, `plugin_added`,
+`plugin_removed` or `plugin_replaced`), Effect and Time taken. Effect says which tools a model
+response called and whether the calls were batched, or the lines a context edit added and removed. New rows appear without a click. The blocks that a diff
+is made from reach the data log only when the model response that follows the edit ends, so the page asks again, every 1.5 seconds and for at most 10 minutes, for each row whose diff still waits for its blocks. A row
+opens to show its details and, for a plugin that changed the conversation, a line diff of each
+block it changed, drawn like a GitHub diff with removed lines in red, added lines in green and
+the line numbers of both versions. A tool result that more than one compaction technique changed
+shows one such diff per technique, in the order the techniques ran, before the
+diff of the whole change. Every diff is folded until it is opened, and then shows all of its changed lines. Every page carries the bird logo as its favicon.
+
+Changes go to the agent's [plugin control server](../../architecture/plugin_infra.md#the-plugin-control-server),
+so the agent must run with `agconfig.plugin.server_enabled`; an agent without one shows its logs
+and its plugins read-only, with the reason. Only plugins found in the plugins directory can be
+turned on from the page. The routes are in `plugins_api.py`; the page is `plugins.js` over
+`plugins-model.js`.
+
 ## Coverage limits
 
 1. Full prompt-chain references and content hashes instead of truncated span

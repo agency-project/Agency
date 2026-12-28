@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 
-from agency.llm.message_store import MessageBlock
+from agency.llm.message_store import MessageBlock, MessageStore
 from agency.observability.agdatalogger import agDataLogger, read_llm_exchanges
 from tests.exchange_helpers import record_exchange
 from agency.configs.agconfig import agconfig as agconfig_cls, dataloggerconfig
@@ -467,6 +467,37 @@ def _text_message(role, text):
 
 def _block_hash(role, text):
     return MessageBlock(role, {"type": "text", "index": 0, "text": text}).hash
+
+
+def test_plugin_diff_can_find_the_patch_key_of_a_marked_original(tmp_path):
+    dc, db_path = _make_logger(tmp_path)
+    store = MessageStore()
+    plain = {"type": "text", "text": "original"}
+    marked = {**plain, "cache_control": {"type": "ephemeral"}}
+    harness = store.add_messages([{"role": "user", "blocks": [marked]}])
+    key = store.add_block(MessageBlock("user", plain))
+    replacement = store.add_block(MessageBlock("user", {**plain, "text": "edited"}))
+    store.add_patch(key, [replacement], origin="plugin:editor")
+    dc.start()
+    try:
+        dc.record_llm_exchange(
+            "c1",
+            exchange_type="llm_block",
+            message_store=store,
+            harness_message_hashes=harness,
+            patched_message_hashes=store.add_messages(store.materialize(harness)),
+            response_message_hashes=[],
+        )
+    finally:
+        dc.stop()
+    blocks = {
+        r["hash"]: json.loads(r["payload"]) for r in _select_all(db_path, "message_block_lookup")
+    }
+    assert blocks[key] == {"role": "user", **plain}
+    (patch,) = _select_all(db_path, "message_patch_lookup")
+    assert blocks[patch["original_hash"]] == {"role": "user", **marked}
+    (entry,) = _select_all(db_path, "exchange_chain")
+    assert blocks[entry["hash"]] == {"role": "user", **marked, "text": "edited"}
 
 
 def test_record_llm_exchange_deletes_flushed_deltas_and_writes_chains(tmp_path):

@@ -99,8 +99,13 @@ def _what_the_cli_was_given(launched, home) -> str:
 def test_the_cli_owns_the_terminal_and_its_exit_status_is_the_sessions(session, cli_harness):
     shown, status, launched = session(cli_harness, "--some-flag")
 
-    # Only the CLI's own bytes, plus the terminal echoing the typed line.
-    assert shown.replace(b"\r", b"").split(b"\n") == [
+    # Agency's startup notice, then only the CLI's own bytes and the terminal
+    # echoing the typed line.
+    notice, _, after_the_notice = shown.partition(b"FAKE-CLI-READY")
+    from_the_cli, _, shutdown = after_the_notice.partition(b"\r\nAgency shutdown")
+    assert b"Web UI:       http://localhost:" in notice
+    assert b"CLI:" in shutdown and b"exited with status 7" in shutdown
+    assert (b"FAKE-CLI-READY" + from_the_cli).replace(b"\r", b"").split(b"\n") == [
         b"FAKE-CLI-READY",
         b"hello",
         b"GOT:hello",

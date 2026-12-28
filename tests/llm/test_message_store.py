@@ -582,6 +582,60 @@ def test_a_patch_records_its_origin_and_removing_or_clearing_forgets_it():
     assert store.message_patch_origin == {}
 
 
+# -- a harness's cache marker is not part of a block's content -----------------------------
+
+MARKER = {"type": "ephemeral"}
+
+
+def marked(value):
+    return {"role": "user", "blocks": [{**block(value), "cache_control": MARKER}]}
+
+
+def test_a_block_has_the_same_patch_key_with_and_without_a_cache_marker():
+    store = MessageStore()
+    decorated = store.add_message(marked("a"))
+    plain = store.add_message(text("user", "a"))
+    marked_hash = store.message_structure_lookup[decorated]["blocks"][0]
+    plain_hash = store.message_structure_lookup[plain]["blocks"][0]
+    assert marked_hash != plain_hash
+    assert store.patch_key(marked_hash) == store.patch_key(plain_hash) == plain_hash
+
+
+def test_a_rebuilt_message_shows_the_cache_marker_where_the_harness_put_it():
+    store = MessageStore()
+    hashes = store.add_messages([text("user", "a"), marked("b")])
+    assert store.materialize(hashes) == [text("user", "a"), marked("b")]
+    assert store.materialize(store.add_messages([text("user", "b")])) == [text("user", "b")]
+
+
+def test_a_patch_of_a_block_matches_wherever_the_cache_marker_is():
+    store = MessageStore()
+    patch(store, "user", block("b"), [block("B")])
+    with_marker = store.add_messages([marked("b")])
+    without_marker = store.add_messages([text("user", "b")])
+    assert store.materialize(with_marker) == [marked("B")]
+    assert store.materialize(without_marker) == [text("user", "B")]
+
+
+def test_a_cache_marker_moves_to_the_last_block_that_replaces_its_block():
+    store = MessageStore()
+    patch(store, "user", block("b"), [block("b1"), block("b2")])
+    (message,) = store.materialize(store.add_messages([marked("b")]))
+    assert message["blocks"] == [block("b1"), {**block("b2"), "cache_control": MARKER}]
+    patch(store, "user", block("b"), [])
+    assert store.materialize(store.add_messages([marked("b")])) == []
+
+
+def test_a_cache_marker_survives_the_json_round_trip_of_the_lookups():
+    store = MessageStore()
+    hashes = store.add_messages([marked("a")])
+    restored = MessageStore(
+        json.loads(json.dumps(store.message_block_lookup)),
+        json.loads(json.dumps(store.message_structure_lookup)),
+    )
+    assert restored.materialize(hashes) == [marked("a")]
+
+
 def test_rebuilding_does_not_mutate_nested_stored_blocks():
     store = MessageStore()
     messages = [

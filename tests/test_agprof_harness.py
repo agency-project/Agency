@@ -34,6 +34,10 @@ _BARE_THREAD_ALLOWLIST = {
         "agency/harness/servers/harness_interaction_server.py",
         "HarnessInteractionServer.start",
     ): (1, "sandbox interaction server"),
+    (
+        "agency/engine/plugin_server/host_plugin_server.py",
+        "HostPluginServer.start",
+    ): (1, "plugin control server"),
     # ptrace supervision and subprocess pipe plumbing.
     (
         "agency/harness/ptrace/_tracer_loop.py",
@@ -47,6 +51,10 @@ _BARE_THREAD_ALLOWLIST = {
         "agency/harness/ptrace/_tracer_loop.py",
         "TracerLoop._fork_pty",
     ): (1, "subprocess terminal reader"),
+    # The pipes of a host command the harness daemon runs: one thread feeds its input, the
+    # other drains what a process it left behind still writes.
+    ("agency/harness/daemon_exec.py", "run_command"): (1, "subprocess pipe writer"),
+    ("agency/harness/daemon_exec.py", "_collect_output"): (1, "subprocess pipe drainer"),
     # General background I/O and UI maintenance.
     ("agency/utils/agutil.py", "_iter_batched"): (1, "stream iterator drainer"),
     (
@@ -67,6 +75,12 @@ _BARE_POPEN_ALLOWLIST = {
         "agency/sandbox/chroot.py",
         "_ChrootBackend._run_unshared._call",
     ): (1, "chroot sandbox exec"),
+    # A host command run in the sandbox by the harness daemon, in place of a
+    # container runtime exec; killed and reaped by the same function.
+    (
+        "agency/harness/daemon_exec.py",
+        "run_command",
+    ): (1, "host command run by the harness daemon"),
     # One short-lived helper process while probing a cgroup mechanism on first
     # use; killed and reaped before returning, not agent work.
     (

@@ -309,6 +309,13 @@ class agDataLogger:
                     for block_hash in structure[message_hash].get("blocks") or ()
                 )
             )
+            # Plugin diff events name the stable patch key, while exchange history
+            # keeps the exact original, including the current cache marker.
+            patch_sources = {
+                key: blocks[key]
+                for original, key in matched.items()
+                if key != original and key in blocks and key in message_store.message_patch_origin
+            }
             applied_patches = [
                 (
                     block_hash,
@@ -322,7 +329,7 @@ class agDataLogger:
             self._stream_delta_rows = [
                 row for row in self._stream_delta_rows if row[5] != call_label
             ]
-            for digest, payload in (*prompt_chain, *response_chain):
+            for digest, payload in (*prompt_chain, *response_chain, *patch_sources.items()):
                 self._block_rows.append((digest, json.dumps(payload), call_label, timestamp))
             self._exchange_rows.append(
                 (

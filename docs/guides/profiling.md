@@ -76,7 +76,10 @@ returns. The completed files are written to
 `agprof.trace.json`, `summary.json`, `summary.md`, and `profile_data.sqlite3`.
 The example prints that run's directory. `AGENCY_RUNS_ROOT` changes the root;
 `AGENCY_PROFILE_DIR` overrides only the profiler output directory, which the
-server also reads.
+server also reads. `AGENCY_PROFILE_SAMPLE_HZ` sets how many resource samples the
+profiler takes per second (default 10, `0` turns the sampler off). The trace and
+summary files grow with the number of samples, and writing them is the slowest
+step when a long run ends.
 
 The profiler follows live calls from the canonical event databases while the
 workload runs. Finalized trace files become available after profiling ends.

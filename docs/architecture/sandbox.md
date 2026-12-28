@@ -10,6 +10,20 @@ This facade keeps skills and engines from embedding container command details. B
 
 A sandbox establishes mounts and runtime identity during construction and starts processes as needed. Shared mounts expose the host-service socket, logs and Agency source to the container. Resource-pool hooks connect runtime limits and GPU ownership to [orchestrator](orchestrator.md).
 
+## Host commands through the harness daemon
+
+Every command the host runs in a sandbox (`exec`, file reads and writes, cleanup, a plugin's `run_command`) passes through one method of the backend. [daemon_exec.py](../../agency/sandbox/daemon_exec.py) sends it to the [harness daemon](harness.md) over the sandbox socket once the daemon is up, so it does not wait on the container runtime's own daemon (for Docker and Podman, that includes the per-command container inspection) or start a new jail (chroot). The container runtime, or a new jail, runs the command only when the daemon was never reached: no daemon has started yet, its socket is missing or refuses the connection, or it answers that it does not serve exec or does not accept the token. After a failed try the host leaves that daemon alone for a few seconds before trying it again.
+
+A command the daemon accepted is never run a second time. A response lost afterwards, or a timeout, comes back to the caller as an error (a timeout with the message every transport gives and status -1).
+
+Not sent to the daemon: starting the daemon itself, reading its log after a failed start, the process-liveness and process-id snapshot calls, and the teardown calls that remove or kill the container. These keep working while the daemon does not. `sandbox.exec_transport.counts` holds how many commands each transport ran, by name (`harness_daemon`, `docker_exec`, `podman_exec`, `chroot_jail`). `sandboxconfig.daemon_exec_enabled` set to `False` sends every command through the container runtime.
+
+The daemon runs a command with the environment a fresh exec would give it: the daemon's own `PATH` and `PYTHONPATH` are put back to what they were before its launch changed them. Output is the command's standard output followed by its standard error, as the container runtime returns it.
+
+Access: the route needs a per-daemon secret token. The host writes it to a file of mode 0600 in the directory that holds the sandbox socket, starts the daemon with the file's in-sandbox path, and removes the file once the daemon is ready or has failed to start; the daemon keeps the token in memory only. A process that can read that directory while the file exists, or the daemon's memory, can use the route; a sandbox whose daemon runs as a user that cannot read the file serves no exec and every command falls back. Processes the daemon traces are also stopped by the daemon's syscall policy from connecting to the socket, by path, by link or by relative path; an untraced process or a race between the check and the connect is outside that protection.
+
+Every command is reported to the data log as a [`sandbox_exec` event](observability.md#commands-run-in-the-sandbox).
+
 ## Kinds of persistent state
 
 | State | Owner and mechanism |
