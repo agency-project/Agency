@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import sys
 import posixpath
 import shutil
 import tempfile
@@ -145,7 +146,7 @@ class agSandbox:
         )
         from ..harness.executable import harness_installation_mounts
 
-        if not host:
+        if not host and sys.platform != "darwin":
             for name, mount in harness_installation_mounts(self.agconfig).items():
                 for existing in mounts.values():
                     if existing[1] == mount[1] and existing != mount:
@@ -355,6 +356,8 @@ class agSandbox:
         # nothing meaningful to carry if a caller explicitly serializes a sandbox.
         state = self.__dict__.copy()
         del state["_lock"]
+        if getattr(self._backend, "desktop_transport", False) is True:
+            state.pop("_agency_harness_daemon_handles", None)
         # A serialized view reuses the gateway, but does not own its directory.
         state["_gateway_owner_pid"] = None
         return state

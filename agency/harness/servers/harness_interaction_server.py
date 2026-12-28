@@ -19,6 +19,8 @@ from fastapi.responses import JSONResponse
 from ...utils.serialized_server_construction import build_uvicorn_config
 from ..daemon_exec import EXEC_TOKEN_HEADER, ExecService
 from ..protocol import HarnessAttemptRequest, HarnessAttemptResult, PromptPayload
+from ..rpc_transport import authenticate_transport
+
 
 # Longer than the host's idle connection expiry, so the host always drops an idle connection first.
 _KEEP_ALIVE_TIMEOUT_S = 60
@@ -62,6 +64,8 @@ class HarnessInteractionServer:
         redirect_handler: "Callable[[str, str], bool] | None" = None,
         exec_service: "ExecService | None" = None,
         capabilities: Callable[[], dict] | None = None,
+        tcp_port: int | None = None,
+        transport_token: str = "",
         startup_timeout_s: float = 10.0,
         shutdown_timeout_s: float = 10.0,
     ) -> None:
@@ -72,6 +76,10 @@ class HarnessInteractionServer:
         self._redirect_handler = redirect_handler
         self._exec_service = exec_service
         self._capabilities = capabilities
+        if tcp_port is not None and not transport_token:
+            raise ValueError("A TCP daemon listener requires a transport token")
+        self._tcp_port = tcp_port
+        self._transport_token = transport_token
         self._startup_timeout_s = startup_timeout_s
         self._shutdown_timeout_s = shutdown_timeout_s
         self._server: "uvicorn.Server | None" = None
@@ -108,6 +116,25 @@ class HarnessInteractionServer:
 
     def build_app(self) -> FastAPI:
         app = FastAPI()
+        if self._tcp_port is not None:
+
+            @app.middleware("http")
+            async def authenticate(request: Request, call_next):
+                if not authenticate_transport(request.scope, self._transport_token):
+                    return JSONResponse({"error": "invalid transport credential"}, status_code=401)
+                return await call_next(request)
+
+            @app.get("/resource_sample")
+            def _resource_sample() -> JSONResponse:
+                from ...observability.profiler.agprof import _current_cgroup_dir
+                from ...observability.profiler.guest_metrics import sample_linux_cgroup
+
+                try:
+                    return JSONResponse(sample_linux_cgroup(_current_cgroup_dir()))
+                except (OSError, RuntimeError, ValueError):
+                    return JSONResponse(
+                        {"error": "guest resource counters unavailable"}, status_code=503
+                    )
 
         @app.get("/health")
         def _health() -> JSONResponse:
@@ -259,12 +286,16 @@ class HarnessInteractionServer:
             return self.uds_path
 
         socket_path = Path(self.uds_path)
-        socket_path.parent.mkdir(parents=True, exist_ok=True)
-        _unlink_socket(socket_path)
+        if self._tcp_port is None:
+            socket_path.parent.mkdir(parents=True, exist_ok=True)
+            _unlink_socket(socket_path)
+            bind = {"uds": self.uds_path}
+        else:
+            bind = {"host": "0.0.0.0", "port": self._tcp_port}
         server = uvicorn.Server(
             build_uvicorn_config(
                 self.build_app(),
-                uds=self.uds_path,
+                **bind,
                 log_level="warning",
                 timeout_keep_alive=_KEEP_ALIVE_TIMEOUT_S,
             )
@@ -284,10 +315,11 @@ class HarnessInteractionServer:
         # this socket as that uid; the ENGINE (a different uid) must be able to
         # connect to it, so open it up to everyone. Unix connect permission is
         # write permission on the socket inode.
-        try:
-            socket_path.chmod(0o666)
-        except OSError:
-            pass
+        if self._tcp_port is None:
+            try:
+                socket_path.chmod(0o666)
+            except OSError:
+                pass
         if not server.started:
             self.stop()
             raise RuntimeError("HarnessInteractionServer did not start within timeout")
@@ -300,7 +332,8 @@ class HarnessInteractionServer:
             self._server_thread.join(timeout=self._shutdown_timeout_s)
         self._server = None
         self._server_thread = None
-        _unlink_socket(Path(self.uds_path))
+        if self._tcp_port is None:
+            _unlink_socket(Path(self.uds_path))
 
 
 __all__ = ["HarnessInteractionServer"]

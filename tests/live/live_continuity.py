@@ -118,7 +118,7 @@ def test_live_second_invocation_resumes_the_first(harness, product_sandbox, live
     try:
         # The daemon bootstrap needs the agency package importable inside the
         # sandbox; pre-install it the same way live_full_loop does.
-        from agency.harness.daemon import _REQUIRED_HARNESS_PACKAGES
+        from agency.engine.harness_daemon_launcher import _REQUIRED_HARNESS_PACKAGES
 
         if product_sandbox in CONTAINER_SANDBOXES:
             out, rc = sandbox.exec(

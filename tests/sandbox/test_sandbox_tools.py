@@ -9,7 +9,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 from agency.harness.adapters.native import NATIVE_REQUIRED_PACKAGES
-from agency.harness.daemon import _REQUIRED_HARNESS_PACKAGES
+from agency.engine.harness_daemon_launcher import _REQUIRED_HARNESS_PACKAGES
 from agency.sandbox.sandbox_tools import (
     SANDBOX_PYTHON_PACKAGES,
     SANDBOX_PYTHON_PACKAGES_ENV_VAR,

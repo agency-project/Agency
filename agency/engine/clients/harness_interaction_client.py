@@ -7,6 +7,7 @@ from dataclasses import asdict
 import httpx
 
 from ...harness.protocol import HarnessAttemptRequest, HarnessAttemptResult
+from ...harness.rpc_transport import NetworkPeer, rpc_client
 from ...observability.profiler import agprof
 
 
@@ -14,15 +15,18 @@ _PAUSE_RPC_MARGIN_S = 5.0
 
 
 class HarnessInteractionClient:
-    def __init__(self, uds_path: str, timeout_s: "float | None" = 300.0) -> None:
+    def __init__(
+        self, uds_path: str, timeout_s: float | None = 300.0, *, peer: NetworkPeer | None = None
+    ) -> None:
         self._uds_path = uds_path
-        self._client = httpx.Client(
-            # A Unix socket never carries TLS; verify=False skips building a
-            # TLS context (~30 ms) for every client.
-            transport=httpx.HTTPTransport(uds=uds_path, verify=False),
-            base_url="http://agency-sandbox",
-            timeout=timeout_s,
+        self._client = rpc_client(
+            peer or uds_path, local_url="http://agency-sandbox", timeout=timeout_s
         )
+
+    def resource_sample(self) -> dict:
+        response = self._client.get("/resource_sample")
+        response.raise_for_status()
+        return response.json()
 
     def run_harness_attempt(self, request: HarnessAttemptRequest) -> HarnessAttemptResult:
         # Envelope: includes daemon/CLI/model/tool work. Never attribute its

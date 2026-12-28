@@ -47,7 +47,7 @@ from agency.configs.agconfig import (
 )
 from agency.engine.harness_daemon_launcher import ensure_harness_daemon
 from agency.engine.host_servers.host_server_manager import HostServerManager
-from agency.harness.daemon import _REQUIRED_HARNESS_PACKAGES
+from agency.engine.harness_daemon_launcher import _REQUIRED_HARNESS_PACKAGES
 from agency.llm.message_store import split_request_envelope
 from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.agdatalogger import agDataLogger

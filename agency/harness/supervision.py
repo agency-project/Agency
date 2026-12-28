@@ -110,12 +110,16 @@ def validate_supervision(config, capabilities: dict) -> None:
             raise UnsupportedFeatureError(f"ptrace.{name} requires Linux supervision")
 
 
-def process_launcher(config):
+def process_launcher(config, *, protect_daemon: bool = False):
     if resolve_supervision_mode(config) == "posix":
+        if protect_daemon:
+            raise UnsupportedFeatureError("Docker Desktop requires Linux supervision")
         from .posix_process import PosixProcess
 
         return PosixProcess.launch
 
     from .ptrace.supervisor import agProxyPtrace
 
+    if protect_daemon:
+        return agProxyPtrace(config, allow_initial_exec=True, protect_daemon=True).launch
     return agProxyPtrace(config, allow_initial_exec=True).launch

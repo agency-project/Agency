@@ -406,6 +406,18 @@ def restore_injected_registers(pid: int, regs: Registers) -> None:
     set_regs(pid, regs)
 
 
+def protect_daemon_memory() -> None:
+    if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
+        error = ctypes.get_errno()
+        raise OSError(error, "Could not protect the daemon's credentials")
+
+
+def drop_child_ptrace_capability() -> None:
+    if libc.prctl(24, 19, 0, 0, 0) != 0:  # PR_CAPBSET_DROP, CAP_SYS_PTRACE
+        error = ctypes.get_errno()
+        raise OSError(error, "Could not remove the harness's ptrace capability")
+
+
 def get_eventmsg(pid: int) -> int:
     msg = ctypes.c_ulong()
     ptrace(PTRACE_GETEVENTMSG, pid, 0, ctypes.addressof(msg))

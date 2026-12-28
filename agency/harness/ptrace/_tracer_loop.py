@@ -235,7 +235,9 @@ class TracerLoop:
         gpu_exit_hook: "Callable[[int], None] | None" = None,
         time_control_event_hook: "Callable[[dict], None] | None" = None,
         cpu_pinning: bool = False,
+        protect_daemon: bool = False,
     ) -> None:
+        self._protect_daemon = protect_daemon
         self._syscalls = tuple(syscalls)
         self._syscall_names = _seccomp_filter.resolve_trace_syscalls(self._syscalls)
         self._syscall_hook = syscall_hook
@@ -927,6 +929,8 @@ class TracerLoop:
     def _exec_traced(self, argv, envp, cwd) -> None:
         if cwd:
             os.chdir(cwd)
+        if self._protect_daemon:
+            pt.drop_child_ptrace_capability()
         if not self._seize_mode:
             pt.ptrace(pt.PTRACE_TRACEME, 0, 0, 0)
         # Sync with parent: it must set PTRACE_O_TRACESECCOMP before we

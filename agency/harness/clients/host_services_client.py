@@ -19,6 +19,7 @@ import httpx
 from ...llm.message_store import extract_native_auth_headers, forwardable_headers
 from ...native_harness.guarded_call import guarded_call, may_be_repeated
 from ..protocol import ATTEMPT_TOKEN_HEADER
+from ..rpc_transport import TRANSPORT_TOKEN_HEADER, NetworkPeer, async_rpc_client, rpc_client
 
 if TYPE_CHECKING:
     from .._syscall_event import agsyscallevent
@@ -29,18 +30,16 @@ if TYPE_CHECKING:
 _HOST_CONNECTION_KEEPALIVE_EXPIRY_S = 0.5
 
 
-def _host_http_client(uds_path: str, timeout_s: "float | None") -> httpx.Client:
-    return httpx.Client(
-        transport=httpx.HTTPTransport(
-            uds=uds_path,
-            limits=httpx.Limits(
-                max_connections=100,
-                max_keepalive_connections=20,
-                keepalive_expiry=_HOST_CONNECTION_KEEPALIVE_EXPIRY_S,
-            ),
-        ),
-        base_url="http://agmanager-host",
+def _host_http_client(uds_path: str | NetworkPeer, timeout_s: float | None) -> httpx.Client:
+    return rpc_client(
+        uds_path,
+        local_url="http://agmanager-host",
         timeout=timeout_s,
+        limits=httpx.Limits(
+            max_connections=100,
+            max_keepalive_connections=20,
+            keepalive_expiry=_HOST_CONNECTION_KEEPALIVE_EXPIRY_S,
+        ),
     )
 
 
@@ -80,8 +79,8 @@ class HostServicesClient:
     `agmanager_host` instance -- the single UDS path any harness (or a
     harness's own profiler) uses to reach the host."""
 
-    def __init__(self, uds_path: str, timeout_s: float = 0) -> None:
-        self._uds_path = uds_path
+    def __init__(self, uds_path: str | NetworkPeer, timeout_s: float = 0) -> None:
+        self._endpoint = uds_path
         # 0 = wait indefinitely: the host sends nothing until a response is final.
         self._timeout_s = None if timeout_s == 0 else timeout_s
         self.client = _host_http_client(uds_path, self._timeout_s)
@@ -426,11 +425,7 @@ class HostServicesClient:
         mount: str = "llm",
         native_auth_headers: "Mapping[str, str] | None" = None,
     ):
-        async with httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=self._uds_path),
-            base_url="http://agency-host",
-            timeout=None,
-        ) as client:
+        async with async_rpc_client(self._endpoint, local_url="http://agency-host") as client:
             async with client.stream(
                 "POST",
                 f"/{mount}/dispatch",
@@ -464,11 +459,10 @@ class HostServicesClient:
     ) -> "tuple[int, dict[str, str], bytes]":
         """Forward one authenticated auxiliary native CLI request through the host."""
         outbound = forwardable_headers(headers, preserve_content_type=True)
+        outbound.pop(TRANSPORT_TOKEN_HEADER.lower(), None)
         outbound.update(self._dispatch_headers(token, native_auth_headers))
-        async with httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=self._uds_path),
-            base_url="http://agency-host",
-            timeout=self._timeout_s,
+        async with async_rpc_client(
+            self._endpoint, local_url="http://agency-host", timeout=self._timeout_s
         ) as client:
             resp = await client.post(
                 f"/{mount}/native_http",
@@ -498,7 +492,7 @@ class HostServicesClient:
         upstream_headers = {
             key: value
             for key, value in headers.items()
-            if key.lower() != ATTEMPT_TOKEN_HEADER.lower()
+            if key.lower() not in {ATTEMPT_TOKEN_HEADER.lower(), TRANSPORT_TOKEN_HEADER.lower()}
         }
         upstream_headers.update(self._attempt_headers(token))
         async with self._new_mcp_async_client() as client:
@@ -512,11 +506,8 @@ class HostServicesClient:
                 yield response
 
     def _new_mcp_async_client(self) -> httpx.AsyncClient:
-        transport = httpx.AsyncHTTPTransport(uds=self._uds_path)
-        return httpx.AsyncClient(
-            transport=transport,
-            base_url="http://agmanager-host",
-            timeout=self._timeout_s,
+        return async_rpc_client(
+            self._endpoint, local_url="http://agmanager-host", timeout=self._timeout_s
         )
 
     def record_profiler_span(self, token: str, payload: dict) -> dict:

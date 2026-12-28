@@ -421,6 +421,11 @@ class AgentEngine:
                     self._agent.harness,
                     agconfig=self.agconfig,
                     progress_source=manager.interaction_server,
+                    **(
+                        {"host_network_peer": manager.network_peer}
+                        if getattr(manager, "network_peer", None) is not None
+                        else {}
+                    ),
                 )
             self._daemon_handle = handle
 

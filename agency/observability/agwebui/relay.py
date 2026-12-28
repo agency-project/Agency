@@ -129,7 +129,7 @@ class ProfilerRelay:
 
     @staticmethod
     def _read_observations(observations):
-        from ...engine.clients import HarnessInteractionClient
+        from ...engine.harness_daemon_launcher import observation_client
 
         evidence = []
         for expected in observations:
@@ -141,7 +141,7 @@ class ProfilerRelay:
                 )
                 continue
             try:
-                with HarnessInteractionClient(expected["uds_path"], timeout_s=0.5) as client:
+                with observation_client(expected["uds_path"], timeout_s=0.5) as client:
                     actual = client._control_observation(expected["id"])
                 if any(
                     actual.get(key) != expected.get(key)

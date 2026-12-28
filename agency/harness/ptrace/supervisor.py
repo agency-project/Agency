@@ -613,9 +613,11 @@ class agProxyPtrace:
         agconfig: "agconfig_cls | None" = None,
         *,
         allow_initial_exec: bool = False,
+        protect_daemon: bool = False,
     ) -> None:
         self._agconfig = agconfig
         self._allow_initial_exec = allow_initial_exec
+        self._protect_daemon = protect_daemon
 
     def change_config(self, agconfig: "agconfig_cls | None") -> None:
         """Replace this instance's agconfig. No child object holds its own
@@ -792,6 +794,8 @@ class agProxyPtrace:
             loop_args["gpu_exit_hook"] = policy.gpu_holder_exited
         if track_access:
             loop_args["file_access"] = True
+        if self._protect_daemon:
+            loop_args["protect_daemon"] = True
         loop = TracerLoop(**loop_args)
         handle = agProxyPtraceHandle(loop, process_profiler)
         if process_profiler is not None:

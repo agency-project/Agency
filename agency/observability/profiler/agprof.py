@@ -56,6 +56,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 _NULL = nullcontext()
 
@@ -399,10 +400,36 @@ def container_started(
             _daemon_cg[daemon_cgroup_dir] = daemon_kind
 
 
+_guest_metrics: dict[str, Callable[[], dict[str, float]]] = {}
+_guest_profile_labels: set[str] = set()
+
+
+def register_guest_metrics(label: str, sample: Callable[[], dict[str, float]]) -> None:
+    with _cg_lock:
+        _guest_metrics[label] = sample
+
+
+def _sample_guest_workloads(timestamp: int) -> None:
+    with _cg_lock:
+        collectors = tuple(_guest_metrics.items())
+    for label, sample in collectors:
+        try:
+            values = sample()
+            for name in ("cpu_us", "mem_mb", "io_r", "io_w"):
+                if (value := values.get(name)) is not None:
+                    scope = "sandbox" if name == "mem_mb" else "cg"
+                    _samples.append((timestamp, f"{scope}:{label}:{name}", float(value)))
+            if values:
+                _guest_profile_labels.add(label)
+        except Exception:
+            _health["guest_resource_sample_failures"] += 1
+
+
 def container_stopped(label: str) -> None:
     """Drop a stopped or removed container from the sampling registry."""
     with _cg_lock:
         _cg_registry.pop(label, None)
+        _guest_metrics.pop(label, None)
 
 
 def container_registered(label: str) -> bool:
@@ -2066,6 +2093,7 @@ class _Sampler(threading.Thread):
                     self._gpu_collector.tick(t, i, h, sampled_at)
             self._tick_cgroups(t)
             self._tick_host(t)
+        _sample_guest_workloads(t)
         # Reuse the sampled values and buffered logger; no second sampler or poller.
         logger = _profile_data_logger
         if logger is not None:
@@ -2225,6 +2253,7 @@ def start(
         _last_profile_records = []
         _health.clear()
         _engine_coverage.clear()
+        _guest_profile_labels.clear()
         _interrupted_spans.clear()
         with _open_spans_lock:
             _open_spans.clear()
@@ -3175,6 +3204,10 @@ def _build_run_summary(
         for kind in ("io_read", "io_write", "net_receive", "net_transmit"):
             metric = resource_by_name.get(prefix + f"{kind}_mb_s")
             row[f"{kind}_mb"] = metric.get("total") if metric else None
+        if label in _guest_profile_labels:
+            row["source"] = "linux_guest_cgroup"
+        elif sys.platform == "darwin":
+            row["source"] = "libproc_observed_processes"
         sandbox_metrics.append(row)
 
     tick_times = sorted({timestamp for timestamp, _series, _value in samples})

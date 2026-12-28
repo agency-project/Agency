@@ -36,9 +36,11 @@ import json
 import os
 import re
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
+from ..harness.rpc_transport import DESKTOP_CONTROL_PORT
 from .container import _ContainerBackendBase
 
 
@@ -96,6 +98,102 @@ class _DockerBackend(_ContainerBackendBase):
     """Manages a single container for one agent via Docker."""
 
     _runtime = "docker"
+
+    desktop_transport = False
+    execution_target: tuple[str, str] | None = None
+
+    def __init__(self, agname, *, mounts, **options):
+        self.desktop_transport = sys.platform == "darwin"
+        super().__init__(agname, mounts=mounts, **options)
+        if not self.desktop_transport:
+            return
+        from ..harness.executable import harness_installation_mounts
+        from ..harness.pins import platform_target
+
+        info = self._docker_info() or {}
+        self.execution_target = platform_target(
+            info.get("OSType", ""), info.get("Architecture", "")
+        )
+        if (
+            "Docker Desktop" not in (info.get("OperatingSystem") or "")
+            or self.execution_target is None
+        ):
+            raise RuntimeError("macOS container execution requires a running local Docker Desktop")
+        if self.execution_target[0] != "linux":
+            raise RuntimeError("Agency requires Linux containers on Docker Desktop")
+        extra = harness_installation_mounts(self._agconfig, target=self.execution_target)
+        for mount in extra.values():
+            if any(other[1] == mount[1] and other != mount for other in mounts.values()):
+                raise ValueError(f"Conflicting harness installation mount at {mount[1]}")
+            self._vol_flags.extend(("-v", ":".join(mount)))
+        self._checkpoint_mounts = (*self._checkpoint_mounts, *extra.values())
+
+    def _validate_config(self, config) -> None:
+        super()._validate_config(config)
+        if not self.desktop_transport:
+            return
+        if config.ptrace.enabled is False:
+            raise ValueError("Docker Desktop requires Linux supervision")
+        if DESKTOP_CONTROL_PORT in config.sandbox.harness_api_ports:
+            raise ValueError(f"Port {DESKTOP_CONTROL_PORT} is reserved for Docker Desktop control")
+        flags = config.sandbox.flags
+        for i, flag in enumerate(flags):
+            name, equal, argument = flag.partition("=")
+            if not equal and i + 1 < len(flags):
+                argument = flags[i + 1]
+            if name in ("--network", "--net") and argument in ("none", "host"):
+                raise ValueError(
+                    f"Docker Desktop control requires a container network; cannot use {flag}"
+                )
+            if name == "--platform":
+                raise ValueError("Docker Desktop requires the native Linux guest architecture")
+            if name == "--privileged" or (
+                name == "--cap-add" and argument.upper() in {"ALL", "NET_RAW", "CAP_NET_RAW"}
+            ):
+                raise ValueError(f"{flag} conflicts with Docker Desktop control isolation")
+        if config.sandbox.daemon_uid is not None:
+            raise ValueError("sandbox.daemon_uid requires a chroot backend")
+
+    def _platform_run_flags(self) -> list[str]:
+        if not self.desktop_transport:
+            return []
+        arch = "amd64" if self.execution_target[1] == "x64" else "arm64"
+        return [
+            f"--platform=linux/{arch}",
+            f"--publish=127.0.0.1::{DESKTOP_CONTROL_PORT}/tcp",
+            "--cap-drop=NET_RAW",
+        ]
+
+    def desktop_control_url(self) -> str:
+        self._ensure_started()
+        published = (
+            self._run(
+                ["docker", "port", self._name, f"{DESKTOP_CONTROL_PORT}/tcp"],
+                check=True,
+                timeout=self._agconfig.sandbox.inspect_timeout_s,
+            )
+            .stdout.decode()
+            .strip()
+        )
+        host, _, port = published.rpartition(":")
+        if host != "127.0.0.1" or not port.isdecimal():
+            raise RuntimeError(
+                f"Docker Desktop did not publish a private control port: {published!r}"
+            )
+        return f"http://{published}"
+
+    def _cfs_supported(self) -> bool:
+        if self.desktop_transport:
+            return str((self._docker_info() or {}).get("CgroupVersion")) in ("1", "2")
+        return super()._cfs_supported()
+
+    def _own_host_pids(self) -> set[int]:
+        # Docker Desktop PIDs belong to its Linux VM, not the Mac PID space.
+        return set() if self.desktop_transport else super()._own_host_pids()
+
+    def _register_prof_container(self) -> None:
+        if not self.desktop_transport:
+            super()._register_prof_container()
 
     def _docker_info(self) -> "dict | None":
         """Full `docker info` JSON, cached for this backend's lifetime --

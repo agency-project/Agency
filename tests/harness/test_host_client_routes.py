@@ -124,7 +124,7 @@ def _bridge(handler, token: str = "token"):
     bridge.client = httpx.Client(
         transport=httpx.MockTransport(handler), base_url="http://agency-host"
     )
-    bridge._uds_path = "/unused/test-host.sock"
+    bridge._endpoint = "/unused/test-host.sock"
     bridge._timeout_s = 300
     bridge._new_mcp_async_client = lambda: httpx.AsyncClient(
         transport=httpx.MockTransport(handler),
