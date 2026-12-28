@@ -109,18 +109,18 @@ def tool_as_agtool(runtime: "PluginRuntime", tool: PluginTool) -> agtool:
 
     def call(arg: agdata) -> agdata:
         try:
-            plugin = runtime.get_plugin(instance_name)
+            with runtime._dispatch(tool_owner=instance_name) as plugin:
+                current = next((c for c in plugin.host_tools() if c.name == name), None)
+                if current is None:
+                    return agerror(f"the plugin {instance_name!r} no longer provides {name!r}")
+                context = HostToolContext(runtime.handle, plugin, name)
+                try:
+                    with plugin._working_for(runtime.handle):
+                        return _as_result(current.handler(context, dict(arg._data)))
+                except Exception as exc:  # noqa: BLE001 - a tool's failure is its result, not the run's
+                    runtime._record_error(instance_name, f"host_tool:{name}", exc)
+                    return agerror(f"{type(exc).__name__}: {exc}")
         except UnknownPluginError:
             return agerror(f"the plugin {instance_name!r} that provides {name!r} is not active")
-        current = next((c for c in plugin.host_tools() if c.name == name), None)
-        if current is None:
-            return agerror(f"the plugin {instance_name!r} no longer provides {name!r}")
-        context = HostToolContext(runtime.handle, plugin, name)
-        try:
-            with plugin._working_for(runtime.handle):
-                return _as_result(current.handler(context, dict(arg._data)))
-        except Exception as exc:  # noqa: BLE001 - a tool's failure is its result, not the run's
-            runtime._record_error(instance_name, f"host_tool:{name}", exc)
-            return agerror(f"{type(exc).__name__}: {exc}")
 
     return agtool(name, tool.description, call, tool.parameters)

@@ -12,7 +12,7 @@ import copy
 import json
 import threading
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any, Sequence
 
 from ..native_harness.usage import prompt_tokens
@@ -121,6 +121,7 @@ class PluginRuntime:
         self._sequence_lock = threading.Lock()
         self._observer_depth = threading.local()
         self._egress_lock = threading.RLock()
+        self._dispatch_lock = threading.Lock()
         self._handled_requests: "set[tuple]" = set()
         self._handled_outputs: "set[tuple]" = set()
         self._first_seen_turn: "dict[str, int]" = {}
@@ -289,26 +290,54 @@ class PluginRuntime:
             raise ValueError(f"position {position} is outside 0..{len(self.plugins)}")
         return position
 
-    def _attach_new(self, plugin: Plugin) -> bool:
-        """Attach a plugin joining a run already attached. Returns whether it did."""
-        if not self._attached:
-            return False
-        plugin._join_run(self.handle)
-        try:
-            with plugin._working_for(self.handle):
-                plugin.attach(self.handle)
-        except BaseException:
-            self._detach_one(plugin)
-            raise
-        return True
+    def _change_plugins(
+        self,
+        candidate: list[Plugin],
+        instance_name: str,
+        *,
+        old: Plugin | None = None,
+        new: Plugin | None = None,
+    ) -> None:
+        """Validate the change before making it visible. Caller holds the egress lock."""
+        retiring = old._attachment_to(self.handle) if old is not None else None
+        run_state = {}
+        if retiring is not None and new is not None:
+            # Copy from the current attachment. The caller may itself be an
+            # older handler working with a different dictionary under this name.
+            try:
+                run_state = copy.deepcopy(retiring.run_state)
+            except Exception as exc:
+                raise PluginReferenceError(
+                    f"cannot copy the run state of {instance_name!r} for replacement"
+                ) from exc
 
-    def _forget_handled(self, instance_name: str, *, keep_state: bool) -> None:
-        """Drop what the runtime remembers about the hooks of *instance_name*, so a plugin that
-        takes the name later handles requests and results afresh."""
+        attaching = new is not None and self._attached
+        if attaching:
+            new._join_run(self.handle, run_state)
+        try:
+            if attaching:
+                with new._working_for(self.handle):
+                    new.attach(self.handle)
+            hooks = self._build_hooks(candidate)
+        except BaseException:
+            if attaching:
+                self._detach_one(new)
+            raise
+
+        with self._dispatch_lock:
+            self.plugins, self._hooks = candidate, hooks
+            if new is None:
+                self.state.drop_plugin_run_state(instance_name)
+            elif attaching or old is None:
+                self.state._set_plugin_run_state(instance_name, run_state)
+            detach_now = retiring is not None and not retiring.active
+            if retiring is not None:
+                retiring.retired = True
+
         self._handled_requests = {m for m in self._handled_requests if m[0] != instance_name}
         self._handled_outputs = {m for m in self._handled_outputs if m[0] != instance_name}
-        if not keep_state:
-            self.state.drop_plugin_run_state(instance_name)
+        if detach_now:
+            self._detach_one(old)
 
     def add_plugin(
         self,
@@ -332,15 +361,7 @@ class PluginRuntime:
             self._check_host_tools_allowed(plugin)
             index = self._position_for(after, position)
             candidate = [*self.plugins[:index], plugin, *self.plugins[index:]]
-            attached = self._attach_new(plugin)
-            try:
-                hooks = self._build_hooks(candidate)
-            except BaseException:
-                if attached:
-                    self._detach_one(plugin)
-                raise
-            self._forget_handled(plugin.instance_name, keep_state=False)
-            self.plugins, self._hooks = candidate, hooks
+            self._change_plugins(candidate, plugin.instance_name, new=plugin)
         self.publish(
             PLUGIN_ADDED.name,
             {
@@ -358,11 +379,7 @@ class PluginRuntime:
         with self._egress_lock:
             plugin = self.get_plugin(instance_name)
             candidate = [other for other in self.plugins if other is not plugin]
-            hooks = self._build_hooks(candidate)
-            if self._attached:
-                self._detach_one(plugin)
-            self.plugins, self._hooks = candidate, hooks
-            self._forget_handled(instance_name, keep_state=False)
+            self._change_plugins(candidate, instance_name, old=plugin)
             self._orphan_origins.add(plugin.origin)
             withdrawn = self.withdraw_patches({plugin.origin}) if withdraw_patches else 0
         self.publish(PLUGIN_REMOVED.name, {"plugin": instance_name, "withdrawn_patches": withdrawn})
@@ -372,7 +389,7 @@ class PluginRuntime:
         self, instance_name: str, reference: Any, *, withdraw_patches: bool = False
     ) -> Plugin:
         """Replace a plugin by another that takes its instance name and its place in plugin
-        order. The plugin's run-scope state dictionary is kept. The old plugin's message patches
+        order. The new plugin starts with the previous run state. The old plugin's message patches
         stay unless *withdraw_patches* removes them. Nothing changes if the new plugin cannot be
         attached or its hooks are rejected."""
         with self._egress_lock:
@@ -388,17 +405,7 @@ class PluginRuntime:
             self._check_host_tools_allowed(new, replacing=old)
             index = self.plugins.index(old)
             candidate = [*self.plugins[:index], new, *self.plugins[index + 1 :]]
-            attached = self._attach_new(new)
-            try:
-                hooks = self._build_hooks(candidate)
-            except BaseException:
-                if attached:
-                    self._detach_one(new)
-                raise
-            if self._attached:
-                self._detach_one(old)
-            self.plugins, self._hooks = candidate, hooks
-            self._forget_handled(instance_name, keep_state=True)
+            self._change_plugins(candidate, instance_name, old=old, new=new)
             self._orphan_origins.add(old.origin)
             withdrawn = self.withdraw_patches({old.origin}) if withdraw_patches else 0
         self.publish(
@@ -429,20 +436,57 @@ class PluginRuntime:
         self._observe(event)
         return event
 
-    def _observe(self, event: RunEvent) -> None:
-        hooks = [h for h in self._hooks[HookPoint.EVENT] if h.event_name == event.name]
-        if not hooks:
+    @contextmanager
+    def _dispatch(self, *points: HookPoint, tool_owner: str | None = None):
+        """Keep the selected handlers attached, even if one removes itself.
+        The lock protects selection and retirement only. Never call a plugin under it.
+        """
+        hooks = self._hooks
+        if tool_owner is None and not any(hooks[point] for point in points):
+            yield hooks
             return
-        depth = getattr(self._observer_depth, "value", 0)
-        if depth >= _MAX_OBSERVER_DEPTH:
-            return
-        self._observer_depth.value = depth + 1
+        with self._dispatch_lock:
+            hooks = self._hooks
+            if tool_owner is None:
+                owners = (hook.plugin for point in points for hook in hooks[point])
+                selected = hooks
+            else:
+                selected = self.get_plugin(tool_owner)
+                owners = (selected,)
+            active = {}
+            for plugin in owners:
+                attachment = plugin._attachment_to(self.handle)
+                if attachment is not None:
+                    active[attachment] = plugin
+            for attachment in active:
+                attachment.active += 1
         try:
-            for hook in hooks:
-                context = EventObserverContext(self.handle, hook.plugin, event)
-                self._invoke(hook, context, event=event)
+            yield selected
         finally:
-            self._observer_depth.value = depth
+            done = []
+            with self._dispatch_lock:
+                for attachment, plugin in active.items():
+                    attachment.active -= 1
+                    if attachment.retired and not attachment.active:
+                        done.append(plugin)
+            for plugin in done:
+                self._detach_one(plugin)
+
+    def _observe(self, event: RunEvent) -> None:
+        with self._dispatch(HookPoint.EVENT) as selected:
+            hooks = [h for h in selected[HookPoint.EVENT] if h.event_name == event.name]
+            if not hooks:
+                return
+            depth = getattr(self._observer_depth, "value", 0)
+            if depth >= _MAX_OBSERVER_DEPTH:
+                return
+            self._observer_depth.value = depth + 1
+            try:
+                for hook in hooks:
+                    context = EventObserverContext(self.handle, hook.plugin, event)
+                    self._invoke(hook, context, event=event)
+            finally:
+                self._observer_depth.value = depth
 
     # -- invoking a hook ------------------------------------------------------------
 
@@ -639,12 +683,14 @@ class PluginRuntime:
             self._note_arrivals(request, turns_now)
         if not self.has_hooks(HookPoint.TOOL_OUTPUT) and not self.has_hooks(HookPoint.LLM_EGRESS):
             return
-        with self._egress_lock:
-            # Read under the lock: a plugin may have been added or removed while this waited.
-            output_hooks = self._hooks[HookPoint.TOOL_OUTPUT]
+        with (
+            self._egress_lock,
+            self._dispatch(HookPoint.TOOL_OUTPUT, HookPoint.LLM_EGRESS) as selected,
+        ):
+            output_hooks = selected[HookPoint.TOOL_OUTPUT]
             if output_hooks and not internal:
                 self._apply_tool_outputs(request, output_hooks, turns_now, turn_start)
-            for hook in self._hooks[HookPoint.LLM_EGRESS]:
+            for hook in selected[HookPoint.LLM_EGRESS]:
                 if (internal and not hook.include_internal) or not self._is_attached(hook.plugin):
                     continue
                 memo = (*hook.key, key)
@@ -724,37 +770,38 @@ class PluginRuntime:
         """Run the LLM ingress hooks and then the tool input rewrite hooks on a response about
         to go to the harness. Returns *message* itself when nothing changed, otherwise a changed
         copy; the original is never modified."""
-        ingress_hooks = self._hooks[HookPoint.LLM_INGRESS]
-        rewrite_hooks = self._hooks[HookPoint.TOOL_INPUT_REWRITE]
-        internal = internal_kind is not None
-        ingress_hooks = [h for h in ingress_hooks if not internal or h.include_internal]
-        if internal:
-            rewrite_hooks = []
-        if not ingress_hooks and not rewrite_hooks:
-            return message
-        delivered = copy.deepcopy(message)
-        changed = False
-        for hook in ingress_hooks:
-            context = LlmIngressContext(self.handle, hook.plugin, delivered, call_label)
-            before = copy.deepcopy(delivered)
-            started = time.monotonic()
-            ran = self._invoke(hook, context)
-            delivered = context.message
-            if not ran:
-                delivered = before
-                continue
-            if context.modified or delivered != before:
-                changed = True
-                _renumber(delivered)
-                self._record_applied(hook, context, started, call_label=call_label)
-            elif context.report:
-                self._record_applied(hook, context, started, call_label=call_label)
-        for block in delivered.get("blocks") or []:
-            if block.get("type") != "tool_use":
-                continue
-            for hook in rewrite_hooks:
-                changed |= self._rewrite_tool_input(hook, block, call_label)
-        return delivered if changed else message
+        with self._dispatch(HookPoint.LLM_INGRESS, HookPoint.TOOL_INPUT_REWRITE) as selected:
+            ingress_hooks = selected[HookPoint.LLM_INGRESS]
+            rewrite_hooks = selected[HookPoint.TOOL_INPUT_REWRITE]
+            internal = internal_kind is not None
+            ingress_hooks = [h for h in ingress_hooks if not internal or h.include_internal]
+            if internal:
+                rewrite_hooks = []
+            if not ingress_hooks and not rewrite_hooks:
+                return message
+            delivered = copy.deepcopy(message)
+            changed = False
+            for hook in ingress_hooks:
+                context = LlmIngressContext(self.handle, hook.plugin, delivered, call_label)
+                before = copy.deepcopy(delivered)
+                started = time.monotonic()
+                ran = self._invoke(hook, context)
+                delivered = context.message
+                if not ran:
+                    delivered = before
+                    continue
+                if context.modified or delivered != before:
+                    changed = True
+                    _renumber(delivered)
+                    self._record_applied(hook, context, started, call_label=call_label)
+                elif context.report:
+                    self._record_applied(hook, context, started, call_label=call_label)
+            for block in delivered.get("blocks") or []:
+                if block.get("type") != "tool_use":
+                    continue
+                for hook in rewrite_hooks:
+                    changed |= self._rewrite_tool_input(hook, block, call_label)
+            return delivered if changed else message
 
     def _rewrite_tool_input(self, hook: Hook, block: dict, call_label: "str | None") -> bool:
         raw = block.get("arguments")
@@ -794,19 +841,25 @@ class PluginRuntime:
     ) -> "tuple[bool, str | None]":
         """Whether the admission hooks let a tool call that the policy allowed run. The first
         denial wins. A hook that raises under ``ErrorPolicy.RAISE`` propagates."""
-        for hook in self._hooks[HookPoint.TOOL_INPUT_ADMISSION]:
-            context = ToolInputAdmissionContext(
-                self.handle, hook.plugin, tool_name, tool_input, annotation, model_tool_call_id
-            )
-            started = time.monotonic()
-            if not self._invoke(hook, context):
-                continue
-            if context.denied:
-                self._record_applied(
-                    hook, context, started, tool_name=tool_name, denied=True, reason=context.reason
+        with self._dispatch(HookPoint.TOOL_INPUT_ADMISSION) as selected:
+            for hook in selected[HookPoint.TOOL_INPUT_ADMISSION]:
+                context = ToolInputAdmissionContext(
+                    self.handle, hook.plugin, tool_name, tool_input, annotation, model_tool_call_id
                 )
-                return False, context.reason or f"denied by plugin {hook.plugin.instance_name}"
-        return True, None
+                started = time.monotonic()
+                if not self._invoke(hook, context):
+                    continue
+                if context.denied:
+                    self._record_applied(
+                        hook,
+                        context,
+                        started,
+                        tool_name=tool_name,
+                        denied=True,
+                        reason=context.reason,
+                    )
+                    return False, context.reason or f"denied by plugin {hook.plugin.instance_name}"
+            return True, None
 
     def tool_call_admitted(
         self, tool_name: str, call_id: str, model_tool_call_id: "str | None" = None
@@ -839,19 +892,20 @@ class PluginRuntime:
         """Whether the admission hooks that name this syscall let it run after the policy allowed
         it. The first denial wins. A hook that raises under ``ErrorPolicy.RAISE`` propagates."""
         name = getattr(syscall, "syscall", None)
-        for hook in self._hooks[HookPoint.SYSCALL_ADMISSION]:
-            if name not in hook.syscalls:
-                continue
-            context = SyscallAdmissionContext(self.handle, hook.plugin, syscall)
-            started = time.monotonic()
-            if not self._invoke(hook, context):
-                continue
-            if context.denied:
-                self._record_applied(
-                    hook, context, started, syscall=name, denied=True, reason=context.reason
-                )
-                return False, context.reason or f"denied by plugin {hook.plugin.instance_name}"
-        return True, None
+        with self._dispatch(HookPoint.SYSCALL_ADMISSION) as selected:
+            for hook in selected[HookPoint.SYSCALL_ADMISSION]:
+                if name not in hook.syscalls:
+                    continue
+                context = SyscallAdmissionContext(self.handle, hook.plugin, syscall)
+                started = time.monotonic()
+                if not self._invoke(hook, context):
+                    continue
+                if context.denied:
+                    self._record_applied(
+                        hook, context, started, syscall=name, denied=True, reason=context.reason
+                    )
+                    return False, context.reason or f"denied by plugin {hook.plugin.instance_name}"
+            return True, None
 
     def syscall_call_admitted(self, syscall: str, call_id: str, attributes: dict) -> RunEvent:
         return self.publish(
@@ -884,18 +938,20 @@ class PluginRuntime:
 
     def apply_sandbox_engine_start(self, sandbox: Any, agconfig: Any, skill: Any) -> None:
         """Run the engine-start hooks, then apply the sandbox-wide variables they asked for."""
-        hooks = self._hooks[HookPoint.SANDBOX_ENGINE_START]
-        self.handle.sandbox = sandbox
-        self.handle.agconfig = agconfig
-        self.handle.skill = skill
-        if not hooks:
-            return
-        pending: dict = {}
-        for hook in hooks:
-            context = SandboxEngineStartContext(
-                self.handle, hook.plugin, sandbox, agconfig, skill, pending
-            )
-            self._run(hook, context)
+        with self._dispatch(HookPoint.SANDBOX_ENGINE_START) as selected:
+            hooks = selected[HookPoint.SANDBOX_ENGINE_START]
+            self.handle.sandbox = sandbox
+            self.handle.agconfig = agconfig
+            self.handle.skill = skill
+            if not hooks:
+                return
+            pending: dict = {}
+            for hook in hooks:
+                context = SandboxEngineStartContext(
+                    self.handle, hook.plugin, sandbox, agconfig, skill, pending
+                )
+                self._run(hook, context)
+
         if pending and sandbox is not None:
             updated = sandbox.get_config_copy()
             updated.sandbox.env_vars.update(pending)
@@ -903,14 +959,15 @@ class PluginRuntime:
 
     def apply_sandbox_exec(self, syscall: Any) -> "dict[str, str] | None":
         """The environment variables the exec hooks add to a process about to exec, or None."""
-        hooks = self._hooks[HookPoint.SANDBOX_EXEC]
-        if not hooks or getattr(syscall, "syscall", None) not in _EXEC_SYSCALLS:
-            return None
-        overrides: "dict[str, str]" = {}
-        for hook in hooks:
-            context = SandboxExecContext(self.handle, hook.plugin, syscall, overrides)
-            self._run(hook, context, program=getattr(syscall, "program", None))
-        return dict(overrides) or None
+        with self._dispatch(HookPoint.SANDBOX_EXEC) as selected:
+            hooks = selected[HookPoint.SANDBOX_EXEC]
+            if not hooks or getattr(syscall, "syscall", None) not in _EXEC_SYSCALLS:
+                return None
+            overrides: "dict[str, str]" = {}
+            for hook in hooks:
+                context = SandboxExecContext(self.handle, hook.plugin, syscall, overrides)
+                self._run(hook, context, program=getattr(syscall, "program", None))
+            return dict(overrides) or None
 
 
 def _syscall_fields(attributes: dict) -> dict:

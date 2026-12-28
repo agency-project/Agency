@@ -12,6 +12,7 @@ import time
 from typing import TYPE_CHECKING, Callable
 
 from .counters import CounterScope
+from .plugin import _WORKING_FOR
 
 if TYPE_CHECKING:
     from .events import RunEvent
@@ -156,6 +157,10 @@ class RunState:
 
     # -- plugin-scoped dictionaries -------------------------------------------------
 
+    def _set_plugin_run_state(self, plugin_name: str, state: dict) -> None:
+        with self._lock:
+            self._plugin_state[plugin_name] = state
+
     def drop_plugin_run_state(self, plugin_name: str) -> None:
         """Forget the run-scope dictionary of *plugin_name*."""
         with self._lock:
@@ -163,6 +168,15 @@ class RunState:
 
     def plugin_run_state(self, plugin_name: str) -> dict:
         """A dictionary private to *plugin_name*, living as long as this run."""
+        # A candidate attaching and a retiring handler can share a name.
+        # Each must keep seeing its own dictionary until it finishes.
+        current = _WORKING_FOR.get()
+        if current is not None:
+            plugin, handle = current
+            if handle.state is self and plugin.instance_name == plugin_name:
+                attachment = plugin._attachment_to(handle)
+                if attachment is not None:
+                    return attachment.run_state
         with self._lock:
             return self._plugin_state.setdefault(plugin_name, {})
 

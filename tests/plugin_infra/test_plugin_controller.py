@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gc
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -280,3 +282,38 @@ def test_status_reuses_a_configured_file_name_until_the_file_changes(tmp_path, c
     path.write_text(source.replace("example", "new_name"))
     assert controller.names()["configured"] == ["new_name"]
     assert count.read_text() == "xx"
+
+
+@pytest.mark.parametrize("operation", ["add", "remove", "replace"])
+def test_egress_can_read_names_while_a_change_waits(agent, registry, controller, operation):
+    runtime = start_run(agent, registry, [MarkerPlugin()])
+    lock = runtime._egress_lock
+    waiting = threading.Event()
+
+    class AnnouncedLock:
+        def __enter__(self):
+            waiting.set()
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            return lock.__exit__(*exc)
+
+    runtime._egress_lock = AnnouncedLock()
+    with ThreadPoolExecutor(1) as workers:
+        # Reproduce an egress hook querying its agent while a writer waits.
+        with lock:
+            if operation == "add":
+                change = workers.submit(controller.add, ShortenToolOutput(), scope="run")
+            elif operation == "remove":
+                change = workers.submit(controller.remove, "sample_marker", scope="run")
+            else:
+                change = workers.submit(
+                    controller.replace, "sample_marker", MarkerPlugin(), scope="run"
+                )
+            assert waiting.wait(5)
+            assert controller._lock.acquire(timeout=2), "controller blocked the egress hook"
+            try:
+                assert controller.names()["active"] == ["sample_marker"]
+            finally:
+                controller._lock.release()
+        assert change.result(timeout=5)["applied_to_run"]

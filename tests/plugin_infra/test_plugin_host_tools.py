@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -229,6 +231,36 @@ def test_a_tool_of_a_replaced_plugin_is_answered_by_the_replacement():
     greet = {tool.name: tool for tool in runtime.collect_host_tools()}["greet"]
     runtime.replace_plugin("greeter", OtherGreeter())
     assert call(greet, who="Ada") == {"greeting": "hi Ada"}
+
+
+def test_replacement_detaches_the_old_tool_only_after_its_call_finishes():
+    entered, resume, detached = threading.Event(), threading.Event(), threading.Event()
+
+    class SlowGreeter(Greeter):
+        @host_tool(name="greet", description="Wait before greeting.", parameters=GREET_PARAMETERS)
+        def greet(self, context, arguments):
+            entered.set()
+            assert resume.wait(5)
+            return super().greet(context, arguments)
+
+        def detach(self, run):
+            detached.set()
+
+    runtime, _events = make_runtime(SlowGreeter())
+    runtime.attach()
+    greet = {tool.name: tool for tool in runtime.collect_host_tools()}["greet"]
+    with ThreadPoolExecutor(1) as workers:
+        pending = workers.submit(call, greet, who="Ada")
+        try:
+            assert entered.wait(5)
+            runtime.replace_plugin("greeter", OtherGreeter())
+            assert call(greet, who="Bob") == {"greeting": "hi Bob"}
+            assert not detached.is_set()
+        finally:
+            resume.set()
+        assert pending.result(timeout=5)["greeting"] == "hello Ada"
+    assert detached.is_set()
+    assert runtime.state.plugin_run_state("greeter") == {}
 
 
 def test_a_tool_the_replacement_no_longer_provides_answers_with_an_error():

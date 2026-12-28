@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING, Callable, Mapping, Sequence
 
 import httpx
@@ -1371,24 +1371,28 @@ class LlmHandlerServer:
             # A request the harness made is a turn; the egress hooks add their patches to
             # the message store before the request is rebuilt through it.
             runtime.begin_turn(call_label, internal_kind)
-            runtime.apply_llm_egress(
-                self._message_store,
-                harness_messages,
-                harness_message_hashes,
-                call_label,
-                internal_kind,
-            )
-        with self._message_store:
-            patched_messages = self._message_store.materialize(
-                harness_message_hashes, applied_patch_keys
-            )
-            # Agency's own additions go on the patched copy, after the
-            # harness-side hashing: they are not the harness's emission, so
-            # its recorded messages stay exactly what it sent and the patched
-            # hashes match what the backend sees.
-            self._inject_session_affinity_messages(patched_messages)
-            self._restore_tool_call_extras(patched_messages)
-            patched_message_hashes = self._message_store.add_messages(patched_messages)
+        # A concurrent removal can withdraw patches as soon as we release
+        # egress. Finish rebuilding this request before allowing that.
+        with runtime._egress_lock if runtime is not None else nullcontext():
+            if runtime is not None:
+                runtime.apply_llm_egress(
+                    self._message_store,
+                    harness_messages,
+                    harness_message_hashes,
+                    call_label,
+                    internal_kind,
+                )
+            with self._message_store:
+                patched_messages = self._message_store.materialize(
+                    harness_message_hashes, applied_patch_keys
+                )
+                # Agency's own additions go on the patched copy, after the
+                # harness-side hashing: they are not the harness's emission, so
+                # its recorded messages stay exactly what it sent and the patched
+                # hashes match what the backend sees.
+                self._inject_session_affinity_messages(patched_messages)
+                self._restore_tool_call_extras(patched_messages)
+                patched_message_hashes = self._message_store.add_messages(patched_messages)
         prepared["messages"] = patched_messages
         with self._call_messages_lock:
             self._call_messages[call_label] = {

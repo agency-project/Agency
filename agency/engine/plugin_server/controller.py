@@ -14,6 +14,8 @@ import dataclasses
 import json
 import threading
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -139,14 +141,22 @@ class PluginController:
         if scope not in SCOPES:
             raise ValueError(f"scope is one of {list(SCOPES)}, not {scope!r}")
 
-    def _runtime_for(self, scope: str) -> "PluginRuntime | None":
-        runtime = self._live_runtime()
-        if scope == "run" and runtime is None:
-            raise NoActiveRunError(
-                "no run that takes plugin changes is in progress; enable plugin.dynamic_updates "
-                "to have every run take them, or use scope 'agent' to change the next run"
-            )
-        return runtime
+    @contextmanager
+    def _runtime_for(self, scope: str) -> Iterator[PluginRuntime | None]:
+        # An egress hook can call names() or change plugins. Never wait for
+        # egress while holding the controller lock that the hook needs.
+        while True:
+            runtime = self._live_runtime()
+            with runtime._egress_lock if runtime is not None else nullcontext(), self._lock:
+                if runtime is not self._live_runtime():
+                    continue  # The agent changed runs while we waited.
+                if scope == "run" and runtime is None:
+                    raise NoActiveRunError(
+                        "no run that takes plugin changes is in progress; enable plugin.dynamic_updates "
+                        "to have every run take them, or use scope 'agent' to change the next run"
+                    )
+                yield runtime
+                return
 
     def _write_configured(self, entries: list) -> None:
         # Replaced whole, so an engine cloning the configuration never sees a half-made list.
@@ -168,8 +178,7 @@ class PluginController:
         order, or right behind the plugin *after* names."""
         self._check_scope(scope)
         entry = with_instance_name(normalize_reference(reference), instance_name)
-        with self._lock:
-            runtime = self._runtime_for(scope)
+        with self._runtime_for(scope) as runtime:
             # A file reference runs module code each time it resolves. Build it once,
             # then keep the name on the spec so status polls never load it again.
             plugin = self._registry.create(entry)
@@ -201,8 +210,7 @@ class PluginController:
     ) -> dict:
         """Remove a plugin by instance name."""
         self._check_scope(scope)
-        with self._lock:
-            runtime = self._runtime_for(scope)
+        with self._runtime_for(scope) as runtime:
             live = runtime is not None and instance_name in runtime.plugin_names()
             index = self._configured_index(instance_name) if scope == "agent" else None
             if not live and index is None:
@@ -226,8 +234,7 @@ class PluginController:
         """Replace a plugin by another that takes its instance name and its place."""
         self._check_scope(scope)
         entry = with_instance_name(normalize_reference(reference), instance_name)
-        with self._lock:
-            runtime = self._runtime_for(scope)
+        with self._runtime_for(scope) as runtime:
             live = runtime is not None and instance_name in runtime.plugin_names()
             index = self._configured_index(instance_name) if scope == "agent" else None
             if not live and index is None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -16,6 +17,7 @@ from agency.plugin_infra import (
     UnknownPluginError,
     every,
     llm_egress,
+    tool_input_admission,
 )
 from tests.plugin_infra.sample_plugins import ShortenToolOutput
 from tests.plugin_infra.test_wiring import (
@@ -106,6 +108,25 @@ def test_a_plugin_added_before_the_run_attaches_is_attached_with_the_others():
     assert Lifecycle.log == ["attach:early", "attach:late"]
     runtime.detach()
     assert Lifecycle.log[2:] == ["detach:late", "detach:early"]
+
+
+def test_dynamic_add_keeps_attach_state_and_each_replacement_gets_the_latest_state():
+    class Next(Lifecycle):
+        def attach(self, run):
+            state = run.state.plugin_run_state(self.instance_name)
+            state["generation"] = state.get("generation", 0) + 1
+
+        @tool_input_admission()
+        def change(self, context):
+            context.run.replace_plugin(self.instance_name, Next())
+            context.run.replace_plugin(self.instance_name, Next())
+
+    runtime = PluginRuntime([], registry=PluginRegistry())
+    runtime.attach()
+    runtime.add_plugin(Next())
+    assert runtime.state.plugin_run_state("lifecycle") == {"generation": 1}
+    runtime.check_tool_admission("test", {})
+    assert runtime.state.plugin_run_state("lifecycle") == {"generation": 3}
 
 
 def test_a_plugin_goes_where_it_is_told():
@@ -280,17 +301,33 @@ def test_a_replacement_that_fails_to_attach_leaves_the_old_plugin_in_place():
         name = "fails_to_attach"
 
         def attach(self, run):
+            run.state.plugin_run_state(self.instance_name)["values"].append("candidate")
             raise RuntimeError("attach failed")
 
     old = Lifecycle(instance_name="slot")
     runtime = PluginRuntime([old], registry=PluginRegistry())
     runtime.attach()
+    original = runtime.state.plugin_run_state("slot")
+    original["values"] = ["old"]
     Lifecycle.log.clear()
     with pytest.raises(RuntimeError, match="attach failed"):
         runtime.replace_plugin("slot", FailsToAttach(instance_name="slot"))
     assert runtime.get_plugin("slot") is old
+    assert runtime.state.plugin_run_state("slot") is original
+    assert original == {"values": ["old"]}
     assert "detach:slot" in Lifecycle.log
     assert Lifecycle.log.count("detach:slot") == 1  # the failed newcomer's undo, not the old one
+
+
+def test_replacement_with_uncopyable_state_leaves_the_original_attached():
+    old = Lifecycle()
+    runtime = PluginRuntime([old], registry=PluginRegistry())
+    runtime.attach()
+    runtime.state.plugin_run_state("lifecycle")["lock"] = threading.Lock()
+    with pytest.raises(PluginReferenceError, match="cannot copy"):
+        runtime.replace_plugin("lifecycle", Lifecycle())
+    assert runtime.get_plugin("lifecycle") is old
+    assert Lifecycle.log == ["attach:lifecycle"]
 
 
 def test_replacing_an_unknown_plugin_is_an_error():
@@ -317,10 +354,83 @@ def test_a_plugin_can_change_the_plugins_of_its_own_run():
             if "child" not in context.run.plugin_names():
                 context.run.add_plugin(Child())
                 context.run.remove_plugin("spawner")
+                Lifecycle.log.append("finished")
+
+        def detach(self, run):
+            Lifecycle.log.append("detached")
 
     server, _backend, runtime = llm_server([GOOD_TOOL], [Spawner()])
+    runtime.attach()
     server.dispatch({"messages": conversation()})
     assert runtime.plugin_names() == ["child"]
+    assert Lifecycle.log == ["finished", "detached"]
+
+
+def test_removal_waits_for_the_last_admission_using_the_old_handlers():
+    entered, resume = threading.Barrier(3), threading.Event()
+
+    class First(Plugin):
+        name = "first"
+
+        @tool_input_admission()
+        def wait(self, context):
+            if context.tool_name == "old":
+                entered.wait(timeout=5)
+                assert resume.wait(5)
+
+    class Second(Lifecycle):
+        @tool_input_admission()
+        def check(self, context):
+            Lifecycle.log.append("check")
+            context.deny(context.plugin_run_state["reason"])
+
+    second = Second()
+    runtime = PluginRuntime([First(), second], registry=PluginRegistry())
+    runtime.attach()
+    runtime.state.plugin_run_state("lifecycle")["reason"] = "old rule"
+    with ThreadPoolExecutor(2) as workers:
+        pending = [workers.submit(runtime.check_tool_admission, "old", {}) for _ in range(2)]
+        try:
+            entered.wait(timeout=5)
+            runtime.remove_plugin("lifecycle")
+            assert runtime.check_tool_admission("new", {}) == (True, None)
+            with pytest.raises(PluginReferenceError, match="detaching"):
+                runtime.add_plugin(second)
+            runtime.add_plugin(Counting(instance_name="lifecycle"))
+        finally:
+            resume.set()
+        for decision in pending:
+            assert decision.result(timeout=5) == (False, "old rule")
+    assert Lifecycle.log == ["attach:lifecycle", "check", "check", "detach:lifecycle"]
+    assert runtime.state.plugin_run_state("lifecycle") == {}
+
+
+def test_withdrawal_affects_only_requests_staged_after_the_change(monkeypatch):
+    server, backend, runtime = llm_server([GOOD_TOOL, GOOD_TOOL], [Shorten()])
+    runtime.attach()
+    applied, attempted = threading.Event(), threading.Event()
+    apply = runtime.apply_llm_egress
+
+    def pause_after_hooks(*args):
+        apply(*args)
+        applied.set()
+        assert attempted.wait(5)
+
+    monkeypatch.setattr(runtime, "apply_llm_egress", pause_after_hooks)
+    with ThreadPoolExecutor(1) as workers:
+        request = workers.submit(server.dispatch, {"messages": conversation()})
+        assert applied.wait(5)
+        try:
+            if runtime._egress_lock.acquire(blocking=False):
+                runtime._egress_lock.release()
+                pytest.fail("patches can be withdrawn before the request is rebuilt")
+        finally:
+            attempted.set()
+        assert runtime.remove_plugin("shorten", withdraw_patches=True) == 1
+        request.result(timeout=5)
+    assert sent_text(backend)[2] == LONG_OUTPUT[:10]
+    server.dispatch({"messages": conversation()})
+    assert sent_text(backend)[2] == LONG_OUTPUT
 
 
 def test_other_threads_can_change_the_plugins_while_requests_are_served():

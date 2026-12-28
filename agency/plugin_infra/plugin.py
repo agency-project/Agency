@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, ClassVar
 
+from .errors import PluginReferenceError
 from .points import HookPoint
 from .triggers import Trigger
 
@@ -37,6 +38,9 @@ class _Attachment:
 
     handle: "RunHandle"
     bound: "list[Hook]" = field(default_factory=list)
+    run_state: dict = field(default_factory=dict)
+    active: int = 0
+    retired: bool = False
 
 
 class ErrorPolicy(Enum):
@@ -262,9 +266,15 @@ class Plugin:
     def _attachment_to(self, handle: "RunHandle | None") -> "_Attachment | None":
         return next((a for a in list(self._attachments) if a.handle is handle), None)
 
-    def _join_run(self, handle: "RunHandle") -> None:
-        if self._attachment_to(handle) is None:
-            self._attachments.append(_Attachment(handle))
+    def _join_run(self, handle: "RunHandle", run_state: dict | None = None) -> None:
+        attachment = self._attachment_to(handle)
+        if attachment is not None:
+            if attachment.retired:
+                raise PluginReferenceError(f"{self.instance_name!r} is still detaching")
+            return
+        if run_state is None:
+            run_state = handle.state.plugin_run_state(self.instance_name)
+        self._attachments.append(_Attachment(handle, run_state=run_state))
 
     def _leave_run(self, handle: "RunHandle") -> None:
         attachment = self._attachment_to(handle)
