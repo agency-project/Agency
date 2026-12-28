@@ -463,22 +463,6 @@ def _agency_messages_to_anthropic(messages: list[dict]) -> "tuple[object | None,
             for key in ("is_error", "cache_control"):
                 if key in result_block:
                     result[key] = copy.deepcopy(result_block[key])
-            # A cache marker inside the content parts is not valid on the
-            # Anthropic wire ("cache_control may not be specified within
-            # tool_result.content"); the marker moves onto the tool_result
-            # block itself, the wire's documented placement.
-            if isinstance(result["content"], list):
-                inner_cache_marker = None
-                cleaned = []
-                for part in result["content"]:
-                    if isinstance(part, dict) and part.get("cache_control") is not None:
-                        if inner_cache_marker is None:
-                            inner_cache_marker = part["cache_control"]
-                        part = {k: v for k, v in part.items() if k != "cache_control"}
-                    cleaned.append(part)
-                result["content"] = cleaned
-                if inner_cache_marker is not None:
-                    result["cache_control"] = inner_cache_marker
             prev_content = out[-1]["content"] if out and out[-1]["role"] == "user" else None
             if isinstance(prev_content, list):
                 prev_content.append(result)
