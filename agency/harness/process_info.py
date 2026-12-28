@@ -39,6 +39,23 @@ class _BsdInfo(ctypes.Structure):
     ]
 
 
+class _KinfoProc(ctypes.Structure):
+    # The used fields of struct kinfo_proc from the macOS SDK (648 bytes).
+    _fields_ = [
+        ("seconds", ctypes.c_int64),
+        ("microseconds", ctypes.c_int32),
+        ("_before_status", ctypes.c_char * 24),
+        ("status", ctypes.c_uint8),
+        ("pid", ctypes.c_int32),
+        ("_before_command", ctypes.c_char * 199),
+        ("command", ctypes.c_char * 17),
+        ("_before_parent", ctypes.c_char * 300),
+        ("parent", ctypes.c_int32),
+        ("group", ctypes.c_int32),
+        ("_rest", ctypes.c_char * 80),
+    ]
+
+
 @cache
 def darwin_libproc():
     lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
@@ -59,7 +76,7 @@ def process_info(pid: int) -> ProcessInfo | None:
         info = _BsdInfo()
         size = ctypes.sizeof(info)
         if darwin_libproc().proc_pidinfo(pid, 3, 0, ctypes.byref(info), size) != size:
-            return None
+            return _darwin_process_record(pid)
         return ProcessInfo(
             pid=info.pid,
             parent=info.parent,
@@ -84,6 +101,25 @@ def process_info(pid: int) -> ProcessInfo | None:
         )
     except (OSError, ValueError, IndexError):
         return None
+
+
+def _darwin_process_record(pid: int) -> ProcessInfo | None:
+    """Read a process libproc withholds: one running a set-user-ID program (ps, top, sudo)."""
+    info = _KinfoProc()
+    size = ctypes.c_size_t(ctypes.sizeof(info))
+    query = (ctypes.c_int * 4)(1, 14, 1, pid)  # CTL_KERN, KERN_PROC, KERN_PROC_PID
+    failed = ctypes.CDLL(None).sysctl(query, 4, ctypes.byref(info), ctypes.byref(size), None, 0)
+    if failed or size.value != ctypes.sizeof(info) or info.pid != pid:
+        return None
+    return ProcessInfo(
+        pid=pid,
+        parent=info.parent,
+        group=info.group,
+        started=info.seconds * 1_000_000 + info.microseconds,
+        stopped=info.status == 4,
+        zombie=info.status == 5,
+        name=info.command.decode(errors="replace"),
+    )
 
 
 def _darwin_list(function, pid: int) -> list[int]:

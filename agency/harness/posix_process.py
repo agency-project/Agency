@@ -62,6 +62,7 @@ class PosixProcess:
         self._generation = 0
         self._tail = b""
         self._known: dict[int, ProcessInfo] = {}
+        self._not_permitted: set[int] = set()
         self._group: int | None = proc.pid
         self._events = None
         if hasattr(select, "kqueue"):
@@ -214,8 +215,13 @@ class PosixProcess:
             if info is None or info.started != prior.started or info.zombie:
                 continue
             if not (unstopped_only and info.stopped):
-                with suppress(ProcessLookupError):
+                try:
                     os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    # Visible but not ours to control, such as a command run by sudo.
+                    self._not_permitted.add(pid)
 
     def _start_monitor(self, stdin_data) -> None:
         self._thread = threading.Thread(
@@ -473,7 +479,7 @@ class PosixProcess:
                         self._thread.join(0.05)
                         if not self._thread.is_alive() or time.monotonic() >= deadline:
                             break
-                    if self.pids():
+                    if self.pids() - self._not_permitted:
                         raise RuntimeError("Observed harness descendants did not exit")
                 finally:
                     with self._changed:
