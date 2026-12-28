@@ -159,6 +159,7 @@ def test_pause_resume_receipts_retain_local_observations_without_recording_socke
     ag = _agent(tmp_path)
     daemon = MagicMock()
     client = daemon.client.return_value.__enter__.return_value
+    client.pause_harness.return_value = {"ok": True, "parked": True}
     recorded = []
     monkeypatch.setattr(ag, "_daemon_handle", lambda: daemon)
     monkeypatch.setattr(ag.data_logger, "record_event", lambda **event: recorded.append(event))

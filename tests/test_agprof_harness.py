@@ -51,6 +51,11 @@ _BARE_THREAD_ALLOWLIST = {
         "agency/harness/ptrace/_tracer_loop.py",
         "TracerLoop._fork_pty",
     ): (1, "subprocess terminal reader"),
+    # Watches one harness process tree and drains its output on platforms without ptrace.
+    ("agency/harness/posix_process.py", "PosixProcess._start_monitor"): (
+        1,
+        "process tree monitor",
+    ),
     # The pipes of a host command the harness daemon runs: one thread feeds its input, the
     # other drains what a process it left behind still writes.
     ("agency/harness/daemon_exec.py", "run_command"): (1, "subprocess pipe writer"),
@@ -103,12 +108,11 @@ _BARE_POPEN_ALLOWLIST = {
         1,
         "harness daemon child of a CLI mode session",
     ),
-    # Opt-in unsupervised CLI mode (`--ptrace.enabled=false` or `auto` fallback):
-    # launches the CLI directly in its own process group on the caller's terminal
-    # without ptrace/cgroup supervision.
-    ("agency/harness/adapters/pty/cli_mode.py", "_UnsupervisedCliHandle.launch"): (
+    # The harness itself where ptrace is not used (macOS, or `ptrace.enabled=False`):
+    # its process tree is observed, paused and reaped by the handle that launches it.
+    ("agency/harness/posix_process.py", "PosixProcess.launch"): (
         1,
-        "opt-in unsupervised interactive CLI session on the caller's terminal",
+        "harness launch under process-group supervision",
     ),
     # The chroot uid-map supervisor: a short-lived `unshare` helper whose only
     # purpose is to hold a fresh user namespace while root writes the full

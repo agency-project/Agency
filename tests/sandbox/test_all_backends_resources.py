@@ -644,5 +644,5 @@ class TestPauseAndResume:
         from agency.configs.agconfig import ptraceconfig
 
         cfg = ptraceconfig()
-        assert cfg.time_control is True
+        assert cfg.time_control is None  # on for managed runs, off in CLI mode
         assert cfg.time_realtime is False

@@ -424,16 +424,20 @@ def test_darwin_entry_runs_without_an_override_and_leaves_profiling_enabled(monk
     assert seen["agency_profile"] is None
 
 
-def test_agprof_and_memory_detection_tolerate_non_linux_and_missing_proc(monkeypatch, tmp_path):
+def test_environment_profiling_is_skipped_on_an_unsupported_platform(monkeypatch, tmp_path):
     from agency.observability.profiler import agprof
-    from agency.utils import agutil
 
-    monkeypatch.setattr(agprof.sys, "platform", "darwin")
+    monkeypatch.setattr(agprof.sys, "platform", "freebsd14")
     monkeypatch.setenv("AGENCY_PROFILE", "1")
     monkeypatch.delenv("AGENCY_PROFILE_SCOPE", raising=False)
     with agprof.workload(out_dir=tmp_path / "prof") as prof:
         assert prof is None
 
+
+def test_memory_detection_tolerates_missing_proc(monkeypatch):
+    from agency.utils import agutil
+
+    monkeypatch.setattr(agutil.sys, "platform", "linux")
     orig_open = open
 
     def fake_open(path, *args, **kwargs):

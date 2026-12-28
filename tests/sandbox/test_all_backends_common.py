@@ -299,7 +299,7 @@ def require_enforced(box, sandbox, controller: str) -> None:
         driver = sandbox._backend._cgroup_driver()
         if driver is None or controller not in driver.enforces:
             pytest.fail(f"no cgroup {controller} controller usable for the chroot backend here")
-    elif controller == "cpu" and not backend_class(box.kind)._cfs_supported():
+    elif controller == "cpu" and not sandbox._backend._cfs_supported():
         pytest.fail("kernel cannot enforce a CPU quota here (no cgroup cpu controller)")
 
 

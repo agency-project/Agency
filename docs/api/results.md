@@ -50,7 +50,7 @@ For current agent/tool composition, resolve and inspect the reserved `error` pay
 | `worker.redirect(handle, message)` | Nonempty str required (`TypeError`/`ValueError`). Checks handle owner/request identity (`ValueError` for invalid/wrong-agent handle). Preserved identity allows calls after resolution. Does not wait for the result. |
 | Redirect active | Attempts delivery to that exact request. It cannot redirect the successor by mistake. Native/unsupported harnesses or failed/late delivery fall back to `queue_message(message)` once. |
 | Redirect early/late | If no active accepting target is available, queues a retained message for a later submission. It does not rewrite inputs/context already captured by submitted successors. |
-| `worker.pause()` / `resume()` | Agent-wide state plus best-effort active harness RPC. Applies to subsequent runs as well; not a handle cancellation and not a scheduler capacity release. |
+| `worker.pause()` / `resume()` | Agent-wide state plus an RPC to the active harness; a request the daemon cannot confirm raises. Applies to subsequent runs as well; not a handle cancellation and not a scheduler capacity release. |
 
 Use original handles for controls; reconstructed `agdata` objects are not control handles. Waiting with timeout, cancelling an asyncio waiter and cancelling execution are separate operations. To interrupt execution after a waiting timeout, call `worker.cancel(handle)` while it is still pending, then wait for settlement.
 

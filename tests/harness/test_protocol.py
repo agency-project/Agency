@@ -47,6 +47,7 @@ def test_harness_attempt_request_round_trips_through_json():
         "tool_timeout_s": 1800,
         "syscall_default_to_deny": False,
         "syscall_hooked_names": None,
+        "require_exec_environment": False,
     }
     prompt = PromptPayload(**decoded.pop("prompt"))
     assert HarnessAttemptRequest(prompt=prompt, **decoded) == request

@@ -15,7 +15,7 @@ from agency.agdata import agerror
 from agency.agpolicy import agpolicy
 from agency.agskill import agskill
 from agency.agtool import agtool
-from agency.configs.agconfig import agconfig as agconfig_cls
+from agency.configs.agconfig import agconfig as agconfig_cls, ptraceconfig
 from agency.engine import engine as mod
 from agency.engine.engine import AgentEngine
 from agency.harness.protocol import HarnessAttemptResult, PromptPayload
@@ -232,6 +232,13 @@ def _install_fake_host_server_manager(monkeypatch, results, collected_sequence=N
         def run_harness_attempt(self, request):
             holder["requests"].append(request)
             return remaining_results.pop(0)
+
+        def capabilities(self):
+            return {
+                "syscall_policy": True,
+                "file_access": True,
+                "traced_syscalls": sorted(ptraceconfig().syscalls),
+            }
 
         def close(self):
             self.closed = True
