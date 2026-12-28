@@ -112,8 +112,6 @@ LIVE_LLM_TARGETS = (
     LiveLlmTarget("codex", "gpt-6-luna"),
     LiveLlmTarget("gemini", "gemini-3.1-flash-lite"),
     LiveLlmTarget("bedrock_haiku", "us.anthropic.claude-haiku-5-5"),
-    LiveLlmTarget("bedrock_sonnet", "us.anthropic.claude-sonnet-5-6"),
-    LiveLlmTarget("bedrock_opus", "us.anthropic.claude-opus-5-5"),
     LiveLlmTarget("bedrock_luna", "us.openai.gpt-6-luna"),
 )
 

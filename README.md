@@ -31,9 +31,9 @@ Using the monitoring and control capabilities of Agency, we implemented 5 agent 
 
 Agency can reduce end-to-end LLM costs by **up to half** on your existing coding agent setup, without changing the harness or the model you use. Simply launch your favorite harness wrapped in Agency and enable the cost optimization plugins in the Agency Web UI.
 
-**Currently the techniques are staged in PR #114. Please switch to the PR branch to use them, and feel free to leave feedback!**
+<!-- **Currently the techniques are staged in PR #114. Please switch to the PR branch to use them, and feel free to leave feedback!**-->
 
-Below are the available cost optimization techniques in PR #114. These techniques are implemented within Agency's interposition layer as shown in the figure above. More to come!
+We have implemented the following cost optimizations in Agency. These techniques are implemented within Agency's interposition layer as shown in the figure above. More to come!
 
 | Pass | What it does |
 | --- | --- |

@@ -34,8 +34,6 @@ _PRICES_PER_MTOK: "dict[tuple[str, str], tuple[float, float]]" = {
     ("gemini", "gemini-3.1-flash-lite"): (0.10, 0.40),
     ("codex", "gpt-6-luna"): (1.25, 10.00),
     ("bedrock", "us.anthropic.claude-haiku-5-5"): (0.80, 4.00),
-    ("bedrock", "us.anthropic.claude-sonnet-5-6"): (2.00, 10.00),
-    ("bedrock", "us.anthropic.claude-opus-5-5"): (4.00, 20.00),
     ("bedrock", "us.openai.gpt-6-luna"): (1.25, 10.00),
     ("", ""): (1.00, 3.00),
 }

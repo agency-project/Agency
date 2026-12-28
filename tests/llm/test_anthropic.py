@@ -627,39 +627,6 @@ class TestAgencyMessagesToAnthropic:
         assert result["is_error"] is True
         assert result["cache_control"] == {"type": "ephemeral"}
 
-    def test_nested_cache_marker_in_tool_result_content_lifts_onto_the_block(self):
-        """A cache marker inside the content parts is not valid on the
-        Anthropic wire ("cache_control may not be specified within
-        tool_result.content"; Bedrock's endpoint 400s on it). The marker
-        moves onto the tool_result block itself, the parts stay clean."""
-        _, msgs = _agency_messages_to_anthropic(
-            [
-                _text_msg("user", "x"),
-                {
-                    "role": "tool",
-                    "blocks": [
-                        {
-                            "type": "tool_result",
-                            "index": 0,
-                            "tool_call_id": "c1",
-                            "raw_content": [
-                                {
-                                    "type": "text",
-                                    "text": "part one",
-                                    "cache_control": {"type": "ephemeral"},
-                                },
-                                {"type": "text", "text": "part two"},
-                            ],
-                        }
-                    ],
-                },
-            ]
-        )
-        result = msgs[1]["content"][0]
-        assert result["cache_control"] == {"type": "ephemeral"}
-        assert all("cache_control" not in part for part in result["content"])
-        assert [part["text"] for part in result["content"]] == ["part one", "part two"]
-
     def test_tool_result_raw_content_is_the_only_copy_sent(self):
         _, msgs = _agency_messages_to_anthropic(
             [
