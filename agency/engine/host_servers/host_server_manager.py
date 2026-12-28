@@ -113,7 +113,8 @@ class HostServerManager:
                 host_path = new_uds_path("host")
             else:
                 # The daemon can outlive the manager, and a shared sandbox can host multiple agents.
-                engine_digest = hashlib.sha256(str(agent.agname).encode()).hexdigest()[:16]
+                # Eight digits keep the socket path within macOS's limit for 10-digit user ids.
+                engine_digest = hashlib.sha256(str(agent.agname).encode()).hexdigest()[:8]
                 host_path = gateway_directory / f"host-{engine_digest}.sock"
         on_host = getattr(getattr(sandbox, "_backend", None), "HOST_PATHS_ARE_SANDBOX_PATHS", False)
         self._host_uds_path = validate_uds_path(

@@ -29,6 +29,21 @@ from agency.llm.usage_tracker import LlmUsageTracker
 from agency.observability.profiler import agprof
 
 
+def test_daemon_sockets_fit_the_macos_limit_for_the_longest_user_id(monkeypatch):
+    from pathlib import Path
+
+    from agency.engine.harness_daemon_launcher import _sandbox_socket_path
+    from agency.utils import agutil
+
+    monkeypatch.setattr(agutil, "UDS_SUN_PATH_MAX", 104)
+    # macOS resolves /tmp to /private/tmp; managed accounts have user ids of up to 10 digits.
+    gateway = Path("/private/tmp/agency-4294967294", agutil.agency_run_dir_name(), "gw")
+    manager, _agent, _skill = _make_manager(
+        Path("/unused"), gateway_directory=gateway / "agent-abcdefgh"
+    )
+    agutil.validate_uds_path(_sandbox_socket_path(manager._host_uds_path))
+
+
 def _make_manager(
     tmp_path, policy=None, is_cancelled=None, harness="claude_code", *, gateway_directory=None
 ):
