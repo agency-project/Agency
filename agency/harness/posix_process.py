@@ -465,31 +465,30 @@ class PosixProcess:
 
     def close(self) -> None:
         with self._close_lock:
-            if self._closed:
-                return
-            try:
-                deadline = time.monotonic() + 2
-                while True:
-                    self.kill()
-                    self._thread.join(0.05)
-                    if not self._thread.is_alive() or time.monotonic() >= deadline:
-                        break
-                if self.pids():
-                    raise RuntimeError("Observed harness descendants did not exit")
-            finally:
-                with self._changed:
-                    self._closed = True
-                    self._changed.notify_all()
-                self._thread.join(1)
-                if self._events is not None:
-                    self._events.close()
-                if self._master is not None:
-                    os.close(self._master)
-                    self._master = None
-                if self._terminal is not None:
-                    self._terminal.restore()
-                if self._proc.returncode is None:
-                    self._proc.wait(timeout=2)
+            if not self._closed:
+                try:
+                    deadline = time.monotonic() + 2
+                    while True:
+                        self.kill()
+                        self._thread.join(0.05)
+                        if not self._thread.is_alive() or time.monotonic() >= deadline:
+                            break
+                    if self.pids():
+                        raise RuntimeError("Observed harness descendants did not exit")
+                finally:
+                    with self._changed:
+                        self._closed = True
+                        self._changed.notify_all()
+                    self._thread.join(1)
+                    if self._events is not None:
+                        self._events.close()
+                    if self._master is not None:
+                        os.close(self._master)
+                        self._master = None
+                    if self._terminal is not None:
+                        self._terminal.restore()
+                    if self._proc.returncode is None:
+                        self._proc.wait(timeout=2)
 
 
 def _resize(fd: int, columns: int, rows: int) -> None:

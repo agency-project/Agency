@@ -925,6 +925,7 @@ def test_a_daemon_on_the_host_gets_no_token(monkeypatch, tmp_path):
         HOST_PATHS_ARE_SANDBOX_PATHS=True,
         workspace_path=str(tmp_path),
         detached_exit_code=lambda: None,
+        detached_pid=lambda: None,
     )
     with tempfile.TemporaryDirectory(prefix="agency-test-host-", dir="/tmp") as socket_dir:
         handle = _launch(sandbox, Path(socket_dir))

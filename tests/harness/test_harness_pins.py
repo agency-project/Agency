@@ -267,7 +267,9 @@ def test_install_harnesses_includes_all_pinned_harnesses_on_arm64_and_darwin(
         m.setattr(
             install,
             "install_harness",
-            lambda name, home=None, force=False, target=None: installed.append(name) or (tmp_path / name),
+            lambda name, home=None, force=False, target=None: (
+                installed.append(name) or (tmp_path / name)
+            ),
         )
         result = install.install_harnesses(home=tmp_path)
     assert sorted(result) == HARNESSES
