@@ -706,7 +706,10 @@ def test_exec_callback_is_success_only_kernel_named_and_replay_safe(monkeypatch)
     monkeypatch.setattr(
         _tracer_loop.pt,
         "get_regs",
-        lambda _pid: SimpleNamespace(orig_rax=_tracer_loop.pt.SYSCALL_NUMBERS["execve"]),
+        lambda _pid: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        _tracer_loop.pt, "syscall_number", lambda _regs: _tracer_loop.pt.SYSCALL_NUMBERS["execve"]
     )
     requested_path = ["/tmp/credential-parent/old-image"]
     attacker_argv0 = "AGPROF_TOKEN_attacker-controlled-argv-zero"
@@ -1164,7 +1167,7 @@ def test_launch_resolves_openat_path(target_file):
             events.append(event)
             return True
 
-    cfg = agconfig(ptraceconfig(syscalls=("execve", "execveat", "openat", "open")))
+    cfg = agconfig(ptraceconfig(syscalls=("execve", "execveat", "openat")))
     px = agProxyPtrace(cfg)
     handle = px.launch(["/bin/cat", target_file], {}, cwd="/tmp", policy=RecordingPolicy())
     stdout, stderr, rc = handle.wait(timeout=10)
@@ -1233,7 +1236,7 @@ def test_admitted_syscall_reports_completion_with_return_value_and_call_id(targe
         def check_completion(self, ag, call_id, return_value):
             completions.append((call_id, return_value))
 
-    cfg = agconfig(ptraceconfig(syscalls=("execve", "execveat", "openat", "open")))
+    cfg = agconfig(ptraceconfig(syscalls=("execve", "execveat", "openat")))
     px = agProxyPtrace(cfg)
     handle = px.launch(["/bin/cat", target_file], {}, cwd="/tmp", policy=CompletionPolicy())
     stdout, stderr, rc = handle.wait(timeout=10)
@@ -1263,7 +1266,7 @@ def test_denied_syscall_reports_no_completion(target_file):
 
     from agency.configs.agconfig import agconfig, ptraceconfig
 
-    cfg = agconfig(ptraceconfig(syscalls=("execve", "execveat", "openat", "open")))
+    cfg = agconfig(ptraceconfig(syscalls=("execve", "execveat", "openat")))
     policy = DenyAndRecordPolicy()
     px = agProxyPtrace(cfg)
     handle = px.launch(["/bin/cat", target_file], {}, cwd="/tmp", policy=policy)
@@ -1285,7 +1288,7 @@ def test_deny_openat_blocks_file_read(target_file):
 
     from agency.configs.agconfig import agconfig, ptraceconfig
 
-    cfg = agconfig(ptraceconfig(syscalls=("execve", "execveat", "openat", "open")))
+    cfg = agconfig(ptraceconfig(syscalls=("execve", "execveat", "openat")))
     px = agProxyPtrace(cfg)
     handle = px.launch(["/bin/cat", target_file], {}, cwd="/tmp", policy=DenyTargetPolicy())
     stdout, stderr, rc = handle.wait(timeout=10)

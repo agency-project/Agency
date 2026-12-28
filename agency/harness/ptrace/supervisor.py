@@ -13,19 +13,20 @@ harness's own hook system (Claude Code's `PreToolUse`, opencode's
 `tool.execute.before`, ...), which only fires for calls the harness's own
 tool-dispatch code chooses to report.
 
-x86_64 Linux only (see ptrace/_ctypes_defs.py's
-`_arch_guard()`) -- `seccomp`+`PTRACE_EVENT_SECCOMP` has no macOS/BSD
-equivalent.
+Linux x86-64 and arm64 (see ptrace/_ctypes_defs.py). The Linux seccomp
+stop is required for syscall mediation.
 """
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import importlib.util
 import logging
 import os
 import platform
 import re
+import signal
 import threading
 import time
 from contextlib import suppress
@@ -73,7 +74,7 @@ def _host_supports_ptrace_prereqs() -> bool:
 
     return (
         sys.platform.startswith("linux")
-        and platform.machine() in ("x86_64", "AMD64")
+        and platform.machine().lower() in ("x86_64", "amd64", "arm64", "aarch64")
         and importlib.util.find_spec("pyseccomp") is not None
     )
 
@@ -101,38 +102,44 @@ def _probe_ptrace_available() -> bool:
         return False
     try:
         from . import _ctypes_defs as pt
-    except Exception:
-        return False
-    try:
+        from ._seccomp_filter import install_trace_filter
+
         pid = os.fork()
-    except OSError:
+    except (OSError, ImportError, RuntimeError, AttributeError):
         return False
     if pid == 0:
         try:
-            import signal
-
             pt.ptrace(pt.PTRACE_TRACEME, 0, 0, 0)
-            # PTRACE_TRACEME alone does not generate a stop the parent can
-            # observe -- a stop only occurs on the next signal delivery or
-            # exec (see TracerLoop._child_exec's identical use of this to
-            # synchronize with the parent before installing a seccomp
-            # filter). Raise SIGSTOP on ourselves to produce one.
             os.kill(os.getpid(), signal.SIGSTOP)
-        except Exception:
+            install_trace_filter(("getpid",))
+            pt.libc.syscall(ctypes.c_long(pt.SYSCALL_NUMBERS["getpid"]))
+        except BaseException:
             os._exit(1)
         os._exit(0)
+    reaped = False
     try:
         _, status = os.waitpid(pid, 0)
+        if not os.WIFSTOPPED(status):
+            reaped = True
+            return False
+        pt.ptrace(pt.PTRACE_SETOPTIONS, pid, 0, pt.PTRACE_O_TRACESECCOMP)
+        pt.ptrace(pt.PTRACE_CONT, pid, 0, 0)
+        _, status = os.waitpid(pid, 0)
+        if not os.WIFSTOPPED(status) or status >> 16 != pt.PTRACE_EVENT_SECCOMP:
+            reaped = not os.WIFSTOPPED(status)
+            return False
+        pt.get_regs(pid)
+        pt.ptrace(pt.PTRACE_CONT, pid, 0, 0)
+        _, status = os.waitpid(pid, 0)
+        reaped = os.WIFEXITED(status) or os.WIFSIGNALED(status)
+        return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
     except OSError:
         return False
-    if not os.WIFSTOPPED(status):
-        return False
-    try:
-        pt.ptrace(pt.PTRACE_CONT, pid, 0, 0)
-        os.waitpid(pid, 0)
-    except Exception:  # noqa: S110 - availability-probe cleanup is best-effort
-        pass
-    return True
+    finally:
+        if not reaped:
+            with suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
 
 
 @dataclass
@@ -649,9 +656,14 @@ class agProxyPtrace:
         original_syscalls = tuple(syscalls)
         track_access = self._agconfig is not None and self._agconfig.ptrace.file_access
         if track_access:
+            from ._ctypes_defs import SYSCALL_NUMBERS
             from .file_access import ACCESS_SYSCALLS, access_result
 
-            syscalls = tuple(dict.fromkeys((*syscalls, *ACCESS_SYSCALLS)))
+            syscalls = tuple(
+                dict.fromkeys(
+                    (*syscalls, *(name for name in ACCESS_SYSCALLS if name in SYSCALL_NUMBERS))
+                )
+            )
         connection_outcome_reporter = getattr(policy, "record_connection_outcome", None)
         if connection_outcome_reporter is not None:
             # Observed only: the program's own check of a connection's result.

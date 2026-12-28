@@ -1,10 +1,4 @@
-"""Raw ctypes bindings for ptrace(2) on Linux/x86_64.
-
-x86_64-only for v1 -- `user_regs_struct`'s field layout and the syscall
-numbers in `SYSCALL_NUMBERS` are both architecture-specific. ARM64 (or other
-architectures) would need a parallel struct/table here; `_arch_guard()`
-raises a clear error rather than silently reading garbage registers on an
-unsupported architecture.
+"""Raw Linux ptrace bindings and register access for x86-64 and arm64.
 
 Every raw ptrace() call site sets `restype`/`argtypes` explicitly -- ctypes
 defaults an unconfigured foreign function's return type to `c_int` (32-bit),
@@ -24,17 +18,16 @@ import mmap
 import platform
 import socket
 import struct
+import sys
 
 
-def _arch_guard() -> None:
-    if platform.machine() not in ("x86_64", "AMD64"):
-        raise RuntimeError(
-            f"agproxy_ptrace only supports x86_64 in this version "
-            f"(running on {platform.machine()!r})"
-        )
+_MACHINE = platform.machine().lower()
+_ARM64 = _MACHINE in ("aarch64", "arm64")
+if sys.platform != "linux" or not (_ARM64 or _MACHINE in ("x86_64", "amd64")):
+    raise RuntimeError(
+        f"ptrace supervision requires Linux x86-64 or arm64 ({sys.platform} {_MACHINE})"
+    )
 
-
-_arch_guard()
 
 libc = ctypes.CDLL(None, use_errno=True)
 
@@ -50,7 +43,7 @@ def _configure_libc() -> None:
 
 _configure_libc()
 
-SYS_TGKILL = 234  # x86_64; this module is guarded to x86_64 above
+SYS_TGKILL = 131 if _ARM64 else 234
 
 
 def tgkill(tgid: int, tid: int, sig: int) -> None:
@@ -77,6 +70,10 @@ PTRACE_GETSIGMASK = 0x420A
 PTRACE_SETSIGMASK = 0x420B
 PTRACE_GETREGS = 12
 PTRACE_SETREGS = 13
+PTRACE_GETREGSET = 0x4204
+PTRACE_SETREGSET = 0x4205
+NT_PRSTATUS = 1
+NT_ARM_SYSTEM_CALL = 0x404
 PTRACE_SETOPTIONS = 0x4200
 PTRACE_GETEVENTMSG = 0x4201
 PTRACE_DETACH = 17
@@ -123,6 +120,7 @@ ALL_TRACE_OPTIONS = (
 # /usr/include/x86_64-linux-gnu/asm/unistd_64.h or the kernel's syscall table.
 SYSCALL_NUMBERS: dict[str, int] = {
     "read": 0,
+    "getpid": 39,
     "pread64": 17,
     "readv": 19,
     "mmap": 9,
@@ -158,6 +156,46 @@ SYSCALL_NUMBERS: dict[str, int] = {
     "clock_nanosleep": 230,
     "timerfd_settime": 286,
 }
+if _ARM64:
+    # AArch64 uses asm-generic/unistd.h. Legacy x86 calls such as open and
+    # time have no arm64 system call and must never be translated by name.
+    SYSCALL_NUMBERS = {
+        "read": 63,
+        "getpid": 172,
+        "pread64": 67,
+        "readv": 65,
+        "mmap": 222,
+        "munmap": 215,
+        "execve": 221,
+        "execveat": 281,
+        "openat": 56,
+        "connect": 203,
+        "bind": 200,
+        "sendto": 206,
+        "getsockopt": 209,
+        "unlinkat": 35,
+        "renameat": 38,
+        "renameat2": 276,
+        "ppoll": 73,
+        "nanosleep": 101,
+        "setitimer": 103,
+        "gettimeofday": 169,
+        "futex": 98,
+        "capget": 90,
+        "capset": 91,
+        "mount": 40,
+        "prctl": 167,
+        "unshare": 97,
+        "sched_setaffinity": 122,
+        "setrlimit": 164,
+        "prlimit64": 261,
+        "restart_syscall": 128,
+        "timer_settime": 110,
+        "clock_gettime": 113,
+        "clock_nanosleep": 115,
+        "timerfd_settime": 86,
+    }
+SYSCALL_INSTRUCTION = b"\x01\x00\x00\xd4" if _ARM64 else b"\x0f\x05"
 SYSCALL_NAMES_BY_NUMBER: dict[int, str] = {v: k for k, v in SYSCALL_NUMBERS.items()}
 
 
@@ -224,14 +262,148 @@ def os_strerror(errno: int) -> str:
     return os.strerror(errno)
 
 
-def get_regs(pid: int) -> UserRegsStruct:
+class _Arm64Regs(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_uint64 * 31),
+        ("sp", ctypes.c_uint64),
+        ("pc", ctypes.c_uint64),
+        ("pstate", ctypes.c_uint64),
+    ]
+
+
+Registers = UserRegsStruct | _Arm64Regs
+_X86_ARGUMENTS = ("rdi", "rsi", "rdx", "r10", "r8", "r9")
+
+
+def _regset(request, pid, note, value) -> None:
+    iovec = _IoVec(ctypes.addressof(value), ctypes.sizeof(value))
+    ptrace(request, pid, note, ctypes.addressof(iovec))
+    if iovec.iov_len != ctypes.sizeof(value):
+        raise RuntimeError(f"Unexpected ptrace register set size for pid {pid}: {iovec.iov_len}")
+
+
+def get_regs(pid: int) -> Registers:
+    if _ARM64:
+        regs = _Arm64Regs()
+        number = ctypes.c_int()
+        _regset(PTRACE_GETREGSET, pid, NT_PRSTATUS, regs)
+        _regset(PTRACE_GETREGSET, pid, NT_ARM_SYSTEM_CALL, number)
+        regs.syscall_number = number.value
+        regs.syscall_changed = False
+        return regs
     regs = UserRegsStruct()
     ptrace(PTRACE_GETREGS, pid, 0, ctypes.addressof(regs))
     return regs
 
 
-def set_regs(pid: int, regs: UserRegsStruct) -> None:
-    ptrace(PTRACE_SETREGS, pid, 0, ctypes.addressof(regs))
+def set_regs(pid: int, regs: Registers) -> None:
+    if _ARM64:
+        _regset(PTRACE_SETREGSET, pid, NT_PRSTATUS, regs)
+        if regs.syscall_changed:
+            _regset(PTRACE_SETREGSET, pid, NT_ARM_SYSTEM_CALL, ctypes.c_int(regs.syscall_number))
+            regs.syscall_changed = False
+    else:
+        ptrace(PTRACE_SETREGS, pid, 0, ctypes.addressof(regs))
+
+
+def arg(regs: Registers, index: int) -> int:
+    return regs.x[index] if _ARM64 else getattr(regs, _X86_ARGUMENTS[index])
+
+
+def set_arg(regs: Registers, index: int, value: int) -> None:
+    if _ARM64:
+        regs.x[index] = value
+    else:
+        setattr(regs, _X86_ARGUMENTS[index], value)
+
+
+def syscall_number(regs: Registers) -> int:
+    return regs.syscall_number if _ARM64 else ctypes.c_int64(regs.orig_rax).value
+
+
+def set_syscall_number(regs: Registers, number: int) -> None:
+    if _ARM64:
+        regs.syscall_number = number
+        regs.syscall_changed = True
+    else:
+        regs.orig_rax = number
+
+
+def syscall_result(regs: Registers) -> int:
+    return ctypes.c_int64(regs.x[0] if _ARM64 else regs.rax).value
+
+
+def set_syscall_result(regs: Registers, value: int) -> None:
+    if _ARM64:
+        regs.x[0] = value
+    else:
+        regs.rax = value
+
+
+def instruction_pointer(regs: Registers) -> int:
+    return regs.pc if _ARM64 else regs.rip
+
+
+def set_instruction_pointer(regs: Registers, value: int) -> None:
+    if _ARM64:
+        regs.pc = value
+    else:
+        regs.rip = value
+
+
+def stack_pointer(regs: Registers) -> int:
+    return regs.sp if _ARM64 else regs.rsp
+
+
+def set_stack_pointer(regs: Registers, value: int) -> None:
+    if _ARM64:
+        regs.sp = value
+    else:
+        regs.rsp = value
+
+
+def prepare_injected_syscall(regs: Registers, number: int) -> None:
+    if _ARM64:
+        regs.x[8] = number
+    else:
+        regs.rax = number
+    set_syscall_number(regs, -1)
+
+
+def finish_syscall(pid: int, regs: Registers, result: int) -> None:
+    set_syscall_number(regs, -1)
+    if not _ARM64:
+        # Preserve the two register writes used by the x86-64 tracer.
+        set_regs(pid, regs)
+        regs = get_regs(pid)
+    set_syscall_result(regs, result)
+    set_regs(pid, regs)
+
+
+def syscall_patch_address(regs: Registers) -> int:
+    pc = instruction_pointer(regs)
+    if not _ARM64:
+        return pc
+    # At a signal-delivery stop arm64 may have rewound the PC to a syscall
+    # that it will restart. Moving the PC tells the kernel that the tracer
+    # supplied a different continuation. Keep the replacement on the same page.
+    size = len(SYSCALL_INSTRUCTION)
+    return pc - size if (pc + size) % mmap.PAGESIZE == 0 else pc + size
+
+
+def restore_injected_registers(pid: int, regs: Registers) -> None:
+    number = syscall_number(regs)
+    result = syscall_result(regs)
+    if number >= 0 and result in (-512, -513, -514, -516):
+        if _ARM64:
+            # The interrupted syscall's original x0 is kernel-private and a
+            # nested syscall overwrites it. Let userspace retry with its own args.
+            set_syscall_result(regs, -4)
+        else:
+            regs.rax = SYSCALL_NUMBERS["restart_syscall"] if result == -516 else number
+            regs.rip -= len(SYSCALL_INSTRUCTION)
+    set_syscall_number(regs, -1)
+    set_regs(pid, regs)
 
 
 def get_eventmsg(pid: int) -> int:

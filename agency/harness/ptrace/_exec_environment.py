@@ -71,7 +71,7 @@ def apply_environment_overrides(pid: int, overrides: "dict[str, str]") -> None:
     if not overrides:
         return
     registers = pt.get_regs(pid)
-    old_stack_pointer = registers.rsp
+    old_stack_pointer = pt.stack_pointer(registers)
     argument_count = _read_words(pid, old_stack_pointer, 1)[0]
     if argument_count > _MAX_ENVIRONMENT_ENTRIES:
         raise ValueError("implausible argument count on the initial stack")
@@ -94,7 +94,7 @@ def apply_environment_overrides(pid: int, overrides: "dict[str, str]") -> None:
         overrides,
     )
     pt.write_bytes(pid, new_stack_pointer, image)
-    registers.rsp = new_stack_pointer
+    pt.set_stack_pointer(registers, new_stack_pointer)
     pt.set_regs(pid, registers)
 
 

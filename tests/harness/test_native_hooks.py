@@ -131,3 +131,19 @@ def test_ptrace_probe_rejects_non_linux_and_missing_pyseccomp(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(supervisor.importlib.util, "find_spec", lambda _name: None)
     assert supervisor._probe_ptrace_available() is False
+
+
+@pytest.mark.usefixtures("ptrace_required")
+def test_requested_syscalls_are_validated_against_the_native_filter():
+    cfg = agconfig(ptraceconfig(syscalls=("agency_nonexistent_syscall",)))
+    with pytest.raises(ValueError, match="unavailable on this Linux architecture"):
+        validate_supervision(cfg, supervision_capabilities(cfg))
+
+
+@pytest.mark.usefixtures("ptrace_required")
+def test_clock_syscall_policy_cannot_be_shadowed_by_virtualization():
+    cfg = agconfig(ptraceconfig(syscalls=("clock_gettime",), time_control=True))
+    with pytest.raises(NotImplementedError, match="conflicts.*clock_gettime"):
+        validate_supervision(cfg, supervision_capabilities(cfg))
+    cfg = agconfig(ptraceconfig(syscalls=("clock_gettime",), time_control=False))
+    validate_supervision(cfg, supervision_capabilities(cfg))

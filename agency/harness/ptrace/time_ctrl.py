@@ -10,7 +10,6 @@ a region below the task's stack pointer, which other tasks or live data may occu
 
 from __future__ import annotations
 
-import ctypes
 import errno
 import os
 import re
@@ -19,7 +18,6 @@ import time
 from typing import Callable
 
 from . import _ctypes_defs as pt
-from ._syscall_injection import NO_SYSCALL as _NO_SYSCALL
 from ._syscall_injection import run_syscall_in_task
 
 _SYSCALL = pt.SYSCALL_NUMBERS
@@ -34,13 +32,15 @@ _REALTIME_CLOCKS = frozenset({0, 5})
 _NS_PER_SECOND = 10**9
 # Absolute-deadline waits: syscall -> (register holding the user pointer, struct size, timespec offset).
 _ABSOLUTE_DEADLINE = {
-    _SYSCALL["clock_nanosleep"]: ("rdx", 16, 0),
-    _SYSCALL["futex"]: ("r10", 16, 0),
-    _SYSCALL["timerfd_settime"]: ("rdx", 32, 16),
+    _SYSCALL["clock_nanosleep"]: (2, 16, 0),
+    _SYSCALL["futex"]: (3, 16, 0),
+    _SYSCALL["timerfd_settime"]: (2, 32, 16),
 }
 # Timed waits the kernel restarts on its own after a stop, against a stale real-time deadline.
 _RESTARTED_TIMED_WAITS = frozenset(
-    _SYSCALL[name] for name in ("poll", "nanosleep", "futex", "restart_syscall", "clock_nanosleep")
+    _SYSCALL[name]
+    for name in ("poll", "ppoll", "nanosleep", "futex", "restart_syscall", "clock_nanosleep")
+    if name in _SYSCALL
 )
 
 
@@ -162,7 +162,7 @@ class TimeController:
         return address
 
     def _hide_vdso(self, pid: int) -> None:
-        address = pt.get_regs(pid).rsp
+        address = pt.stack_pointer(pt.get_regs(pid))
         argument_count = struct.unpack("<Q", pt.read_bytes(pid, address, 8))[0]
         address += 8 * (argument_count + 2)  # skip argc, argv[] and its NULL
         while struct.unpack("<Q", pt.read_bytes(pid, address, 8))[0]:
@@ -177,38 +177,42 @@ class TimeController:
                 return
             address += 16
 
-    def on_trap(self, pid: int, regs: "pt.UserRegsStruct") -> None:
+    def on_trap(self, pid: int, regs: "pt.Registers") -> None:
         """Answer a trapped clock read, or move an absolute deadline from virtual to real time."""
-        syscall = regs.orig_rax
+        syscall = pt.syscall_number(regs)
         return_value = None
-        if syscall == _SYSCALL["clock_gettime"] and regs.rdi in self._virtual_clocks:
-            virtual_ns = time.clock_gettime_ns(regs.rdi) - self.paused_ns
-            pt.write_bytes(pid, regs.rsi, struct.pack("<qq", *divmod(virtual_ns, _NS_PER_SECOND)))
+        if syscall == _SYSCALL["clock_gettime"] and pt.arg(regs, 0) in self._virtual_clocks:
+            virtual_ns = time.clock_gettime_ns(pt.arg(regs, 0)) - self.paused_ns
+            pt.write_bytes(
+                pid, pt.arg(regs, 1), struct.pack("<qq", *divmod(virtual_ns, _NS_PER_SECOND))
+            )
             return_value = 0
         elif syscall == _SYSCALL["gettimeofday"]:
             virtual_ns = time.time_ns() - self.paused_ns
-            if regs.rdi:
+            if pt.arg(regs, 0):
                 seconds, nanoseconds = divmod(virtual_ns, _NS_PER_SECOND)
-                pt.write_bytes(pid, regs.rdi, struct.pack("<qq", seconds, nanoseconds // 1000))
+                pt.write_bytes(
+                    pid, pt.arg(regs, 0), struct.pack("<qq", seconds, nanoseconds // 1000)
+                )
             return_value = 0
-        elif syscall == _SYSCALL["time"]:
+        elif syscall == _SYSCALL.get("time"):
             return_value = (time.time_ns() - self.paused_ns) // _NS_PER_SECOND
-            if regs.rdi:
-                pt.write_bytes(pid, regs.rdi, struct.pack("<q", return_value))
+            if pt.arg(regs, 0):
+                pt.write_bytes(pid, pt.arg(regs, 0), struct.pack("<q", return_value))
         elif syscall in _ABSOLUTE_DEADLINE and self.paused_ns:
             if syscall == _SYSCALL["clock_nanosleep"]:
-                clock = regs.rdi
+                clock = pt.arg(regs, 0)
             elif syscall == _SYSCALL["futex"]:
-                clock = 0 if regs.rsi & 256 else 1  # FUTEX_CLOCK_REALTIME
+                clock = 0 if pt.arg(regs, 1) & 256 else 1  # FUTEX_CLOCK_REALTIME
             else:
                 try:
-                    with open(f"/proc/{pid}/fdinfo/{regs.rdi}", encoding="utf-8") as fdinfo:
+                    with open(f"/proc/{pid}/fdinfo/{pt.arg(regs, 0)}", encoding="utf-8") as fdinfo:
                         clock = int(re.search(r"clockid:\s*(\d+)", fdinfo.read())[1])
                 except (OSError, TypeError):
                     return  # bad descriptor: let the kernel fail the call itself
             if clock in self._virtual_clocks:
-                pointer_register, size, deadline_offset = _ABSOLUTE_DEADLINE[syscall]
-                user_struct = bytearray(pt.read_bytes(pid, getattr(regs, pointer_register), size))
+                pointer_arg, size, deadline_offset = _ABSOLUTE_DEADLINE[syscall]
+                user_struct = bytearray(pt.read_bytes(pid, pt.arg(regs, pointer_arg), size))
                 seconds, nanoseconds = struct.unpack_from("<qq", user_struct, deadline_offset)
                 real_ns = seconds * _NS_PER_SECOND + nanoseconds + self.paused_ns
                 struct.pack_into(
@@ -218,37 +222,41 @@ class TimeController:
                 if scratch_address is None:
                     return  # no scratch memory: the wait keeps its virtual deadline
                 pt.write_bytes(pid, scratch_address, bytes(user_struct))
-                setattr(regs, pointer_register, scratch_address)
+                pt.set_arg(regs, pointer_arg, scratch_address)
                 pt.set_regs(pid, regs)
         if return_value is not None:
-            regs.orig_rax, regs.rax = _NO_SYSCALL, return_value
-            pt.set_regs(pid, regs)
+            pt.finish_syscall(pid, regs, return_value)
 
     def freeze(self, injectable_pids: "list[int]") -> None:
         """Stop the clock. Call with every task parked; *injectable_pids* are those parked outside a syscall."""
-        injection_pid_by_tgid: "dict[int, int]" = {}
+        injection_pids_by_tgid: dict[int, list[int]] = {}
         unmapped_pid_by_tgid: "dict[int, int]" = {}
         for pid in injectable_pids:
             regs = pt.get_regs(pid)
-            restart_code = -ctypes.c_longlong(regs.rax).value
-            if regs.orig_rax in _RESTARTED_TIMED_WAITS and restart_code in (516, 514):
+            restart_code = -pt.syscall_result(regs)
+            if pt.syscall_number(regs) in _RESTARTED_TIMED_WAITS and restart_code in (516, 514):
                 # The kernel would restart this wait against a stale deadline; EINTR makes the program retry.
-                regs.rax, regs.orig_rax = (-4) & _NO_SYSCALL, _NO_SYSCALL
-                pt.set_regs(pid, regs)
+                pt.finish_syscall(pid, regs, -errno.EINTR)
             with open(f"/proc/{pid}/status", encoding="utf-8") as status_file:
                 tgid = next(
                     int(line.split()[1]) for line in status_file if line.startswith("Tgid:")
                 )
             if pid in self._scratch_mapping_of_task:
-                injection_pid_by_tgid.setdefault(tgid, pid)
+                injection_pids_by_tgid.setdefault(tgid, []).append(pid)
             else:
                 unmapped_pid_by_tgid.setdefault(tgid, pid)
         for tgid, pid in unmapped_pid_by_tgid.items():
-            if tgid not in injection_pid_by_tgid:
+            if tgid not in injection_pids_by_tgid:
                 self._scratch_slot(pid, "freeze_timers")  # reports why its timers are not frozen
 
         self._disarmed_timers = []
-        for tgid, pid in injection_pid_by_tgid.items():
+        for tgid, candidates in injection_pids_by_tgid.items():
+            pid = self._timer_injection_task(tgid, candidates)
+            if pid is None:
+                self._report_skipped(
+                    tgid, "freeze_timers", "no parked task could run a timer syscall"
+                )
+                continue
             timers = [(_SYSCALL["setitimer"], 0)]
             try:
                 timers += [
@@ -292,6 +300,18 @@ class TimeController:
                     self._disarmed_timers.append((pid, syscall, selector, interval_ns, value_ns))
         self._frozen_at_ns = time.monotonic_ns()
         self.frozen = True
+
+    def _timer_injection_task(self, tgid: int, candidates: list[int]) -> int | None:
+        # A signal can leave a task at a continuation that the architecture
+        # redirects on the first step. Probe without changing its timers,
+        # then try another thread from the same process if needed.
+        for pid in candidates:
+            try:
+                if self._run_syscall_in_task(pid, _SYSCALL["getpid"], ()) == tgid:
+                    return pid
+            except OSError:
+                continue
+        return None
 
     def thaw(self) -> None:
         """Restart the clock and re-arm the timers. Call before any task resumes."""

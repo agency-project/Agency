@@ -88,6 +88,20 @@ def require_syscall_policy(
 
 def validate_supervision(config, capabilities: dict) -> None:
     if capabilities["syscall_policy"]:
+        from .ptrace._seccomp_filter import clock_syscalls, resolve_trace_syscalls
+
+        resolve_trace_syscalls(config.ptrace.syscalls)
+        reserved = set()
+        if time_control_enabled(config):
+            reserved.update(clock_syscalls(config.ptrace.time_realtime))
+        if config.ptrace.cpu_pinning:
+            reserved.add("sched_setaffinity")
+        if conflicts := reserved.intersection(config.ptrace.syscalls):
+            raise UnsupportedFeatureError(
+                "ptrace.syscalls conflicts with internal clock or CPU controls for "
+                + ", ".join(sorted(conflicts))
+                + ". Disable the conflicting control before adding these syscall hooks."
+            )
         return
     if tuple(config.ptrace.syscalls) != type(config.ptrace)().syscalls:
         raise UnsupportedFeatureError("A custom ptrace.syscalls list requires Linux supervision")

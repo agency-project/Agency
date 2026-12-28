@@ -15,6 +15,26 @@ from __future__ import annotations
 
 import pyseccomp as seccomp
 
+from . import _ctypes_defs as pt
+
+
+def resolve_trace_syscalls(syscalls) -> dict[int, str]:
+    """Reject syscall names with no native ABI number before starting a tracee."""
+    names = {}
+    for name in syscalls:
+        number = seccomp.resolve_syscall(seccomp.Arch.NATIVE, name)
+        if not isinstance(number, int) or number < 0:
+            raise ValueError(f"Syscall {name!r} is unavailable on this Linux architecture")
+        names[number] = name
+    return names
+
+
+def clock_syscalls(time_realtime: bool) -> tuple[str, ...]:
+    names = ("clock_gettime", "clock_nanosleep", "timerfd_settime", "futex")
+    if time_realtime:
+        names += tuple(name for name in ("gettimeofday", "time") if name in pt.SYSCALL_NUMBERS)
+    return names
+
 
 def install_trace_filter(
     syscalls: "list[str] | tuple[str, ...]",
@@ -36,8 +56,9 @@ def install_trace_filter(
     if cpu_pinning:
         filt.add_rule(seccomp.TRACE(0), "sched_setaffinity")
     if time_control:
-        for name in ("clock_gettime", *(("gettimeofday", "time") if time_realtime else ())):
-            filt.add_rule(seccomp.TRACE(0), name)
+        for name in ("clock_gettime", "gettimeofday", "time"):
+            if name in clock_syscalls(time_realtime):
+                filt.add_rule(seccomp.TRACE(0), name)
         absolute_flag = seccomp.Arg(1, seccomp.MASKED_EQ, 1, 1)
         filt.add_rule(seccomp.TRACE(0), "clock_nanosleep", absolute_flag)
         filt.add_rule(seccomp.TRACE(0), "timerfd_settime", absolute_flag)
