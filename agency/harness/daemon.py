@@ -52,6 +52,7 @@ from .daemon_exec import EXEC_TOKEN_HEADER, ExecService, ProtectedUnixSockets
 from .executable import prepare_harness_executable_local
 from .protocol import HarnessAttemptRequest, HarnessAttemptResult
 from .servers import HarnessInteractionServer
+from .supervision import process_launcher
 
 _HARNESS_API_PORT = DEFAULT_HARNESS_API_PORT
 # Lazily populated on first ptrace CPU-affinity / memory-cap use so importing this
@@ -598,6 +599,7 @@ def _run_adapter_attempt(
             harness_base_url=harness_base_url,
             token=attempt_token,
             syscall_policy=syscall_policy,
+            process_launcher=process_launcher(agconfig),
             sandbox=_LocalSandbox() if request.harness == "native" else None,
             has_sandbox_mcp_tools=request.sandbox_mcp_tools_b64 is not None,
             mcp_tool_listing_answered=lambda server_path: tool_listings.answered(

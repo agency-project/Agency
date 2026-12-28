@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from agency.harness.adapters.pty.cli_mode import _UnsupervisedCliHandle
+from agency.harness.posix_process import PosixProcess
 from agency.harness.pins import harness_pins
 from agency.harness.ptrace.supervisor import ptrace_available
 from tests.cli_live.cli_table import COMMAND_OF_HARNESS
@@ -202,7 +202,7 @@ def test_unsupervised_cli_ctrl_z_stops_and_resumes_the_job(tmp_path):
 def test_unsupervised_cli_handle_control_surface(tmp_path):
     import sys
 
-    handle = _UnsupervisedCliHandle.launch(
+    handle = PosixProcess.launch(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         {},
         cwd=str(tmp_path),

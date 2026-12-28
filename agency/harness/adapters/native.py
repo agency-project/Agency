@@ -140,7 +140,6 @@ class NativeAdapter(HarnessAdapter):
         max_turns: "int | None",
     ) -> AttemptResult:
         from .. import agharness
-        from ..ptrace.supervisor import agProxyPtrace
 
         from ...utils.agutil import AGENCY_PACKAGE_CONTAINER_MOUNT, ensure_python_packages_locally
 
@@ -236,18 +235,7 @@ class NativeAdapter(HarnessAdapter):
             for key, value in runtime.agconfig.sandbox.env_vars.items():
                 envp[key] = value
 
-            # Same ptrace-supervised launch every other adapter uses (see
-            # agProxyPtrace.launch()'s docstring) -- gives native the exact
-            # same OS-level pause/resume/kill control as claude_code/codex/
-            # opencode/grok, with no harness-specific control mechanism.
-            px = agProxyPtrace(runtime.agconfig, allow_initial_exec=True)
-            handle = px.launch(
-                argv,
-                envp,
-                cwd="/workspace",
-                policy=runtime.syscall_policy,
-                ag=None,
-            )
+            handle = runtime.launch_process(argv, envp, cwd="/workspace")
             runtime.register_control_handle(handle)
             deadline = time.monotonic() + _DEFAULT_TIMEOUT_S
             last_progress_mtime = None

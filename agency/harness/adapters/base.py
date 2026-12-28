@@ -103,8 +103,7 @@ class AdapterRuntime:
     # Whether the MCP server at a URL path has answered the CLI's tool listing in this
     # attempt. Direct callers with no daemon in front of the CLI never wait on it.
     mcp_tool_listing_answered: "Callable[[str], bool]" = lambda server_path: True
-    # Called with this attempt's launch handle (agProxyPtraceHandle for every
-    # adapter, native included) immediately after it starts, before the
+    # Called with this attempt's process handle immediately after it starts, before the
     # adapter blocks on its own .wait() -- lets the daemon apply pause/
     # resume/kill uniformly, with no harness-specific control mechanism.
     register_control_handle: "Callable[[object], None]" = _discard_control_handle
@@ -117,6 +116,15 @@ class AdapterRuntime:
     # it exits. ``on_job_stop`` is called (from the tracer) when the CLI's
     # process group is stopped from the keyboard.
     on_job_stop: "Callable[[int], None]" = _discard_control_handle
+    process_launcher: Callable | None = None
+
+    def launch_process(self, argv, env, **options):
+        launcher = self.process_launcher
+        if launcher is None:
+            from ..supervision import process_launcher
+
+            launcher = process_launcher(self.agconfig)
+        return launcher(argv, env, policy=self.syscall_policy, ag=None, **options)
 
 
 class HarnessAdapter:
