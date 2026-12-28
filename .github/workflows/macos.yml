@@ -1,0 +1,45 @@
+name: macOS
+
+# Apart from tests.yml so that a shortage of GitHub's Mac machines cannot fail
+# the Linux results, and so the Mac jobs can be rerun alone. The nightly run
+# covers a change whose own run never got a machine.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 9 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  macos-native:
+    name: macos-native (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-26-intel
+    env:
+      AGENCY_TMP_ROOT: /tmp/agency-ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      # cryptography publishes no Intel Mac wheels from 49.0.0 on, so uv
+      # compiles it with the Rust and OpenSSL 3 that the machine comes with.
+      - name: Select OpenSSL 3 for the cryptography build
+        if: matrix.arch == 'x64'
+        run: echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev --python 3.12
+      - name: Check entry points and run native tests
+        run: |
+          uv run python -c 'import agency, platform; print(platform.platform(), platform.machine())'
+          uv run agency --help
+          uv run pytest -rs $(uv run python -c "from tests.ci_shards import MACOS_TEST_FILES; print(' '.join(MACOS_TEST_FILES))")

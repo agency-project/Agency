@@ -37,8 +37,10 @@ uv run pre-commit run --all-files
 Pre-commit can modify files; review the resulting diff. Some tests require
 Linux, container images, or installed harness binaries. Live tests have
 explicit environment opt-ins in their test files; report skips and setup
-limitations. Model smoke tests make paid API calls. CI runs native Apple
-Silicon and Linux arm64 checks alongside the Linux x86-64 suite. For the
+limitations. Model smoke tests make paid API calls. CI runs Linux arm64
+checks alongside the Linux x86-64 suite, and native Apple Silicon and Intel
+Mac checks in [their own workflow](.github/workflows/macos.yml). GitHub
+cancels a Mac job when it has no machine free; rerun that job. For the
 Docker Desktop workflow, provision a local Mac and follow
 [the macOS quickstart](docs/getting-started.md#running-on-macos).
 
