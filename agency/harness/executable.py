@@ -20,7 +20,14 @@ import subprocess
 from pathlib import Path
 
 from .adapters.base import HarnessAdapter
-from .pins import HarnessNotInstalled, harness_home, harness_pins, managed_binary, reports_version
+from .pins import (
+    HarnessNotInstalled,
+    harness_home,
+    harness_pins,
+    host_target,
+    managed_binary,
+    reports_version,
+)
 
 
 HARNESS_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -37,7 +44,7 @@ _VERSION_NOTES: "dict[str, tuple]" = {}
 _VERSION_PROBE_ENV = {"KIMI_CODE_NO_AUTO_UPDATE": "1"}
 
 
-def external_binary(harness, config) -> str | None:
+def external_binary(harness, config, *, target: tuple[str, str] | None = None) -> str | None:
     """The harness CLI to run, always as an absolute path: the explicit
     ``harness_adapter.binary_path`` if set, else the pinned version in Agency's
     own install directory (harness/pins.py). Nothing is looked up on PATH and
@@ -52,11 +59,13 @@ def external_binary(harness, config) -> str | None:
                 "Agency never looks harness CLIs up on PATH"
             )
         return configured
-    managed = managed_binary(harness)
+    resolved = target or host_target()
+    managed = managed_binary(harness, target=resolved)
     if managed is None:
+        option = f" --target {'-'.join(resolved)}" if target and resolved else ""
         raise HarnessNotInstalled(
             f"{harness} {harness_pins().get(harness)} is not installed in {harness_home()}; "
-            "run `agency install-harnesses`, or set harness_adapter.binary_path"
+            f"run `agency install-harnesses{option} {harness}`, or set harness_adapter.binary_path"
         )
     return str(managed)
 
@@ -77,11 +86,11 @@ def _installation_root(executable: Path) -> Path:
     return root
 
 
-def host_binary(harness, config) -> str | None:
+def host_binary(harness, config, *, target: tuple[str, str] | None = None) -> str | None:
     """The harness binary's real absolute path on this host, or None for a
     harness with no external CLI. Raises if the file is not there: it is
     mounted into the sandbox from the host, never taken from the image."""
-    binary = external_binary(harness, config)
+    binary = external_binary(harness, config, target=target)
     if binary is None:
         return None
     path = Path(binary)
@@ -93,9 +102,11 @@ def host_binary(harness, config) -> str | None:
     return str(path.resolve(strict=True))
 
 
-def harness_installation_mounts(config) -> dict[str, tuple[str, str, str]]:
+def harness_installation_mounts(
+    config, *, target: tuple[str, str] | None = None
+) -> dict[str, tuple[str, str, str]]:
     """Discover the selected harness without starting or modifying a container."""
-    host_path = host_binary(config.agent.harness, config)
+    host_path = host_binary(config.agent.harness, config, target=target)
     if host_path is None:
         return {}
     root = _installation_root(Path(host_path))
@@ -136,11 +147,11 @@ def harness_installation_mounts(config) -> dict[str, tuple[str, str, str]]:
     return mounts
 
 
-def resolve_harness_binary(harness, config) -> str | None:
+def resolve_harness_binary(harness, config, *, target: tuple[str, str] | None = None) -> str | None:
     """The harness binary's real absolute path on the host (None for native).
     Its install directory is mounted at the same path in the sandbox. Raises
     if it is missing; there is no PATH lookup and no image-provided fallback."""
-    return host_binary(harness, config)
+    return host_binary(harness, config, target=target)
 
 
 def prepare_harness_executable_local(harness: str, config) -> "str | None":

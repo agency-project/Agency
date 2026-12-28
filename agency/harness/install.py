@@ -1,16 +1,14 @@
 """Install the pinned harness CLIs into Agency's own directory.
 
 ``agency install-harnesses`` downloads the versions of ``[tool.agency.harnesses]``
-(``harness/pins.py``) into ``<harness_home()>/<harness>-<version>``, checks them
-against the digest their publisher lists where there is one, and runs
-``--version`` on the result. No Node.js and no shell installer is involved: each
-harness is a self-contained Linux x86-64 executable, fetched from the same place
-as its vendor's own installer fetches it.
+into a separate directory for each OS and architecture. Verify the publisher's
+digest where available. Check the version on the execution target.
 """
 
 from __future__ import annotations
 
 import base64
+import fcntl
 import gzip
 import hashlib
 import json
@@ -26,7 +24,6 @@ from pathlib import Path
 
 from .pins import (
     binary_relpath,
-    harness_home,
     harness_pins,
     host_target,
     install_dir,
@@ -132,6 +129,8 @@ def _npm(package: str, version: str, work: Path, destination: Path) -> None:
 
 
 def _has_avx2(target: "tuple[str, str]") -> bool:
+    if target != host_target():
+        return False  # Cross-target installs use the portable x64 build.
     if target == ("linux", "x64"):
         try:
             return " avx2" in Path("/proc/cpuinfo").read_text()
@@ -163,22 +162,23 @@ def _opencode_package(target: "tuple[str, str] | None" = None) -> str:
     )
 
 
-def _install_claude_code(version: str, work: Path, destination: Path) -> None:
-    os_name, arch = _current_target()
+def _install_claude_code(
+    version: str, work: Path, destination: Path, target: tuple[str, str]
+) -> None:
+    os_name, arch = target
     _npm(f"@anthropic-ai/claude-code-{os_name}-{arch}", version, work, destination)
 
 
-def _install_codex(version: str, work: Path, destination: Path) -> None:
-    os_name, arch = _current_target()
+def _install_codex(version: str, work: Path, destination: Path, target: tuple[str, str]) -> None:
+    os_name, arch = target
     _npm("@openai/codex", f"{version}-{os_name}-{arch}", work, destination)
 
 
-def _install_opencode(version: str, work: Path, destination: Path) -> None:
-    _npm(_opencode_package(_current_target()), version, work, destination)
+def _install_opencode(version: str, work: Path, destination: Path, target: tuple[str, str]) -> None:
+    _npm(_opencode_package(target), version, work, destination)
 
 
-def _install_kimi(version: str, work: Path, destination: Path) -> None:
-    target = _current_target()
+def _install_kimi(version: str, work: Path, destination: Path, target: tuple[str, str]) -> None:
     platform_key = f"{target[0]}-{target[1]}"
     manifest = _fetch_json(f"{_KIMI}/{version}/manifest.json")
     expected = manifest["platforms"][platform_key]["checksum"]
@@ -191,9 +191,8 @@ def _install_kimi(version: str, work: Path, destination: Path) -> None:
         raise RuntimeError(f"kimi {version}: the download does not match its manifest")
 
 
-def _install_grok(version: str, work: Path, destination: Path) -> None:
+def _install_grok(version: str, work: Path, destination: Path, target: tuple[str, str]) -> None:
     # Grok publishes no digest; the transport is HTTPS, as in its own installer.
-    target = _current_target()
     archive = work / "grok.gz"
     _fetch(f"{_GROK}/grok-{version}-{_GROK_PLATFORMS[target]}.gz", archive)
     binary = destination / binary_relpath("grok", target)
@@ -202,8 +201,9 @@ def _install_grok(version: str, work: Path, destination: Path) -> None:
     binary.chmod(0o755)
 
 
-def _install_antigravity(version: str, work: Path, destination: Path) -> None:
-    target = _current_target()
+def _install_antigravity(
+    version: str, work: Path, destination: Path, target: tuple[str, str]
+) -> None:
     if version not in _ANTIGRAVITY_BUILDS:
         raise RuntimeError(
             f"antigravity {version}: no recorded build; add it to _ANTIGRAVITY_BUILDS"
@@ -232,33 +232,55 @@ _INSTALLERS = {
 }
 
 
-def install_harness(harness: str, home: "Path | None" = None, *, force: bool = False) -> Path:
-    """Install the pinned version of *harness*; returns its executable. An
-    install that is already there, and reports its version, is left alone."""
-    target = _current_target()
+def install_harness(
+    harness: str,
+    home: Path | None = None,
+    *,
+    force: bool = False,
+    target: tuple[str, str] | None = None,
+) -> Path:
+    """Install a pinned binary. Foreign binaries are version-checked in the daemon."""
+    local = _current_target()
+    target = target or local
     version = harness_pins()[harness]
     if target not in _SUPPORTED_TARGETS.get(harness, ()):
-        raise RuntimeError(f"{harness} {version} is not available for {target[0]}-{target[1]}")
+        raise ValueError(f"{harness} {version} is not available for {'-'.join(target)}")
     relpath = binary_relpath(harness, target)
-    home = home or harness_home()
-    if not force and (binary := managed_binary(harness, home)) is not None:
-        if _reports_pinned_version(binary, version):
-            return binary
-    home.mkdir(parents=True, exist_ok=True)
-    destination = install_dir(harness, home)
-    with tempfile.TemporaryDirectory(prefix=f".{harness}-", dir=home) as work_dir:
-        work = Path(work_dir)
-        staged = work / "install"
-        staged.mkdir()
-        _INSTALLERS[harness](version, work, staged)
-        binary = staged / relpath
-        if not binary.is_file():
-            raise RuntimeError(f"{harness} {version}: {relpath} is not in the download")
-        binary.chmod(binary.stat().st_mode | 0o755)
-        if not _reports_pinned_version(binary, version):
-            raise RuntimeError(f"{harness} {version}: the installed binary reports another version")
-        shutil.rmtree(destination, ignore_errors=True)
-        os.replace(staged, destination)
+    destination = install_dir(harness, home, target=target)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = destination.parent / f".{harness}.lock"
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not force and (binary := managed_binary(harness, home, target=target)) is not None:
+            if target != local or _reports_pinned_version(binary, version):
+                return binary
+        with tempfile.TemporaryDirectory(prefix=f".{harness}-", dir=destination.parent) as work_dir:
+            work = Path(work_dir)
+            staged = work / "install"
+            staged.mkdir()
+            try:
+                _INSTALLERS[harness](version, work, staged, target)
+            except (KeyError, OSError, RuntimeError, ValueError) as error:
+                raise RuntimeError(
+                    f"{harness} {version} for {'-'.join(target)}: {error}"
+                ) from error
+            binary = staged / relpath
+            if not binary.is_file():
+                raise RuntimeError(f"{harness} {version}: {relpath} is not in the download")
+            binary.chmod(binary.stat().st_mode | 0o755)
+            if target == local and not _reports_pinned_version(binary, version):
+                raise RuntimeError(
+                    f"{harness} {version}: the installed binary reports another version"
+                )
+            old = work / "old"
+            if destination.exists():
+                destination.rename(old)
+            try:
+                staged.rename(destination)
+            except OSError:
+                if old.exists():
+                    old.rename(destination)
+                raise
     return destination / relpath
 
 
@@ -279,7 +301,11 @@ def _reports_pinned_version(binary: Path, version: str) -> bool:
 
 
 def install_harnesses(
-    names: "list[str] | None" = None, home: "Path | None" = None, *, force: bool = False
+    names: list[str] | None = None,
+    home: Path | None = None,
+    *,
+    force: bool = False,
+    target: tuple[str, str] | None = None,
 ) -> "dict[str, Path]":
     """Install *names* (default: every pinned harness supported on this platform)."""
     pins = harness_pins()
@@ -288,8 +314,9 @@ def install_harnesses(
     unknown = [name for name in selected if name not in _INSTALLERS or name not in pins]
     if unknown:
         raise ValueError(f"no pinned harness named {', '.join(unknown)}; known: {', '.join(pins)}")
-    target = _current_target()
+    target = target or _current_target()
     installed = {}
+    errors = []
     for name in selected:
         if not explicit and target not in _SUPPORTED_TARGETS[name]:
             print(
@@ -299,6 +326,12 @@ def install_harnesses(
             )
             continue
         print(f"{name} {pins[name]} ...", file=sys.stderr, flush=True)
-        installed[name] = install_harness(name, home, force=force)
+        try:
+            installed[name] = install_harness(name, home, force=force, target=target)
+        except (OSError, RuntimeError, ValueError) as error:
+            errors.append(str(error))
+            continue
         print(f"  {installed[name]}", file=sys.stderr, flush=True)
+    if errors:
+        raise RuntimeError("\n".join(errors))
     return installed

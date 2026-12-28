@@ -64,7 +64,7 @@ def test_home_defaults_to_dot_agency_and_can_be_moved(monkeypatch, tmp_path):
 
 
 def _fake_installer(version_output):
-    def installer(version, work, destination):
+    def installer(version, work, destination, target):
         binary = destination / pins.BINARY_RELPATH["grok"]
         binary.parent.mkdir(parents=True, exist_ok=True)
         binary.write_text(
@@ -87,9 +87,9 @@ def test_install_puts_the_pinned_version_where_agency_looks(monkeypatch, tmp_pat
     # Installed already: not fetched again, unless forced.
     calls = []
 
-    def counting(version, work, destination):
+    def counting(version, work, destination, target):
         calls.append(version)
-        _fake_installer("grok {version}")(version, work, destination)
+        _fake_installer("grok {version}")(version, work, destination, target)
 
     monkeypatch.setitem(install._INSTALLERS, "grok", counting)
     assert install.install_harness("grok", tmp_path) == binary
@@ -105,7 +105,7 @@ def test_install_refuses_a_binary_that_reports_another_version(monkeypatch, tmp_
     with pytest.raises(RuntimeError, match="another version"):
         install.install_harness("grok", tmp_path)
     assert pins.managed_binary("grok", tmp_path) is None
-    assert [p.name for p in tmp_path.iterdir()] == []
+    assert not pins.install_dir("grok", tmp_path).exists()
 
 
 def test_install_rejects_an_unknown_harness(tmp_path):
@@ -249,7 +249,7 @@ def test_installer_selects_platform_specific_artifact(
 
     dest = tmp_path / "dest"
     dest.mkdir()
-    install._INSTALLERS[harness](pins.harness_pins()[harness], tmp_path, dest)
+    install._INSTALLERS[harness](pins.harness_pins()[harness], tmp_path, dest, target)
     assert any(expected_url_part in url for url in seen_urls), seen_urls
 
 
@@ -267,7 +267,7 @@ def test_install_harnesses_includes_all_pinned_harnesses_on_arm64_and_darwin(
         m.setattr(
             install,
             "install_harness",
-            lambda name, home=None, force=False: installed.append(name) or (tmp_path / name),
+            lambda name, home=None, force=False, target=None: installed.append(name) or (tmp_path / name),
         )
         result = install.install_harnesses(home=tmp_path)
     assert sorted(result) == HARNESSES
@@ -282,3 +282,15 @@ def test_install_harnesses_rejects_unsupported_host_platform(monkeypatch, tmp_pa
 
     with pytest.raises(RuntimeError, match="does not support Windows AMD64"):
         install.install_harnesses(home=tmp_path)
+
+
+def test_install_keeps_host_and_guest_versions_separate(monkeypatch, tmp_path):
+    monkeypatch.setattr(install, "host_target", lambda: ("darwin", "arm64"))
+    monkeypatch.setattr(pins, "host_target", lambda: ("darwin", "arm64"))
+    monkeypatch.setitem(install._INSTALLERS, "grok", _fake_installer("grok {version}"))
+    guest_target = ("linux", "arm64")
+    host = install.install_harness("grok", tmp_path)
+    guest = install.install_harness("grok", tmp_path, target=guest_target)
+    assert host != guest
+    assert pins.managed_binary("grok", tmp_path) == host
+    assert pins.managed_binary("grok", tmp_path, target=guest_target) == guest

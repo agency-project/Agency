@@ -16,13 +16,13 @@ import tomllib
 from functools import cache
 from pathlib import Path
 
-_OS_BY_SYSTEM = {"Linux": "linux", "Darwin": "darwin"}
+_OS_BY_SYSTEM = {"linux": "linux", "darwin": "darwin"}
 _ARCH_BY_MACHINE = {
     "x86_64": "x64",
-    "AMD64": "x64",
+    "amd64": "x64",
+    "x64": "x64",
     "aarch64": "arm64",
     "arm64": "arm64",
-    "ARM64": "arm64",
 }
 _CODEX_TARGET_TRIPLES = {
     ("linux", "x64"): "x86_64-unknown-linux-musl",
@@ -41,8 +41,12 @@ _STATIC_BINARY_RELPATH = {
 
 def host_target() -> "tuple[str, str] | None":
     """Return ``(os_name, arch)`` for supported Unix hosts, or None."""
-    os_name = _OS_BY_SYSTEM.get(platform.system())
-    arch = _ARCH_BY_MACHINE.get(platform.machine())
+    return platform_target(platform.system(), platform.machine())
+
+
+def platform_target(system: str, machine: str) -> tuple[str, str] | None:
+    os_name = _OS_BY_SYSTEM.get(system.lower())
+    arch = _ARCH_BY_MACHINE.get(machine.lower())
     return (os_name, arch) if os_name and arch else None
 
 
@@ -90,16 +94,32 @@ def harness_home() -> Path:
     return Path(os.environ.get(HOME_ENV) or Path.home() / ".agency" / "harnesses")
 
 
-def install_dir(harness: str, home: "Path | None" = None) -> Path:
-    return (home or harness_home()) / f"{harness}-{harness_pins()[harness]}"
+def install_dir(
+    harness: str, home: Path | None = None, *, target: tuple[str, str] | None = None
+) -> Path:
+    resolved = target or host_target()
+    if resolved not in _CODEX_TARGET_TRIPLES:
+        raise ValueError(f"Unsupported harness installation target {resolved!r}")
+    return (home or harness_home()) / "-".join(resolved) / f"{harness}-{harness_pins()[harness]}"
 
 
-def managed_binary(harness: str, home: "Path | None" = None) -> "Path | None":
-    """The pinned harness's executable, or None if it is not installed."""
-    if harness not in BINARY_RELPATH or harness not in harness_pins():
+def managed_binary(
+    harness: str, home: Path | None = None, *, target: tuple[str, str] | None = None
+) -> Path | None:
+    """Find the pinned executable for the environment that will run it."""
+    resolved = target or host_target()
+    if resolved is None or harness not in BINARY_RELPATH or harness not in harness_pins():
         return None
-    binary = install_dir(harness, home) / binary_relpath(harness)
-    return binary if binary.is_file() and os.access(binary, os.X_OK) else None
+    relpath = binary_relpath(harness, resolved)
+    binary = install_dir(harness, home, target=resolved) / relpath
+    if binary.is_file() and os.access(binary, os.X_OK):
+        return binary
+    # The released layout predates other targets and contained Linux x86-64 binaries.
+    if resolved == ("linux", "x64"):
+        legacy = (home or harness_home()) / f"{harness}-{harness_pins()[harness]}" / relpath
+        if legacy.is_file() and os.access(legacy, os.X_OK):
+            return legacy
+    return None
 
 
 def reports_version(output: str, version: str) -> bool:

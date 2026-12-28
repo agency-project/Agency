@@ -22,6 +22,11 @@ def main(argv=None):
     )
     harnesses.add_argument("names", nargs="*", help="Harnesses to install (default: all)")
     harnesses.add_argument("--force", action="store_true", help="Reinstall what is already there")
+    harnesses.add_argument(
+        "--target",
+        choices=("linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"),
+        help="Install for a specific execution target, such as linux-arm64 for Docker on Apple Silicon",
+    )
     for name, (_harness, label) in HARNESSES.items():
         commands.add_parser(
             name,
@@ -40,7 +45,8 @@ def main(argv=None):
         if args.command == "install-harnesses":
             from agency.harness.install import install_harnesses
 
-            install_harnesses(args.names, force=args.force)
+            target = tuple(args.target.split("-", 1)) if args.target else None
+            install_harnesses(args.names, force=args.force, target=target)
             return 0
         return 1
     except (ValueError, OSError, RuntimeError) as exc:
