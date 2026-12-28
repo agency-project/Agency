@@ -455,10 +455,9 @@ class harnessadapterconfig(confignamespace):
 class ptraceconfig(confignamespace):
     """ptrace harness supervisor (agency/harness/ptrace/supervisor.py)."""
 
-    # True (default): require ptrace supervision; False: run interactive CLI mode
-    # without ptrace/cgroup supervision; "auto": use ptrace when available, else
-    # fall back to native tool hooks in interactive CLI mode.
-    enabled: "bool | str" = True
+    # Automatically choose the supervisor in the daemon. True requires ptrace.
+    # False explicitly chooses local process supervision.
+    enabled: bool | str = "auto"
     syscalls: "tuple[str, ...]" = ("execve", "execveat", "connect", "bind", "sendto")
     # Independent opt-in: metadata-only successful opens/reads in traced trees.
     file_access: bool = False
@@ -466,7 +465,7 @@ class ptraceconfig(confignamespace):
     disable_harness_native_sandbox: bool = True
     # Freeze the harness clock and timers whenever the tree is paused (user pause or GPU wait).
     # Clock reads trap, costing roughly 16-25 us each in the traced tree.
-    time_control: bool = True
+    time_control: bool | None = None
     # Also freeze real-time clocks (Date.now(), time()); the sandbox's wall clock then lags the host's.
     time_realtime: bool = False
     # Keep traced tasks on the CPUs the daemon is told to allow (the chroot backend's CPU

@@ -39,6 +39,7 @@ class HarnessAttemptRequest:
     # hook *names* cross this boundary, never the hook callables themselves.
     syscall_default_to_deny: bool = False
     syscall_hooked_names: "list[str] | None" = None
+    require_exec_environment: bool = False
 
 
 @dataclass

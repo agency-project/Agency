@@ -763,7 +763,9 @@ class agProxyPtrace:
         loop_args = dict(
             syscalls=syscalls, syscall_hook=syscall_hook, syscall_exit_hook=syscall_exit_hook
         )
-        if self._agconfig is not None and self._agconfig.ptrace.time_control:
+        from ..supervision import time_control_enabled
+
+        if self._agconfig is not None and time_control_enabled(self._agconfig):
             loop_args["time_control"] = True
             loop_args["time_realtime"] = self._agconfig.ptrace.time_realtime
             time_control_reporter = getattr(policy, "record_time_control_event", None)

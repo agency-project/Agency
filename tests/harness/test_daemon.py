@@ -462,6 +462,7 @@ def test_daemon_rejects_missing_attempt_token_without_registering():
 def test_daemon_revokes_attempt_token_when_handler_raises():
     events = []
     manager = HarnessManager.__new__(HarnessManager)
+    manager._agconfig = agconfig()
     manager._attempt_lock = threading.Lock()
     manager._current_attempt_token = None
     manager._control_lock = threading.Lock()
@@ -577,6 +578,7 @@ def test_run_adapter_request_skips_bootstrap_once_already_done(monkeypatch):
 
 def test_harness_manager_start_pings_starting_before_bringing_up_servers(monkeypatch):
     manager = HarnessManager.__new__(HarnessManager)
+    manager._agconfig = agconfig()
     manager._engine_name = "agent-1"
     manager._host_uds_path = "/tmp/fake-host.sock"
     calls = []

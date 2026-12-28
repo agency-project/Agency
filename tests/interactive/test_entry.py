@@ -338,14 +338,6 @@ def test_exit_status_of_a_signalled_cli_follows_shell_convention():
     assert entry._exit_status(-9) == 137
 
 
-def test_darwin_requires_opt_in_unsupervised_mode(capsys, monkeypatch):
-    monkeypatch.setattr(entry.sys, "platform", "darwin")
-    monkeypatch.setattr(entry.sys.stdin, "isatty", lambda: True, raising=False)
-    monkeypatch.setattr(entry.sys.stdout, "isatty", lambda: True, raising=False)
-    assert entry.main(["--llmconfig.model=m", "claude"]) == 2
-    assert "--ptrace.enabled=false" in capsys.readouterr().err
-
-
 def test_non_unix_platform_is_rejected(capsys, monkeypatch):
     monkeypatch.setattr(entry.sys, "platform", "win32")
     assert entry.main(["--llmconfig.model=m", "claude"]) == 2
@@ -393,7 +385,7 @@ def test_unsupervised_mode_rejects_syscall_hooks_and_time_control(capsys, monkey
     assert "ptrace.time_control" in capsys.readouterr().err
 
 
-def test_unsupervised_entry_allows_darwin_and_disables_cgroup_profiling(monkeypatch, tmp_path):
+def test_darwin_entry_runs_without_an_override_and_leaves_profiling_enabled(monkeypatch, tmp_path):
     from agency.observability.agwebui import agwebui
 
     monkeypatch.chdir(tmp_path)
@@ -424,13 +416,12 @@ def test_unsupervised_entry_allows_darwin_and_disables_cgroup_profiling(monkeypa
             "--port",
             "17860",
             "--llmconfig.model=m",
-            "--ptrace.enabled=false",
             f"--harnessadapterconfig.binary_path={binary}",
             "claude",
         ]
     )
     assert rc == 0
-    assert seen["agency_profile"] == "0"
+    assert seen["agency_profile"] is None
 
 
 def test_agprof_and_memory_detection_tolerate_non_linux_and_missing_proc(monkeypatch, tmp_path):

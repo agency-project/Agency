@@ -9,33 +9,15 @@ from unittest.mock import patch
 
 import pytest
 
-from agency.agpolicy import agpolicy
 from agency.configs.agconfig import agconfig, agentconfig, ptraceconfig
-from agency.harness._native_hooks import (
-    decision_to_hook_response,
-    hook_payload_to_syscallevent,
-    resolve_mediation_mode,
+from agency.harness._native_hooks import decision_to_hook_response, hook_payload_to_syscallevent
+from agency.harness.supervision import (
+    require_syscall_policy,
     resolve_supervision_mode,
+    supervision_capabilities,
     supervision_request,
+    validate_supervision,
 )
-
-
-def test_resolve_mediation_mode_passes_through_explicit_ptrace():
-    assert resolve_mediation_mode("ptrace") == "ptrace"
-
-
-def test_resolve_mediation_mode_passes_through_explicit_native_hooks():
-    assert resolve_mediation_mode("native_hooks") == "native_hooks"
-
-
-def test_resolve_mediation_mode_auto_resolves_to_ptrace_when_available():
-    with patch("agency.harness.ptrace.supervisor.ptrace_available", return_value=True):
-        assert resolve_mediation_mode("auto") == "ptrace"
-
-
-def test_resolve_mediation_mode_auto_resolves_to_native_hooks_when_unavailable():
-    with patch("agency.harness.ptrace.supervisor.ptrace_available", return_value=False):
-        assert resolve_mediation_mode("auto") == "native_hooks"
 
 
 def test_hook_payload_to_syscallevent_bash_command():
@@ -87,7 +69,7 @@ def test_decision_to_hook_response_deny():
 
 @pytest.mark.parametrize(
     ("enabled", "expected"),
-    [(True, "ptrace"), (False, "native_hooks"), ("auto", "auto")],
+    [(True, "ptrace"), (False, "posix"), ("auto", "auto")],
 )
 def test_supervision_request_accepts_valid_values(enabled, expected):
     assert supervision_request(enabled) == expected
@@ -99,51 +81,32 @@ def test_supervision_request_rejects_invalid_values(bad):
         supervision_request(bad)
 
 
-@pytest.mark.parametrize(
-    ("enabled", "ptrace_ok", "expected"),
-    [
-        (True, True, "ptrace"),
-        (False, True, "native_hooks"),
-        (False, False, "native_hooks"),
-        ("auto", True, "ptrace"),
-        ("auto", False, "native_hooks"),
-    ],
-)
-def test_resolve_supervision_mode_matrix(enabled, ptrace_ok, expected):
-    cfg = agconfig(
-        agentconfig(cli_mode=True),
-        ptraceconfig(enabled=enabled, time_control=False),
-    )
-    with patch("agency.harness.ptrace.supervisor.ptrace_available", return_value=ptrace_ok):
-        assert resolve_supervision_mode(cfg, check_ptrace_available=True) == expected
-
-
-def test_resolve_supervision_mode_fails_when_ptrace_requested_and_unavailable():
-    cfg = agconfig(agentconfig(cli_mode=True), ptraceconfig(enabled=True, time_control=False))
+def test_linux_auto_does_not_downgrade_a_broken_tracer(monkeypatch):
+    monkeypatch.setattr("agency.harness.supervision.sys.platform", "linux")
+    cfg = agconfig()
     with patch("agency.harness.ptrace.supervisor.ptrace_available", return_value=False):
-        with pytest.raises(RuntimeError, match="--ptrace.enabled=false"):
-            resolve_supervision_mode(cfg, check_ptrace_available=True)
+        with pytest.raises(NotImplementedError, match="ptrace supervision is unavailable"):
+            resolve_supervision_mode(cfg, check_available=True)
 
 
-@pytest.mark.parametrize("enabled", [False, "auto"])
-def test_resolve_supervision_mode_rejects_non_cli_unsupervised(enabled):
-    cfg = agconfig(agentconfig(cli_mode=False), ptraceconfig(enabled=enabled, time_control=False))
-    with patch("agency.harness.ptrace.supervisor.ptrace_available", return_value=False):
-        with pytest.raises(ValueError, match="interactive CLI mode"):
-            resolve_supervision_mode(cfg)
-
-
-def test_resolve_supervision_mode_rejects_syscall_hooks_when_unsupervised():
-    cfg = agconfig(agentconfig(cli_mode=True), ptraceconfig(enabled=False, time_control=False))
-    policy = agpolicy(syscall_hooks={"execve": lambda _ev: True})
-    with pytest.raises(ValueError, match="syscall_hooks"):
-        resolve_supervision_mode(cfg, policy)
+def test_darwin_default_supports_managed_runs_without_syscall_policy(monkeypatch):
+    monkeypatch.setattr("agency.harness.supervision.sys.platform", "darwin")
+    cfg = agconfig()
+    caps = supervision_capabilities(cfg)
+    assert caps["backend"] == "posix"
+    validate_supervision(cfg, caps)
+    require_syscall_policy(caps)
+    with pytest.raises(NotImplementedError, match="default_to_deny"):
+        require_syscall_policy(caps, default_to_deny=True)
+    with pytest.raises(NotImplementedError, match="sandbox_exec"):
+        require_syscall_policy(caps, exec_environment=True)
+    with pytest.raises(NotImplementedError, match="syscall_hooks"):
+        require_syscall_policy(caps, names=("execve",))
 
 
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("file_access", True),
         ("time_control", True),
         ("time_realtime", True),
         ("cpu_pinning", True),
@@ -153,8 +116,8 @@ def test_resolve_supervision_mode_rejects_syscall_hooks_when_unsupervised():
 def test_resolve_supervision_mode_rejects_ptrace_only_features_when_unsupervised(field, value):
     options = {"enabled": False, "time_control": False, field: value}
     cfg = agconfig(agentconfig(cli_mode=True), ptraceconfig(**options))
-    with pytest.raises(ValueError, match=f"ptrace.{field}"):
-        resolve_supervision_mode(cfg)
+    with pytest.raises(NotImplementedError, match=f"ptrace.{field}"):
+        validate_supervision(cfg, supervision_capabilities(cfg))
 
 
 def test_ptrace_probe_rejects_non_linux_and_missing_pyseccomp(monkeypatch):

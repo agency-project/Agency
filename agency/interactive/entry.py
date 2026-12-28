@@ -34,8 +34,6 @@ Pass `--llmconfig.model=NAME` to route through a managed Agency LLM backend.
   --policy FILE             Python file exporting policy = agpolicy(...)
   --NAMESPACE.FIELD=VALUE   agconfig override, e.g. --llmconfig.model=gpt-6-luna
                             --llmconfig.base_url=https://router.example/v1
-  --ptrace.enabled=MODE     true (default, Linux x86-64 ptrace), false (native tool
-                            hooks without ptrace/cgroups), or auto (ptrace if usable)
 
 Environment:
   AGENCY_API_KEY_INPUT      model API key, used when --llmconfig.api_key is not given;
@@ -105,7 +103,7 @@ def build_config(arguments: Arguments):
     """The agconfig for this session: the caller's overrides with CLI mode on,
     which brings the host sandbox with it."""
     from ..configs.agconfig import agconfig
-    from ..harness._native_hooks import supervision_request
+    from ..harness.supervision import supervision_request
     from ..harness.native_auth import (
         NATIVE_AUTH_HARNESSES,
         NATIVE_PROVIDER,
@@ -268,12 +266,25 @@ def main(argv: "list[str] | None" = None) -> int:
             except ValueError as exc:
                 raise UsageError(str(exc)) from None
         policy = _load_policy(arguments.policy)
-        from ..harness._native_hooks import resolve_supervision_mode
         from ..harness.executable import external_binary
         from ..harness.pins import HarnessNotInstalled
 
+        from ..harness.supervision import (
+            require_syscall_policy,
+            resolve_supervision_mode,
+            supervision_capabilities,
+            validate_supervision,
+        )
+
         try:
-            supervision_mode = resolve_supervision_mode(config, policy, check_ptrace_available=True)
+            resolve_supervision_mode(config, check_available=True)
+            capabilities = supervision_capabilities(config)
+            validate_supervision(config, capabilities)
+            require_syscall_policy(
+                capabilities,
+                names=policy.syscall_hooks or (),
+                default_to_deny=policy.default_to_deny,
+            )
         except (ValueError, RuntimeError) as exc:
             raise UsageError(str(exc)) from None
         try:
@@ -286,13 +297,6 @@ def main(argv: "list[str] | None" = None) -> int:
 
     os.chdir(cwd)
     log_path = _move_output_to_log(arguments.command)
-    if supervision_mode == "native_hooks":
-        os.environ.setdefault("AGENCY_PROFILE", "0")
-        print(
-            "[agency] unsupervised CLI mode active (ptrace/cgroup supervision disabled): "
-            "native tool hooks remain active; syscall policy, process-tree pause/resume, "
-            "time control, CPU pinning, and cgroup metrics are unavailable."
-        )
     # Children (the harness daemon, the dashboard) import Agency too, and
     # must keep their run state out of the project as well.
     from ..utils.agutil import agency_runs_dir

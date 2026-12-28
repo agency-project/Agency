@@ -452,9 +452,11 @@ class agent:
         ``async_=True`` only requests the stop and returns immediately,
         without waiting to find out whether the harness actually parked (so
         it never raises ``TimeoutError``, and ``timeout_s`` is unused)."""
+        failure = None
         not_parked = False
         parked: "bool | None" = True
         with self._control_lock:
+            previous = self._paused
             self._paused = True
             handle = self._daemon_handle()
             receipt = {
@@ -473,15 +475,21 @@ class agent:
                         with handle.client(timeout_s=timeout_s + 10) as client:
                             ack = client.pause_harness(wait_timeout_s=timeout_s)
                             observation = getattr(client, "_last_control_observation", None)
-                        if isinstance(ack, dict) and ack.get("parked") is False:
+                        observed = ack.get("parked") if isinstance(ack, dict) else None
+                        if observed is None:
+                            raise RuntimeError("The harness daemon did not confirm suspension")
+                        if observed is False:
                             not_parked = True
                             parked = False
                     if isinstance(observation, dict):
                         receipt["observations"] = [observation]
                     receipt["rpc_acknowledged"] = True
                 except Exception as exc:
+                    parked = None
+                    failure = exc
                     receipt["error"] = str(exc)
-                    print(f"[agent] WARNING: pause_harness() failed for {self.agname}: {exc}")
+                    if isinstance(exc, (NotImplementedError, PermissionError)):
+                        self._paused = previous
             self._last_control_receipt = receipt
         self.data_logger.record_event(
             type="agent_paused",
@@ -492,6 +500,8 @@ class agent:
             },
             term_message=f"[{self.agname}] PAUSE ▶  requested",
         )
+        if failure is not None:
+            raise failure
         if not_parked:
             raise TimeoutError(
                 f"{self.agname}: harness was not stopped within {timeout_s}s "
@@ -499,7 +509,9 @@ class agent:
             )
 
     def resume(self) -> None:
+        failure = None
         with self._control_lock:
+            previous = self._paused
             self._paused = False
             handle = self._daemon_handle()
             receipt = {
@@ -517,7 +529,9 @@ class agent:
                     receipt["rpc_acknowledged"] = True
                 except Exception as exc:
                     receipt["error"] = str(exc)
-                    print(f"[agent] WARNING: resume_harness() failed for {self.agname}: {exc}")
+                    failure = exc
+                    if isinstance(exc, (NotImplementedError, PermissionError)):
+                        self._paused = previous
             self._last_control_receipt = receipt
         self.data_logger.record_event(
             type="agent_resumed",
@@ -525,8 +539,10 @@ class agent:
                 "agname": self.agname,
                 **{key: value for key, value in receipt.items() if key != "observations"},
             },
-            term_message=f"[{self.agname}] PAUSE ✓  resumed",
+            term_message=f"[{self.agname}] PAUSE resume requested",
         )
+        if failure is not None:
+            raise failure
 
     def is_paused(self) -> bool:
         return self._paused

@@ -33,6 +33,13 @@ class HarnessInteractionClient:
         with agprof.span("agency:decode_harness_result"):
             return HarnessAttemptResult(**response.json())
 
+    def capabilities(self) -> dict:
+        response = self._client.get("/capabilities", timeout=10)
+        if response.status_code == 404:
+            return {}
+        response.raise_for_status()
+        return response.json()
+
     def pause_harness(self, wait_timeout_s: "float | None" = None) -> dict:
         """Pause the harness. With ``wait_timeout_s`` this returns only once
         it is actually stopped: ``{"ok": True, "parked": bool}`` (``parked``

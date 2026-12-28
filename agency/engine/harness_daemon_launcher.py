@@ -44,7 +44,6 @@ from ..utils.agutil import (
     AGENCY_PACKAGE_CONTAINER_MOUNT,
     validate_uds_path,
 )
-from ..harness._native_hooks import resolve_supervision_mode
 from ..harness.daemon import _REQUIRED_HARNESS_PACKAGES
 from ..harness.daemon_exec import ORIGINAL_PATH_VARIABLE, ORIGINAL_PYTHONPATH_VARIABLE
 from ..harness.executable import HARNESS_PATH, resolve_harness_binary
@@ -107,7 +106,6 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
     # inside the detached daemon where the error would only reach its log.
     agconfig.sandbox.validate_env_vars()
     agconfig.sandbox.validate_harness_api_ports()
-    resolve_supervision_mode(agconfig)
     limit = agconfig.sandbox.exec_report_output_max_bytes
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
         raise ValueError("sandbox.exec_report_output_max_bytes must be an integer, 0 or more")

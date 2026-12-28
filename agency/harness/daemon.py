@@ -43,7 +43,6 @@ from ..configs.agconfig import (
 )
 from . import interaction_router, mcp_proxy, sandbox_mcp
 from .mcp_tool_listing import McpRequestObserver, tool_listings
-from ._native_hooks import resolve_supervision_mode
 from .adapters.base import AdapterRuntime, AttemptResult, HarnessAdapter
 from .clients.host_services_client import HostServicesClient
 from .common import extract_bearer_token
@@ -52,7 +51,13 @@ from .daemon_exec import EXEC_TOKEN_HEADER, ExecService, ProtectedUnixSockets
 from .executable import prepare_harness_executable_local
 from .protocol import HarnessAttemptRequest, HarnessAttemptResult
 from .servers import HarnessInteractionServer
-from .supervision import process_launcher
+from .supervision import (
+    process_launcher,
+    require_syscall_policy,
+    resolve_supervision_mode,
+    supervision_capabilities,
+    validate_supervision,
+)
 
 _HARNESS_API_PORT = DEFAULT_HARNESS_API_PORT
 # Lazily populated on first ptrace CPU-affinity / memory-cap use so importing this
@@ -660,7 +665,7 @@ class HarnessManager:
         exec_token: "str | None" = None,
     ) -> None:
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
-        self._unsupervised = resolve_supervision_mode(self._agconfig) == "native_hooks"
+        self._unsupervised = resolve_supervision_mode(self._agconfig) == "posix"
         self._host_uds_path = host_uds_path
         self._engine_name = engine_name
         self._harness = harness
@@ -727,11 +732,14 @@ class HarnessManager:
             observation_handler=self._control_observation,
             redirect_handler=self.redirect,
             exec_service=self._exec_service,
+            capabilities=lambda: supervision_capabilities(self._agconfig),
         )
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
+        capabilities = supervision_capabilities(agconfig)
+        validate_supervision(agconfig, capabilities)
         self._agconfig = agconfig
-        self._unsupervised = resolve_supervision_mode(self._agconfig) == "native_hooks"
+        self._unsupervised = capabilities["backend"] == "posix"
         self._harness_api.change_config(self._agconfig)
 
     def _register_control_handle(self, handle: object) -> None:
@@ -915,6 +923,7 @@ class HarnessManager:
             return HarnessAttemptResult(ok=False, error_message="missing harness attempt token")
         with self._attempt_lock:
             try:
+                self._validate_attempt(request)
                 self._harness_api.register_attempt_token(token)
             except Exception as exc:
                 return HarnessAttemptResult(
@@ -961,16 +970,22 @@ class HarnessManager:
             )
             return result
 
+    def _validate_attempt(self, request: HarnessAttemptRequest) -> None:
+        capabilities = supervision_capabilities(self._agconfig)
+        validate_supervision(self._agconfig, capabilities)
+        require_syscall_policy(
+            capabilities,
+            names=request.syscall_hooked_names or (),
+            default_to_deny=request.syscall_default_to_deny,
+            exec_environment=request.require_exec_environment,
+        )
+
     def _run_adapter_request(self, request: HarnessAttemptRequest) -> HarnessAttemptResult:
         token = self._current_attempt_token
         if token is None or request.attempt_token != token:
             return HarnessAttemptResult(ok=False, error_message="no active harness attempt token")
-        if getattr(self, "_unsupervised", False) and request.syscall_hooked_names:
-            return HarnessAttemptResult(
-                ok=False,
-                error_message="agpolicy.syscall_hooks cannot be enforced without ptrace supervision",
-            )
         try:
+            self._validate_attempt(request)
             if not self._bootstrapped:
                 # Runs once, on the first real attempt, so a failure here is
                 # reported the exact same way any other attempt failure is:
@@ -1001,6 +1016,8 @@ class HarnessManager:
             return HarnessAttemptResult(ok=False, error_message=f"{type(exc).__name__}: {exc}")
 
     def start(self) -> str:
+        resolve_supervision_mode(self._agconfig, check_available=True)
+        validate_supervision(self._agconfig, supervision_capabilities(self._agconfig))
         _ping_daemon_lifecycle(
             getattr(self, "_host_uds_path", ""),
             "harness_daemon_starting",

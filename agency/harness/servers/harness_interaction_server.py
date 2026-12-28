@@ -61,6 +61,7 @@ class HarnessInteractionServer:
         observation_handler: "Callable[[str], dict] | None" = None,
         redirect_handler: "Callable[[str, str], bool] | None" = None,
         exec_service: "ExecService | None" = None,
+        capabilities: Callable[[], dict] | None = None,
         startup_timeout_s: float = 10.0,
         shutdown_timeout_s: float = 10.0,
     ) -> None:
@@ -70,6 +71,7 @@ class HarnessInteractionServer:
         self._observation_handler = observation_handler
         self._redirect_handler = redirect_handler
         self._exec_service = exec_service
+        self._capabilities = capabilities
         self._startup_timeout_s = startup_timeout_s
         self._shutdown_timeout_s = shutdown_timeout_s
         self._server: "uvicorn.Server | None" = None
@@ -119,6 +121,10 @@ class HarnessInteractionServer:
                 pass  # Non-Linux health checks remain supported; identity is unavailable.
             return JSONResponse({"ready": True}, headers=headers)
 
+        @app.get("/capabilities")
+        def _capabilities() -> JSONResponse:
+            return JSONResponse(self._capabilities() if self._capabilities else {})
+
         @app.post("/harness_attempt")
         def _harness_attempt(payload: dict) -> JSONResponse:
             prompt = PromptPayload(**payload["prompt"])
@@ -134,6 +140,7 @@ class HarnessInteractionServer:
                 tool_timeout_s=payload.get("tool_timeout_s"),
                 syscall_default_to_deny=payload.get("syscall_default_to_deny", False),
                 syscall_hooked_names=payload.get("syscall_hooked_names"),
+                require_exec_environment=payload.get("require_exec_environment", False),
             )
             return JSONResponse(asdict(self._attempt_handler(request)))
 
