@@ -123,6 +123,26 @@ def _default_backend_config(name: str) -> "dict | None":  # noqa: PLR0911 - one 
             region=os.environ.get("AWS_REGION", "us-east-1"),
             model="us.anthropic.claude-haiku-5-5",
         )
+    if name == "bedrock_sonnet":
+        key = os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
+        if not key:
+            return None
+        return dict(
+            provider="bedrock",
+            api_key=key,
+            region=os.environ.get("AWS_REGION", "us-east-1"),
+            model="us.anthropic.claude-sonnet-5-6",
+        )
+    if name == "bedrock_opus":
+        key = os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
+        if not key:
+            return None
+        return dict(
+            provider="bedrock",
+            api_key=key,
+            region=os.environ.get("AWS_REGION", "us-east-1"),
+            model="us.anthropic.claude-opus-5-5",
+        )
     if name == "bedrock_luna":
         key = os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
         if not key:
@@ -416,6 +436,53 @@ def test_live_cache_markers_accepted_and_cache_hits_reported(live_target, backen
         pytest.skip(f"{backend_name} reports no cached-token usage field")
     assert any(int(v) > 0 for v in cache_fields if v is not None), (
         f"{backend_name}: shared prefix was not served from cache: {usage}"
+    )
+
+
+def test_live_cache_marker_on_tool_result_round_trip(live_target, backend_name):
+    """A tool result carrying a cache marker rides the tool-call round trip:
+    the provider accepts the request (no 400 on the marker's placement) and
+    the model's reply proves it saw the whole conversation including the
+    marked tool result. This is the live form of the nested-marker lift:
+    Bedrock's Anthropic endpoint 400s on a cache_control nested inside
+    tool_result.content, so the marker must land on the tool_result block
+    (or its positional Converse cachePoint) for every backend family."""
+    backend = _live_backend(live_target)
+    marker = f"OK{uuid.uuid4().hex[:8].upper()}"
+    messages = [
+        {"role": "system", "blocks": [{"type": "text", "index": 0, "text": "Be terse."}]},
+        _one_turn_messages("Call the probe tool.")[0],
+        {
+            "role": "assistant",
+            "blocks": [
+                {
+                    "type": "tool_use",
+                    "index": 0,
+                    "id": "probe_1",
+                    "name": "probe",
+                    "arguments": json.dumps({"marker": marker}),
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "blocks": [
+                {
+                    "type": "tool_result",
+                    "index": 0,
+                    "tool_call_id": "probe_1",
+                    "text": f"tool executed; echo [{marker}]",
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+        },
+        _one_turn_messages(f"Reply with exactly this token and nothing else: [{marker}]")[0],
+    ]
+    response = backend.dispatch({"messages": with_tool_schema(messages, _tool_schema(), "auto")})
+    assert response.get("stop_reason"), f"{backend_name}: no stop reason in {response}"
+    assert _model_saw_marker(response, marker), (
+        f"{backend_name}: the model's reply never mentions the marker {marker}: "
+        f"{json.dumps(response['message'], default=str)[:200]}"
     )
 
 
