@@ -184,6 +184,7 @@ MACOS_TEST_FILES = [
     "tests/harness/test_executable.py",
     "tests/harness/test_harness_pins.py",
     "tests/harness/test_native_hooks.py",
+    "tests/harness/adapters/test_daemon_seam.py",
     "tests/test_agconfig.py",
     "tests/test_agpolicy.py",
     "tests/test_profiler_presentation.py",

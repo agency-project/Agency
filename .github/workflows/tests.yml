@@ -36,10 +36,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v3
-      - name: Install libseccomp and locked dependencies
+      - name: Install native test tools and locked dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libseccomp2
+          sudo apt-get install -y libseccomp2 gcc libc6-dev file busybox-static
           uv sync --locked --extra dev --python 3.12
       - name: Verify native tracing and run supervisor tests
         run: |
