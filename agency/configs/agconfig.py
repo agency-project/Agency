@@ -388,8 +388,13 @@ class orchestratorconfig(confignamespace):
 class resourcesconfig(confignamespace):
     """Resource pool (agency/orchestrator/agresources.py)"""
 
-    idle_cpus: "float | None" = 8.0
-    idle_memory: "str | None" = None
+    idle_cpus: float | str | None = "auto"
+    idle_memory: str | None = None
+
+    def effective_idle_cpus(self, *, host: bool = False) -> float | None:
+        if self.idle_cpus == "auto":
+            return None if host else 8.0
+        return float(self.idle_cpus) if self.idle_cpus is not None else None
 
 
 @dataclass(slots=True)

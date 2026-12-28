@@ -355,6 +355,28 @@ def _ensure_environment_cgroup() -> None:
         ) from e
 
 
+_host_workload_roots: dict[str, object] = {}
+
+
+def host_workload_started(label: str, pid: int) -> None:
+    if sys.platform == "darwin":
+        from ...harness.process_info import process_info
+
+        if (info := process_info(pid)) is not None:
+            with _cg_lock:
+                _host_workload_roots[label] = info
+
+
+def host_workload_stopped(label: str) -> None:
+    with _cg_lock:
+        _host_workload_roots.pop(label, None)
+
+
+def _host_roots() -> dict:
+    with _cg_lock:
+        return dict(_host_workload_roots)
+
+
 def container_started(
     label: str, cgroup_dir: str, daemon_cgroup_dir: "str | None" = None, daemon_kind: str = "conmon"
 ) -> None:
@@ -395,6 +417,8 @@ def _read_schedstat() -> "int | None":
     Field 2 of /proc/self/task/<tid>/schedstat: time spent runnable but not
     executing. The fd is cached per thread (seek+read afterwards, ~µs).
     """
+    if sys.platform != "linux":
+        return None
     try:
         f = getattr(_tls, "schedstat", None)
         if f is None:
@@ -1596,10 +1620,16 @@ class _Sampler(threading.Thread):
 
     def __init__(self, hz: float, sample_gpu: bool) -> None:
         super().__init__(daemon=True, name="agprof-sampler")
-        self._process_cgroup = _process_cgroup_dir()
         self._interval = 1.0 / hz
         self._stop_ev = threading.Event()
         self._nvml = None
+        self._darwin_metrics = None
+        if sys.platform == "darwin":
+            from .darwin_metrics import DarwinMetrics
+
+            self._darwin_metrics = DarwinMetrics(_process_info, _host_roots)
+            return
+        self._process_cgroup = _process_cgroup_dir()
         self._handles: list = []
         if sample_gpu:
             try:
@@ -2021,13 +2051,21 @@ class _Sampler(threading.Thread):
         t = time.perf_counter_ns()
         sample_start = len(_samples)
         sampled_at = time.time()
-        self._tick_workload_cgroup(t)
-        self._tick_processes(t)
-        if self._nvml is not None:
-            for i, h in enumerate(self._handles):
-                self._gpu_collector.tick(t, i, h, sampled_at)
-        self._tick_cgroups(t)
-        self._tick_host(t)
+        if getattr(self, "_darwin_metrics", None) is not None:
+            try:
+                self._darwin_metrics.sample(
+                    t, lambda name, value: _samples.append((t, name, value))
+                )
+            except (OSError, RuntimeError, ValueError):
+                _health["darwin_collection_failures"] += 1
+        else:
+            self._tick_workload_cgroup(t)
+            self._tick_processes(t)
+            if self._nvml is not None:
+                for i, h in enumerate(self._handles):
+                    self._gpu_collector.tick(t, i, h, sampled_at)
+            self._tick_cgroups(t)
+            self._tick_host(t)
         # Reuse the sampled values and buffered logger; no second sampler or poller.
         logger = _profile_data_logger
         if logger is not None:
@@ -2112,7 +2150,8 @@ def start(
     with sys.monitoring and filtered before trace emission.
     ``all_threads`` and ``worker_name`` remain accepted for API compatibility.
     """
-    _require_linux()
+    if sys.platform != "darwin":
+        _require_linux()
     global _session, _profiler, _out_dir, _last_summary, _last_run_summary
     global _sampler
     global _session_started_ns, _session_sample_hz, _session_sample_gpu
@@ -3161,6 +3200,20 @@ def _build_run_summary(
             "resources": {
                 "state": "sampled" if samples else "unavailable",
                 "reason": "Gauges and PID membership are sampled; brief peaks and short-lived processes may be missed.",
+                **(
+                    {
+                        "source": "libproc",
+                        "scope": "observed process trees; RSS sums may count shared memory twice",
+                        "unavailable": {
+                            "gpu": "No NVIDIA process telemetry on macOS",
+                            "pressure": "Linux PSI counters require a Linux workload",
+                            "thread_runqueue": "No thread run-queue counters collected on macOS",
+                            "network": "No process-tree network counters collected on macOS",
+                        },
+                    }
+                    if sys.platform == "darwin"
+                    else {}
+                ),
                 "gpu_process_power": "estimated",
                 "cpu_attribution": "thread intervals, inclusive of concurrent work; remote CPU unavailable",
             },
@@ -3700,8 +3753,9 @@ def _initialize_environment_profiling() -> None:
     if not _env_enabled() or profile_scope() != "process":
         return
     try:
-        _require_linux()
-        _ensure_environment_cgroup()
+        if sys.platform != "darwin":
+            _require_linux()
+            _ensure_environment_cgroup()
     except RuntimeError as exc:
         _agprof_print(
             "[agprof] WARNING: environment profiling unavailable, continuing "

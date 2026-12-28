@@ -1098,7 +1098,9 @@ class _ContainerBackendBase(agsandbox_backend):
             if self._agconfig.resources.idle_memory is not None:
                 limit_flags.append(f"--memory={self._agconfig.resources.idle_memory}")
             if self._cfs_supported():
-                limit_flags.extend(self._cpu_limit_flags(self._agconfig.resources.idle_cpus))
+                limit_flags.extend(
+                    self._cpu_limit_flags(self._agconfig.resources.effective_idle_cpus())
+                )
             if self._agconfig.sandbox.cpuset_cpus is not None:
                 limit_flags.append(f"--cpuset-cpus={self._agconfig.sandbox.cpuset_cpus}")
             if self._agconfig.sandbox.cpuset_mems is not None:
@@ -2105,7 +2107,7 @@ class _ContainerBackendBase(agsandbox_backend):
             "launch_flags": tuple(self._agconfig.sandbox.flags),
             "mounts": self._checkpoint_mounts,
             "resources": {
-                "cpus": self._agconfig.resources.idle_cpus,
+                "cpus": self._agconfig.resources.effective_idle_cpus(),
                 "memory": self._agconfig.resources.idle_memory,
                 "cpuset_cpus": self._agconfig.sandbox.cpuset_cpus,
                 "cpuset_mems": self._agconfig.sandbox.cpuset_mems,

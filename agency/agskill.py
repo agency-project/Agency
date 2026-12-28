@@ -36,6 +36,8 @@ def _reserve_virtual_resource(arg: agdata, sandbox, resource_pool) -> agdata:
         messages.append(f"cpus={cpus}, memory_mb={memory_mb}")
 
     if gpu:
+        if gpu and getattr(sandbox, "uses_host_paths", False) is True:
+            raise NotImplementedError("Agency cannot enforce GPU reservations on the host backend")
         sandbox._virtual_gpu_count_requested = gpu
         sandbox._real_gpu_acquire_fn = functools.partial(resource_pool.acquire_real_gpus, sandbox)
         sandbox._real_gpu_release_fn = functools.partial(resource_pool.release_real_gpus, sandbox)

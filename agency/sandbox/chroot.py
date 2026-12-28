@@ -824,7 +824,7 @@ class _ChrootBackend(agsandbox_backend):
                     driver = factory.for_jail(self._name)
                     if not self._cgroup_limits_applied:
                         res = self._agconfig.resources
-                        driver.set_limits(cpus=res.idle_cpus, memory=res.idle_memory)
+                        driver.set_limits(cpus=res.effective_idle_cpus(), memory=res.idle_memory)
                         driver.set_cpuset(
                             self._agconfig.sandbox.cpuset_cpus, self._agconfig.sandbox.cpuset_mems
                         )
@@ -1966,7 +1966,9 @@ class _ChrootBackend(agsandbox_backend):
             if sink is None or not self.cpu_pinning_is_fallback():
                 return
             limit = (
-                self._cpu_limit if self._cpu_limit_requested else self._agconfig.resources.idle_cpus
+                self._cpu_limit
+                if self._cpu_limit_requested
+                else self._agconfig.resources.effective_idle_cpus()
             )
             cpus = cpu_pin_planner.claim(self._name, limit, self._usable_cpus())
             if cpus == self._cpu_pin_delivered:

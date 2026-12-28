@@ -8,10 +8,10 @@ import {systemMeasurements} from './investigator-model.js';
 // CPU is normalized to all CPUs and never exceeds 100%.
 export const AGENT_METRICS=[
  {key:'cpu',label:'CPU',unit:'core%',measure:'CPU',combine:'sum',note:'% of one core (100% = 1 core busy)'},
- {key:'memory',label:'Memory',unit:'MiB',measure:'RAM',combine:'sum',note:'cgroup memory.current'},
+ {key:'memory',label:'Memory',unit:'MiB',measure:'RAM',combine:'sum',note:'Memory in the sampled workload'},
  {key:'cpu_time',label:'CPU time',unit:'s',derived:'cpu',note:'cumulative CPU seconds integrated from samples'},
- {key:'disk_read',label:'Disk read',unit:'MiB/s',measure:'Disk read',combine:'sum',note:'cgroup io.stat'},
- {key:'disk_write',label:'Disk write',unit:'MiB/s',measure:'Disk write',combine:'sum',note:'cgroup io.stat'},
+ {key:'disk_read',label:'Disk read',unit:'MiB/s',measure:'Disk read',combine:'sum',note:'Disk I/O in the sampled workload'},
+ {key:'disk_write',label:'Disk write',unit:'MiB/s',measure:'Disk write',combine:'sum',note:'Disk I/O in the sampled workload'},
  {key:'net_rx',label:'Network RX',unit:'MiB/s',measure:'Network RX',combine:'sum',note:'sandbox network namespace'},
  {key:'net_tx',label:'Network TX',unit:'MiB/s',measure:'Network TX',combine:'sum',note:'sandbox network namespace'},
  {key:'cpu_psi',label:'CPU pressure',unit:'psi%',counter:'cpu_psi_some_pct',combine:'max',note:'cgroup cpu.pressure some'},
@@ -95,7 +95,7 @@ export function resourceModel(run){
   const entry={id:agent.id,sandboxes:own,shared:shared.map(([s,ids])=>({sandbox:s,agents:ids})),series:{},missing:[],status:'available',reason:''};
   if(!aligned){entry.status='unavailable';entry.reason=`Resource samples use a different clock (${clock.resources}) than events (${clock.events}); they are not aligned.`;}
   else if(!own.length&&shared.length){entry.status='shared';entry.reason=`Sandbox ${shared.map(s=>s.sandbox).join(', ')} is shared with ${[...new Set(shared.flatMap(s=>s.agents))].filter(id=>id!==agent.id).join(', ')}; its cgroup is not attributed to one agent.`;}
-  else if(!own.length){entry.status='unavailable';entry.reason=agent.id==='workflow'?'Host workflow: no agent sandbox. Host-side work is reflected only in Host Resources.':'No sandbox cgroup was recorded for this agent (non-container sandbox, or profiling disabled).';}
+  else if(!own.length){entry.status='unavailable';entry.reason=agent.id==='workflow'?'Host workflow: no agent sandbox. Host-side work is reflected only in Host Resources.':'No resource scope was recorded for this agent.';}
   else {
    for(const metric of AGENT_METRICS) {
     if(metric.derived)continue;
@@ -111,7 +111,7 @@ export function resourceModel(run){
    }
    if(entry.series.cpu)entry.series.cpu_time=series(integrate(entry.series.cpu.points,entry.series.cpu.gap),{...AGENT_METRICS.find(m=>m.key==='cpu_time'),scope:entry.series.cpu.scope});
    else entry.missing.push('cpu_time');
-   if(!Object.keys(entry.series).length){entry.status='unavailable';entry.reason=`Sandbox ${own.join(', ')} was recorded, but no cgroup samples exist for it.`;}
+   if(!Object.keys(entry.series).length){entry.status='unavailable';entry.reason=`Sandbox ${own.join(', ')} was recorded, but no resource samples exist for it.`;}
   }
   agents.set(agent.id,entry);
  }

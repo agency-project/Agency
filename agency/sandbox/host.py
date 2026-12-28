@@ -14,6 +14,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from ..observability.profiler import agprof
 from ..configs.agconfig import agconfig as agconfig_cls
 from .base import AgSandboxBackendFields, agsandbox_backend, run_with_unkillable_child_grace
 
@@ -70,6 +71,14 @@ class _HostBackend(agsandbox_backend):
         self.workspace_path = str(Path(self._agconfig.sandbox.host_workspace or ".").resolve())
         if not Path(self.workspace_path).is_dir():
             raise NotADirectoryError(self.workspace_path)
+
+    def _validate_config(self, config) -> None:
+        super()._validate_config(config)
+        if (
+            config.resources.effective_idle_cpus(host=True) is not None
+            or config.resources.idle_memory
+        ):
+            raise NotImplementedError("The host backend cannot enforce CPU or memory limits")
 
     def _host_path(self, path: str) -> Path:
         return Path(self.workspace_path) / path
@@ -173,12 +182,16 @@ class _HostBackend(agsandbox_backend):
         with self._detached_lock:
             self._detached.append(process)
 
+    def detached_pid(self) -> int | None:
+        return self._detached[-1].pid if self._detached else None
+
     def detached_exit_code(self) -> "int | None":
         """Exit status of the most recently started child, None while it runs."""
         with self._detached_lock:
             return self._detached[-1].poll() if self._detached else None
 
     def _terminate_detached(self) -> None:
+        agprof.host_workload_stopped(self._agname)
         with self._detached_lock:
             processes, self._detached = self._detached, []
         for process in processes:
@@ -208,8 +221,9 @@ class _HostBackend(agsandbox_backend):
     # Lifecycle: nothing to snapshot, restore or limit.
     # ------------------------------------------------------------------
 
-    def update_limits(self, *, cpus: "float | None" = None, memory: "str | None" = None) -> None:
-        return None
+    def update_limits(self, *, cpus: float | None = None, memory: str | None = None) -> None:
+        if cpus is not None or memory is not None:
+            raise NotImplementedError("The host backend cannot enforce CPU or memory limits")
 
     def commit(self, tag: "str | None" = None) -> bool:
         if tag is not None:

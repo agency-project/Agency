@@ -459,6 +459,11 @@ def _launch_host_daemon(
         while time.monotonic() < deadline:
             if _is_ready(handle, client=poll_client):
                 _register_daemon(sandbox, handle)
+                from ..observability.profiler import agprof
+
+                pid = sandbox._backend.detached_pid()
+                if pid is not None:
+                    agprof.host_workload_started(str(sandbox._agname), pid)
                 handles[engine_name] = handle
                 return handle
             exit_code = sandbox._backend.detached_exit_code()
