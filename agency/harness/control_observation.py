@@ -61,6 +61,8 @@ class ControlObservations:
                     state="unavailable", detail="Local observation is unsupported by this handle."
                 )
             else:
+                if facts.get("coverage") == "observed_processes":
+                    result["scope"] = "observed_processes"
                 local = facts.get("local_state", "unknown")
                 result.update(local_state=local, observed_at=time.time())
                 for key in ("task_count", "parked_count", "returncode"):
@@ -68,10 +70,14 @@ class ControlObservations:
                         result[key] = facts[key]
                 desired = {"pause": "suspended", "resume": "continued", "cancel": "exited"}
                 if local == desired.get(result["action"]):
-                    result.update(
-                        state="confirmed",
-                        detail="Observed local task state; remote work and cleanup are not established.",
+                    detail = (
+                        "Observed local task state; remote work and cleanup are not established."
                     )
+                    if result["scope"] == "observed_processes":
+                        detail = (
+                            "Confirmed for observed processes. Descendant discovery is best effort."
+                        )
+                    result.update(state="confirmed", detail=detail)
                 elif local == "exited":
                     result.update(
                         state="target_exited",

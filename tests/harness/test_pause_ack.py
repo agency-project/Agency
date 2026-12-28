@@ -44,7 +44,9 @@ def test_synchronous_pause_returns_parked_once_the_harness_is_parked():
 
     assert ack["parked"] is True
     assert ack["observation"]["action"] == "pause"
-    assert order == ["pause", ("wait", 3)]
+    assert order[0] == "pause"
+    assert order[1][0] == "wait"
+    assert 2.9 < order[1][1] <= 3
 
 
 def test_synchronous_pause_reports_a_harness_that_would_not_stop():

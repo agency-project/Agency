@@ -579,6 +579,7 @@ def _run_adapter_attempt(
     on_job_stop: "Callable[[int], None] | None" = None,
     *,
     record_harness_cli_log: "Callable[[str, dict], None] | None" = None,
+    launch_process: Callable | None = None,
 ) -> HarnessAttemptResult:
     attempt_token = request.attempt_token
     if not isinstance(attempt_token, str) or not attempt_token:
@@ -712,6 +713,7 @@ class HarnessManager:
         self._accepts_redirects = getattr(harness_backend, "_PTY_DRIVER", None) is not None
         self._redirect_registration_pending = False
         self._current_control_handle: object = None
+        self._launching = False
         self._current_request_cancelled = False
         self._current_cancel_force = True
         self._current_request_id: "str | None" = None
@@ -742,19 +744,38 @@ class HarnessManager:
         self._unsupervised = capabilities["backend"] == "posix"
         self._harness_api.change_config(self._agconfig)
 
+    def _launch_process(self, argv, env, **options):
+        with self._redirect_changed:
+            self._redirect_changed.wait_for(
+                lambda: not self._agent_paused or self._current_request_cancelled
+            )
+            if self._current_request_cancelled:
+                raise RuntimeError("The harness launch was cancelled")
+            self._launching = True
+        try:
+            handle = process_launcher(self._agconfig)(argv, env, **options)
+            try:
+                self._register_control_handle(handle)
+            except BaseException:
+                handle.close()
+                raise
+            return handle
+        finally:
+            with self._redirect_changed:
+                self._launching = False
+                self._redirect_changed.notify_all()
+
     def _register_control_handle(self, handle: object) -> None:
-        """Passed to each adapter as AdapterRuntime.register_control_handle
-        -- called with this attempt's launch handle immediately after it
-        starts. Applies a pause requested before this handle existed."""
-        with self._control_lock:
+        """Publish the handle and apply control requests that raced startup."""
+        with self._redirect_changed:
+            if self._current_control_handle is handle:
+                return
             self._current_control_handle = handle
             if self._current_request_cancelled:
                 (handle.kill if self._current_cancel_force else handle.terminate)()
             elif self._agent_paused:
-                try:
-                    handle.pause()
-                except Exception as exc:
-                    print(f"[harness_daemon] WARNING: pause() on new attempt failed: {exc}")
+                handle.pause()
+            self._redirect_changed.notify_all()
 
     def _request_job_stop(self, _signal: int) -> None:
         """Called from the tracer when the CLI's process group is stopped in CLI mode."""
@@ -864,10 +885,6 @@ class HarnessManager:
 
             cap.set_limit(limit_bytes)
             return None
-        if unsupervised and action in ("pause", "resume"):
-            raise NotImplementedError(
-                f"process-tree {action} is unavailable when ptrace supervision is disabled"
-            )
         with self._control_lock:
             if action == "cancel" and (
                 request_id is None or request_id != self._current_request_id
@@ -879,21 +896,20 @@ class HarnessManager:
                 )
                 self._current_request_cancelled = True
                 self._agent_paused = False
+            handle = self._current_control_handle
             if action == "pause":
+                if handle is not None:
+                    handle.pause()
                 self._agent_paused = True
             elif action == "resume":
+                if handle is not None:
+                    handle.resume()
                 self._agent_paused = False
-            handle = self._current_control_handle
-            # A pause cannot begin midway through redirect's native input wait:
-            # resume would otherwise block on this lock while input stayed frozen.
-            if handle is None:
-                pass
-            elif action == "pause":
-                handle.pause()
-            elif action == "resume":
-                handle.resume()
+                self._notify_redirect_changed()
             elif action == "cancel":
-                (handle.kill if self._current_cancel_force else handle.terminate)()
+                self._notify_redirect_changed()
+                if handle is not None:
+                    (handle.kill if self._current_cancel_force else handle.terminate)()
             else:
                 raise ValueError(f"unknown harness control action {action!r}")
             if not hasattr(self, "_control_observations"):
@@ -911,11 +927,28 @@ class HarnessManager:
         return observation
 
     def _await_pause(self, handle: object, timeout_s: float) -> dict:
-        parked = True
-        waiter = getattr(handle, "wait_paused", None) if handle is not None else None
-        if callable(waiter):
-            parked = bool(waiter(timeout_s))
-        return {"parked": parked}
+        deadline = time.monotonic() + timeout_s
+        if handle is None:
+            with self._redirect_changed:
+                self._redirect_changed.wait_for(
+                    lambda: (
+                        not self._launching
+                        or self._current_control_handle is not None
+                        or not self._agent_paused
+                    ),
+                    max(0, deadline - time.monotonic()),
+                )
+                if not self._agent_paused:
+                    return {"parked": False}
+                handle = self._current_control_handle
+                if handle is None:
+                    return {"parked": not self._launching}
+        waiter = getattr(handle, "wait_paused", None)
+        return {
+            "parked": bool(waiter(max(0, deadline - time.monotonic())))
+            if callable(waiter)
+            else False
+        }
 
     def _dispatch_attempt(self, request: HarnessAttemptRequest) -> HarnessAttemptResult:
         token = request.attempt_token
@@ -1008,9 +1041,15 @@ class HarnessManager:
                 self._register_redirect,
             )
             if self._agconfig.agent.cli_mode:
-                return _run_adapter_attempt(*arguments, on_job_stop=self._request_job_stop)
+                return _run_adapter_attempt(
+                    *arguments,
+                    on_job_stop=self._request_job_stop,
+                    launch_process=self._launch_process,
+                )
             return _run_adapter_attempt(
-                *arguments, record_harness_cli_log=self._harness_api.record_harness_cli_log
+                *arguments,
+                record_harness_cli_log=self._harness_api.record_harness_cli_log,
+                launch_process=self._launch_process,
             )
         except Exception as exc:
             return HarnessAttemptResult(ok=False, error_message=f"{type(exc).__name__}: {exc}")
@@ -1031,6 +1070,16 @@ class HarnessManager:
             raise
 
     def stop(self) -> None:
+        with self._redirect_changed:
+            self._current_request_cancelled = True
+            self._current_cancel_force = True
+            self._agent_paused = False
+            self._redirect_changed.notify_all()
+            if self._current_control_handle is not None:
+                try:
+                    self._current_control_handle.kill()
+                except OSError as exc:
+                    print(f"[harness_daemon] Could not stop active process: {exc}")
         self._interaction_server.stop()
         self._harness_api.stop()
         if self._exec_service is not None:

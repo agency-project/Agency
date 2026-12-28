@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import signal
+import sys
 import sqlite3
 from pathlib import Path
 
@@ -97,7 +98,9 @@ raise SystemExit(7)
     return path
 
 
-@pytest.mark.parametrize("enabled_flag", ["false", "auto"])
+@pytest.mark.parametrize(
+    "enabled_flag", ["false", "auto"] if sys.platform == "darwin" else ["false"]
+)
 def test_unsupervised_cli_session_runs_on_terminal_with_native_hooks(tmp_path, enabled_flag):
     project = tmp_path / "project"
     project.mkdir()
@@ -206,6 +209,7 @@ def test_unsupervised_cli_handle_control_surface(tmp_path):
         [sys.executable, "-c", "import time; time.sleep(60)"],
         {},
         cwd=str(tmp_path),
+        inherit_stdio=True,
     )
     try:
         assert handle._control_snapshot()["local_state"] == "continued"

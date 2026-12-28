@@ -189,6 +189,8 @@ class HarnessInteractionServer:
                 self._control_handler("cpu_affinity", cpus=cpus)
             except NotImplementedError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=501)
+            except PermissionError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=403)
             return JSONResponse({"ok": True})
 
         @app.post("/control/memory_cap")
@@ -209,6 +211,8 @@ class HarnessInteractionServer:
                 self._control_handler("memory_cap", limit_bytes=limit_bytes)
             except NotImplementedError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=501)
+            except PermissionError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=403)
             return JSONResponse({"ok": True})
 
         @app.post("/control/{action}")
@@ -227,6 +231,8 @@ class HarnessInteractionServer:
                 return JSONResponse({"error": str(exc)}, status_code=400)
             except NotImplementedError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=501)
+            except PermissionError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=403)
             return JSONResponse(body)
 
         @app.post("/shutdown")

@@ -41,6 +41,7 @@ from typing import Callable
 
 from ...observability.profiler import agprof
 from . import _ctypes_defs as pt
+from ..terminal import terminal_screen as _make_terminal_screen
 from . import _seccomp_filter
 from ..terminal import InheritedTerminal
 from ._exec_environment import apply_environment_overrides
@@ -103,26 +104,6 @@ _TIME_TRAP_SYSCALLS = frozenset(
         "timerfd_settime",
     )
 )
-
-
-def _terminal_screen(columns: int, lines: int):
-    """A pyte screen that tolerates private-mode status queries.
-
-    pyte 0.8.2 dispatches `CSI ? <n> n` into `report_device_status(n,
-    private=True)`, which its own Screen does not accept -- feeding one raises
-    and would kill the reader thread mid-attempt. Kimi Code emits `CSI ? 996 n`
-    (color-scheme query) at startup. Answering queries is this module's job
-    anyway, not the screen's, so the private form is simply not modelled.
-    """
-    import pyte
-
-    class _Screen(pyte.Screen):
-        def report_device_status(self, mode, private=False):
-            if private:
-                return
-            super().report_device_status(mode)
-
-    return _Screen(columns, lines)
 
 
 def _ptrace_ignoring_esrch(request: int, pid: int, addr: int = 0, data: int = 0) -> bool:
@@ -573,7 +554,7 @@ class TracerLoop:
             # LISTEN preserves kernel SIGCONT behavior for native job control.
             self._seize_mode = True
         if pty_size is not None:
-            self._terminal_screen = _terminal_screen(*pty_size)
+            self._terminal_screen = _make_terminal_screen(*pty_size)
             import pyte
 
             self._terminal_stream = pyte.ByteStream(self._terminal_screen)

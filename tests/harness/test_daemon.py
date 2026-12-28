@@ -311,6 +311,7 @@ def test_daemon_dispatch_selects_adapter_from_request(monkeypatch):
         register_redirect,
         *,
         record_harness_cli_log,
+        launch_process,
     ):
         seen.append((got_request, config, base_url, model, engine_name, syscall_policy))
         return expected
@@ -1671,7 +1672,7 @@ import agency.interactive.entry
     assert run.returncode == 0, run.stderr
 
 
-def test_unsupervised_daemon_control_rejects_pause_resume_cpu_affinity_but_allows_cancel(tmp_path):
+def test_unsupervised_daemon_control_supports_pause_resume_and_cancel(tmp_path):
     from fastapi.testclient import TestClient
 
     from agency.configs.agconfig import agentconfig, ptraceconfig
@@ -1689,6 +1690,8 @@ def test_unsupervised_daemon_control_rejects_pause_resume_cpu_affinity_but_allow
     calls = []
     manager._current_request_id = "req-1"
     manager._current_control_handle = SimpleNamespace(
+        pause=lambda: calls.append("pause"),
+        resume=lambda: calls.append("resume"),
         terminate=lambda: calls.append("terminate"),
         kill=lambda: calls.append("kill"),
         _control_snapshot=lambda: {"local_state": "exited"},
@@ -1702,14 +1705,13 @@ def test_unsupervised_daemon_control_rejects_pause_resume_cpu_affinity_but_allow
     with TestClient(server.build_app()) as client:
         for path in ("/control/pause", "/control/resume"):
             resp = client.post(path)
-            assert resp.status_code == 501
-            assert "unavailable" in resp.json()["error"]
+            assert resp.status_code == 200
         aff = client.post("/control/cpu_affinity", json={"cpus": [0]})
         assert aff.status_code == 501
         assert "CPU pinning" in aff.json()["error"]
         cancel = client.post("/control/cancel", json={"request_id": "req-1", "force": False})
         assert cancel.status_code == 200
-        assert calls == ["terminate"]
+        assert calls == ["pause", "resume", "terminate"]
 
 
 def test_interaction_client_raises_not_implemented_on_501():

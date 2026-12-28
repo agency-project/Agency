@@ -53,7 +53,7 @@ def supervision_capabilities(config) -> dict:
         "syscall_policy": mode == "ptrace",
         "traced_syscalls": traced,
         "file_access": mode == "ptrace",
-        "process_control": "traced" if mode == "ptrace" else "unavailable",
+        "process_control": "traced" if mode == "ptrace" else "observed_processes",
     }
 
 

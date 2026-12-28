@@ -61,7 +61,7 @@ class HarnessInteractionClient:
             return {}
 
     def _raise_for_control_status(self, response) -> None:
-        if response.status_code == 501:
+        if response.status_code in (403, 501):
             message = None
             try:
                 payload = response.json()
@@ -69,6 +69,8 @@ class HarnessInteractionClient:
                     message = payload.get("error")
             except (ValueError, TypeError):
                 pass
+            if response.status_code == 403:
+                raise PermissionError(message or "control action was denied")
             raise NotImplementedError(message or "control action is unsupported")
         response.raise_for_status()
 
