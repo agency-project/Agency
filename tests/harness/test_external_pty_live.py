@@ -218,7 +218,9 @@ def test_real_external_interrupt_acknowledgment_and_resumed_session(
     from agency.agpolicy import agpolicy
 
     def syscall(event):
-        if mode == "tool" and event.argv and event.argv[0].endswith("sleep"):
+        # Grok also runs a `sleep infinity` helper of its own, in every run.
+        argv = event.argv or [""]
+        if mode == "tool" and argv[0].endswith("sleep") and argv[1:] == ["30"]:
             backend.started.set()
         return True
 

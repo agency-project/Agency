@@ -75,6 +75,36 @@ def block_of(payload: dict) -> dict:
     return {key: value for key, value in payload.items() if key != "role"}
 
 
+# Where a natively translated Claude block (llm/anthropic_translator.py) keeps the
+# wire fields Agency's own block has no slot for, its cache marker included.
+_NATIVE_FIELDS = "anthropic_fields"
+
+
+def split_cache_marker(block: dict) -> "tuple[dict, dict]":
+    """*block* without its cache marker, and that marker as the fields that
+    ``with_cache_marker`` puts back (empty if it has none)."""
+    rest, marker = dict(block), {}
+    if "cache_control" in rest:
+        marker["cache_control"] = rest.pop("cache_control")
+    native = rest.get(_NATIVE_FIELDS)
+    if isinstance(native, dict) and "cache_control" in native:
+        native = dict(native)
+        marker[_NATIVE_FIELDS] = {"cache_control": native.pop("cache_control")}
+        if native:
+            rest[_NATIVE_FIELDS] = native
+        else:
+            del rest[_NATIVE_FIELDS]
+    return rest, marker
+
+
+def with_cache_marker(block: dict, marker: dict) -> dict:
+    """*block* with a *marker* that ``split_cache_marker`` took off another."""
+    marked = {**block, **marker}
+    if _NATIVE_FIELDS in marker:
+        marked[_NATIVE_FIELDS] = {**(block.get(_NATIVE_FIELDS) or {}), **marker[_NATIVE_FIELDS]}
+    return marked
+
+
 # Who made a patch (``MessageStore.message_patch_origin``). A patch with no entry
 # was made by the operator, through ``agent.patch_history``.
 OPERATOR_ORIGIN = "operator"
@@ -209,8 +239,10 @@ CONSUMED_REQUEST_FIELDS = frozenset(
     }
 )
 
-# Credential and transport-internal hop headers: never stored, never replayed.
-_CREDENTIAL_HEADER_NAMES = frozenset(
+# Credential and account-identifying headers: never stored in MessageStore,
+# never written to logs/traces/archives, and never forwarded as error/metadata
+# headers.
+CREDENTIAL_HEADER_NAMES = frozenset(
     {
         "authorization",
         "proxy-authorization",
@@ -218,36 +250,67 @@ _CREDENTIAL_HEADER_NAMES = frozenset(
         "set-cookie",
         "x-api-key",
         "x-goog-api-key",
+        "api-key",
         "anthropic-api-key",
+        "chatgpt-account-id",
         "openai-organization",
         "openai-project",
         "x-amz-security-token",
         "x-amz-date",
+        "x-agency-token",
+        "x-agency-attempt-token",
+    }
+)
+
+# Subset of credential/account headers that belong to the caller's upstream
+# provider session (never Agency/proxy hop credentials). Passed strictly in
+# memory during native-auth passthrough.
+NATIVE_UPSTREAM_AUTH_HEADER_NAMES = frozenset({"authorization", "chatgpt-account-id"})
+
+_RESPONSE_EXCLUSIONS = CREDENTIAL_HEADER_NAMES | frozenset(
+    {
         "host",
         "content-length",
         "transfer-encoding",
         "connection",
-        # Content framing describes the hop, not the payload: the backend's
-        # own client sets it for its connection. Replaying an inbound
-        # content-type alongside the client's merges into e.g.
-        # "application/json, application/json" and the provider 400s.
-        "content-type",
+        "keep-alive",
+        "proxy-authenticate",
+        "te",
+        "trailer",
+        "upgrade",
         "content-encoding",
+        # The backend's HTTP client negotiates and decodes its own response
+        # encoding. Replaying the harness's (e.g. br/zstd) asks the provider
+        # for an encoding that client may not decode, so a provider error
+        # surfaces as undecodable bytes instead of its message.
+        "accept-encoding",
     }
 )
 
 
-def forwardable_headers(headers) -> "dict":
-    """Every non-credential, non-transport header, keyed lowercase."""
+def safe_response_headers(headers) -> dict[str, str]:
+    """Exclude credentials and framing for the already-decoded upstream body."""
+    return {k: v for k, v in (headers or {}).items() if k.lower() not in _RESPONSE_EXCLUSIONS}
+
+
+def extract_native_auth_headers(headers) -> "dict[str, str]":
+    """Extract upstream provider auth/account headers for in-memory passthrough."""
     if not headers:
         return {}
-    if not isinstance(headers, dict):
-        headers = dict(headers.items())
+    items = headers.items() if hasattr(headers, "items") else headers
     return {
         key.lower(): value
-        for key, value in headers.items()
-        if key.lower() not in _CREDENTIAL_HEADER_NAMES
+        for key, value in items
+        if key.lower() in NATIVE_UPSTREAM_AUTH_HEADER_NAMES and value
     }
+
+
+def forwardable_headers(headers, *, preserve_content_type: bool = False) -> dict[str, str]:
+    """Raw auxiliary requests keep their media type. JSON clients supply their own."""
+    forwarded = {key.lower(): value for key, value in safe_response_headers(headers).items()}
+    if not preserve_content_type:
+        forwarded.pop("content-type", None)
+    return forwarded
 
 
 def request_envelope_parts(
@@ -368,6 +431,7 @@ class MessageStore:
       the blocks of one message in order (the structure);
     * ``message_patch_lookup``: original block hash -> ordered list of the
       hashes of the blocks that replace it (an empty list removes the block).
+      A block is matched without its cache marker (``patch_key``).
 
     ``message_patch_origin`` says who made a patch (patch key -> ``"model"``);
     a key it does not name was made by the operator.
@@ -453,6 +517,26 @@ class MessageStore:
 
     # -- patches -----------------------------------------------------------
 
+    def _unmarked(self, block_hash: str) -> "tuple[str, dict]":
+        """The hash of a block without its cache marker, and that marker."""
+        payload = self.message_block_lookup.get(block_hash)
+        if payload is None:
+            return block_hash, {}
+        block, marker = split_cache_marker(block_of(payload))
+        if not marker:
+            return block_hash, {}
+        return content_hash(block_payload(payload["role"], block)), marker
+
+    @_exclusive
+    def patch_key(self, block_hash: str) -> str:
+        """The key of a patch on this block: its hash without a cache marker. A
+        harness moves its marker to the newest message on every call, so the
+        marker says nothing about which block this is. A patch saved under a
+        marked block's own hash still matches that exact block."""
+        if block_hash in self.message_patch_lookup:
+            return block_hash
+        return self._unmarked(block_hash)[0]
+
     @_exclusive
     def add_patch(
         self, old_hash: str, new_hashes: "list[str]", *, origin: str = OPERATOR_ORIGIN
@@ -461,21 +545,36 @@ class MessageStore:
         in order (none removes it). Both sides are rows of ``message_block_lookup``;
         *old_hash* need not be there yet, but every hash in *new_hashes* must be
         (``add_block`` stores a new one). *origin* records who made the patch.
-        Returns *old_hash*, the key."""
+        Returns the key (``patch_key``): *old_hash*, unless that block carries a
+        cache marker. A marker the new blocks copied from it is left out, because
+        a replacement takes the marker its original has in each request."""
         if not isinstance(old_hash, str) or not all(isinstance(h, str) for h in new_hashes):
             raise TypeError("a patch links a block hash to a list of block hashes")
         missing = [h for h in new_hashes if h not in self.message_block_lookup]
         if missing:
             raise KeyError(f"not in message_block_lookup (add_block them first): {missing}")
-        self.message_patch_lookup[old_hash] = list(new_hashes)
+        key, marker = self._unmarked(old_hash)
+        if marker:
+            self.remove_patch(old_hash)
+            new_hashes = [self._without_marker(h, marker) for h in new_hashes]
+        self.message_patch_lookup[key] = list(new_hashes)
         if origin == OPERATOR_ORIGIN:
-            self.message_patch_origin.pop(old_hash, None)
+            self.message_patch_origin.pop(key, None)
         else:
-            self.message_patch_origin[old_hash] = origin
-        return old_hash
+            self.message_patch_origin[key] = origin
+        return key
+
+    def _without_marker(self, block_hash: str, marker: dict) -> str:
+        """The hash of the stored block without its cache marker, if that is *marker*."""
+        payload = self.message_block_lookup[block_hash]
+        block, own_marker = split_cache_marker(block_of(payload))
+        if own_marker != marker:
+            return block_hash
+        return self.add_block(MessageBlock(payload["role"], block))
 
     @_exclusive
     def remove_patch(self, key: str) -> bool:
+        key = self.patch_key(key)
         self.message_patch_origin.pop(key, None)
         return self.message_patch_lookup.pop(key, None) is not None
 
@@ -492,7 +591,29 @@ class MessageStore:
     def patch_keys_for(self, block_hashes: "Iterable[str]") -> "dict[str, str]":
         """block hash -> the key of the patch that replaces it, for each of
         *block_hashes* that some patch matches."""
-        return {h: h for h in block_hashes if h in self.message_patch_lookup}
+        keys = {h: self.patch_key(h) for h in block_hashes}
+        return {h: key for h, key in keys.items() if key in self.message_patch_lookup}
+
+    @_exclusive
+    def tool_call_extras(self) -> "dict[str, dict]":
+        """The ``extra_content`` a provider attached to its tool calls (Gemini's
+        thought signature), by tool call id."""
+        return {
+            block["id"]: copy.deepcopy(block["extra_content"])
+            for block in self.message_block_lookup.values()
+            if block.get("type") == "tool_use" and block.get("id") and block.get("extra_content")
+        }
+
+    @_exclusive
+    def outdated_patch_keys(self) -> "list[str]":
+        """Patches made on a tool result stored the old way, as raw_content plus a
+        text copy. The adapters now keep only one of them, so such a block no
+        longer has the hash its patch is matched by."""
+        return [
+            key
+            for key in self.message_patch_lookup
+            if {"text", "raw_content"} <= set(self.message_block_lookup.get(key, ()))
+        ]
 
     # -- reading -----------------------------------------------------------
 
@@ -523,14 +644,19 @@ class MessageStore:
         blocks: "list[dict]" = []
         patched = False
         for block_hash in record["blocks"]:
-            replacement = self.message_patch_lookup.get(block_hash)
+            key = self.patch_key(block_hash)
+            replacement = self.message_patch_lookup.get(key)
             if replacement is None:
                 blocks.append(block_of(self.message_block_lookup[block_hash]))
             else:
                 patched = True
                 if applied is not None:
-                    applied.add(block_hash)
-                blocks.extend(block_of(self.message_block_lookup[h]) for h in replacement)
+                    applied.add(key)
+                new_blocks = [block_of(self.message_block_lookup[h]) for h in replacement]
+                marker = self._unmarked(block_hash)[1]
+                if marker and new_blocks and not any(split_cache_marker(b)[1] for b in new_blocks):
+                    new_blocks[-1] = with_cache_marker(new_blocks[-1], marker)
+                blocks.extend(new_blocks)
         if patched and not blocks and record["blocks"]:
             return None
         message = {"role": record["role"], **record.get("extra", {}), "blocks": blocks}

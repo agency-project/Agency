@@ -10,14 +10,15 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future
-from contextlib import suppress
-from typing import TYPE_CHECKING, Callable
+from contextlib import nullcontext, suppress
+from typing import TYPE_CHECKING, Callable, Mapping, Sequence
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
+from ...harness.common import run_until_disconnect, wait_for_disconnect
 from ...llm import (
     API_CONN_EXCS,
     API_ERROR_EXCS,
@@ -35,9 +36,18 @@ from ...llm.response_check import (
 )
 from ...llm.message_store import (
     MessageStore,
+    extract_native_auth_headers,
+    safe_response_headers,
     replace_envelope_headers,
     split_request_envelope,
     split_tool_schema,
+    with_tool_schema,
+)
+from ...llm.harness_default import (
+    ANTHROPIC_NATIVE_REQUEST,
+    RESPONSES_NATIVE_REQUEST,
+    NativeUpstreamError,
+    native_auth_context,
 )
 from ...llm.usage_tracker import LlmUsageTracker
 
@@ -45,6 +55,7 @@ if TYPE_CHECKING:
     from ...configs.agconfig import agconfig as agconfig_cls
     from ...agcontext import agcontext
     from ...observability.agdatalogger import agDataLogger
+    from ...plugin_infra.runtime import PluginRuntime
 
 TRANSIENT_DISPATCH_EXCS = (
     RATE_LIMIT_EXCS + API_CONN_EXCS + API_ERROR_EXCS + (ssl.SSLError, OSError, httpx.TransportError)
@@ -105,14 +116,18 @@ def _blocks_to_agency_message(blocks: "dict[int, dict]") -> dict:
 
 
 def _response_profile_metadata(message: dict, usage: "dict | None", stop_reason) -> dict:
+    from ...native_harness.usage import prompt_tokens
     from ...observability.profiler import agprof
 
     usage = usage or {}
-    input_tokens = usage.get("prompt_tokens")
+    # The whole prompt, whichever way the provider counts its cached part.
+    prompt = prompt_tokens(usage) if usage.get("prompt_tokens") is not None else None
+    input_tokens = prompt.total if prompt is not None else None
     output_tokens = usage.get("completion_tokens")
     total_tokens = usage.get("total_tokens")
-    if total_tokens is None and input_tokens is not None and output_tokens is not None:
-        total_tokens = input_tokens + output_tokens
+    if input_tokens is not None and output_tokens is not None:
+        # Anthropic's own total leaves the cached part out too.
+        total_tokens = max(total_tokens or 0, input_tokens + output_tokens)
     response = {
         **message,
         "blocks": [block for block in message.get("blocks", []) if block.get("type") != "metadata"],
@@ -121,6 +136,9 @@ def _response_profile_metadata(message: dict, usage: "dict | None", stop_reason)
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
+        # Parts of input_tokens.
+        "cache_read_tokens": prompt.cache_read if prompt is not None else None,
+        "cache_write_tokens": prompt.cache_write if prompt is not None else None,
         "stop_reason": stop_reason,
         **agprof.detail_metadata("llm.response", response),
     }
@@ -163,6 +181,8 @@ def _classify_dispatch_exception(
 ) -> "tuple[int, bool] | None":
     """(status_code, transient) for a known LLM-backend failure category, or
     None if *error* isn't one of them (caller re-raises it unmodified)."""
+    if isinstance(error, NativeUpstreamError):
+        return error.status_code, error.transient
     if native:
         status = getattr(getattr(error, "response", None), "status_code", None)
         if isinstance(status, int) and 400 <= status <= 599:
@@ -258,37 +278,6 @@ def _response_ids_of(message: "dict | None") -> dict:
     return {}
 
 
-# Headers never forwarded with a provider error: credentials and
-# transport-internal hop headers. Everything else rides; a provider that
-# adds a diagnostic header keeps it.
-_CREDENTIAL_HEADERS = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "openai-organization",
-        "openai-project",
-        "anthropic-api-key",
-        "x-amz-security-token",
-        "x-amz-date",
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-    }
-)
-
-
-def _forwardable_headers(headers) -> dict:
-    return {
-        key: value
-        for key, value in (headers or {}).items()
-        if key.lower() not in _CREDENTIAL_HEADERS
-    }
-
-
 def _provider_error_fields(error: BaseException) -> dict:
     body = getattr(error, "provider_error", None)
     if body is None:
@@ -304,7 +293,7 @@ def _provider_error_fields(error: BaseException) -> dict:
     headers = getattr(error, "provider_headers", None)
     if headers is None:
         headers = getattr(getattr(error, "response", None), "headers", {})
-    safe = _forwardable_headers(headers)
+    safe = safe_response_headers(headers)
     if safe:
         fields["provider_headers"] = safe
     return fields
@@ -494,9 +483,13 @@ class LlmHandlerServer:
         skill_name: "str | None" = None,
         context: "agcontext | None" = None,
         outputs_complete: "Callable[[], bool] | None" = None,
+        plugin_runtime: "PluginRuntime | None" = None,
     ) -> None:
         self._data_logger = data_logger
         self._usage_tracker = usage_tracker
+        # Plugin hooks run at the LLM egress (``_stage_request``) and ingress (the response
+        # about to be delivered) of every request; None runs none.
+        self._plugin_runtime = plugin_runtime
         self._handles: "list[_StreamHandle]" = []
         self._handles_lock = threading.Lock()
         self._stopping = False
@@ -631,6 +624,7 @@ class LlmHandlerServer:
         *,
         ttft_ms: "float | None" = None,
         retries: "list[dict] | None" = None,
+        model: "str | None" = None,
     ) -> None:
         """Enrich this exchange's metadata block with its own new (non-
         cumulative) prompt token count and the skill/request it belongs to."""
@@ -667,6 +661,8 @@ class LlmHandlerServer:
         )
         metadata_block["request_id"] = self._request_id
         metadata_block["skill"] = self._skill_name
+        if model:
+            metadata_block["model"] = model
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
         self._agconfig = agconfig
@@ -675,7 +671,17 @@ class LlmHandlerServer:
     def resolve_model(self) -> str:
         return self._backend.model or ""
 
-    def context_limit(self) -> int:
+    def _request_info(self, request: dict) -> tuple[str, _ResponsePolicy]:
+        extra = split_request_envelope(request.get("messages") or [])[1]["extra"]
+        for key in (ANTHROPIC_NATIVE_REQUEST, RESPONSES_NATIVE_REQUEST):
+            if key in extra:
+                model = (extra[key] or {}).get("options", {}).get("model")
+                return model or self.resolve_model(), _ResponsePolicy(
+                    self._agconfig.llm, native=True
+                )
+        return self.resolve_model(), _ResponsePolicy(self._agconfig.llm)
+
+    def context_limit(self) -> "int | None":
         return self._backend.fetch_context_limit()
 
     def _record_retry(self, call_label, attempt: int, reason: str, detail: str, **extra) -> dict:
@@ -698,6 +704,7 @@ class LlmHandlerServer:
         request: dict,
         *,
         abort_event: "threading.Event | None" = None,
+        native_auth_headers: "Mapping[str, str] | None" = None,
     ) -> dict:
         from ...observability.profiler import agprof
 
@@ -711,13 +718,14 @@ class LlmHandlerServer:
             call_label=call_label,
             internal_kind=internal_kind,
         )
+        request_info = self._request_info(request)
         self._data_logger.record_event(
             type="agent_state",
             payload={
                 "state": "waiting_llm",
                 "causal_evidence": self._request_evidence(request),
                 "request_id": self._request_id,
-                "model": self.resolve_model(),
+                "model": request_info[0],
             },
             update_latest_snapshot=True,
             flush=True,
@@ -744,13 +752,7 @@ class LlmHandlerServer:
         def aborted() -> bool:
             return abort_event is not None and abort_event.is_set()
 
-        policy = _ResponsePolicy(
-            self._agconfig.llm,
-            native=bool(
-                {"anthropic_native_request", "openai_responses_native_request"}
-                & split_tool_schema(request.get("messages") or [])[3].keys()
-            ),
-        )
+        request_model, policy = request_info
         backend = self._backend
         unusable_left = policy.unusable_retries
         truncation_left = policy.truncation_retries
@@ -771,17 +773,20 @@ class LlmHandlerServer:
                     _annotate(
                         attempt_span,
                         **self._profile_attributes,
-                        model=backend.model,
+                        model=request_model or backend.model,
                         provider=type(backend).__name__,
                         call_label=call_label,
                         **agprof.detail_metadata("llm.messages", request.get("messages", [])),
                     )
                     t0 = time.perf_counter()
                     try:
-                        with dispatch_attempt(
-                            attempt=attempt,
-                            retry_reason=retries[-1]["reason"] if retries else None,
-                            call_label=call_label,
+                        with (
+                            dispatch_attempt(
+                                attempt=attempt,
+                                retry_reason=retries[-1]["reason"] if retries else None,
+                                call_label=call_label,
+                            ),
+                            native_auth_context(native_auth_headers),
                         ):
                             result = backend.dispatch(request)
                     except BaseException as error:
@@ -844,6 +849,10 @@ class LlmHandlerServer:
                                 result["message"],
                                 ttft_ms=ttft_ms,
                                 retries=retries,
+                                model=request_model,
+                            )
+                            result["message"] = self._apply_llm_ingress(
+                                result["message"], call_label, internal_kind
                             )
                             with self._transcript_lock:
                                 self._transcript.append(
@@ -908,6 +917,47 @@ class LlmHandlerServer:
                 complete_failure(error)
             raise
 
+    def _apply_llm_ingress(
+        self, message: dict, call_label: "str | None", internal_kind: "str | None"
+    ) -> dict:
+        """The response as the harness is to receive it, after the plugins' LLM ingress and
+        tool input rewrite hooks. The message recorded for the exchange is this one."""
+        if self._plugin_runtime is None:
+            return message
+        return self._plugin_runtime.apply_llm_ingress(
+            message, call_label=call_label, internal_kind=internal_kind
+        )
+
+    def dispatch_internal(
+        self,
+        harness_messages: "list[dict]",
+        extra_messages: "Sequence[dict]" = (),
+        *,
+        kind: str,
+        tool_choice=None,
+        abort_event: "threading.Event | None" = None,
+    ) -> dict:
+        """Ask the model once more on a harness's request (*harness_messages*, with its
+        request envelope) followed by *extra_messages*, as a call Agency makes on its own
+        behalf: it carries ``agency_internal_kind`` *kind*, so it is not a turn and runs no
+        egress hooks unless a hook asks for internal requests. The patches in the message
+        store apply. *tool_choice* replaces the harness's own (and the dialect fields that
+        belong to it); ``None`` keeps them. Returns what ``dispatch`` returns."""
+        chat, envelope = split_request_envelope(copy.deepcopy(list(harness_messages)))
+        consumed = {**envelope["consumed"], "agency_internal_kind": kind}
+        replaced = tool_choice is not None
+        messages = with_tool_schema(
+            [*chat, *copy.deepcopy(list(extra_messages))],
+            tools=envelope["tools"],
+            tool_choice=tool_choice if replaced else envelope["tool_choice"],
+            extra=envelope["extra"],
+            consumed=consumed,
+            headers=envelope["headers"],
+            query=envelope["query"],
+            tool_choice_fields=None if replaced else envelope["tool_choice_fields"],
+        )
+        return self.dispatch({"messages": messages}, abort_event=abort_event)
+
     def _new_stream_handle(
         self,
         abort_event: "threading.Event | None" = None,
@@ -924,6 +974,7 @@ class LlmHandlerServer:
         *,
         abort_event: "threading.Event | None" = None,
         _handle: "_StreamHandle | None" = None,
+        native_auth_headers: "Mapping[str, str] | None" = None,
     ) -> "_StreamHandle":
         from ...observability.profiler import agprof
 
@@ -940,13 +991,14 @@ class LlmHandlerServer:
             call_label=call_label,
             internal_kind=internal_kind,
         )
+        request_info = self._request_info(request)
         self._data_logger.record_event(
             type="agent_state",
             payload={
                 "state": "waiting_llm",
                 "causal_evidence": self._request_evidence(request),
                 "request_id": self._request_id,
-                "model": self.resolve_model(),
+                "model": request_info[0],
             },
             update_latest_snapshot=True,
             flush=True,
@@ -957,7 +1009,9 @@ class LlmHandlerServer:
                 self._run_stream_producer,
                 request,
                 handle,
+                request_info=request_info,
                 internal_kind=internal_kind,
+                native_auth_headers=native_auth_headers,
                 daemon=True,
             )
             with self._handles_lock:
@@ -1037,7 +1091,7 @@ class LlmHandlerServer:
         cleanup=None,
     ) -> bool:
         async_result = asyncio.wrap_future(result)
-        disconnect_task = asyncio.create_task(self._wait_for_disconnect(request))
+        disconnect_task = asyncio.create_task(wait_for_disconnect(request))
 
         def abort_and_join() -> None:
             errors: "list[BaseException]" = []
@@ -1084,13 +1138,6 @@ class LlmHandlerServer:
                 with suppress(asyncio.CancelledError):
                     await disconnect_task
 
-    @staticmethod
-    async def _wait_for_disconnect(request: Request) -> None:
-        while True:
-            message = await request.receive()
-            if message["type"] == "http.disconnect":
-                return
-
     async def _first_stream_item(self, request: Request, handle: _StreamHandle) -> dict:
         worker, result = self._spawn_http_worker(handle.first)
         disconnected = await self._wait_for_http_worker(
@@ -1113,6 +1160,7 @@ class LlmHandlerServer:
         async def _dispatch(http_request: Request):
             server = http_request.app.state.llm_handler_server
             request = await http_request.json()
+            native_auth_headers = extract_native_auth_headers(http_request.headers) or None
             try:
                 if request.pop("stream", False):
                     abort_event = threading.Event()
@@ -1122,6 +1170,7 @@ class LlmHandlerServer:
                         request,
                         abort_event=abort_event,
                         _handle=handle,
+                        native_auth_headers=native_auth_headers,
                     )
                     disconnected = await server._wait_for_http_worker(
                         http_request,
@@ -1159,6 +1208,7 @@ class LlmHandlerServer:
                     server.dispatch,
                     request,
                     abort_event=abort_event,
+                    native_auth_headers=native_auth_headers,
                 )
                 disconnected = await server._wait_for_http_worker(
                     http_request,
@@ -1193,6 +1243,35 @@ class LlmHandlerServer:
             server = http_request.app.state.llm_handler_server
             return JSONResponse({"context_limit": server.context_limit()})
 
+        @app.post("/native_http")
+        async def _native_http(
+            http_request: Request,
+            method: str,
+            path: str,
+            query: str = "",
+        ):
+            server = http_request.app.state.llm_handler_server
+            passthrough = getattr(server._backend, "passthrough_http", None)
+            if passthrough is None:
+                return JSONResponse({"error": "unsupported endpoint"}, status_code=404)
+            content = await http_request.body()
+            native_auth_headers = extract_native_auth_headers(http_request.headers)
+            result = await run_until_disconnect(
+                http_request,
+                passthrough(
+                    method,
+                    path,
+                    query=query,
+                    headers=http_request.headers,
+                    content=content,
+                    native_auth_headers=native_auth_headers,
+                ),
+            )
+            if result is None:
+                raise ClientDisconnect
+            status_code, resp_headers, resp_body = result
+            return Response(content=resp_body, status_code=status_code, headers=resp_headers)
+
         return app
 
     # ------------------------------------------------------------------
@@ -1213,7 +1292,12 @@ class LlmHandlerServer:
         if call_label is not None:
             # Hash once, right after translation; everything below (the patches,
             # the record, the committed history) reuses these hashes.
-            self._stage_request(prepared, call_label, internal_kind=internal_kind)
+            try:
+                self._stage_request(prepared, call_label, internal_kind=internal_kind)
+            except BaseException:
+                if self._plugin_runtime is not None:
+                    self._plugin_runtime.end_turn(call_label, "error")
+                raise
         return prepared
 
     def _inject_session_affinity_messages(self, messages: "list[dict]") -> None:
@@ -1252,6 +1336,21 @@ class LlmHandlerServer:
             return
         replace_envelope_headers(messages, {**envelope["headers"], **headers})
 
+    def _restore_tool_call_extras(self, messages: "list[dict]") -> None:
+        """Put a tool call's ``extra_content`` back when the harness left it out.
+
+        OpenCode and Antigravity rebuild the conversation and send earlier tool
+        calls back without it, and Gemini rejects a request whose function
+        calls lost their thought signature. The recorded response still has it,
+        in this skill run and in later ones."""
+        extras = self._message_store.tool_call_extras()
+        if not extras:
+            return
+        for message in messages:
+            for block in message.get("blocks") or []:
+                if block.get("type") == "tool_use" and block.get("id") in extras:
+                    block.setdefault("extra_content", extras[block["id"]])
+
     # ------------------------------------------------------------------
     # Message hashing and the persistent message_patch_lookup (llm/message_store.py)
     # ------------------------------------------------------------------
@@ -1267,15 +1366,33 @@ class LlmHandlerServer:
         applied_patch_keys: "set[str]" = set()
         with self._message_store:
             harness_message_hashes = self._message_store.add_messages(harness_messages)
-            patched_messages = self._message_store.materialize(
-                harness_message_hashes, applied_patch_keys
-            )
-            # Affinity injection on the patched copy, after the harness-side
-            # hashing: the headers are agency's addition, not the harness's
-            # emission, so the harness's recorded messages stay exactly what
-            # it sent and the patched hashes match what the backend sees.
-            self._inject_session_affinity_messages(patched_messages)
-            patched_message_hashes = self._message_store.add_messages(patched_messages)
+        runtime = self._plugin_runtime
+        if runtime is not None:
+            # A request the harness made is a turn; the egress hooks add their patches to
+            # the message store before the request is rebuilt through it.
+            runtime.begin_turn(call_label, internal_kind)
+        # A concurrent removal can withdraw patches as soon as we release
+        # egress. Finish rebuilding this request before allowing that.
+        with runtime._egress_lock if runtime is not None else nullcontext():
+            if runtime is not None:
+                runtime.apply_llm_egress(
+                    self._message_store,
+                    harness_messages,
+                    harness_message_hashes,
+                    call_label,
+                    internal_kind,
+                )
+            with self._message_store:
+                patched_messages = self._message_store.materialize(
+                    harness_message_hashes, applied_patch_keys
+                )
+                # Agency's own additions go on the patched copy, after the
+                # harness-side hashing: they are not the harness's emission, so
+                # its recorded messages stay exactly what it sent and the patched
+                # hashes match what the backend sees.
+                self._inject_session_affinity_messages(patched_messages)
+                self._restore_tool_call_extras(patched_messages)
+                patched_message_hashes = self._message_store.add_messages(patched_messages)
         prepared["messages"] = patched_messages
         with self._call_messages_lock:
             self._call_messages[call_label] = {
@@ -1341,6 +1458,8 @@ class LlmHandlerServer:
         """Record this exchange's non-success outcome, retaining the attempted
         prompt even when a request fails or is cancelled. The response is one
         assistant message holding a single ``error`` or ``cancelled`` block."""
+        if self._plugin_runtime is not None and call_label is not None:
+            self._plugin_runtime.end_turn(call_label, kind)
         agname = getattr(self._data_logger, "_default_name", None)
         if kind == "cancelled":
             block = {"type": "cancelled"}
@@ -1396,6 +1515,8 @@ class LlmHandlerServer:
         *,
         internal_kind: "str | None" = None,
     ) -> None:
+        if self._plugin_runtime is not None and call_label is not None:
+            self._plugin_runtime.end_turn(call_label, "ok", response_message)
         tag = _display_tag(internal_kind)
         if tag is not None:
             response_message = _tag_response_message_for_display(response_message, tag)
@@ -1427,7 +1548,10 @@ class LlmHandlerServer:
         self,
         request: dict,
         handle: "_StreamHandle",
+        *,
+        request_info: "tuple[str, _ResponsePolicy]",
         internal_kind: "str | None" = None,
+        native_auth_headers: "Mapping[str, str] | None" = None,
     ) -> None:
         from ...observability.profiler import agprof
 
@@ -1483,19 +1607,13 @@ class LlmHandlerServer:
                 finalize_cancelled()
             return enqueued
 
-        policy = _ResponsePolicy(
-            self._agconfig.llm,
-            native=bool(
-                {"anthropic_native_request", "openai_responses_native_request"}
-                & split_tool_schema(request.get("messages") or [])[3].keys()
-            ),
-        )
+        request_model, policy = request_info
         retries: "list[dict]" = []
 
         def run_attempt(attempt: int, backend) -> tuple:
             """One ask of the provider. Returns ("stop",) once this producer
-            has published its terminal item, ("ok" | "truncated", message,
-            usage, stop_reason, ttft_ms, verdict) for an assembled response,
+            has published its terminal item, ("ok", message, usage, stop_reason, ttft_ms) or the same with
+            "truncated" and a trailing verdict for an assembled response,
             or ("retry", reason, detail, cause) for one to discard."""
             with agprof.span(
                 f"llm:attempt[{attempt}]",
@@ -1508,7 +1626,7 @@ class LlmHandlerServer:
                 _annotate(
                     attempt_span,
                     **self._profile_attributes,
-                    model=backend.model,
+                    model=request_model or backend.model,
                     provider=type(backend).__name__,
                     call_label=handle.call_label,
                     **agprof.detail_metadata("llm.messages", request.get("messages", [])),
@@ -1516,10 +1634,11 @@ class LlmHandlerServer:
                 t0 = time.perf_counter()
                 output = None
                 try:
-                    stream_iter = iter(
-                        backend.dispatch_stream(request, on_client=handle._set_stream_ref)
-                    )
-                    first_item = next(stream_iter)
+                    with native_auth_context(native_auth_headers):
+                        stream_iter = iter(
+                            backend.dispatch_stream(request, on_client=handle._set_stream_ref)
+                        )
+                        first_item = next(stream_iter)
                 except StopIteration:
                     empty_message = {"role": "assistant", "blocks": []}
                     _annotate(attempt_span, **_response_profile_metadata(empty_message, None, None))
@@ -1578,23 +1697,24 @@ class LlmHandlerServer:
                     usage = None
                     stop_reason = None
                     try:
-                        for stream_item in itertools.chain([first_item], stream_iter):
-                            if handle._cancel_event.is_set():
-                                break
-                            self._data_logger.record_stream_delta(
-                                type="llm_stream_delta",
-                                payload=stream_item,
-                                call_label=handle.call_label,
-                            )
-                            if stream_item["type"] == "usage":
-                                if stream_item.get("usage") is not None:
-                                    usage = stream_item["usage"]
-                                if stream_item.get("stop_reason") is not None:
-                                    stop_reason = stream_item["stop_reason"]
-                                continue
-                            accumulate_stream_item_to_agency(stream_item, blocks, time.time())
-                            message = _blocks_to_agency_message(blocks)
-                            handle.register_stream_exchange(response=message)
+                        with native_auth_context(native_auth_headers):
+                            for stream_item in itertools.chain([first_item], stream_iter):
+                                if handle._cancel_event.is_set():
+                                    break
+                                self._data_logger.record_stream_delta(
+                                    type="llm_stream_delta",
+                                    payload=stream_item,
+                                    call_label=handle.call_label,
+                                )
+                                if stream_item["type"] == "usage":
+                                    if stream_item.get("usage") is not None:
+                                        usage = stream_item["usage"]
+                                    if stream_item.get("stop_reason") is not None:
+                                        stop_reason = stream_item["stop_reason"]
+                                    continue
+                                accumulate_stream_item_to_agency(stream_item, blocks, time.time())
+                                message = _blocks_to_agency_message(blocks)
+                                handle.register_stream_exchange(response=message)
                     except BaseException as e:
                         partial = _blocks_to_agency_message(blocks)
                         _annotate(
@@ -1606,7 +1726,7 @@ class LlmHandlerServer:
                         if handle._cancel_event.is_set():
                             finalize_cancelled()
                             output = ("stop",)
-                        elif _retry_in_place(e):
+                        elif not policy.native and _retry_in_place(e):
                             if not getattr(e, "response_ids", None):
                                 with suppress(Exception):
                                     e.response_ids = _response_ids_of(partial)
@@ -1651,7 +1771,7 @@ class LlmHandlerServer:
                                 **_response_profile_metadata(message, usage, stop_reason),
                             )
                             if verdict.usable:
-                                output = ("ok", message, usage, stop_reason, ttft_ms, verdict)
+                                output = ("ok", message, usage, stop_reason, ttft_ms)
                             elif verdict.reason == TRUNCATED:
                                 output = (
                                     "truncated",
@@ -1668,16 +1788,28 @@ class LlmHandlerServer:
             return output
 
         def deliver(message, usage, stop_reason, ttft_ms) -> None:
+            # The consumer may serialize the message as soon as it is queued.
+            # Usage tracking still requires successful queue admission.
+            if request_model:
+                for block in message["blocks"]:
+                    if block["type"] == "metadata":
+                        block["model"] = request_model
+                        break
+            message = self._apply_llm_ingress(message, handle.call_label, internal_kind)
+            provider_headers = (
+                safe_response_headers(_response_ids_of(message)) if policy.native else None
+            )
+            done_item = {
+                "type": "done",
+                "message": message,
+                "usage": usage,
+                "stop_reason": stop_reason,
+                "structured_output_complete": self._can_finish_empty(stop_reason, internal_kind),
+            }
+            if provider_headers:
+                done_item["provider_headers"] = provider_headers
             enqueued = handle.register_stream_exchange(
-                {
-                    "type": "done",
-                    "message": message,
-                    "usage": usage,
-                    "stop_reason": stop_reason,
-                    "structured_output_complete": self._can_finish_empty(
-                        stop_reason, internal_kind
-                    ),
-                },
+                done_item,
                 request=request,
                 response=message,
                 usage=usage,
@@ -1714,7 +1846,7 @@ class LlmHandlerServer:
                 if kind == "stop":
                     return
                 if kind == "ok":
-                    deliver(*outcome[1:5])
+                    deliver(*outcome[1:])
                     return
                 if kind == "truncated":
                     _, message, usage, stop_reason, ttft_ms, verdict = outcome

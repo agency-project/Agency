@@ -667,6 +667,9 @@ class Trajectory:
                     bisect.insort(series, point)
                     self.counter_updates.setdefault(name, []).append(point)
         elif kind == "workload_started":
+            # A resumed session continues past the preceding run's terminal boundary.
+            self.finished_at = None
+            self.run["measurement"].update(automatic_end_at=None, automatic_end_source=None)
             self.run["status"] = "running"
             self.run["task"] = payload.get("task")
             for field in ("model", "harness", "dataset"):
@@ -1170,6 +1173,23 @@ def trajectory_history(
     )
 
 
+def _replay_event(event):
+    """Bound replay previews while leaving original SQLite rows intact."""
+    payload = dict(event["payload"])
+    for key, flag in (
+        ("arguments", "input_truncated"),
+        ("result", "output_truncated"),
+        ("output", "output_truncated"),
+        ("error", "output_truncated"),
+    ):
+        if key in payload and len(text(payload[key])) > 8000:
+            if key in {"result", "output"}:
+                payload["recorded_result_preview"] = returned_preview(payload[key])
+            payload[key] = text(payload[key])[:8000]
+            payload[flag] = True
+    return {**event, "payload": payload}
+
+
 class LiveSource:
     """One incremental reader per server run directory, shared by all clients."""
 
@@ -1313,11 +1333,30 @@ class LiveSource:
             return {"recorded": True}
 
     def _rows(self, source, path):
+        rows, gap, more = self._read_rows(source, path, self.cursors)
+        if more:
+            self.model.run["coverage"]["catching_up"] = True
+        for row in rows:
+            if row["type"] == "agent_registered" and row["actor"] and row["payload"].get("db_path"):
+                self.paths[f"actor:{row['actor']}"] = Path(row["payload"]["db_path"])
+        return rows, gap
+
+    @staticmethod
+    def _read_rows(source, path, cursors=None):
+        """Page a live database from *cursors*, or without them read a whole
+        recording once, with its session bindings and bounded previews."""
         if not path.is_file():
-            return [], f"{source}: event database unavailable"
+            return [], f"{source}: event database unavailable", False
+        more = False
+        limit = 500 if cursors is not None else -1
         con = None
         try:
-            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
+            con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1)
+            event_types = EVENT_TYPES
+            if cursors is None:
+                # Read bindings and exchanges from the same SQLite snapshot.
+                con.execute("BEGIN")
+                event_types = (*EVENT_TYPES, "harness_session_bound")
             tables = {
                 row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
@@ -1327,24 +1366,24 @@ class LiveSource:
                 if table not in tables:
                     continue
                 cursor_key = (source, table)
-                cursor = self.cursors.get(cursor_key, "")
+                cursor = (cursors or {}).get(cursor_key, "")
                 payload = "payload" if table == "events" else "'{}'"
                 types = (
-                    f" AND type IN ({','.join('?' for _ in EVENT_TYPES)})"
+                    f" AND type IN ({','.join('?' for _ in event_types)})"
                     if table == "events"
                     else ""
                 )
-                parameters = (cursor, *EVENT_TYPES) if table == "events" else (cursor,)
+                parameters = (cursor, *event_types) if table == "events" else (cursor,)
                 batch = con.execute(
-                    f"SELECT id,type,timestamp,name,call_label,{payload} FROM {table} WHERE id>?{types} ORDER BY id LIMIT 500",
-                    parameters,
-                ).fetchall()
-                if len(batch) == 500:
-                    self.model.run["coverage"]["catching_up"] = True
-                for row_id, kind, ts, actor, label, raw in batch:
+                    f"SELECT id,type,timestamp,name,call_label,{payload} FROM {table} WHERE id>?{types} ORDER BY id LIMIT ?",
+                    (*parameters, limit),
+                )
+                for index, (row_id, kind, ts, actor, label, raw) in enumerate(batch, 1):
+                    if index == limit:
+                        more = True
                     body = json.loads(raw)
                     if table == "exchanges":
-                        body = self._exchange(con, label, kind)
+                        body = LiveSource._exchange(con, label, kind)
                         kind = "model_result"
                     event = {
                         "id": f"{source}/{table}/{row_id}",
@@ -1355,14 +1394,13 @@ class LiveSource:
                         "payload": body,
                         "source": "canonical_sqlite",
                     }
-                    rows.append(event)
+                    rows.append(event if cursors is not None else _replay_event(event))
                     next_cursors[cursor_key] = row_id
-                    if kind == "agent_registered" and body.get("db_path") and actor:
-                        self.paths[f"actor:{actor}"] = Path(body["db_path"])
-            self.cursors.update(next_cursors)
-            return rows, None
+            if cursors is not None:
+                cursors.update(next_cursors)
+            return rows, None, more
         except (sqlite3.Error, ValueError, OSError):
-            return [], f"{source}: telemetry could not be read; retrying"
+            return [], f"{source}: telemetry could not be read; retrying", False
         finally:
             if con is not None:
                 con.close()
@@ -1498,22 +1536,7 @@ class LiveSource:
                     event["ts"] = (self.model.origin or 0) + self.model.run["duration"]
                     event["source"] = "timestamp_missing_ordered_at_last_observation"
             events.sort(key=lambda e: (e["ts"], e["id"]))
-            # Retain bounded replay evidence, not a second copy of huge tool
-            # outputs. Immutable originals remain available in their SQLite rows.
-            for event in events:
-                payload = dict(event["payload"])
-                for key, flag in (
-                    ("arguments", "input_truncated"),
-                    ("result", "output_truncated"),
-                    ("output", "output_truncated"),
-                    ("error", "output_truncated"),
-                ):
-                    if key in payload and len(text(payload[key])) > 8000:
-                        if key in {"result", "output"}:
-                            payload["recorded_result_preview"] = returned_preview(payload[key])
-                        payload[key] = text(payload[key])[:8000]
-                        payload[flag] = True
-                self.events.append({**event, "payload": payload})
+            self.events.extend(_replay_event(event) for event in events)
             for event in events:
                 self.model.apply(event)
             self.model.run["coverage"]["gaps"] = gaps
@@ -1700,3 +1723,106 @@ def historical_projection(run):
 
     run["causal_graph"] = build_graph(run)
     return run
+
+
+def _session_rows(rows, session_id):
+    """Select one session from an agent DB, keeping late results with their calls."""
+    # Event and exchange IDs share a sequence even when timestamps tie.
+    rows.sort(key=lambda row: row["id"].rsplit("/", 1)[-1])
+    # Some harnesses first report a session on tool use or stop.
+    active = next(
+        (
+            row["payload"].get("session_id")
+            for row in rows
+            if row["type"] == "harness_session_bound"
+        ),
+        None,
+    )
+    selected = []
+    owners = {}
+    for row in rows:
+        payload = row["payload"]
+        if row["type"] == "harness_session_bound":
+            active = payload.get("session_id")
+            continue
+        call = payload.get("call_id") or row["call_label"]
+        owner = owners.setdefault(call, active) if call else active
+        if owner == session_id:
+            selected.append(row)
+    return selected
+
+
+def _session_runs(dbs: dict[Path, float]) -> dict[Path, list[Path]]:
+    """Group bound agent databases by log directory in first-binding order."""
+    runs = {}
+    for db in sorted(dbs, key=lambda path: (dbs[path], path)):
+        runs.setdefault(db.parent, []).append(db)
+    return runs
+
+
+def _session_entry(session_id, runs):
+    first = next(iter(runs)).parent.name
+    last = next(reversed(runs)).parent.name
+    return {
+        "id": f"session:{session_id}",
+        "title": f"Session {session_id[:8]} ({len(runs)} runs)",
+        "subtitle": f"Stitched resumed runs · {first} → {last}",
+        "source": "recorded",
+        "model": "Recorded in event metadata",
+        "harness": "Agency",
+        "mode": "review",
+    }
+
+
+def session_catalog(runs_root) -> list[dict]:
+    """List sessions spanning multiple runs, most recently resumed first."""
+    from ..agdatalogger import harness_session_runs
+
+    items = []
+    for sid, dbs in harness_session_runs(runs_root).items():
+        runs = _session_runs(dbs)
+        if len(runs) > 1:
+            last_run = runs[next(reversed(runs))]
+            items.append((dbs[last_run[0]], _session_entry(sid, runs)))
+    items.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
+    return [entry for _ts, entry in items]
+
+
+def session_trajectory(session_id: str, runs_root) -> "tuple[dict, list[dict]]":
+    """Stitch all Agency runs bound to *session_id* under *runs_root* into one
+    review-mode Trajectory snapshot plus its canonical event list."""
+    from ..agdatalogger import harness_session_runs
+
+    by_run = _session_runs(harness_session_runs(runs_root)[session_id])
+    entry = _session_entry(session_id, by_run)
+    stitched, gaps = [], []
+    for log_dir, paths in by_run.items():
+        # Only read bound agents and this run's own global and profiler events.
+        profile = log_dir.parent / "profiler" / "profile_data.sqlite3"
+        sources = [log_dir / "global_data.sqlite3", *paths]
+        if profile.is_file():
+            sources.append(profile)
+        prefix = f"{log_dir.parent.name}/"
+        for db in sources:
+            rows, gap, _ = LiveSource._read_rows(prefix + db.name, db)
+            if db in paths:
+                rows = _session_rows(rows, session_id)
+            if gap:
+                gaps.append(gap)
+            for event in rows:
+                if event.get("call_label"):
+                    event["call_label"] = prefix + event["call_label"]
+                if not isinstance(event["ts"], (float, int)) or not math.isfinite(event["ts"]):
+                    event["ts"] = stitched[-1]["ts"] if stitched else 0
+                    event["source"] = "timestamp_missing_ordered_at_last_observation"
+                stitched.append(event)
+
+    stitched.sort(key=lambda e: (e["ts"], e["id"]))
+    model = Trajectory(entry["id"], entry["title"], mode=entry["mode"], source=entry["source"])
+    model.run["subtitle"] = entry["subtitle"]
+    # Like live data, these rows use Unix timestamps, not trace-relative seconds.
+    model.origin = None
+    model.run["coverage"]["gaps"] = gaps
+    for event in stitched:
+        model.apply(event)
+    return model.snapshot(), stitched

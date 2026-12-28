@@ -6,7 +6,7 @@ import re
 import httpx
 import openai
 
-from .agllm import _NON_METADATA_HEADERS, StreamInterruptedError, agllm
+from .agllm import StreamInterruptedError, agllm
 from .portable_content import remainder
 
 # Message fields this ingress turns into structured blocks; every other
@@ -207,17 +207,6 @@ class _OpenAICompatibleBackend(agllm):
 
     def known_context_limit(self, model: str) -> "int | None":
         return _known_openai_max_input_tokens(model)
-
-    def _response_ids(self, raw_result) -> dict:
-        headers = getattr(getattr(raw_result, "response", None), "headers", None)
-        get = getattr(headers, "get", None)
-        if get is None:
-            return {}
-        return {
-            name: value
-            for name, value in headers.items()
-            if name.lower() not in _NON_METADATA_HEADERS
-        }
 
     def tokenize_url(self) -> "str | None":
         base_url: str = self.agconfig.llm.base_url or ""

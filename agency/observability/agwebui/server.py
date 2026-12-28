@@ -53,6 +53,8 @@ _run_dir: Path = Path(".")
 _command_dir: Path = Path(".")
 _command_lock = threading.RLock()
 _command_ids: dict[tuple[str, str], str] = {}
+# Where the plugins view looks for the available plugins; None is the default directory.
+_plugins_directory: Path | None = None
 
 # Highest event id seen so far -- ids are zero-padded-sequence + uuid4 hex
 # strings (agDataLogger._next_id_locked), sortable as TEXT; "" sorts before
@@ -1013,6 +1015,10 @@ from .critical_path_api import router as _critical_path_router
 
 app.include_router(_critical_path_router(_profiler_dir))
 
+from .plugins_api import create_router as _plugins_router
+
+app.include_router(_plugins_router(lambda: _known_agents(_db_path()), lambda: _plugins_directory))
+
 
 @app.middleware("http")
 async def _no_cache_static(request, call_next):
@@ -1021,9 +1027,12 @@ async def _no_cache_static(request, call_next):
     file, since a plain refresh can silently keep serving stale JS/CSS with
     no visible sign anything is wrong."""
     response = await call_next(request)
-    if request.url.path in ("/", "/profiler", "/critical-path") or request.url.path.startswith(
-        "/static/"
-    ):
+    if request.url.path in (
+        "/",
+        "/profiler",
+        "/critical-path",
+        "/plugins",
+    ) or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -1047,13 +1056,24 @@ async def critical_path_page():
     return FileResponse(_STATIC / "critical-path.html")
 
 
+@app.get("/plugins")
+async def plugins_page():
+    return FileResponse(_STATIC / "plugins.html")
+
+
+def _runs_root() -> Path:
+    return _run_dir.resolve().parent.parent
+
+
 @app.get("/api/investigator/runs")
 async def investigator_runs():
     from .investigator import catalog
     from .investigator_demo import DEMO_ENTRIES
+    from .trajectory import session_catalog
     from .trajectory_scenarios import ENTRY, SCALE_ENTRY, MULTI_AGENT_ENTRIES
 
     entries = await asyncio.to_thread(catalog, str(_profiler_dir()), int(_time.time() // 30))
+    sessions = await asyncio.to_thread(session_catalog, _runs_root())
     live = {
         "id": "live",
         "title": "Current live execution",
@@ -1065,6 +1085,7 @@ async def investigator_runs():
     }
     return {
         "runs": [live]
+        + sessions
         + [{k: v for k, v in e.items() if k != "path"} for e in entries]
         + DEMO_ENTRIES
         + [ENTRY, SCALE_ENTRY]
@@ -1098,14 +1119,29 @@ async def investigator_run_review(run_id: str):
     return run
 
 
+async def _session_trajectory(run_id: str):
+    from .trajectory import session_trajectory
+
+    return await asyncio.to_thread(
+        session_trajectory, run_id.removeprefix("session:"), _runs_root()
+    )
+
+
 async def investigator_run(run_id: str):
-    from .investigator import catalog
     from .investigator_demo import DEMO_ENTRIES
 
     if run_id == "live":
         source = _trajectory_source()
         await asyncio.to_thread(source.refresh, force=True)
         return source.message()["run"]
+    if run_id.startswith("session:"):
+        try:
+            run, _ = await _session_trajectory(run_id)
+        except KeyError:
+            return JSONResponse(
+                {"error": "Session not found. Refresh the run catalog."}, status_code=404
+            )
+        return run
     if run_id in {
         "trajectory-scenarios",
         "trajectory-scale",
@@ -1116,6 +1152,12 @@ async def investigator_run(run_id: str):
 
     if run_id in {entry["id"] for entry in DEMO_ENTRIES}:
         return _demo_trajectory(run_id)
+    return await _saved_run(run_id)
+
+
+async def _saved_run(run_id: str):
+    from .investigator import catalog
+
     entries = await asyncio.to_thread(catalog, str(_profiler_dir()), int(_time.time() // 30))
     entry = next((e for e in entries if e["id"] == run_id), None)
     if entry is None:
@@ -1274,6 +1316,14 @@ async def _trajectory_replay_data(run_id):
                 for record in source.measurements
             ]
         return run, sorted(rows, key=lambda event: (event["ts"], event["id"]))
+    if run_id.startswith("session:"):
+        try:
+            run, raw_events = await _session_trajectory(run_id)
+        except KeyError as exc:
+            raise ValueError("Session not found.") from exc
+        origin = run.get("time_origin") or 0
+        rows = [{**event, "ts": max(0, event["ts"] - origin)} for event in raw_events]
+        return run, rows
     run = await investigator_run(run_id)
     if isinstance(run, JSONResponse):
         raise ValueError("Select a saved execution for replay.")
@@ -1798,8 +1848,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--host", default="0.0.0.0", help="Bind address; use 127.0.0.1 for a local viewer"
     )
+    parser.add_argument(
+        "--plugins-dir", default=None, help="Directory the available plugins are found in"
+    )
     parsed = parser.parse_args()
 
+    if parsed.plugins_dir:
+        _plugins_directory = Path(parsed.plugins_dir)
     _run_dir = Path(parsed.run_dir)
     _command_dir = _run_dir / "ui_commands"
     _command_dir.mkdir(parents=True, exist_ok=True)

@@ -89,13 +89,19 @@ def test_claude_runs_in_the_workspace_with_the_callers_own_settings(tmp_path, mo
         assert "ANTHROPIC_API_KEY" not in launch.env
         assert launch.env["ANTHROPIC_BASE_URL"] == BASE_URL
         assert launch.env["ANTHROPIC_AUTH_TOKEN"] == TOKEN
+        assert launch.env["CLAUDE_CODE_ATTRIBUTION_HEADER"] == "0"
         assert launch.env["AGPOLICY_BASE_URL"] == BASE_URL
         assert launch.env["AGPOLICY_TOKEN"] == TOKEN
         assert launch.env["AGPOLICY_NATIVE_APPROVALS"] == "1"
         assert launch.state_dir.is_dir()
 
         settings = json.loads(launch.argv[launch.argv.index("--settings") + 1])
-        assert set(settings["hooks"]) == {"PreToolUse", "PostToolUse", "PostToolUseFailure"}
+        assert set(settings["hooks"]) == {
+            "SessionStart",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+        }
         command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         assert shlex.split(command)[0] == sys.executable
         assert shlex.split(command)[1].endswith("_harness_permission_hook.py")
@@ -196,7 +202,12 @@ def test_claude_ignores_settings_flag_after_double_dash(tmp_path):
     try:
         assert launch.argv[-3:] == ["--", "--settings", "not-a-file"]
         settings = json.loads(launch.argv[launch.argv.index("--settings") + 1])
-        assert set(settings["hooks"]) == {"PreToolUse", "PostToolUse", "PostToolUseFailure"}
+        assert set(settings["hooks"]) == {
+            "SessionStart",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+        }
     finally:
         launch.cleanup()
 
@@ -243,6 +254,7 @@ def test_codex_keeps_the_callers_home_and_passes_agency_as_overrides(tmp_path, m
         assert 'model_providers.agency-proxy.wire_api="responses"' in overrides
         hooks = [o for o in overrides if o.startswith("hooks.")]
         assert [h.split("=", 1)[0] for h in hooks] == [
+            "hooks.SessionStart",
             "hooks.PreToolUse",
             "hooks.PostToolUse",
             "hooks.Stop",

@@ -16,6 +16,7 @@ from agency.llm.anthropic import (
     _AnthropicBackend,
     _AnthropicModelInfo,
     _agency_messages_to_anthropic,
+    _sdk_to_wire,
     _agency_tool_choice_to_anthropic,
     _agency_tools_to_anthropic,
     _anthropic_sdk_timeout,
@@ -53,7 +54,7 @@ def _metadata_block(
             "cache_write_tokens": cache_write_tokens,
         },
         "stop_reason": stop_reason,
-        "data": raw,
+        "data": _sdk_to_wire(raw, exclude_unset=True),
     }
 
 
@@ -282,7 +283,10 @@ class TestKnownAnthropicContextWindow:
             ("claude-opus-4-5-20251101", 200_000),
             ("claude-sonnet-5", 1_000_000),  # bare first-party ID, no Bedrock prefix
             ("claude-haiku-4-5", 200_000),
+            ("claude-fable-5-2", 1_000_000),
             ("claude-fable-5-1", 1_000_000),
+            ("claude-opus-5-6", 1_000_000),
+            ("claude-sonnet-5-6", 1_000_000),
             ("claude-opus-5-5", 1_000_000),
             ("claude-sonnet-5-5", 1_000_000),
             ("claude-opus-5", 1_000_000),
@@ -600,7 +604,63 @@ class TestAgencyMessagesToAnthropic:
             "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "result"}],
         }
 
-    def test_tool_result_raw_content_takes_priority_over_text(self):
+    @pytest.mark.parametrize("raw_content", [None, [{"type": "text", "text": "structured"}]])
+    def test_tool_result_drops_foreign_fields_keeps_error_and_cache_flags(self, raw_content):
+        """Anthropic's tool_result is a closed schema: a Codex-carried
+        responses_item_id is a 400, while is_error/cache_control ride."""
+        block = {
+            "type": "tool_result",
+            "index": 0,
+            "tool_call_id": "c1",
+            "text": "boom",
+            "is_error": True,
+            "cache_control": {"type": "ephemeral"},
+            "responses_item_id": "fc_123",
+        }
+        if raw_content is not None:
+            block["raw_content"] = raw_content
+        _, msgs = _agency_messages_to_anthropic(
+            [_text_msg("user", "x"), {"role": "tool", "blocks": [block]}]
+        )
+        result = msgs[1]["content"][0]
+        assert set(result) == {"type", "tool_use_id", "content", "is_error", "cache_control"}
+        assert result["is_error"] is True
+        assert result["cache_control"] == {"type": "ephemeral"}
+
+    def test_nested_cache_marker_in_tool_result_content_lifts_onto_the_block(self):
+        """A cache marker inside the content parts is not valid on the
+        Anthropic wire ("cache_control may not be specified within
+        tool_result.content"; Bedrock's endpoint 400s on it). The marker
+        moves onto the tool_result block itself, the parts stay clean."""
+        _, msgs = _agency_messages_to_anthropic(
+            [
+                _text_msg("user", "x"),
+                {
+                    "role": "tool",
+                    "blocks": [
+                        {
+                            "type": "tool_result",
+                            "index": 0,
+                            "tool_call_id": "c1",
+                            "raw_content": [
+                                {
+                                    "type": "text",
+                                    "text": "part one",
+                                    "cache_control": {"type": "ephemeral"},
+                                },
+                                {"type": "text", "text": "part two"},
+                            ],
+                        }
+                    ],
+                },
+            ]
+        )
+        result = msgs[1]["content"][0]
+        assert result["cache_control"] == {"type": "ephemeral"}
+        assert all("cache_control" not in part for part in result["content"])
+        assert [part["text"] for part in result["content"]] == ["part one", "part two"]
+
+    def test_tool_result_raw_content_is_the_only_copy_sent(self):
         _, msgs = _agency_messages_to_anthropic(
             [
                 _text_msg("user", "x"),
@@ -618,16 +678,11 @@ class TestAgencyMessagesToAnthropic:
                 },
             ]
         )
-        # The structured content rides in the content slot; the block's own
-        # text rides as a leading text part so neither form is lost.
         assert msgs[1]["content"] == [
             {
                 "type": "tool_result",
                 "tool_use_id": "c1",
-                "content": [
-                    {"type": "text", "text": "a photo"},
-                    {"type": "image", "source": {"data": "abc"}},
-                ],
+                "content": [{"type": "image", "source": {"data": "abc"}}],
             }
         ]
 
@@ -937,7 +992,15 @@ class TestFormatContextAgencyToBackend:
 
     @pytest.mark.parametrize(
         "model",
-        ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+        [
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ],
     )
     def test_replayed_thinking_drops_instead_of_400_on_preserved_thinking_models(self, model):
         """A message patch, or a harness rewriting its own history, changes the
@@ -1153,7 +1216,7 @@ class TestFormatContextBackendToAgency:
         assert usage["cache_read_tokens"] == 0
         assert usage["cache_write_tokens"] == 0
         # The SDK's own raw fields survive alongside the renamed aliases --
-        # not narrowed away, see _serialize_anthropic_usage's docstring.
+        # not narrowed away during usage normalization.
         assert usage["input_tokens"] == 10
         assert usage["output_tokens"] == 5
         assert result["stop_reason"] == "end_turn"
@@ -1174,12 +1237,17 @@ class TestFormatContextBackendToAgency:
             _metadata_block(raw, index=1, stop_reason="end_turn"),
         ]
 
-    def test_unrecognized_block_without_model_dump_stored_as_is(self):
-        raw_block = _ev(type="server_tool_use", id="st1")
-        raw = _ev(content=[raw_block], usage=None, stop_reason="end_turn")
+    def test_unrecognized_block_without_model_dump_stored_as_its_fields(self):
+        raw = _ev(
+            content=[_ev(type="server_tool_use", id="st1")], usage=None, stop_reason="end_turn"
+        )
         result = _AnthropicBackend(_cfg())._format_context_backend_to_agency(raw)
         assert result["message"]["blocks"] == [
-            {"type": "anthropic_server_tool_use", "index": 0, "data": raw_block},
+            {
+                "type": "anthropic_server_tool_use",
+                "index": 0,
+                "data": {"type": "server_tool_use", "id": "st1"},
+            },
             _metadata_block(raw, index=1, stop_reason="end_turn"),
         ]
 
@@ -1511,6 +1579,9 @@ class TestFormatStreamToAgency:
 
 # Reject tool_choice {"type": "any"} / {"type": "tool"} with a 400.
 _NO_FORCED_CHOICE = [
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-fable-5-1",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -1535,6 +1606,9 @@ _FORCED_CHOICE_OK = [
 _UNVERIFIED = ["m", "claude-future-9", "claude-opus-4-1", "claude-sonnet-4-0"]
 # 400 on temperature != 1.0 and on any top_p / top_k.
 _NO_SAMPLING = [
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-fable-5-1",
     "claude-opus-5-5",
     "claude-sonnet-5-5",

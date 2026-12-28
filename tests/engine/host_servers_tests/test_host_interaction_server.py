@@ -754,11 +754,11 @@ def test_admit_syscall_concurrent_repeats_wait_for_the_first_decision():
     calls = []
     original = server.check_syscall
 
-    def slow_check(syscall):
+    def slow_check(syscall, **options):
         calls.append(syscall)
         entered.set()
         assert release.wait(timeout=5)
-        return original(syscall)
+        return original(syscall, **options)
 
     server.check_syscall = slow_check
     event = _make_syscall(syscall="openat", path="/tmp/x")
@@ -782,11 +782,11 @@ def test_admit_syscall_failed_first_attempt_can_be_retried_under_the_same_key():
     original = server.check_syscall
     attempts = []
 
-    def flaky_check(syscall):
+    def flaky_check(syscall, **options):
         attempts.append(None)
         if len(attempts) == 1:
             raise RuntimeError("host failed mid-admission")
-        return original(syscall)
+        return original(syscall, **options)
 
     server.check_syscall = flaky_check
     try:
@@ -1012,7 +1012,13 @@ def test_admit_syscall_reports_the_nodes_to_hide_and_records_them_in_its_event()
 def test_admit_syscall_still_records_generic_env_overrides_in_its_term_message_and_event():
     data_logger = _FakeDataLogger()
     server = _make_server(data_logger=data_logger)
-    server.check_syscall = lambda syscall: (True, None, {"SOME_VARIABLE": "1"}, None, None)
+    server.check_syscall = lambda syscall, **options: (
+        True,
+        None,
+        {"SOME_VARIABLE": "1"},
+        None,
+        None,
+    )
     server.admit_syscall(_make_syscall(syscall="execve"))
     call_events = [e for e in data_logger.events if e[0] == "syscall_call"]
     assert call_events[0][1]["env_overrides"] == {"SOME_VARIABLE": "1"}

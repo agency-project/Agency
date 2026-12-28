@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -105,10 +106,29 @@ def _tool(server, name):
     return server._mcp_server._tool_manager.get_tool(name)
 
 
+def test_a_host_tool_over_the_configured_limit_returns_an_error_and_others_still_work():
+    release = threading.Event()
+
+    def slow(arg):
+        release.wait(5)
+        return agdata(done=True)
+
+    skill = agskill(name="s", prompt="p", add_host_mcp_tools=[agtool("slow", "", slow)])
+    server = HostMcpServer(
+        _FakeSandbox(), skill, _FakeResourcePool(), _FakeDataLogger(), tool_timeout_s=0.1
+    )
+    server.build_app()
+    try:
+        error = json.loads(_call(server, "slow", {}).content[0].text)["error"]
+        assert error.startswith("tool timed out after 0.1s")
+        resources = json.loads(_call(server, "get_current_resources", {}).content[0].text)
+        assert resources["total_cpus"] == 8
+    finally:
+        release.set()
+
+
 @pytest.mark.parametrize("location", ["host", "sandbox"])
 def test_persistent_factory_runs_once_and_tools_remain_concurrent(location):
-    import threading
-
     from mcp.server.mcpserver import MCPServer
 
     from agency.harness.sandbox_mcp import _register_tool
@@ -304,18 +324,19 @@ def test_reserve_resource_cpu_and_memory_together():
     assert pool.acquire_cpu_mem_called_with == (2.0, 512)
 
 
-def test_reserve_resource_rejects_cpus_exceeding_pool_total():
-    server, sandbox, pool = _make_server(sandbox=_FakeSandbox(), resource_pool=_FakeResourcePool())
-    result = _call(server, "reserve_resource", {"cpus": 100.0})
-    assert "cpus" in result.content[0].text
-    assert not hasattr(pool, "acquire_cpu_mem_called_with")
+def test_reserve_resource_reports_a_total_exceeding_the_pool_and_arms_no_gpu():
+    pool = _FakeResourcePool()
 
+    def reject(sandbox, cpus=None, memory_mb=None):
+        raise ValueError("requested 5 cpus on top of the 4 this sandbox already holds")
 
-def test_reserve_resource_rejects_memory_exceeding_pool_total():
-    server, sandbox, pool = _make_server(sandbox=_FakeSandbox(), resource_pool=_FakeResourcePool())
-    result = _call(server, "reserve_resource", {"memory_mb": 999999})
-    assert "MB" in result.content[0].text
-    assert not hasattr(pool, "acquire_cpu_mem_called_with")
+    pool.acquire_cpu_mem = reject
+    server, sandbox, _ = _make_server(sandbox=_FakeSandbox(), resource_pool=pool)
+    result = _call(server, "reserve_resource", {"cpus": 5, "gpu": 1})
+    assert json.loads(result.content[0].text) == {
+        "error": "requested 5 cpus on top of the 4 this sandbox already holds"
+    }
+    assert sandbox._virtual_gpu_count_requested == 0
 
 
 def test_reserve_resource_gpu_only_arms_lazy_acquire_without_calling_the_pool():

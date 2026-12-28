@@ -156,8 +156,8 @@ def test_pythonpath_is_exported_not_just_assigned(monkeypatch, tmp_path):
     assert "export PATH=" in command
     assert "PYTHONPATH=" in command
     export_idx = command.index("export PATH=")
-    pythonpath_idx = command.index("PYTHONPATH=")
-    semicolon_idx = command.index(";")
+    pythonpath_idx = command.index(" PYTHONPATH=", export_idx)
+    semicolon_idx = command.index(";", export_idx)
     assert export_idx < pythonpath_idx < semicolon_idx, (
         "PYTHONPATH must be part of the same `export` statement as PATH, "
         "before the first statement-ending ';'"
@@ -747,3 +747,197 @@ def test_daemon_uid_is_absent_from_the_command_when_unset(monkeypatch, tmp_path)
     )
     command, _workdir = sandbox.detached[0]
     assert "setpriv" not in command and "chown" not in command
+
+
+def _launch_with_a_daemon_uid(monkeypatch, tmp_path, run_command):
+    gateway = tmp_path / "gateway"
+    gateway.mkdir(mode=0o700)
+    sandbox = _TokenWatchingSandbox(
+        _fake_sandbox(tmp_path, harnessadapterconfig(binary_path=str(FAKE_CLAUDE))).agconfig,
+        gateway / "sandbox-agent.sock.exec-token",
+    )
+    sandbox._backend = type("Backend", (), {"IMAGE_KIND": "chroot"})()
+    sandbox.agconfig.sandbox.daemon_uid = 165599
+    sandbox._gateway_directory = gateway
+    readiness = iter([False, True])
+    monkeypatch.setattr(launcher, "_is_ready", lambda _h, timeout_s=0.5, **_kw: next(readiness))
+    monkeypatch.setattr(launcher.subprocess, "run", run_command)
+    launcher.ensure_harness_daemon(
+        sandbox,
+        str(gateway / "host-agent.sock"),
+        "agent-1",
+        "claude_code",
+        agconfig=sandbox.agconfig,
+        timeout_s=1.0,
+    )
+    return sandbox
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write to any directory")
+def test_a_daemon_with_a_uid_of_its_own_is_given_the_exec_token(monkeypatch, tmp_path):
+    """Once the gateway directory belongs to the daemon's uid, the engine cannot write there or
+    remove anything from it. The stand-in for sudo takes the write permission away in the same way."""
+    gateway = tmp_path / "gateway"
+    owners = {}
+
+    def as_root(command, **_kw):
+        assert command[:2] == ["sudo", "-n"], command
+        program, *arguments = command[2:]
+        gateway.chmod(0o700)
+        if program == "chown":
+            owners.update({target: arguments[0] for target in arguments[1:]})
+        elif program == "install":
+            source, target = arguments[-2:]
+            Path(target).unlink(missing_ok=True)
+            Path(target).write_text(Path(source).read_text())
+            Path(target).chmod(0o600)
+            owners[target] = arguments[arguments.index("-o") + 1]
+        elif program == "rm":
+            Path(arguments[-1]).unlink(missing_ok=True)
+        gateway.chmod(0o500)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    try:
+        sandbox = _launch_with_a_daemon_uid(monkeypatch, tmp_path, as_root)
+        assert sandbox.token_at_launch and len(sandbox.token_at_launch) == 64
+        assert sandbox.token_mode_at_launch == 0o600
+        assert owners[str(sandbox.token_file)].startswith("165599")
+        assert not sandbox.token_file.exists()
+        assert [p.name for p in gateway.iterdir()] == []
+    finally:
+        gateway.chmod(0o700)
+
+
+# -- exec through the daemon -----------------------------------------------------------------------
+
+
+class _TokenWatchingSandbox(_FakeSandbox):
+    """Reads the token file at the moment the daemon is launched."""
+
+    def __init__(self, sandbox_agconfig, token_file) -> None:
+        super().__init__(sandbox_agconfig)
+        self.token_file = Path(token_file)
+        self.token_at_launch = None
+        self.token_mode_at_launch = None
+
+    def exec_detached(self, command, workdir):
+        if self.token_file.exists():
+            self.token_at_launch = self.token_file.read_text()
+            self.token_mode_at_launch = self.token_file.stat().st_mode & 0o777
+        super().exec_detached(command, workdir)
+
+
+class _ProgressSource:
+    def __init__(self) -> None:
+        self.tokens = []
+        self.bootstrap_failure = None
+        self.last_bootstrap_ping_ts = None
+
+    def register_exec_token(self, token):
+        self.tokens.append(token)
+
+
+def _exec_sandbox(tmp_path, *namespaces):
+    base = _fake_sandbox(tmp_path, *namespaces)
+    sandbox = _TokenWatchingSandbox(base.agconfig, tmp_path / "sandbox-agent.sock.exec-token")
+    sandbox._backend = type("Backend", (), {"IMAGE_KIND": "container"})()
+    return sandbox
+
+
+def _launch(sandbox, tmp_path, progress_source=None, **keywords):
+    return launcher.ensure_harness_daemon(
+        sandbox,
+        str(tmp_path / "host-agent.sock"),
+        "agent-1",
+        "claude_code",
+        agconfig=sandbox.agconfig,
+        timeout_s=keywords.pop("timeout_s", 1.0),
+        progress_source=progress_source,
+    )
+
+
+def test_the_exec_token_reaches_the_daemon_in_a_file_only_its_owner_can_read(monkeypatch, tmp_path):
+    monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
+    sandbox = _exec_sandbox(tmp_path)
+    handle = _launch(sandbox, tmp_path)
+    command = sandbox.detached[0][0]
+    assert handle.exec_token and len(handle.exec_token) == 64
+    assert sandbox.token_at_launch == handle.exec_token
+    assert sandbox.token_mode_at_launch == 0o600
+    assert "--exec-token-file /var/run/agency_host_gateway/sandbox-agent.sock.exec-token" in command
+    assert handle.exec_token not in command
+    assert handle.exec_token not in repr(handle)
+
+
+def test_the_token_file_is_removed_once_the_daemon_is_ready(monkeypatch, tmp_path):
+    monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
+    sandbox = _exec_sandbox(tmp_path)
+    _launch(sandbox, tmp_path)
+    assert not sandbox.token_file.exists()
+
+
+def test_the_token_file_is_removed_when_the_daemon_never_becomes_ready(monkeypatch, tmp_path):
+    monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: False)
+    sandbox = _exec_sandbox(tmp_path)
+    with pytest.raises(RuntimeError):
+        _launch(sandbox, tmp_path, timeout_s=0.2)
+    assert sandbox.token_at_launch is not None and not sandbox.token_file.exists()
+
+
+def test_the_launch_records_path_and_pythonpath_before_it_replaces_them(monkeypatch, tmp_path):
+    monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
+    sandbox = _exec_sandbox(tmp_path)
+    _launch(sandbox, tmp_path)
+    command = sandbox.detached[0][0]
+    assert command.index('AGENCY_EXEC_ORIGINAL_PATH="$PATH"') < command.index("export PATH=")
+    assert command.index("AGENCY_EXEC_ORIGINAL_PYTHONPATH") < command.index("export PATH=")
+    assert 'if [ -n "${PYTHONPATH+x}" ]' in command
+
+
+def test_a_sandbox_that_turns_exec_off_gets_a_daemon_with_no_token(monkeypatch, tmp_path):
+    from agency.configs.agconfig import sandboxconfig
+
+    monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
+    sandbox = _exec_sandbox(tmp_path, sandboxconfig(daemon_exec_enabled=False))
+    handle = _launch(sandbox, tmp_path)
+    assert handle.exec_token == "" and sandbox.token_at_launch is None
+    assert "--exec-token-file" not in sandbox.detached[0][0]
+
+
+def test_the_host_interaction_server_is_told_the_token_at_launch_and_again_on_reuse(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
+    sandbox = _exec_sandbox(tmp_path)
+    first_source, second_source = _ProgressSource(), _ProgressSource()
+    handle = _launch(sandbox, tmp_path, first_source)
+    again = _launch(sandbox, tmp_path, second_source)
+    assert again is handle and len(sandbox.detached) == 1
+    assert first_source.tokens == [handle.exec_token]
+    assert second_source.tokens == [handle.exec_token]
+
+
+def test_a_daemon_on_the_host_gets_no_token(monkeypatch, tmp_path):
+    monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
+    sandbox = _exec_sandbox(tmp_path)
+    sandbox._backend = SimpleNamespace(
+        IMAGE_KIND="host", HOST_PATHS_ARE_SANDBOX_PATHS=True, detached_exit_code=lambda: None
+    )
+    handle = _launch(sandbox, tmp_path)
+    assert handle.exec_token == "" and "--exec-token-file" not in sandbox.detached[0][0]
+
+
+def test_the_daemon_is_told_how_much_of_each_command_to_report():
+    from agency.configs.agconfig import sandboxconfig
+
+    config = agconfig(sandboxconfig(exec_report_output_max_bytes=123))
+    assert launcher._daemon_config(config)["sandbox"]["exec_report_output_max_bytes"] == 123
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, "8", True])
+def test_a_report_limit_that_is_not_a_whole_number_of_bytes_is_refused_on_the_host(value):
+    from agency.configs.agconfig import sandboxconfig
+
+    config = agconfig(sandboxconfig(exec_report_output_max_bytes=value))
+    with pytest.raises(ValueError, match="exec_report_output_max_bytes"):
+        launcher._daemon_config(config)

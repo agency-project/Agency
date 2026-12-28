@@ -218,6 +218,31 @@ def test_sandbox_tools_execute_in_daemon_with_persistent_state_and_host_proxy(sa
     )
 
 
+def test_the_configured_limit_reaches_sandbox_tools_on_every_attempt(sandbox_manager):
+    runtime = sandbox_manager
+
+    def slow(arg):
+        time.sleep(0.5)
+        return agdata(done=True)
+
+    tools = [agtool("slow", "", slow), agtool("patient", "", slow, timeout_s=0)]
+
+    async def call(token, name):
+        async with _session(f"{runtime.base_url}/sandbox/mcp", token) as session:
+            await session.list_tools()
+            return _decode_tool_result(await session.call_tool(name, {}))
+
+    runtime.engine.agconfig.tool.timeout_s = 0.1
+    with runtime.attempt(tools) as token:
+        error = asyncio.run(call(token, "slow"))["error"]
+        assert error.startswith("tool timed out after 0.1s")
+        assert asyncio.run(call(token, "patient")) == {"done": True}
+    # The same daemon follows a config changed between attempts.
+    runtime.engine.agconfig.tool.timeout_s = None
+    with runtime.attempt(tools) as token:
+        assert asyncio.run(call(token, "slow")) == {"done": True}
+
+
 @pytest.mark.parametrize("fail", [False, True])
 def test_attempt_cleanup_removes_tools_and_rejects_old_tokens(sandbox_manager, fail):
     runtime = sandbox_manager

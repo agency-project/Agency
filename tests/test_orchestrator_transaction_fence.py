@@ -26,6 +26,8 @@ class _TransactionSandbox:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._checkpoint_image = None
+        self._cpu_acquired = 0.0
+        self._memory_acquired_mb = 0
         self.events: list[str] = []
 
     def change_config(self, _agconfig) -> None:

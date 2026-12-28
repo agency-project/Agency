@@ -27,7 +27,10 @@ import agency.llm.anthropic as anthropic_llm
 import agency.llm.bedrock as bedrock_llm
 import agency.llm.gemini  # noqa: F401  (registers _GeminiBackend)
 import agency.llm.openai as openai_llm
+import agency.llm.anthropic_translator as anthropic_translator_llm
+import agency.llm.harness_default  # noqa: F401  (registers harness_default backends)
 import agency.llm.openai_responses as openai_responses_llm
+import agency.llm.responses_translator as responses_translator_llm
 import agency.llm.zai  # noqa: F401  (registers _ZaiBackend)
 from agency.configs.agconfig import agconfig
 from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
@@ -49,17 +52,6 @@ from agency.native_harness.usage import prompt_tokens
 # it, 3,000 neither; 500 output tokens.
 PROMPT, CACHE_READ, CACHE_WRITE, OUTPUT = 190_000, 185_000, 2_000, 500
 UNCACHED = PROMPT - CACHE_READ - CACHE_WRITE
-
-
-def _anthropic_usage():
-    return anthropic_llm._serialize_anthropic_usage(
-        SimpleNamespace(
-            input_tokens=UNCACHED,
-            output_tokens=OUTPUT,
-            cache_read_input_tokens=CACHE_READ,
-            cache_creation_input_tokens=CACHE_WRITE,
-        )
-    )
 
 
 def _bedrock_converse_usage():
@@ -112,10 +104,44 @@ def _openai_responses_usage():
 # and Claude-on-Bedrock inherit the Anthropic serializer; Bedrock's
 # OpenAI-compatible (Mantle) route, Gemini and Z.ai inherit OpenAI's, and
 # Bedrock's Responses route the Responses serializer.
+def _anthropic_usage():
+    return anthropic_translator_llm.native_result_to_agency(
+        {
+            "content": [{"type": "text", "text": "hi"}],
+            "usage": {
+                "input_tokens": UNCACHED,
+                "output_tokens": OUTPUT,
+                "cache_read_input_tokens": CACHE_READ,
+                "cache_creation_input_tokens": CACHE_WRITE,
+            },
+            "stop_reason": "end_turn",
+        }
+    )["usage"]
+
+
+def _native_responses_usage():
+    return responses_translator_llm.native_result_to_agency(
+        {
+            "status": "completed",
+            "output": [],
+            "usage": {
+                "input_tokens": PROMPT,
+                "output_tokens": OUTPUT,
+                "total_tokens": PROMPT + OUTPUT,
+                "input_tokens_details": {
+                    "cached_tokens": CACHE_READ,
+                    "cache_write_tokens": CACHE_WRITE,
+                },
+            },
+        }
+    )["usage"]
+
+
 BACKEND_USAGE = {
     "_AnthropicBackend": _anthropic_usage,
     "_AnthropicBedrockBackend": _anthropic_usage,
     "_AnthropicAWSBackend": _anthropic_usage,
+    "_NativeAnthropicPassthroughBackend": _anthropic_usage,
     "_BedrockConverseBackend": _bedrock_converse_usage,
     "_OpenAICompatibleBackend": _openai_usage,
     "_OpenAICompatibleBedrockBackend": _openai_usage,
@@ -123,6 +149,7 @@ BACKEND_USAGE = {
     "_ZaiBackend": _openai_usage,
     "_OpenAIResponsesBackend": _openai_responses_usage,
     "_BedrockResponsesBackend": _openai_responses_usage,
+    "_NativeResponsesPassthroughBackend": _native_responses_usage,
 }
 
 

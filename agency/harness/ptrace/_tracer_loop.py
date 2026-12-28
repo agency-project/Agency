@@ -597,6 +597,7 @@ class TracerLoop:
                 with self._lock:
                     if self._returncode is None:
                         self._returncode = -1
+                    self._state_changed.notify_all()
                 self._finished.set()
 
         self._thread = threading.Thread(target=run_with_fork, name="agproxy_ptrace", daemon=True)
@@ -1717,6 +1718,15 @@ class TracerLoop:
         if self._stdin_writer is not None:
             self._stdin_writer.join()
         return self._returncode
+
+    def wait_for_root_exit(self, timeout: "float | None" = None) -> "int | None":
+        """Block until the root process has exited, whatever its descendants
+        are still doing, or *timeout* elapses. Returns the root's exit code, or
+        None if the timeout elapsed first."""
+        with self._lock:
+            if not self._state_changed.wait_for(lambda: self._returncode is not None, timeout):
+                return None
+            return self._returncode
 
     def terminate(self) -> None:
         """Deliver SIGTERM and release paused tasks so their handlers can run."""

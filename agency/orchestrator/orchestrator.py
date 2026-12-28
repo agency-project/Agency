@@ -1032,7 +1032,9 @@ class GlobalAgentOrchestrator:
         store = context.message_store
         if op == "add":
             with store:
-                store.add_patch(patch["old"].hash, [store.add_block(b) for b in patch["new"]])
+                store.add_patch(
+                    store.add_block(patch["old"]), [store.add_block(b) for b in patch["new"]]
+                )
         elif op == "remove":
             store.remove_patch(patch["key"])
         elif op == "clear":

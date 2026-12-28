@@ -27,6 +27,8 @@ class _LeasedSandbox:
     def __init__(self, pool):
         self._name = "leased-sandbox"
         self._lock = threading.RLock()
+        self._cpu_acquired = 0.0
+        self._memory_acquired_mb = 0
         self.running = True
         self.slots_released = 0
         backend = _DockerBackend(

@@ -868,6 +868,36 @@ def test_save_and_load_restores_harness(tmp_path, monkeypatch):
     _agname._allocated.discard(saved_agname)
 
 
+def test_load_warns_about_a_patch_on_a_tool_result_stored_with_two_copies(
+    tmp_path, monkeypatch, capsys
+):
+    """The patch no longer matches what the adapters produce, so the content it
+    hid would be sent again: that must not go unnoticed."""
+    import subprocess as _sp
+
+    from agency.llm.message_store import MessageBlock
+
+    monkeypatch.setattr(_sp, "run", _make_ckpt_subprocess_mock(_sp.run))
+    ag = agent(agconfig=_llm_agconfig({"api_key": "k", "model": "m"}))
+    raw = {"type": "tool_result", "tool_call_id": "c1", "raw_content": [{"type": "image"}]}
+    old = MessageBlock("tool", {**raw, "text": "secret"})
+    ag.patch_history(old, [])
+    ag.context.resolve_prev_dependencies()
+    ag.save(tmp_path / "agent.ckpt")
+    saved_agname = ag.agname
+    del ag
+    _agname._allocated.discard(saved_agname)
+    capsys.readouterr()
+
+    ag2 = agent.load(
+        tmp_path / "agent.ckpt", agconfig=_llm_agconfig({"api_key": "k", "model": "m"})
+    )
+    out = capsys.readouterr().out
+    assert "ORIGINAL content will be sent" in out and old.hash in out
+    del ag2
+    _agname._allocated.discard(saved_agname)
+
+
 def test_load_defaults_harness_to_native_when_absent(tmp_path, monkeypatch):
     """A checkpoint saved before `harness` existed (or a plain native agent's
     checkpoint) has no "harness" key at all -- load() must not choke on that,

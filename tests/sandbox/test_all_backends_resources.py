@@ -165,6 +165,22 @@ class TestResourceLimits:
         assert sb._memory_acquired_mb == 0
         assert ok(sb, "echo fine") == "fine"
 
+    def test_reservations_add_up_in_the_enforced_limits(self, box):
+        box.requires("cgroup_limits")
+        sb = box.sandbox(agconfig=box.config(idle_cpus=3, idle_memory="4096m"))
+        require_enforced(box, sb, "cpu")
+        require_enforced(box, sb, "memory")
+        pool = agResourcePool(
+            gpus=[], total_cpus=8, total_memory_mb=8192, idle_cpus=3, idle_memory="4096m"
+        )
+        ok(sb, "true")
+        pool.acquire_cpu_mem(sb, 1.0, 1024)  # counts from zero, so below the idle limits
+        assert effective_limits(sb, box.kind) == (1.0, 1024 * 1024**2)
+        pool.acquire_cpu_mem(sb, 1.5, 1024)
+        assert effective_limits(sb, box.kind) == (2.5, 2048 * 1024**2)
+        pool.release_cpu_mem(sb, cpu=True, memory=True)
+        assert effective_limits(sb, box.kind) == (3.0, 4096 * 1024**2)
+
     def test_release_resources_without_a_pool_does_not_raise(self, sb):
         sb.release_virtual_and_real_resources(None)
 

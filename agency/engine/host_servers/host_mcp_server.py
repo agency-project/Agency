@@ -86,10 +86,15 @@ class HostMcpServer:
         *,
         is_cancelled: "Callable[[], bool] | None" = None,
         context_view: "ContextView | None" = None,
+        tool_timeout_s: "float | None" = None,
+        plugin_tools: "Callable[[], list[agtool]] | None" = None,
     ) -> None:
+        # Asked for once, when the app is built: the tools the run's plugins contribute.
+        self._plugin_tools = plugin_tools
         # The skill run's own LLM context, for tools that ask for it
         # (agency/tools/context_tools.py).
         self._context_view = context_view
+        self._tool_timeout_s = tool_timeout_s
         self._sandbox = sandbox
         self._skill = skill
         self._resource_pool = resource_pool
@@ -119,6 +124,7 @@ class HostMcpServer:
                     persistent[var_name] = self._persistent_vars[var_name]
             return tool(
                 agdata(**kwargs),
+                timeout=self._tool_timeout_s,
                 sandbox=self._sandbox,
                 resource_pool=self._resource_pool,
                 output_schema=self._skill.output_schema,
@@ -156,6 +162,16 @@ class HostMcpServer:
 
         for tool in self._skill.host_mcp_tools:
             self._register_tool(server, tool)
+        if self._plugin_tools is not None:
+            taken = {tool.name for tool in self._skill.host_mcp_tools}
+            for tool in self._plugin_tools():
+                if tool.name in taken:
+                    raise ValueError(
+                        f"a plugin's host tool is named {tool.name!r}, which a host tool of "
+                        "the skill already has"
+                    )
+                taken.add(tool.name)
+                self._register_tool(server, tool)
 
         self._mcp_server = server
         return build_http_app(server)

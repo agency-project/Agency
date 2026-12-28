@@ -21,15 +21,15 @@ import copy
 
 from . import portable_content
 from .agllm import ProviderResponseError, StreamInterruptedError, _warn_once
-from .openai import _OpenAICompatibleBackend, _serialize_sdk_object
-from .responses_native import (
+from .openai import _CHATCOMPLETIONS_TYPE_PREFIX, _OpenAICompatibleBackend, _serialize_sdk_object
+from .responses_translator import (
     NATIVE_REQUEST,
     NativeRequest,
-    NativeResult,
-    NativeStream,
-    request_from_agency,
     native_result_to_agency,
+    native_stream_to_agency,
+    request_from_agency,
 )
+from .sse import RawSseStream, open_sse_stream
 
 _RESPONSES_TYPE_PREFIX = "openai_responses_"
 _METADATA_BLOCK_INDEX = 2**31 - 1  # reserved index, sorts after any real content-block index
@@ -80,21 +80,38 @@ def _text_of(blocks: "list[dict]") -> str:
 # ---------------------------------------------------------------------------
 
 
-def _thinking_block_to_reasoning_item(block: dict) -> dict:
+def _reasoning_items_from_agency(block: dict) -> "list[dict]":
     # No "id" (the block's responses_item_id stays unused too): with
     # store=False the API checks encrypted_content against the
     # id when one is given, and a mismatched one is a 400 ("Encrypted content
     # item_id did not match"). Harness adapters mint their own reasoning ids
     # (codex.py sends Codex "rs_<uuid>"), so the only safe choice is to omit
     # it -- which the API accepts.
-    summary = [{"type": "summary_text", "text": block["text"]}] if block.get("text") else []
-    encrypted_content = block["signature"][len(ENCRYPTED_REASONING_TAG) :]
-    return {
-        **(block.get("responses_item_fields") or {}),
-        "type": "reasoning",
-        "summary": summary,
-        "encrypted_content": encrypted_content,
-    }
+    #
+    # One thinking block can carry several reasoning items' state: harness
+    # adapters that speak Chat Completions (native.py,
+    # openai_chat_completions.py) fold every thinking block of a turn into one
+    # message and join the signatures. Each piece still starts with
+    # ENCRYPTED_REASONING_TAG, so split on it and replay one reasoning item per
+    # piece. Sending the joined string as one encrypted_content is a 400
+    # ("could not be decrypted or parsed").
+    pieces = [p for p in block["signature"].split(ENCRYPTED_REASONING_TAG) if p]
+    items = []
+    for i, encrypted_content in enumerate(pieces):
+        summary = (
+            [{"type": "summary_text", "text": block["text"]}]
+            if (i == 0 and block.get("text"))
+            else []
+        )
+        items.append(
+            {
+                **((block.get("responses_item_fields") or {}) if i == 0 else {}),
+                "type": "reasoning",
+                "summary": summary,
+                "encrypted_content": encrypted_content,
+            }
+        )
+    return items
 
 
 def _signature_from_encrypted_content(encrypted_content: "str | None") -> str:
@@ -121,9 +138,48 @@ def tool_use_block_to_function_call_item(block: dict) -> dict:
     return item
 
 
+# A Chat Completions harness (native.py, openai_chat_completions.py) gets a
+# text or thinking block's Responses bookkeeping as fields of its assistant
+# message (content_block_message_fields) and echoes them back, so they return
+# as openai_chatcompletions_<field> blocks, merged across the turn's blocks and
+# no longer tied to one item. Replayed through the catch-all they would become
+# input items of an unknown type, a 400 ("Invalid value"). The ids, item
+# fields and sequence numbers are dropped (a merged id is not a valid id);
+# phase is restored on the turn's text.
+_ECHOED_RESPONSES_FIELDS = tuple(
+    f"{_CHATCOMPLETIONS_TYPE_PREFIX}{field}"
+    for field in (
+        "responses_item_id",
+        "responses_item_fields",
+        "responses_part_fields",
+        "responses_sequence_numbers",
+    )
+)
+_ECHOED_PHASE = f"{_CHATCOMPLETIONS_TYPE_PREFIX}phase"
+
+
+def _without_echoed_responses_fields(blocks: "list[dict]") -> "list[dict]":
+    phase = next(
+        (
+            b.get("data")
+            for b in blocks
+            if b["type"] == _ECHOED_PHASE and isinstance(b.get("data"), str)
+        ),
+        None,
+    )
+    kept = []
+    for block in blocks:
+        if block["type"] in _ECHOED_RESPONSES_FIELDS or block["type"] == _ECHOED_PHASE:
+            continue
+        if phase and block["type"] == "text" and not block.get("phase"):
+            block = {**block, "phase": phase}
+        kept.append(block)
+    return kept
+
+
 def _assistant_blocks_to_responses_items(blocks: "list[dict]") -> "list[dict]":
     items = []
-    for block in blocks:
+    for block in _without_echoed_responses_fields(blocks):
         if block["type"] == "metadata":
             # Host bookkeeping (usage, response ids, raw envelopes), not
             # model-visible content: never replayed into the request.
@@ -156,7 +212,7 @@ def _assistant_blocks_to_responses_items(blocks: "list[dict]") -> "list[dict]":
             # with none -- can't be verified under store=False and is
             # dropped; the conversation's text and tool calls are kept.
             if (block.get("signature") or "").startswith(ENCRYPTED_REASONING_TAG):
-                items.append(_thinking_block_to_reasoning_item(block))
+                items.extend(_reasoning_items_from_agency(block))
             elif block.get("signature"):
                 _warn_once(
                     ("responses_drops_foreign_reasoning",),
@@ -195,21 +251,22 @@ def _agency_messages_to_responses_input(messages: "list[dict]") -> "list[dict]":
                 continue
             # Multipart results (image parts and other structured content)
             # ride as structured output parts; text-only stays a plain string.
-            raw_content = result.get("raw_content")
+            parts = portable_content.tool_result_parts_from_agency(
+                result,
+                "OpenAI Responses",
+                text=lambda part: {"type": "input_text", "text": part["text"]},
+                image=portable_content.image_to_responses,
+                document=portable_content.document_to_responses,
+                # The Responses API checks the type of every part itself.
+                other=copy.deepcopy,
+            )
             item = {
                 "type": "function_call_output",
                 "call_id": result.get("tool_call_id", ""),
+                "output": result.get("text", "") if parts is None else parts,
             }
-            if raw_content is not None:
-                item["output"] = raw_content
-                # The block's own text rides beside the structured output so
-                # neither form is lost.
-                if result.get("text"):
-                    item["agency_text"] = result["text"]
-            else:
-                item["output"] = result.get("text", "")
             # function_call_output's real schema is exactly type/call_id/
-            # output (plus agency_text, above): no other field has a slot
+            # output: no other field has a slot
             # here, not even is_error -- the real API 400s on one
             # ("Unknown parameter"). A cache marker (this wire has no slot;
             # implicit prefix caching) and anything else on the result block
@@ -450,7 +507,7 @@ def _stop_reason(response: dict) -> "str | None":
     if status != "completed":
         return status
     for item in response.get("output") or []:
-        if item.get("type") == "function_call":
+        if item.get("type") in ("function_call", "custom_tool_call"):
             return "tool_calls"
     return "stop"
 
@@ -725,19 +782,18 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         client = self.make_client(self._client_timeout())
         try:
             if isinstance(backend_request, NativeRequest):
+                # The raw JSON body: the CLI owns retries and the exact wire.
                 client.max_retries = 0
-                return NativeResult(
-                    client.responses.with_raw_response.create(
-                        **backend_request
-                    ).http_response.json()
-                )
+                return client.responses.with_raw_response.create(
+                    **backend_request
+                ).http_response.json()
             return client.responses.create(**backend_request)
         finally:
             client.close()
 
     def _format_context_backend_to_agency(self, raw_result) -> dict:
-        if isinstance(raw_result, NativeResult):
-            return native_result_to_agency(raw_result.value)
+        if isinstance(raw_result, dict):
+            return native_result_to_agency(raw_result)
         result = _serialize_sdk_object(raw_result, exclude_none=True)
         if result.get("status") == "failed":
             raise _response_failure(result)
@@ -766,10 +822,11 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         try:
             if isinstance(backend_request, NativeRequest):
                 client.max_retries = 0
-                owner = client.responses.with_streaming_response.create(
-                    **backend_request, stream=True
+                raw_stream = open_sse_stream(
+                    client,
+                    client.responses.with_streaming_response.create(**backend_request, stream=True),
                 )
-                raw_stream = NativeStream(owner.__enter__(), owner)
+                return raw_stream, raw_stream
             else:
                 raw_stream = client.responses.create(**backend_request, stream=True)
         except BaseException:
@@ -778,8 +835,8 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
         return raw_stream, client
 
     def _format_stream_to_agency(self, raw_stream):
-        if isinstance(raw_stream, NativeStream):
-            yield from self._native_stream_to_agency(raw_stream)
+        if isinstance(raw_stream, RawSseStream):
+            yield from native_stream_to_agency(raw_stream)
             return
         indexes = _StreamBlockIndexes()
         events = 0
@@ -843,33 +900,6 @@ class _OpenAIResponsesBackend(_OpenAICompatibleBackend):
                 f"responses stream ended without a terminal event after {events} event(s)",
                 details={"events": events},
             )
-
-    def _native_stream_to_agency(self, raw_stream):
-        events = []
-        body = {}
-        for data in raw_stream:
-            events.append(data)
-            if data.get("type") in {
-                "response.completed",
-                "response.incomplete",
-                "response.failed",
-                "error",
-            }:
-                body = data.get("response", {})
-        # EOF is native protocol state too. Some routers end an HTTP 200 SSE
-        # stream with an untyped error object and no completion event. Replay
-        # those events unchanged and let the CLI apply its stream retry policy;
-        # converting EOF to an HTTP error selects a different retry path.
-        result = native_result_to_agency(body, events)
-        for block in result["message"]["blocks"]:
-            yield {
-                "type": "block_delta",
-                "block_type": block["type"],
-                **{k: v for k, v in block.items() if k != "type"},
-            }
-        # Everything the result holds beyond its blocks rides on the usage
-        # item, whatever the native translation puts there.
-        yield {"type": "usage", **portable_content.remainder(result, "message")}
 
     @staticmethod
     def _final_deltas(response: dict, terminal_event_fields: dict):

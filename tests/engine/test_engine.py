@@ -105,6 +105,8 @@ class _FakeSandbox:
         self.commit_error = None
         self.discard_error = None
         self.commit_callback = None
+        self._cpu_acquired = 0.0
+        self._memory_acquired_mb = 0
 
     def commit(self):
         assert self._lock.held
@@ -403,6 +405,27 @@ def test_missing_output_fields_diffs_against_collected_output():
 # ---------------------------------------------------------------------------
 # execute()
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_execute_drops_reservations_only_with_a_discarded_container(monkeypatch, failed):
+    agent = _FakeAgent()
+    agent.sandbox._cpu_acquired = 2.0
+    engine = AgentEngine(agent)
+    result = agerror("failed") if failed else agdata(result="done")
+    monkeypatch.setattr(engine, "_execute_harness", lambda *_args, **_kwargs: result)
+    released = []
+    pool = SimpleNamespace(
+        release_cpu_mem=lambda sandbox, cpu, memory: released.append(
+            (sandbox, cpu, memory, list(sandbox.events))
+        )
+    )
+
+    engine.execute(SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), pool, agent.sandbox)
+
+    # Released after the container is gone and before the session lock is.
+    expected = [(agent.sandbox, True, True, ["acquire", "discard"])] if failed else []
+    assert released == expected
 
 
 def test_execute_uses_only_the_explicit_sandbox(monkeypatch):
@@ -1491,3 +1514,138 @@ def test_stop_during_daemon_startup_does_not_launch_an_attempt(monkeypatch):
     assert result.error == "agent invocation cancelled"
     assert holder["requests"] == []
     assert holder["manager"].stopped
+
+
+# ---------------------------------------------------------------------------
+# Shutdown status announcements
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def announced(monkeypatch):
+    lines: "list[tuple[str, str]]" = []
+    monkeypatch.setattr(
+        mod, "announce_shutdown", lambda component, status: lines.append((component, status))
+    )
+    return lines
+
+
+def _cli_mode_skill():
+    return SimpleNamespace(
+        sandbox_mcp_tools=[], policy=agpolicy(), output_schema=None, max_output_schema_retries=0
+    )
+
+
+def _run_cli_mode_session(monkeypatch, attempt_result):
+    _install_fake_host_server_manager(monkeypatch, results=[attempt_result])
+    engine = AgentEngine(_FakeAgent())
+    engine.agconfig.agent.cli_mode = True
+    return engine.execute(
+        agcontext(),
+        _cli_mode_skill(),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        engine._agent.sandbox,
+        request_id="run0",
+    )
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "cli_status"),
+    [(0, "exited with status 0"), (3, "exited with status 3"), (-9, "killed by SIGKILL")],
+)
+def test_a_cli_mode_session_announces_every_component_in_the_order_it_stops(
+    monkeypatch, announced, exit_code, cli_status
+):
+    _run_cli_mode_session(
+        monkeypatch,
+        HarnessAttemptResult(
+            ok=exit_code == 0,
+            exit_code=exit_code,
+            leftover_processes_killed=2,
+            launch_files_removed=True,
+        ),
+    )
+    assert announced == [
+        ("CLI", cli_status),
+        ("Left-over processes", "2 killed"),
+        ("Session files", "CLI launch files removed"),
+        ("Host services", "stopped"),
+        ("Harness daemon", "stopped"),
+    ]
+
+
+def test_a_cli_that_left_nothing_running_and_files_that_stayed_are_announced_as_such(
+    monkeypatch, announced
+):
+    _run_cli_mode_session(
+        monkeypatch,
+        HarnessAttemptResult(
+            ok=True, exit_code=0, leftover_processes_killed=0, launch_files_removed=False
+        ),
+    )
+    assert ("Left-over processes", "none left running") in announced
+    assert ("Session files", "CLI launch files could not be removed") in announced
+
+
+def test_a_session_whose_cli_never_started_announces_no_cli_lines(monkeypatch, announced):
+    _run_cli_mode_session(monkeypatch, HarnessAttemptResult(ok=False, error_message="no start"))
+    assert [component for component, _ in announced] == ["Host services", "Harness daemon"]
+
+
+def test_a_failure_to_stop_the_harness_daemon_is_announced_with_its_reason(monkeypatch, announced):
+    _install_fake_host_server_manager(
+        monkeypatch, results=[HarnessAttemptResult(ok=True, exit_code=0)]
+    )
+    engine = AgentEngine(_FakeAgent())
+    engine.agconfig.agent.cli_mode = True
+
+    def failing_stop():
+        raise RuntimeError("daemon would not stop")
+
+    monkeypatch.setattr(engine._agent.sandbox, "stop", failing_stop)
+    engine.execute(
+        agcontext(),
+        _cli_mode_skill(),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        engine._agent.sandbox,
+    )
+    assert ("Harness daemon", "failed to stop: daemon would not stop") in announced
+    assert ("Harness daemon", "stopped") not in announced
+
+
+def test_a_failure_to_stop_the_host_services_is_announced_with_its_reason(monkeypatch, announced):
+    _install_fake_host_server_manager(
+        monkeypatch, results=[HarnessAttemptResult(ok=True, exit_code=0)]
+    )
+    first_stop = True
+
+    def stop_failing_once(self):
+        nonlocal first_stop
+        if first_stop:
+            first_stop = False
+            raise RuntimeError("services would not stop")
+
+    monkeypatch.setattr(mod.HostServerManager, "stop", stop_failing_once)
+    engine = AgentEngine(_FakeAgent())
+    engine.agconfig.agent.cli_mode = True
+    with pytest.raises(RuntimeError, match="services would not stop"):
+        engine.execute(
+            agcontext(),
+            _cli_mode_skill(),
+            SimpleNamespace(),
+            SimpleNamespace(),
+            engine._agent.sandbox,
+        )
+    assert ("Host services", "failed to stop: services would not stop") in announced
+
+
+def test_a_discarded_run_still_announces_that_the_harness_daemon_stopped(monkeypatch, announced):
+    agent = _FakeAgent()
+    engine = AgentEngine(agent)
+    monkeypatch.setattr(engine, "_execute_harness", lambda *_args, **_kwargs: agerror("boom"))
+    engine.execute(
+        SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), agent.sandbox
+    )
+    assert announced == [("Harness daemon", "stopped")]

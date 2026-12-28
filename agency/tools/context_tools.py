@@ -129,11 +129,16 @@ class ContextView:
                 # Count surviving block identities per message occurrence. A
                 # deletion replaces every copy of its target, and earlier edits
                 # may already have removed the other blocks of this message.
-                surviving = {h for h in record["blocks"] if store.message_patch_lookup.get(h, [h])}
+                keys = [store.patch_key(h) for h in record["blocks"]]
+                surviving = {k for k in keys if store.message_patch_lookup.get(k, [k])}
                 if len(surviving) == 1:
                     sole.update(surviving)
+                # A block is known by its patch key, which stays the same when the
+                # harness moves its cache marker to a newer message.
                 for block_hash, payload in store.payloads(message_hash):
-                    rows.append((message_hash, role, block_hash, block_of(payload)))
+                    rows.append(
+                        (message_hash, role, store.patch_key(block_hash), block_of(payload))
+                    )
             patch_keys = store.patch_keys_for(row[2] for row in rows)
             context_call_ids = {
                 block.get("id")
@@ -249,10 +254,8 @@ class ContextView:
             replacement = self._replacement(entry, text)
             self._count_call(max_edits)
             latest = self._server.latest_request()
-            key = entry.patch_key if entry.patch_key is not None else entry.block_hash
-            store.add_block(MessageBlock(entry.role, entry.original))
-            store.add_patch(
-                key,
+            key = store.add_patch(
+                store.add_block(MessageBlock(entry.role, entry.original)),
                 [store.add_block(MessageBlock(entry.role, b)) for b in replacement],
                 origin=MODEL_ORIGIN,
             )

@@ -20,7 +20,7 @@ class SandboxMcpSetupError(RuntimeError):
     """Setup diagnostics safe to return across the attempt RPC."""
 
 
-def build_app(payload: str, is_active: Callable[[], bool]):
+def build_app(payload: str, is_active: Callable[[], bool], tool_timeout_s: "float | None" = None):
     try:
         tools = cloudpickle.loads(base64.b64decode(payload, validate=True))
         if (
@@ -43,7 +43,9 @@ def build_app(payload: str, is_active: Callable[[], bool]):
             if tool.name in names:
                 raise ValueError("duplicate sandbox tool name")
             names.add(tool.name)
-            _register_tool(server, tool, persistent_vars, persistent_lock, is_active)
+            _register_tool(
+                server, tool, persistent_vars, persistent_lock, is_active, tool_timeout_s
+            )
         except Exception as exc:
             raise SandboxMcpSetupError(
                 f"sandbox MCP setup failed registering tool {tool.name!r} ({type(exc).__name__})"
@@ -52,7 +54,9 @@ def build_app(payload: str, is_active: Callable[[], bool]):
     return build_http_app(server)
 
 
-def _register_tool(server, tool, persistent_vars, persistent_lock, is_active) -> None:
+def _register_tool(
+    server, tool, persistent_vars, persistent_lock, is_active, tool_timeout_s=None
+) -> None:
     # Each wrapper captures its own reconstructed tool; no host execution
     # context or reverse proxy participates in these calls.
     def call_tool(**kwargs) -> dict:
@@ -64,7 +68,7 @@ def _register_tool(server, tool, persistent_vars, persistent_lock, is_active) ->
                 if name not in persistent_vars:
                     persistent_vars[name] = factory()
                 persistent[name] = persistent_vars[name]
-        return tool(agdata(**kwargs), **persistent).to_dict()
+        return tool(agdata(**kwargs), timeout=tool_timeout_s, **persistent).to_dict()
 
     properties = tool.params.get("properties", {})
     required = set(tool.params.get("required", list(properties)))
