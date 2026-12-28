@@ -114,6 +114,7 @@ class KimiDriver(PtyDriver):
             max_turns,
             self._hook_commands(),
             context_limit=self.context_limit,
+            approval_mode="default" if runtime.host_execution else "auto",
         )
         self._installed_mcp_servers = agharness.mcp_config_for(
             runtime.harness_base_url,
@@ -133,7 +134,11 @@ class KimiDriver(PtyDriver):
         # KIMI_CODE_HOME relocates config, sessions, and credentials together,
         # so the attempt's whole footprint stays inside its isolated root.
         self.env.update(KIMI_CODE_HOME=str(self.root))
-        self.argv += ["--auto", "--model", runtime.model or "default"]
+        self.argv += ["--model", runtime.model or "default"]
+        if runtime.host_execution:
+            self.env["AGPOLICY_NATIVE_APPROVALS"] = "1"
+        else:
+            self.argv.append("--auto")
         if self.session_id:
             self.argv += ["--session", self.session_id]
 
@@ -437,7 +442,16 @@ class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
         return overlay
 
     def _write_kimi_config(
-        self, config_home, base_url, token, model, max_turns, hooks, *, context_limit=None
+        self,
+        config_home,
+        base_url,
+        token,
+        model,
+        max_turns,
+        hooks,
+        *,
+        context_limit=None,
+        approval_mode="auto",
     ):
         # type = "openai" is Kimi's OpenAI Chat Completions protocol, which
         # agproxy_llm already serves unchanged -- the same passthrough route
@@ -449,7 +463,7 @@ class KimiAdapter(ChatCompletionsProtocol, HarnessAdapter):
         alias = json.dumps(model)
         lines = [
             f"default_model = {alias}",
-            'default_permission_mode = "auto"',
+            f"default_permission_mode = {json.dumps(approval_mode)}",
             "default_plan_mode = false",
             "telemetry = false",
             "",

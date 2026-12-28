@@ -429,7 +429,6 @@ def _launch_host_daemon(
     can use that terminal; its own prints go to *log_path*. It runs this
     process's interpreter and package, so nothing is installed.
     """
-    import os
     import sys
 
     from ..utils.agutil import agency_package_dir
@@ -452,8 +451,7 @@ def _launch_host_daemon(
     )
     if progress_source is not None:
         progress_source.bootstrap_failure = None
-    workdir = os.getcwd()
-    sandbox.exec_detached(command, workdir=workdir)
+    sandbox.exec_detached(command, workdir=sandbox._backend.workspace_path)
     deadline = time.monotonic() + timeout_s
     exit_code = None
     poll_client = handle.client(timeout_s=0.5)
@@ -547,6 +545,10 @@ def ensure_harness_daemon(
     binary_path = resolve_harness_binary(harness, config)
     if binary_path is not None:
         daemon_config.setdefault("harness_adapter", {})["binary_path"] = binary_path
+    if on_host:
+        daemon_config.setdefault("sandbox", {}).update(
+            backend="host", host_workspace=sandbox._backend.workspace_path
+        )
     config_json = json.dumps(daemon_config, separators=(",", ":"))
     harness_python = config.sandbox.harness_python_path or "python3"
 

@@ -268,6 +268,8 @@ class sandboxconfig(confignamespace):
     exec_report_output_max_bytes: int = 8192
 
     backend: str = "auto"  # podman | docker | chroot | host | auto
+    # Explicit host runs use this directory, or capture the caller's directory.
+    host_workspace: str | None = None
     # Chroot only: give each jail a full copy of the filesystem template instead
     # of an overlay over the shared one (copies are always used where overlays fail).
     chroot_copy_filesystem_template: bool = False

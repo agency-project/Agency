@@ -87,7 +87,7 @@ class PtyDriver:
     def __init__(self, adapter, runtime, root, session_id, blob, max_turns):
         self.root = root
         self.session_id = session_id
-        self.cwd = "/workspace"
+        self.cwd = runtime.workspace
         self.transcript_path = None
         # The context limit this launch was configured with (None when the
         # host could not supply one) -- set by _configure, read by the
@@ -98,7 +98,7 @@ class PtyDriver:
         self._installed_mcp_servers = None
         self._restore(session_id, blob)
         self.env = {
-            "PATH": HARNESS_PATH,
+            "PATH": runtime.executable_path(HARNESS_PATH),
             "TERM": "xterm-256color",
             "COLORTERM": "truecolor",
             "HOME": str(root),

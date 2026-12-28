@@ -365,15 +365,16 @@ class _LocalSandboxBackend:
 class _LocalSandbox:
     """The adapter sandbox surface when it already runs inside the sandbox."""
 
-    def __init__(self) -> None:
+    def __init__(self, workspace: str = "/workspace") -> None:
         self._backend = _LocalSandboxBackend()
+        self._workspace = workspace
 
     def exec(self, cmd: str, workdir: str = "/workspace", timeout: int = 600):
         completed = subprocess.run(
             cmd,
             shell=True,
             executable="/bin/bash",
-            cwd=workdir,
+            cwd=self._workspace if workdir == "/workspace" else workdir,
             capture_output=True,
             timeout=timeout,
             check=False,
@@ -605,8 +606,12 @@ def _run_adapter_attempt(
             harness_base_url=harness_base_url,
             token=attempt_token,
             syscall_policy=syscall_policy,
-            process_launcher=process_launcher(agconfig),
-            sandbox=_LocalSandbox() if request.harness == "native" else None,
+            process_launcher=launch_process or process_launcher(agconfig),
+            sandbox=(
+                _LocalSandbox(agconfig.sandbox.host_workspace or "/workspace")
+                if request.harness == "native"
+                else None
+            ),
             has_sandbox_mcp_tools=request.sandbox_mcp_tools_b64 is not None,
             mcp_tool_listing_answered=lambda server_path: tool_listings.answered(
                 attempt_token, server_path

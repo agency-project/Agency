@@ -168,11 +168,13 @@ class AntigravityDriver(PtyDriver):
                 "AGPOLICY_HOOK_DIALECT": "antigravity",
             }
         )
+        if runtime.host_execution:
+            self.env["AGPOLICY_NATIVE_APPROVALS"] = "1"
         self.cli_log_path = self.root / "antigravity_cli.log"
         self.argv += [
             "--model",
             cli_model_for(runtime.model),
-            "--dangerously-skip-permissions",
+            *(["--sandbox"] if runtime.host_execution else ["--dangerously-skip-permissions"]),
             "--disable-slash-commands",
             "--log-file",
             str(self.cli_log_path),

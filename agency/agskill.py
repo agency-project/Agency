@@ -283,7 +283,7 @@ class agskill:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _build_prompt(self) -> str:
+    def _build_prompt(self, *, file_root: str = "/workspace") -> str:
         parts = [self.prompt]
 
         # Each agtype subclass (agfile, agbinary, …) can inject extra prompt
@@ -301,7 +301,7 @@ class agskill:
             if schema_type is not None:
                 line = schema_type.extra_output_prompt(key, self.name)
                 if line:
-                    extra_lines.append(line)
+                    extra_lines.append(line.replace("/workspace/outputs/", f"{file_root}/outputs/"))
 
         # Emit the agtype instructions as a single block before the format sections.
         if extra_lines:

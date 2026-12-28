@@ -469,14 +469,15 @@ class AgentEngine:
             retained_messages = (
                 pending_retained(self._agent.harness) if callable(pending_retained) else []
             )
-            prompt = (
-                self._build_prompt_payload(
-                    skill,
-                    skill_input,
-                    retained_messages=retained_messages,
-                )
-                if retained_messages
-                else self._build_prompt_payload(skill, skill_input)
+            prompt = self._build_prompt_payload(
+                skill,
+                skill_input,
+                **({"retained_messages": retained_messages} if retained_messages else {}),
+                **(
+                    {"file_root": sandbox.agent_file_root}
+                    if getattr(sandbox, "uses_host_paths", False) is True
+                    else {}
+                ),
             )
             # Captured before the loop may reassign `prompt` to a retry prompt --
             # the needle must stay the original user message, not a retry prompt.
@@ -554,7 +555,10 @@ class AgentEngine:
                     announce_shutdown("Host services", "stopped")
             finally:
                 if self._agtype_cleanup_paths:
-                    sandbox.remove_files(sorted(self._agtype_cleanup_paths))
+                    if getattr(sandbox, "uses_host_paths", False) is True:
+                        sandbox.cleanup_agent_files(sorted(self._agtype_cleanup_paths))
+                    else:
+                        sandbox.remove_files(sorted(self._agtype_cleanup_paths))
 
     # ------------------------------------------------------------------
     # internal
@@ -596,6 +600,7 @@ class AgentEngine:
         skill_input: "agdata",
         *,
         retained_messages: "list[dict] | None" = None,
+        file_root: str = "/workspace",
     ) -> PromptPayload:
         user_content = skill.build_user_content(skill_input)
         if retained_messages:
@@ -605,7 +610,11 @@ class AgentEngine:
             else:
                 user_content = [{"type": "text", "text": retained}, *user_content]
         return PromptPayload(
-            system_instruction=skill._build_prompt(),
+            system_instruction=(
+                skill._build_prompt()
+                if file_root == "/workspace"
+                else skill._build_prompt(file_root=file_root)
+            ),
             user_content=user_content,
         )
 

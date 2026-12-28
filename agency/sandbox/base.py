@@ -146,6 +146,14 @@ _BGPIDS_MARKER = "__BGPIDS__:"
 # ---------------------------------------------------------------------------
 
 
+def uses_host_workspace(config) -> bool:
+    if config is None:
+        return False
+    return config.sandbox.backend == "host" or (
+        config.sandbox.backend == "auto" and config.agent.cli_mode
+    )
+
+
 class agsandbox_backend(AgSandboxBackendFields):
     """One backend instance per agSandbox — owns the actual isolation
     mechanism (a running container, a chroot jail, ...) for that sandbox's

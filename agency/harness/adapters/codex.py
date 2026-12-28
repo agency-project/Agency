@@ -683,12 +683,18 @@ class CodexDriver(_HookPtyDriver):
         )["mcpServers"]
         self.cli_log_path = self.root / CODEX_LOG_DIRECTORY / "codex-tui.log"
         with (self.root / "config.toml").open("a") as config:
-            config.write('\n[projects."/workspace"]\ntrust_level = "trusted"\n')
+            config.write(f'\n[projects.{json.dumps(self.cwd)}]\ntrust_level = "trusted"\n')
         self.env.update(CODEX_HOME=str(self.root), AGENCY_PROXY_API_KEY=runtime.token)
+        if runtime.host_execution:
+            self.env["AGPOLICY_NATIVE_APPROVALS"] = "1"
         # Codex has no CLI turn-limit flag, as with its previous adapter.
         self.argv += [
             "--no-alt-screen",
-            "--dangerously-bypass-approvals-and-sandbox",
+            *(
+                ["--sandbox", "workspace-write", "--ask-for-approval", "never"]
+                if runtime.host_execution
+                else ["--dangerously-bypass-approvals-and-sandbox"]
+            ),
             "--dangerously-bypass-hook-trust",
         ]
         if self.session_id:

@@ -50,10 +50,12 @@ class GrokDriver(_HookPtyDriver):
             has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
         )["mcpServers"]
         self.env["GROK_HOME"] = str(self.root)
+        if runtime.host_execution:
+            self.env["AGPOLICY_NATIVE_APPROVALS"] = "1"
         self.cli_log_path = self.root / "grok_debug.log"
         self.argv += [
             "--no-alt-screen",
-            "--always-approve",
+            *(["--permission-mode", "dontAsk"] if runtime.host_execution else ["--always-approve"]),
             "--no-memory",
             "--no-plan",
             "--debug-file",

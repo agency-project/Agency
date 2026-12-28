@@ -65,7 +65,8 @@ def test_nothing_is_tracked_or_rolled_back(backend):
     assert backend._has_pending_background_work() is False
     assert backend.commit() is True
     backend.update_limits(cpus=1, memory="1g")
-    backend.restore("anything")
+    with pytest.raises(NotImplementedError, match="filesystem snapshots"):
+        backend.restore("anything")
 
 
 def test_a_detached_child_shares_the_callers_process_group_and_stops_with_the_sandbox(

@@ -9,6 +9,7 @@ from __future__ import annotations
 import anyio
 import json
 import os
+from pathlib import Path
 import sys
 import time
 import uuid
@@ -175,7 +176,11 @@ class NativeAdapter(HarnessAdapter):
                 runtime.token,
                 has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
             )
-            pkg_pythonpath = f"{AGENCY_PACKAGE_CONTAINER_MOUNT}/agency"
+            pkg_pythonpath = (
+                str(Path(__file__).resolve().parents[2])
+                if runtime.host_execution
+                else f"{AGENCY_PACKAGE_CONTAINER_MOUNT}/agency"
+            )
 
             argv = [
                 sys.executable,
@@ -224,7 +229,7 @@ class NativeAdapter(HarnessAdapter):
                 ]
 
             envp = {
-                "PATH": HARNESS_PATH,
+                "PATH": runtime.executable_path(HARNESS_PATH),
                 "PYTHONPATH": pkg_pythonpath,
             }
             if "HOME" in os.environ:
@@ -235,7 +240,7 @@ class NativeAdapter(HarnessAdapter):
             for key, value in runtime.agconfig.sandbox.env_vars.items():
                 envp[key] = value
 
-            handle = runtime.launch_process(argv, envp, cwd="/workspace")
+            handle = runtime.launch_process(argv, envp, cwd=runtime.workspace)
             runtime.register_control_handle(handle)
             deadline = time.monotonic() + _DEFAULT_TIMEOUT_S
             last_progress_mtime = None

@@ -197,13 +197,14 @@ class PosixProcess:
             else:
                 self._known[pid] = info
         parents = set(self._known)
+        seen = set(parents)
         while True:
             for info in related_processes(self._group, parents):
                 self._remember(info)
-            added = set(self._known) - parents
-            if not added:
+            parents = set(self._known) - seen
+            if not parents:
                 break
-            parents = added
+            seen.update(parents)
         if self._root_done and not any(i.group == self._group for i in self._known.values()):
             self._group = None
 

@@ -367,10 +367,12 @@ class agent:
 
     @property
     def container_output_path(self) -> str | None:
-        out_dir = _resolve_agent_directory(self.agconfig, "output_dir", agent.output_dir)
-        if out_dir is None:
+        from .sandbox.base import uses_host_workspace
+
+        path = self.output_path
+        if path is None:
             return None
-        return "/agent_output"
+        return str(path.resolve()) if uses_host_workspace(self.agconfig) else "/agent_output"
 
     @property
     def history(self) -> agdata:
@@ -624,9 +626,14 @@ class agent:
         # The explicit Agent(harness=...) choice can override agentconfig.
         # Installation mounts must follow the actual engine before creation.
         sandbox_config.agent.harness = self.harness
+        from .sandbox.base import uses_host_workspace
+
         agent_output_dir = self.output_path
         if agent_output_dir is not None:
-            sandbox_config.sandbox.add_mount("agent_output", agent_output_dir, "/agent_output")
+            if uses_host_workspace(sandbox_config):
+                agent_output_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                sandbox_config.sandbox.add_mount("agent_output", agent_output_dir, "/agent_output")
         self.sandbox = agSandbox(self.agname, agconfig=sandbox_config)
         return self.sandbox
 
@@ -793,7 +800,9 @@ class agent:
             _out = Path(_out_dir) / ag.agname if _out_dir else None
             sb_cfg = ag.agconfig.clone()
             sb_cfg.agent.harness = ag.harness
-            if _out is not None:
+            from .sandbox.base import uses_host_workspace
+
+            if _out is not None and not uses_host_workspace(sb_cfg):
                 sb_cfg = sb_cfg.clone()
                 sb_cfg.sandbox.add_mount("agent_output", _out, "/agent_output")
             ag.sandbox = (
@@ -1021,7 +1030,9 @@ class agent:
         _out = Path(_out_dir) / ag.agname if _out_dir else None
         sb_cfg = ag.agconfig.clone()
         sb_cfg.agent.harness = ag.harness
-        if _out is not None:
+        from .sandbox.base import uses_host_workspace
+
+        if _out is not None and not uses_host_workspace(sb_cfg):
             sb_cfg = sb_cfg.clone()
             sb_cfg.sandbox.add_mount("agent_output", _out, "/agent_output")
         if checkpoint and image_kind == "chroot":

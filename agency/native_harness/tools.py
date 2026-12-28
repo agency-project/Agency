@@ -99,7 +99,10 @@ GLOB_PARAMS = {
     "type": "object",
     "properties": {
         "pattern": {"type": "string", "description": "Glob pattern to match files against"},
-        "path": {"type": "string", "description": "Directory to search (defaults to /workspace)"},
+        "path": {
+            "type": "string",
+            "description": "Directory to search (defaults to the working directory)",
+        },
     },
     "required": ["pattern"],
 }
@@ -110,7 +113,7 @@ GREP_PARAMS = {
         "pattern": {"type": "string", "description": "Regex pattern to search for"},
         "path": {
             "type": "string",
-            "description": "File or directory to search (defaults to /workspace)",
+            "description": "File or directory to search (defaults to the working directory)",
         },
         "include": {"type": "string", "description": "File glob filter (e.g. '*.py')"},
     },

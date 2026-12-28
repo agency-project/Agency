@@ -118,6 +118,27 @@ class AdapterRuntime:
     on_job_stop: "Callable[[int], None]" = _discard_control_handle
     process_launcher: Callable | None = None
 
+    @property
+    def host_execution(self) -> bool:
+        return self.agconfig.sandbox.backend == "host"
+
+    @property
+    def workspace(self) -> str:
+        return (
+            (self.agconfig.sandbox.host_workspace or os.getcwd())
+            if self.host_execution
+            else "/workspace"
+        )
+
+    def executable_path(self, isolated_path: str) -> str:
+        if not self.host_execution:
+            return isolated_path
+        import sys
+
+        return os.pathsep.join(
+            (str(Path(sys.executable).parent), os.environ.get("PATH", isolated_path))
+        )
+
     def launch_process(self, argv, env, **options):
         launcher = self.process_launcher
         if launcher is None:
