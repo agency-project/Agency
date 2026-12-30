@@ -178,7 +178,7 @@ class TestDaemonUidExecWrapper:
         # at construction, and the exec wrapper routes through the supervisor
         from agency.configs.agconfig import agconfig, llmconfig, sandboxconfig
 
-        monkeypatch.setattr("agency.utils.subuid.allocate", lambda: 165599)
+        monkeypatch.setattr("agency.utils.subuid.allocate", lambda **_: 165599)
         sb = make_backend(
             "chroot",
             agconfig=agconfig(llmconfig(provider="echo"), sandboxconfig()),
@@ -200,7 +200,7 @@ class TestDaemonUidExecWrapper:
         # the engine uid (daemon_uid stays None, the argv stays unwrapped)
         from agency.configs.agconfig import agconfig, llmconfig, sandboxconfig
 
-        def boom():
+        def boom(**_):
             raise RuntimeError("no subuid range")
 
         monkeypatch.setattr("agency.utils.subuid.allocate", boom)
@@ -504,6 +504,7 @@ class TestChrootDestroyRetry:
         container family's twin is in test_container_backends.py.)"""
         backend = MagicMock()
         backend._destroyed = False
+        backend._uid_was_released.return_value = False
         backend._watched_pids = {}
         backend._checkpoint_image = None
         backend._accumulator_dir = None
@@ -518,6 +519,24 @@ class TestChrootDestroyRetry:
         assert backend._destroyed
         assert backend.rm_container.call_count == 2
         assert not backend._jail_dir.exists()
+
+
+class TestDestroyAfterAnotherObject:
+    def test_a_held_gpu_is_still_released(self, monkeypatch):
+        from agency.configs.agconfig import agconfig, llmconfig, sandboxconfig
+
+        monkeypatch.setattr("agency.utils.subuid.allocate", lambda **_: 165599)
+        monkeypatch.setattr("agency.utils.subuid.holds", lambda uid, owner: False)
+        sb = make_backend("chroot", agconfig=agconfig(llmconfig(provider="echo"), sandboxconfig()))
+        released = []
+        sb._real_gpu_ids = [3]
+        sb._virtual_gpu_count_requested = 1
+        sb._real_gpu_release_fn = released.extend
+
+        sb.destroy()
+
+        assert released == [3]
+        assert sb.daemon_uid is None
 
 
 class TestChrootStopAndRemove:
@@ -1494,13 +1513,17 @@ class TestBuildJailScript:
         assert setup.startswith("{ ") and setup.endswith("; } >/dev/null 2>&1")
         assert rest.startswith("exec 3>&-\n")
         assert "&&" not in setup, "a failing /dev bind must not stop the later setup lines"
-        assert exec_line.startswith(f"exec chroot {sb._root} bash -c ")
+        assert exec_line.startswith("exec env -i ")
+        assert f" chroot {sb._root} bash -c " in exec_line
 
     def test_the_command_runs_chrooted_from_its_workdir_with_the_requested_shell(self):
         sb = _make_backend()
         script = sb._build_jail_script("echo hi", workdir="/work dir", shell="sh")
         exec_line = script.split("\n")[-1]
-        assert shlex.split(exec_line)[:4] == ["exec", "chroot", str(sb._root), "sh"]
+        words = shlex.split(exec_line)
+        assert words[:3] == ["exec", "env", "-i"]
+        at = words.index("chroot")
+        assert words[at : at + 3] == ["chroot", str(sb._root), "sh"]
         assert shlex.split(exec_line)[-1] == "umask 022; cd '/work dir' 2>/dev/null; echo hi"
 
     @chroot
@@ -1630,13 +1653,6 @@ class TestJailFilesystem:
         output, rc = sb.exec("id -u && echo data > /workspace/owned.txt")
         assert rc == 0 and output.strip() == "0"
         assert (sb._workspace / "owned.txt").stat().st_uid == os.getuid()
-
-    def test_the_host_environment_is_inherited_by_jailed_commands(self, sb, monkeypatch):
-        """Pinned (known isolation gap, see conftest's ``env_isolation``
-        capability): the jail is a plain subprocess of the host process."""
-        monkeypatch.setenv("AGENCY_CHROOT_TEST_HOST_VAR", "from-the-host")
-        output, rc = sb.exec("printenv AGENCY_CHROOT_TEST_HOST_VAR")
-        assert (rc, output.strip()) == (0, "from-the-host")
 
 
 class TestChrootHasNoProcessCheckpointApi:

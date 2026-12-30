@@ -13,7 +13,9 @@ from pathlib import Path
 import pytest
 
 from agency.sandbox import _chroot_acl
+from agency.utils.subuid import holds
 from tests.sandbox.conftest import make_sandbox
+from tests.sandbox.test_all_backends_common import backend_view
 
 pytestmark = pytest.mark.usefixtures("chroot_required")
 
@@ -191,6 +193,32 @@ class TestPerAgentMount:
         sandbox = jails(("exempt", host, "/mnt/exempt", "rw"), exempt=[host])
         _denied(sandbox, "touch /mnt/exempt/new")
         assert f"user:{sandbox._backend.daemon_uid}:" not in _acl(host)
+
+
+class TestOneUidPerSandbox:
+    def test_another_object_for_the_jail_runs_under_the_same_uid(self, jails):
+        sandbox = jails()
+        _ok(sandbox, "echo kept > /workspace/kept")
+        view = backend_view(sandbox)
+        assert view.daemon_uid == sandbox._backend.daemon_uid
+        assert view.read_file("/workspace/kept") == "kept\n"
+
+    def test_destroying_through_another_object_removes_the_mount_grants(self, jails, tmp_path):
+        host = _directory(tmp_path / "shared")
+        sandbox = jails(("shared", host, "/mnt/shared", "rw"))
+        _ok(sandbox, "true")
+        uid = sandbox._backend.daemon_uid
+        assert f"user:{uid}:" in _acl(host)
+        backend_view(sandbox).destroy()
+        assert f"user:{uid}:" not in _acl(host)
+
+    def test_use_after_another_object_destroyed_the_jail_takes_a_uid_again(self, jails):
+        sandbox = jails()
+        _ok(sandbox, "true")
+        backend_view(sandbox).destroy()
+        _ok(sandbox, "echo again > /workspace/again")
+        backend = sandbox._backend
+        assert holds(backend.daemon_uid, backend._name)
 
 
 class TestSockets:

@@ -1103,7 +1103,7 @@ class _ContainerBackendBase(agsandbox_backend):
                 limit_flags.append(f"--cpuset-cpus={self._agconfig.sandbox.cpuset_cpus}")
             if self._agconfig.sandbox.cpuset_mems is not None:
                 limit_flags.append(f"--cpuset-mems={self._agconfig.sandbox.cpuset_mems}")
-            env_flags = self._env_flags()
+            env_flags = [*self._host_env_flags(), *self._env_flags()]
             if self._checkpoint_image is not None:
                 # Restart from last committed checkpoint (set by commit()).
                 # /workspace and all state from the previous tool call are preserved.
@@ -1401,6 +1401,10 @@ class _ContainerBackendBase(agsandbox_backend):
             return "cpu" in Path(_CGROUP_V2_CONTROLLERS).read_text().split()
         except OSError:
             return False
+
+    def _host_env_flags(self) -> list[str]:
+        """Run flags that keep the host's environment out of the container."""
+        return []
 
     def _env_flags(self) -> list[str]:
         """Flat `--env KEY=VALUE` argv pairs for the config env_vars,

@@ -647,6 +647,13 @@ def _sanitize_tag(tag: str) -> str:
     return tag.replace("/", "__").replace(":", "__")
 
 
+# A jailed command starts from this environment alone: no host variable reaches it.
+# Config env_vars are exported on top of it.
+_JAIL_ENVIRONMENT = (
+    "env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=xterm"
+)
+
+
 class _ChrootBackend(agsandbox_backend):
     """Manages a single chroot jail for one agent.
 
@@ -733,13 +740,16 @@ class _ChrootBackend(agsandbox_backend):
         self._daemon_uid_allocated: "int | None" = None
         self._daemon_uid: "int | None" = None
         self._grants_applied = False
+        self._uid_is_automatic = False
         configured = self._agconfig.sandbox.daemon_uid
         if configured is DAEMON_UID_ALLOCATE:
             try:
                 from ..utils.subuid import allocate as _subuid_allocate
 
-                self._daemon_uid_allocated = _subuid_allocate()
+                # keyed by the jail's name: every object for one jail gets the same uid
+                self._daemon_uid_allocated = _subuid_allocate(owner=name)
                 self._daemon_uid = self._daemon_uid_allocated
+                self._uid_is_automatic = True
             except Exception as _e:
                 print(
                     f"[agsandbox_backend] WARNING: per-agent sandbox uid allocation "
@@ -796,10 +806,38 @@ class _ChrootBackend(agsandbox_backend):
         """The host uid this jail's processes run under; None for the engine uid."""
         return self._daemon_uid
 
-    def grant_agent_path(self, path: "str | Path", perms: str) -> None:
-        """Give this jail's uid *perms* on one host path; no-op at the engine uid."""
+    def prepare_daemon_log_file(self, path: "Path") -> None:
+        """As the base class; under its own uid the jail alone is granted the log."""
+        if self._daemon_uid is None:
+            super().prepare_daemon_log_file(path)
+            return
+        path.chmod(0o600)
+        _chroot_acl.grant_path(path, self._daemon_uid, "rw")
+
+    def allow_sandbox_access(self, path: "str | Path", perms: str) -> None:
+        """Give this jail's uid *perms* on one host file; no-op at the engine uid."""
         if self._daemon_uid is not None:
             _chroot_acl.grant_path(path, self._daemon_uid, perms)
+
+    def _uid_was_released(self) -> bool:
+        """Whether another object for this jail already released the allocated uid, which
+        may belong to a different sandbox by now."""
+        if self._daemon_uid_allocated is None:
+            return False
+        from ..utils.subuid import holds
+
+        return not holds(self._daemon_uid_allocated, self._name)
+
+    def _claim_uid_again(self) -> None:
+        """Take a uid for this jail again if the one it had was released by a destroy()."""
+        if not self._uid_is_automatic:
+            return
+        from ..utils.subuid import allocate, holds
+
+        if self._daemon_uid is not None and holds(self._daemon_uid, self._name):
+            return
+        self._daemon_uid = self._daemon_uid_allocated = allocate(owner=self._name)
+        self._grants_applied = False
 
     def _grant_mounts(self) -> None:
         """Give this jail's uid access to each configured mount: read-write mounts rwX,
@@ -808,6 +846,13 @@ class _ChrootBackend(agsandbox_backend):
         if uid is None or self._grants_applied:
             return
         exempt = _grant_exempt_prefixes(self._agconfig)
+        if self._daemon_uid_allocated is not None:
+            from ..utils.subuid import record_granted_paths
+
+            # recorded first, so that a partly applied grant is also removed
+            record_granted_paths(
+                uid, self._name, [(str(h), m) for h, _c, m in self._mounts.values()]
+            )
         for name, (host, _container, mode) in self._mounts.items():
             Path(host).mkdir(parents=True, exist_ok=True)
             if _is_grant_exempt(host, exempt):
@@ -828,10 +873,17 @@ class _ChrootBackend(agsandbox_backend):
         """Remove this jail's uid from its mounts, and hand the files that the uid created
         there back to the engine user."""
         uid = self._daemon_uid
-        if uid is None or not self._grants_applied:
+        if uid is None:
             return
+        granted: "set[tuple[str, str]]" = set()
+        if self._grants_applied:
+            granted = {(str(host), mode) for host, _container, mode in self._mounts.values()}
+        if self._daemon_uid_allocated is not None:
+            from ..utils.subuid import granted_paths
+
+            granted |= set(granted_paths(uid, self._name))
         exempt = _grant_exempt_prefixes(self._agconfig)
-        for host, _container, mode in self._mounts.values():
+        for host, mode in sorted(granted):
             if not Path(host).exists() or _is_grant_exempt(host, exempt):
                 continue
             _chroot_acl.revoke_tree(host, uid, exempt)
@@ -1112,7 +1164,7 @@ class _ChrootBackend(agsandbox_backend):
         import signal
 
         daemon_uid = self._daemon_uid
-        if daemon_uid is not None:
+        if daemon_uid is not None and not self._uid_was_released():
             # 1. graceful: the daemon's own socket, then its SIGTERM path.
             handles = getattr(self, "_agency_harness_daemon_handles", {}) or {}
             for handle in handles.values():
@@ -1155,6 +1207,7 @@ class _ChrootBackend(agsandbox_backend):
         come from the shared filesystem template -- an overlay over it, or a
         full copy -- not host bind mounts, so the sandbox owns its tools and
         can write anywhere inside its root."""
+        self._claim_uid_again()
         daemon_uid = self._daemon_uid
         if daemon_uid is not None and not getattr(self, "_host_requirements_checked", False):
             # the per-agent uid path needs every base requirement PLUS the
@@ -1532,7 +1585,7 @@ class _ChrootBackend(agsandbox_backend):
         inner_cmd = f"umask {self._jail_umask()}; cd {shlex.quote(workdir)} 2>/dev/null; {sh_cmd}"
         if self._daemon_uid is not None:
             inner_cmd = self._as_agent(f"exec {shell} -c {shlex.quote(inner_cmd)}")
-        exec_line = f"exec chroot {shlex.quote(root)} {shell} -c {shlex.quote(inner_cmd)}"
+        exec_line = f"exec {_JAIL_ENVIRONMENT} chroot {shlex.quote(root)} {shell} -c {shlex.quote(inner_cmd)}"
         return f"{setup}\n{exec_line}"
 
     def _per_agent_uid_launch(self, script: str, daemon_uid: int) -> "list[str]":
@@ -1819,7 +1872,7 @@ class _ChrootBackend(agsandbox_backend):
             f"__AGENCY_OUT_FILE=$(mktemp)\n"
             # Output goes to a file, not a pipe -- see this method's
             # docstring for why.
-            f"chroot {shlex.quote(root)} bash -c {shlex.quote(inner_cmd)} "
+            f"{_JAIL_ENVIRONMENT} chroot {shlex.quote(root)} bash -c {shlex.quote(inner_cmd)} "
             f'> "$__AGENCY_OUT_FILE" 2>&1\n'
             f"__AGENCY_RC=$?\n"
             f'cat "$__AGENCY_OUT_FILE"\n'
@@ -2028,6 +2081,9 @@ class _ChrootBackend(agsandbox_backend):
 
     def destroy(self) -> None:
         if not self._destroyed:
+            if self._uid_was_released():
+                # the other object removed the grants; this one still frees what it holds
+                self._daemon_uid = self._daemon_uid_allocated = None
             # rm_container() kills tracked processes, releases the GPU, and
             # deletes the workspace (all idempotent -- a no-op if a prior
             # stop()/rm_container() already did them) before the root rmtree
@@ -2065,7 +2121,7 @@ class _ChrootBackend(agsandbox_backend):
                 try:
                     from ..utils.subuid import release as _subuid_release
 
-                    _subuid_release(self._daemon_uid_allocated)
+                    _subuid_release(self._daemon_uid_allocated, owner=self._name)
                 except Exception as _e:
                     print(
                         f"[agsandbox_backend] WARNING: per-agent sandbox uid release "

@@ -212,7 +212,6 @@ RESERVED_ENV_VAR_NAMES: "frozenset[str]" = frozenset(
         "XDG_STATE_HOME",
         "CUDA_VISIBLE_DEVICES",
         "HIP_VISIBLE_DEVICES",
-        "HF_TOKEN",
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",
         "CLAUDE_CONFIG_DIR",

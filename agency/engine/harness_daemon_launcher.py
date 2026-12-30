@@ -278,23 +278,12 @@ def _host_daemon_log_path(sandbox: "agSandbox", engine_name: str) -> Path:
     return log_dir / f"daemon-{engine_name}.log"
 
 
-def _agent_uid(sandbox: "agSandbox") -> "int | None":
-    """The host uid the sandbox runs its processes under, when it is not the engine uid."""
-    return getattr(getattr(sandbox, "_backend", None), "daemon_uid", None)
-
-
 def _preclaim_host_daemon_log(sandbox: "agSandbox", engine_name: str) -> None:
-    """Touch this engine's daemon log host-side before the daemon opens it. Under a per-agent
-    uid only that uid is granted the file; otherwise it is world-writable, so that a
-    container's root process cannot create it first and leave it root-owned."""
+    """Touch this engine's daemon log host-side before the daemon opens it."""
     path = _host_daemon_log_path(sandbox, engine_name)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch(exist_ok=True)
-    if _agent_uid(sandbox) is None:
-        path.chmod(0o666)
-    else:
-        path.chmod(0o600)
-        sandbox._backend.grant_agent_path(path, "rw")
+    sandbox._backend.prepare_daemon_log_file(path)
 
 
 def _register_cpu_pinning(sandbox, handle) -> None:
@@ -583,8 +572,8 @@ def ensure_harness_daemon(
     )
 
     # the engine bound its socket under its own umask, which the ACL mask follows
-    if _agent_uid(sandbox) is not None and host_path.exists():
-        sandbox._backend.grant_agent_path(host_path, "rw")
+    if host_path.exists():
+        sandbox._backend.allow_sandbox_access(host_path, "rw")
 
     if progress_source is not None:
         progress_source.bootstrap_failure = (
@@ -592,8 +581,7 @@ def ensure_harness_daemon(
         )
     if handle.exec_token:
         _write_exec_token_file(token_file, handle.exec_token)
-        if _agent_uid(sandbox) is not None:
-            sandbox._backend.grant_agent_path(token_file, "r")
+        sandbox._backend.allow_sandbox_access(token_file, "r")
         _register_exec_token(progress_source, handle)
     try:
         sandbox.exec_detached(command, workdir="/workspace")

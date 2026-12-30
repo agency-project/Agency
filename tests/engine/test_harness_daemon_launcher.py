@@ -41,11 +41,21 @@ def _fake_cli():
     shutil.rmtree(FAKE_CLAUDE.parent, ignore_errors=True)
 
 
+class _FakeBackend(SimpleNamespace):
+    """The calls the launcher makes on every backend."""
+
+    def prepare_daemon_log_file(self, path):
+        path.chmod(0o666)
+
+    def allow_sandbox_access(self, path, perms):
+        pass
+
+
 class _FakeSandbox:
     def __init__(self, sandbox_agconfig) -> None:
         self.detached = []
         self.agconfig = sandbox_agconfig
-        self._backend = SimpleNamespace()
+        self._backend = _FakeBackend()
 
     def exec_detached(self, command, workdir):
         self.detached.append((command, workdir))
@@ -106,7 +116,7 @@ def test_daemon_launcher_requires_the_mounted_socket_directory(tmp_path):
 def _launch_command(monkeypatch, tmp_path, backend_kind, *namespaces):
     monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
     sandbox = _fake_sandbox(tmp_path, *namespaces)
-    sandbox._backend = type("Backend", (), {"IMAGE_KIND": backend_kind})()
+    sandbox._backend = type("Backend", (_FakeBackend,), {"IMAGE_KIND": backend_kind})()
     launcher.ensure_harness_daemon(
         sandbox,
         "/tmp/agency/gw/run/host-agent.sock",
@@ -586,7 +596,7 @@ def test_bootstrap_install_carries_the_pep_668_override_when_the_marker_exists()
     assert "*flags, *missing" in script
 
 
-class _PinningBackend:
+class _PinningBackend(_FakeBackend):
     IMAGE_KIND = "chroot"
 
     def __init__(self, fallback) -> None:
@@ -678,15 +688,18 @@ def test_a_backend_without_cpu_pinning_is_left_alone(tmp_path):
 
 
 class _AgentUidBackend:
-    """A chroot backend whose jail runs under its own uid; records the ACL grants."""
+    """A chroot backend whose jail runs under its own uid; records what it was asked to open."""
 
     IMAGE_KIND = "chroot"
-    daemon_uid = 165599
 
     def __init__(self) -> None:
         self.grants = []
 
-    def grant_agent_path(self, path, perms):
+    def prepare_daemon_log_file(self, path):
+        path.chmod(0o600)
+        self.grants.append((str(path), "rw"))
+
+    def allow_sandbox_access(self, path, perms):
         self.grants.append((str(path), perms))
 
 
@@ -772,7 +785,7 @@ class _ProgressSource:
 def _exec_sandbox(tmp_path, *namespaces):
     base = _fake_sandbox(tmp_path, *namespaces)
     sandbox = _TokenWatchingSandbox(base.agconfig, tmp_path / "sandbox-agent.sock.exec-token")
-    sandbox._backend = type("Backend", (), {"IMAGE_KIND": "container"})()
+    sandbox._backend = type("Backend", (_FakeBackend,), {"IMAGE_KIND": "container"})()
     return sandbox
 
 
@@ -852,7 +865,7 @@ def test_the_host_interaction_server_is_told_the_token_at_launch_and_again_on_re
 def test_a_daemon_on_the_host_gets_no_token(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
     sandbox = _exec_sandbox(tmp_path)
-    sandbox._backend = SimpleNamespace(
+    sandbox._backend = _FakeBackend(
         IMAGE_KIND="host", HOST_PATHS_ARE_SANDBOX_PATHS=True, detached_exit_code=lambda: None
     )
     handle = _launch(sandbox, tmp_path)
