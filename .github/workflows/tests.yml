@@ -255,7 +255,7 @@ jobs:
         if: matrix.needs_chroot == 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y debootstrap
+          sudo apt-get install -y acl debootstrap
           # The chroot backend needs unprivileged user namespaces, which
           # Ubuntu 24.04 and later restrict through AppArmor by default.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0

@@ -267,8 +267,8 @@ def _engine_user_name() -> str:
         return ""
 
 
-def chroot_host_requirements(daemon_uid_requested: bool = False) -> "tuple[list[str], list[str]]":
-    """The chroot backend's host-side requirements as (missing, optional_missing).
+def chroot_host_requirements(daemon_uid_requested: bool = False) -> "list[str]":
+    """The chroot backend's missing host-side requirements.
 
     Every entry names one host-level tool or privilege the backend needs
     outside the jail, so a fleet never starts into a mid-run failure:
@@ -279,15 +279,7 @@ def chroot_host_requirements(daemon_uid_requested: bool = False) -> "tuple[list[
       the per-agent chown and ACL grants, and the teardown/checkpoint fallbacks.
     - setfacl, nsenter and setpriv: required ONLY when a per-agent daemon uid is
       configured -- the ACL grants and the jail launch under that uid.
-    - newuidmap (the uidmap package): required ONLY when a per-agent
-      daemon uid is configured -- the setuid helper that maps the engine
-      user's subuid range into the jail's user namespace, without which
-      the jailed command cannot drop to the per-agent uid (the container
-      root holds no CAP_SYS_ADMIN and cannot write the uid map itself).
-
-    Returns the missing required tools and the missing optional ones (an
-    absent optional tool degrades a specific feature instead of failing
-    the backend)."""
+    """
     required = ["unshare", "chroot", "debootstrap", "passwordless sudo"]
     if daemon_uid_requested:
         required = required[:3] + ["setfacl", "nsenter", "setpriv"]
@@ -301,13 +293,7 @@ def chroot_host_requirements(daemon_uid_requested: bool = False) -> "tuple[list[
     # passwordless sudo: sudo -n true is the direct test
     if subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=30).returncode != 0:
         missing.append("passwordless sudo")
-    optional_missing = []
-    if daemon_uid_requested and shutil.which("newuidmap") is None:
-        optional_missing.append(
-            "newuidmap (apt-get install uidmap): required for the per-agent "
-            "daemon uid; without it the daemons fall back to the engine uid"
-        )
-    return missing, optional_missing
+    return missing
 
 
 def chroot_available() -> bool:
@@ -1210,22 +1196,14 @@ class _ChrootBackend(agsandbox_backend):
         self._claim_uid_again()
         daemon_uid = self._daemon_uid
         if daemon_uid is not None and not getattr(self, "_host_requirements_checked", False):
-            # the per-agent uid path needs every base requirement PLUS the
-            # newuidmap helper; fail the start loudly with the full list
-            # instead of dying mid-run at the first setpriv drop
-            missing, optional_missing = chroot_host_requirements(daemon_uid_requested=True)
+            # fail the start with the full list instead of dying mid-run at the uid drop
+            missing = chroot_host_requirements(daemon_uid_requested=True)
             self._host_requirements_checked = True
             if missing:
                 raise RuntimeError(
                     f"the chroot sandbox backend is missing host requirements: "
                     f"{', '.join(missing)}. Install them before launching a fleet "
                     f"with per-agent sandbox uids."
-                )
-            for notice in optional_missing:
-                print(
-                    f"[agsandbox_backend] WARNING: {notice}",
-                    file=__import__("sys").stderr,
-                    flush=True,
                 )
         # Materialize on a missing JAIL ROOT (the real ground truth for "the
         # jail has no filesystem"): the workspace alone is not it - a caller
@@ -1374,6 +1352,11 @@ class _ChrootBackend(agsandbox_backend):
         self._root.mkdir(parents=True, exist_ok=True)
         overlay_options = self._overlay_options_for(template)
         if overlay_options is not None:
+            if self._daemon_uid is not None:
+                from ..utils.subuid import shared_jail_group
+
+                # the template shows through the overlay with its own permissions
+                _chroot_acl.share_tree_with_group(template, shared_jail_group())
             self._overlay_upper.mkdir()
             self._overlay_work.mkdir()
             self._overlay_options_file.write_text(overlay_options + "\n")
@@ -1561,10 +1544,11 @@ class _ChrootBackend(agsandbox_backend):
         # 007 keeps a socket that the agent binds connectable through its ACL mask
         return "007" if self._daemon_uid is not None else "022"
 
-    def _as_agent(self, inner_cmd: str) -> str:
+    def _as_agent(self, inner_cmd: str, *, may_scope_gpus: bool = False) -> str:
         """*inner_cmd*, run inside the jail under this jail's uid. The namespace's uid map
         (written by _chroot_uid_supervisor) maps inner uid 1 + (daemon_uid - subuid_base)
-        to the per-agent uid."""
+        to the per-agent uid. With *may_scope_gpus* the processes hold the capabilities that
+        hiding GPU device nodes takes; the daemon's tracer drops them from every command."""
         daemon_uid = self._daemon_uid
         if daemon_uid is None:
             return inner_cmd
@@ -1572,7 +1556,11 @@ class _ChrootBackend(agsandbox_backend):
         if not subuid_base <= daemon_uid < subuid_base + subuid_count:
             return inner_cmd
         inner_uid = 1 + (daemon_uid - subuid_base)
-        drop = f"setpriv --reuid {inner_uid} --regid {inner_uid} --clear-groups --"
+        # the last mapped id is the group that the shared template is open to
+        drop = f"setpriv --reuid {inner_uid} --regid {inner_uid} --groups {subuid_count}"
+        if may_scope_gpus:
+            drop += " --inh-caps +sys_admin,+setpcap --ambient-caps +sys_admin,+setpcap"
+        drop += " --"
         return (
             f"if {drop} true 2>/dev/null; then exec {drop} bash -c {shlex.quote(inner_cmd)}; "
             f"else echo '[agsandbox_backend] WARNING: per-agent uid drop unavailable; "
@@ -1668,20 +1656,8 @@ class _ChrootBackend(agsandbox_backend):
             "-c",
             script,
         ]
-        # Per-agent sandbox uid: run this jail's processes under their own host
-        # uid (agconfig.sandbox.daemon_uid) instead of the engine user's. The
-        # namespace must be assembled by the ENGINE uid (a root-created
-        # namespace cannot bind sources on filesystems like this host's
-        # cephfs home, and a per-agent-uid creator cannot traverse bind
-        # sources under a 0700/0750 home directory), so no sudo wrap here.
-        # The jailed command drops to the daemon uid with setpriv INSIDE the
-        # namespace (injected into the script by _exec_in_jail); that drop
-        # needs the subuid range mapped into the namespace, which the
-        # newuidmap setuid helper provides -- without it the drop degrades to
-        # running at the engine uid (a startup warning names the missing
-        # package). Cross-agent signaling dies with the drop (signal
-        # permission requires the same uid); ptrace (ancestor rule), killpg
-        # (one uid per jail) and every other exec-path mechanic are unchanged.
+        # Under a per-agent uid a root supervisor writes the uid maps, and the script drops
+        # to that uid with setpriv inside the namespace (see _exec_in_jail).
         daemon_uid = self._daemon_uid
         if daemon_uid is not None and shutil.which("nsenter") is not None:
             args = self._per_agent_uid_launch(script, daemon_uid)
@@ -1865,7 +1841,11 @@ class _ChrootBackend(agsandbox_backend):
         root = str(self._root)
         setup = self._setup_script(every_gpu=every_gpu)
         inner_cmd = self._as_agent(
-            f"umask {self._jail_umask()}; cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
+            f"umask {self._jail_umask()}; cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}",
+            # only a long-lived daemon's jail binds every GPU's nodes and scopes them itself
+            may_scope_gpus=every_gpu
+            and self._agconfig.sandbox.gpu_passthrough
+            and bool(every_gpu_device_path()),
         )
         script = (
             f"{setup}\n"

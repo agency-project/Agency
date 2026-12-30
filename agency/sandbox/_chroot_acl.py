@@ -78,6 +78,23 @@ def grant_tree(
     )
 
 
+def share_tree_with_group(tree: "str | Path", gid: int) -> None:
+    """Give group *gid* rwX on everything under *tree*. The entry on *tree* itself is set last,
+    so it shows that the whole tree was done."""
+    tree = str(Path(tree).resolve())
+    entry = f"g:{gid}:rwX"
+    with _locked():
+        listed = subprocess.run(
+            ["getfacl", "-cpn", tree], capture_output=True, text=True, check=True
+        )
+        if f"group:{gid}:rwx" in listed.stdout.splitlines():
+            return
+        _as_root(
+            f"{_walk(tree, [])} -mindepth 1 -exec setfacl -P -m {entry} {{}} + "
+            f"&& setfacl -P -m {entry} {shlex.quote(tree)}"
+        )
+
+
 def grant_path(path: "str | Path", uid: int, perms: str) -> None:
     """Give *uid* its permissions on *path* alone."""
     with _locked():

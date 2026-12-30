@@ -31,6 +31,7 @@ _MS_REC = 0x4000
 _MS_PRIVATE = 0x40000
 _PR_CAPBSET_DROP = 24
 _CAP_SYS_ADMIN = 21
+_CAP_SETPCAP = 8
 _LINUX_CAPABILITY_VERSION_3 = 0x20080522
 _NULL_DEVICE = b"/dev/null\x00"
 _ROOT = b"/\x00"
@@ -79,6 +80,73 @@ def map_ids_to_themselves(pid: int) -> None:
     ):
         with open(f"/proc/{pid}/{name}", "w") as handle:
             handle.write(text)
+
+
+def _drop_sys_admin(
+    pid: int,
+    address: int,
+    capability_offset: int,
+    in_user_namespace: bool,
+    run_syscall: "Callable[[int, int, tuple[int, ...]], int]",
+) -> None:
+    """Drop ``CAP_SYS_ADMIN`` from task *pid* for good, using its scratch memory at *address*.
+    A task that was given it for GPU scoping loses ``CAP_SETPCAP``, given along with it, too."""
+    given_for_scoping = holds_ambient_sys_admin(pid)
+    _checked(
+        pid,
+        "prctl",
+        (_PR_CAPBSET_DROP, _CAP_SYS_ADMIN, 0, 0, 0),
+        run_syscall,
+        "dropping CAP_SYS_ADMIN",
+    )
+    header = address + capability_offset
+    data = header + 8
+    pt.write_bytes(pid, header, struct.pack("<Ii", _LINUX_CAPABILITY_VERSION_3, 0))
+    _checked(pid, "capget", (header, data), run_syscall, "reading capabilities")
+    words = list(struct.unpack("<6I", pt.read_bytes(pid, data, 24)))
+    bit = 1 << (_CAP_SYS_ADMIN % 32)
+    word = _CAP_SYS_ADMIN // 32
+    if in_user_namespace:
+        # A new user namespace starts with every capability, which this task never had.
+        words[:] = [0] * 6
+    else:
+        for field in range(3):  # effective, permitted, inheritable
+            words[word * 3 + field] &= ~bit
+            if given_for_scoping:
+                words[field] &= ~(1 << _CAP_SETPCAP)
+    pt.write_bytes(pid, data, struct.pack("<6I", *words))
+    _checked(pid, "capset", (header, data), run_syscall, "clearing CAP_SYS_ADMIN")
+
+
+def holds_ambient_sys_admin(pid: int) -> bool:
+    """Whether task *pid* holds ``CAP_SYS_ADMIN`` as an ambient capability, which only a jail
+    that was given it for GPU scoping does."""
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return False
+    for line in status.splitlines():
+        if line.startswith("CapAmb:"):
+            return bool(int(line.split()[1], 16) >> _CAP_SYS_ADMIN & 1)
+    return False
+
+
+def drop_sys_admin_in_task(
+    pid: int,
+    run_syscall: "Callable[[int, int, tuple[int, ...]], int]" = run_syscall_in_task,
+) -> None:
+    """Drop ``CAP_SYS_ADMIN`` from task *pid*, stopped at its exec event, hiding nothing."""
+    address = _checked(
+        pid,
+        "mmap",
+        (0, _PAGE_BYTES, _PROT_READ_WRITE, _MAP_PRIVATE_ANONYMOUS, 2**64 - 1, 0),
+        run_syscall,
+        "mapping scratch memory",
+    )
+    try:
+        _drop_sys_admin(pid, address, 0, False, run_syscall)
+    finally:
+        _run(pid, "munmap", (address, _PAGE_BYTES), run_syscall)
 
 
 def hide_devices_in_task(
@@ -145,27 +213,6 @@ def hide_devices_in_task(
                 f"hiding {path}",
                 tolerated=frozenset({errno.ENOENT}),
             )
-        _checked(
-            pid,
-            "prctl",
-            (_PR_CAPBSET_DROP, _CAP_SYS_ADMIN, 0, 0, 0),
-            run_syscall,
-            "dropping CAP_SYS_ADMIN",
-        )
-        header = address + capability_offset
-        data = header + 8
-        pt.write_bytes(pid, header, struct.pack("<Ii", _LINUX_CAPABILITY_VERSION_3, 0))
-        _checked(pid, "capget", (header, data), run_syscall, "reading capabilities")
-        words = list(struct.unpack("<6I", pt.read_bytes(pid, data, 24)))
-        bit = 1 << (_CAP_SYS_ADMIN % 32)
-        word = _CAP_SYS_ADMIN // 32
-        if in_user_namespace:
-            # A new user namespace starts with every capability, which this task never had.
-            words[:] = [0] * 6
-        else:
-            for field in range(3):  # effective, permitted, inheritable
-                words[word * 3 + field] &= ~bit
-        pt.write_bytes(pid, data, struct.pack("<6I", *words))
-        _checked(pid, "capset", (header, data), run_syscall, "clearing CAP_SYS_ADMIN")
+        _drop_sys_admin(pid, address, capability_offset, in_user_namespace, run_syscall)
     finally:
         _run(pid, "munmap", (address, _PAGE_BYTES), run_syscall)

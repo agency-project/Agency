@@ -46,6 +46,13 @@ def _subuid_range() -> "tuple[int, int] | None":
     return None
 
 
+def shared_jail_group() -> "int | None":
+    """The group every jail with its own uid belongs to: the last id of the subuid range,
+    which is never allocated to a jail. None without a range."""
+    span = _subuid_range()
+    return None if span is None else span[0] + span[1] - 1
+
+
 def _registry_path() -> Path:
     return Path(os.environ.get("AGENCY_SUBUID_REGISTRY", f"/tmp/agency-subuid-{os.getuid()}.json"))
 
@@ -97,6 +104,7 @@ def allocate(preferred: "int | None" = None, *, owner: "str | None" = None) -> i
             "a per-agent daemon uid cannot be allocated (add one, or unset sandbox.daemon_uid)"
         )
     base, count = span
+    count -= 1  # the last id is shared_jail_group()
     with _locked_registry() as held:
         if owner is not None:
             for uid, entry in held.items():

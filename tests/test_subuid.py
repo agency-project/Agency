@@ -49,9 +49,9 @@ def test_preferred_uid_outside_the_range_is_refused(registry):
 
 
 def test_exhaustion_is_reported(registry):
-    for _ in range(4):  # the fixture range holds exactly 4 uids
+    for _ in range(3):  # the fixture range holds 4 ids, the last of which is the jail group
         allocate()
-    with pytest.raises(SubuidError, match="all 4 subuids"):
+    with pytest.raises(SubuidError, match="all 3 subuids"):
         allocate()
 
 
