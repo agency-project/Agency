@@ -606,6 +606,22 @@ def _prepared_image_host_lock(image_tag: str):
             fcntl.flock(lock_file, fcntl.LOCK_UN)
 
 
+# Ending the runtime's `exec` client leaves the command running in the container. Every
+# process of one command inherits this variable, which is how a timeout finds them all.
+_EXEC_ID_VARIABLE = "AGENCY_EXEC_ID"
+_KILL_MARKED_PROCESSES = """found=1
+attempts=0
+while [ -n "$found" ] && [ "$attempts" -lt 5 ]; do
+  found=
+  attempts=$((attempts + 1))
+  for process in /proc/[0-9]*; do
+    if tr '\\0' '\\n' 2>/dev/null < "$process/environ" | grep -qx "$1"; then
+      kill -KILL "${process#/proc/}" 2>/dev/null && found=1
+    fi
+  done
+done"""
+
+
 class _ContainerBackendBase(agsandbox_backend):
     """Manages a single container for one agent via docker or podman.
 
@@ -1569,18 +1585,32 @@ class _ContainerBackendBase(agsandbox_backend):
         _container_exec() there would call _ensure_started() again and
         recurse without end, since there is no self._started flag to
         short-circuit that re-entry."""
+        marker = f"{_EXEC_ID_VARIABLE}={_uuid.uuid4().hex}"
         args = [self._runtime, "exec"]
         if stdin is not None:
             args.append("-i")
-        args += ["-w", workdir, self._container_name(), shell, "-c", sh_cmd]
+        args += ["--env", marker, "-w", workdir, self._container_name(), shell, "-c", sh_cmd]
         try:
             proc = self._run(args, input=stdin, timeout=timeout)
             output = (proc.stdout + proc.stderr).decode("utf-8", errors="replace")
             return output, proc.returncode
         except subprocess.TimeoutExpired:
+            self._kill_marked_processes(marker)
             return f"Command timed out after {timeout}s", -1
         except Exception as e:
             return str(e), -1
+
+    def _kill_marked_processes(self, marker: str) -> None:
+        """SIGKILL every process in the container whose environment holds *marker*."""
+        args = [self._runtime, "exec", self._container_name()]
+        args += ["sh", "-c", _KILL_MARKED_PROCESSES, "sh", marker]
+        try:
+            self._run(args, timeout=self._agconfig.sandbox.exec_quick_timeout_s)
+        except Exception as e:
+            print(
+                f"[agsandbox_backend] WARNING: could not kill the processes of a timed-out "
+                f"command in {self._container_name()}: {e}"
+            )
 
     def _container_exec_detached(
         self,
