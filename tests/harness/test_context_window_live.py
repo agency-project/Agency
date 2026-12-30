@@ -545,13 +545,13 @@ class _MockGemini:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
-@pytest.mark.parametrize("prompt_tokens,compacts", [(255_000, False), (260_000, True)])
+@pytest.mark.parametrize("prompt_tokens,compacts", [(510_000, False), (512_000, True)])
 def test_antigravity_compacts_at_its_own_fixed_token_count(prompt_tokens, compacts, tmp_path):
     """agy compacts on an absolute prompt size and takes no window from its
     settings; antigravity.COMPACTION_TOKENS is the count the adapter scales to."""
     from agency.harness.adapters.antigravity import _CLI_HOME, COMPACTION_TOKENS
 
-    assert 255_000 < COMPACTION_TOKENS < 260_000
+    assert 510_000 < COMPACTION_TOKENS < 512_000
     api = _MockGemini(prompt_tokens)
     (tmp_path / _CLI_HOME).mkdir(parents=True)
     (tmp_path / _CLI_HOME / "settings.json").write_text(json.dumps({"modelProvider": "gemini"}))

@@ -109,7 +109,7 @@ worker = Agent(agconfig=cfg, harness="native")
 | `harness` | Program required in the sandbox |
 | --- | --- |
 | `native` | Included with Agency; no separate CLI. |
-| `antigravity` | `antigravity` (Antigravity CLI, `agy`) **1.5.9** |
+| `antigravity` | `antigravity` (Antigravity CLI, `agy`) **1.5.25** |
 | `claude_code` | `claude` **2.1.311** |
 | `codex` | `codex` **0.147.0** |
 | `grok` | `grok` **1.0.77** |
