@@ -1644,23 +1644,25 @@ class _ChrootBackend(agsandbox_backend):
         `_live_pgid_matched_pids()`'s docstring for why that
         (deliberately) escapes the tracking built on top of this.
         """
-        cgroup = self._cgroup_driver()
-        args = [
-            *(cgroup.command_prefix() if cgroup else []),
-            *_chroot_unshare_prefix(),
-            "--user",
-            "--map-root-user",
-            "--mount",
-            "--",
-            "bash",
-            "-c",
-            script,
-        ]
         # Under a per-agent uid a root supervisor writes the uid maps, and the script drops
         # to that uid with setpriv inside the namespace (see _exec_in_jail).
         daemon_uid = self._daemon_uid
         if daemon_uid is not None and shutil.which("nsenter") is not None:
-            args = self._per_agent_uid_launch(script, daemon_uid)
+            launch = self._per_agent_uid_launch(script, daemon_uid)
+        else:
+            launch = [
+                *_chroot_unshare_prefix(),
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--",
+                "bash",
+                "-c",
+                script,
+            ]
+        # added last, so that every way of launching a jail joins its cgroup
+        cgroup = self._cgroup_driver()
+        args = [*(cgroup.command_prefix() if cgroup else []), *launch]
         pgid_holder: "list[int]" = []
 
         def _call() -> "subprocess.CompletedProcess[bytes]":

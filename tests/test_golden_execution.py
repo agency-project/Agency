@@ -243,7 +243,7 @@ def _exercise_golden_lifecycle(harness, sandbox, golden_image, directory, monkey
     config = agconfig(
         agentconfig(harness=harness, log_dir=str(directory / "logs")),
         sandboxconfig(backend=sandbox, base_image=golden_image),
-        resourcesconfig(idle_cpus=None, idle_memory="2g"),
+        resourcesconfig(idle_cpus=None, idle_memory="8g"),
         llmconfig(
             provider="mock",
             model="claude-sonnet-4-6",

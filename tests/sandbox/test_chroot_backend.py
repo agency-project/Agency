@@ -150,7 +150,7 @@ class TestDaemonUidExecWrapper:
         return make_backend("chroot", agconfig=agconfig_obj)
 
     @staticmethod
-    def _run_argv(sb):
+    def _run_argv(sb, *, cgroup=None):
         seen = {}
 
         def popen(args, **kw):
@@ -165,7 +165,7 @@ class TestDaemonUidExecWrapper:
             return call()
 
         with (
-            patch.object(sb, "_cgroup_driver", return_value=None),
+            patch.object(sb, "_cgroup_driver", return_value=cgroup),
             patch.object(_chroot_mod, "_chroot_unshare_prefix", return_value=["unshare"]),
             patch.object(_chroot_mod.subprocess, "Popen", popen),
             patch.object(_chroot_mod, "run_with_unkillable_child_grace", run_inline),
@@ -188,6 +188,14 @@ class TestDaemonUidExecWrapper:
         args = self._run_argv(sb)
         assert args[:3] == ["sudo", "-n", args[2]]
         assert args[3].endswith("_chroot_uid_supervisor.py")
+
+    @pytest.mark.parametrize("daemon_uid", [None, 165599], ids=["engine_uid", "own_uid"])
+    def test_every_launch_joins_the_jail_cgroup(self, daemon_uid):
+        cgroup = MagicMock()
+        cgroup.command_prefix.return_value = ["join-the-jail-cgroup"]
+        args = self._run_argv(self._backend(daemon_uid), cgroup=cgroup)
+        assert args[0] == "join-the-jail-cgroup"
+        assert args[1] == ("unshare" if daemon_uid is None else "sudo")
 
     def test_explicit_none_opts_out_and_leaves_the_argv_unwrapped(self):
         # an explicit None is the opt-out: no allocation, no supervisor wrap
