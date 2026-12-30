@@ -155,6 +155,8 @@ class TestDaemonUidExecWrapper:
 
         def popen(args, **kw):
             seen["args"] = args
+            seen["script"] = Path(args[-1]).read_text() if Path(args[-1]).is_file() else None
+            TestDaemonUidExecWrapper.launched_script = seen["script"]
             return _FakeProc(out=b"o", err=b"e")
 
         def run_inline(call, **kw):
@@ -232,9 +234,10 @@ class TestDaemonUidExecWrapper:
         assert args[4:7] == ["1000", "165000", "1000"] or args[4].isdigit()
         assert "--" in args
         separator = args.index("--")
-        assert args[separator + 1 : separator + 3] == ["bash", "-c"]
-        # the script travels as a base64 payload decoded inside the namespace
-        assert "base64" in args[-1]
+        assert args[separator + 1] == "bash"
+        # the script travels in a file, which is removed after the launch
+        assert self.launched_script == "echo hi"
+        assert not Path(args[-1]).exists()
 
     def test_workspace_is_chowned_to_the_daemon_uid(self, tmp_path, monkeypatch):
         from agency.configs.agconfig import agconfig, llmconfig, sandboxconfig
@@ -1250,6 +1253,7 @@ class TestRunUnshared:
 
         def popen(args, **kw):
             seen["args"], seen["kw"] = args, kw
+            seen["script"] = Path(args[-1]).read_text()
             return proc
 
         # A host's cgroup mechanism would add its own subprocess calls to the
@@ -1271,9 +1275,9 @@ class TestRunUnshared:
             "--mount",
             "--",
             "bash",
-            "-c",
-            "echo hi",
+            seen["args"][-1],
         ]
+        assert seen["script"] == "echo hi"
         assert (output, rc) == ("oe", 0)
 
     def test_the_launcher_leads_a_new_session_whose_pgid_is_its_pid(self):
@@ -1521,7 +1525,7 @@ class TestBuildJailScript:
         sb = _make_backend()
         script = sb._build_jail_script("echo hi", workdir="/workspace", shell="bash")
         _save_stderr, setup, rest = script.split("\n", 2)
-        exec_line = rest.split("\n", 1)[1]
+        exec_line = script.split("\n")[-1]
         assert setup.startswith("{ ") and setup.endswith("; } >/dev/null 2>&1")
         assert rest.startswith("exec 3>&-\n")
         assert "&&" not in setup, "a failing /dev bind must not stop the later setup lines"
@@ -1536,15 +1540,15 @@ class TestBuildJailScript:
         exec_line = script.split("\n")[-1]
         words = shlex.split(exec_line)
         assert words[-3].endswith(' sh -c "$1"')
-        assert words[-1] == "umask 022; cd '/work dir' 2>/dev/null; echo hi"
+        assert words[-1] == _chroot_mod._LOAD_COMMAND
+        assert "\numask 022; cd '/work dir' 2>/dev/null; echo hi\n" in script
 
-    def test_entering_the_jail_does_not_quote_the_command_again(self):
-        # one argument of a process is limited to 128 KiB, and a daemon's launch is large
+    def test_the_command_is_in_the_script_unquoted(self):
         sb = _make_backend()
         command = "echo 'a' " * 4000
         script = sb._build_jail_script(command, workdir="/workspace", shell="bash")
-        launch_line = script.split("\n")[-1]
-        assert len(launch_line) < len(shlex.quote(command)) + 1000
+        assert script.count(command) == 1
+        assert len(script.split("\n")[-1]) < 2000
 
     @chroot
     def test_a_failing_setup_line_neither_breaks_nor_pollutes_the_command(self, monkeypatch):

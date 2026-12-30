@@ -640,6 +640,67 @@ _JAIL_ENVIRONMENT = (
 )
 
 
+# A command reaches the jail's shell on an inherited descriptor, so it is never quoted or
+# passed as an argument, and reading it takes no permission on any file.
+_LOAD_COMMAND = '__agency_command=$(cat <&9); exec 9<&-; eval "$__agency_command"'
+
+
+def _command_on_descriptor(command: str) -> str:
+    end = f"AGENCY_COMMAND_{_uuid.uuid4().hex}"
+    return f"exec 9<<'{end}'\n{command}\n{end}"
+
+
+def _write_launch_script(script: str) -> str:
+    """Put *script* in a file of the engine's own, outside every jail: it runs with the
+    engine's identity, so no jail may be able to change it."""
+    directory = _CHROOT_STATE_ROOT / "launch_scripts"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, path = tempfile.mkstemp(dir=directory)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(script)
+    return path
+
+
+def _launched_processes(launcher: int) -> "list[int]":
+    """The live processes of one launch: the members of the launcher's session and its
+    descendants. Empty unless *launcher* is a child of this process."""
+    table: "dict[int, tuple[int, int, str]]" = {}
+    for entry in Path("/proc").glob("[0-9]*"):
+        try:
+            fields = (entry / "stat").read_text().rpartition(")")[2].split()
+        except OSError:
+            continue
+        table[int(entry.name)] = (int(fields[1]), int(fields[3]), fields[0])
+    if table.get(launcher, (None,))[0] != os.getpid():
+        return []
+    found = {pid for pid, (_, session, _state) in table.items() if session == launcher}
+    while True:
+        more = {pid for pid, (parent, _, _state) in table.items() if parent in found} - found
+        if not more:
+            break
+        found |= more
+    return [pid for pid in found if table[pid][2] != "Z"]
+
+
+def _kill_launched_processes(launcher: int, *, as_root: bool) -> None:
+    """SIGKILL every process of one launch, as root when they run under other uids."""
+    pids = _launched_processes(launcher)
+    attempts = 0
+    while pids and attempts < 5:  # a process may fork while the others are being killed
+        attempts += 1
+        if as_root:
+            subprocess.run(
+                ["sudo", "-n", "kill", "-KILL", *map(str, pids)], capture_output=True, timeout=30
+            )
+        else:
+            for pid in pids:
+                try:
+                    os.kill(pid, 9)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        pids = _launched_processes(launcher)
+
+
 class _ChrootBackend(agsandbox_backend):
     """Manages a single chroot jail for one agent.
 
@@ -1582,13 +1643,14 @@ class _ChrootBackend(agsandbox_backend):
 
     def _build_jail_script(self, sh_cmd: str, *, workdir: str, shell: str) -> str:
         setup = self._setup_script()
-        inner_cmd = f"umask {self._jail_umask()}; cd {shlex.quote(workdir)} 2>/dev/null; {sh_cmd}"
+        command = f"umask {self._jail_umask()}; cd {shlex.quote(workdir)} 2>/dev/null; {sh_cmd}"
+        inner_cmd = _LOAD_COMMAND
         if self._daemon_uid is not None:
             inner_cmd = self._as_agent(f"exec {shell} -c {shlex.quote(inner_cmd)}")
         exec_line = f"exec {self._enter_jail(shell, inner_cmd)}"
-        return f"{setup}\n{exec_line}"
+        return f"{setup}\n{_command_on_descriptor(command)}\n{exec_line}"
 
-    def _per_agent_uid_launch(self, script: str, daemon_uid: int) -> "list[str]":
+    def _per_agent_uid_launch(self, script_path: str, daemon_uid: int) -> "list[str]":
         """The per-agent-uid form of the jail launch: the root supervisor
         module (agency.sandbox._chroot_uid_supervisor, run through
         passwordless sudo) creates the namespace child, writes the full
@@ -1600,19 +1662,12 @@ class _ChrootBackend(agsandbox_backend):
         range (the jailed command drops to the per-agent uid with setpriv
         inside the namespace). The engine cannot write the multi-line maps
         itself: the kernel seals a map after its first write, and the subuid
-        range needs root or the newuidmap helper. The script travels as a
-        base64 payload so the nested quoting cannot corrupt it.
+        range needs root or the newuidmap helper.
         """
-        import base64
         from pathlib import Path
 
         engine_uid = os.geteuid()
         subuid_base, subuid_count = _engine_subuid_range()
-        payload = base64.b64encode(script.encode()).decode()
-        # the decoded script is passed as an argument, not piped into bash, so the
-        # caller's stdin reaches the jailed command
-        decode = f'exec bash -c "$(printf %s {payload} | base64 -d)"'
-        inner_command = f"bash -c {shlex.quote(decode)}"
         # the supervisor runs by file path: -m would import the whole agency
         # package, whose uid-ownership guard rejects the root supervisor
         supervisor_path = str(Path(__file__).with_name("_chroot_uid_supervisor.py"))
@@ -1626,14 +1681,13 @@ class _ChrootBackend(agsandbox_backend):
             str(subuid_count),
             "--",
             "bash",
-            "-c",
-            inner_command,
+            script_path,
         ]
 
     def _run_unshared(
         self, script: str, *, stdin: "bytes | None" = None, timeout: int
     ) -> "tuple[str, int, int | None]":
-        """Run *script* as ``bash -c script`` inside a fresh ``unshare
+        """Run *script* from a file with ``bash`` inside a fresh ``unshare
         --user --map-root-user --mount`` namespace (see
         `_chroot_unshare_prefix()`), returning ``(output, rc, pgid)``.
 
@@ -1659,8 +1713,10 @@ class _ChrootBackend(agsandbox_backend):
         # Under a per-agent uid a root supervisor writes the uid maps, and the script drops
         # to that uid with setpriv inside the namespace (see _exec_in_jail).
         daemon_uid = self._daemon_uid
-        if daemon_uid is not None and shutil.which("nsenter") is not None:
-            launch = self._per_agent_uid_launch(script, daemon_uid)
+        other_uids = daemon_uid is not None and shutil.which("nsenter") is not None
+        script_path = _write_launch_script(script)
+        if other_uids:
+            launch = self._per_agent_uid_launch(script_path, daemon_uid)
         else:
             launch = [
                 *_chroot_unshare_prefix(),
@@ -1669,8 +1725,7 @@ class _ChrootBackend(agsandbox_backend):
                 "--mount",
                 "--",
                 "bash",
-                "-c",
-                script,
+                script_path,
             ]
         # added last, so that every way of launching a jail joins its cgroup
         cgroup = self._cgroup_driver()
@@ -1689,6 +1744,7 @@ class _ChrootBackend(agsandbox_backend):
             try:
                 out, err = proc.communicate(input=stdin, timeout=timeout)
             except subprocess.TimeoutExpired:
+                _kill_launched_processes(proc.pid, as_root=other_uids)
                 proc.kill()
                 out, err = proc.communicate()
                 raise
@@ -1715,6 +1771,8 @@ class _ChrootBackend(agsandbox_backend):
             )
         except Exception as e:
             return str(e), -1, (pgid_holder[0] if pgid_holder else None)
+        finally:
+            Path(script_path).unlink(missing_ok=True)
 
     def _container_exec(
         self,
@@ -1853,11 +1911,13 @@ class _ChrootBackend(agsandbox_backend):
     ) -> "tuple[str, int]":
         self._ensure_started()
         setup = self._setup_script(every_gpu=every_gpu)
-        inner_cmd = self._as_agent(
+        command = (
             f"umask {self._jail_umask()}; cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
         )
+        inner_cmd = self._as_agent(_LOAD_COMMAND)
         script = (
             f"{setup}\n"
+            f"{_command_on_descriptor(command)}\n"
             f"__AGENCY_OUT_FILE=$(mktemp)\n"
             # Output goes to a file, not a pipe -- see this method's
             # docstring for why.

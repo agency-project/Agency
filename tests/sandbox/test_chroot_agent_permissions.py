@@ -285,3 +285,33 @@ def test_concurrent_grants_on_one_directory_are_all_kept(tmp_path):
         thread.join()
     entries = _acl(tmp_path)
     assert [uid for uid in uids if f"user:{uid}:r-x" not in entries] == []
+
+
+class TestCommandLaunch:
+    def test_a_command_longer_than_one_launch_argument_runs(self, jails):
+        sandbox = jails()
+        quoted = "'x' " * 50_000  # 200,000 bytes, above Linux's limit for one argument
+        assert _ok(sandbox, f"printf %s {quoted}| wc -c") == "50000"
+
+    @pytest.mark.parametrize("own_uid", [True, False], ids=["own_uid", "engine_uid"])
+    def test_a_timeout_kills_every_process_of_the_command(self, jails, own_uid):
+        sandbox = jails()
+        if not own_uid:
+            cfg = sandbox.get_config_copy()
+            cfg.sandbox.daemon_uid = None
+            sandbox = make_sandbox("chroot", agconfig=cfg)
+        try:
+            _ok(sandbox, "true")
+            # timeout(1) moves its child into a process group of its own
+            marker = f"61.{os.getpid()}{int(own_uid)}"
+            started = time.monotonic()
+            output, rc = sandbox.exec(f"timeout 90 sleep {marker} & sleep {marker}", timeout=3)
+            assert rc == -1 and "timed out" in output, output
+            assert time.monotonic() - started < 8
+            left = subprocess.run(
+                ["pgrep", "-af", f"sleep {marker}"], capture_output=True, text=True
+            )
+            assert left.stdout == ""
+        finally:
+            if not own_uid:
+                sandbox.destroy()
