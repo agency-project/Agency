@@ -1,6 +1,6 @@
 """Chroot backend -- no daemon, no image format: isolation is a per-agent
 directory chrooted into via an unprivileged user+mount namespace
-(`unshare --user --map-root-user --mount`, transparently wrapped in
+(`unshare --user --map-root-user --mount`, entered with `pivot_root`, transparently wrapped in
 `rootlesskit --net=none` on hosts that deny it to bare `unshare` -- see
 `_unshare_prefix_candidates()`), needing no root/sudo/setcap.
 
@@ -273,19 +273,19 @@ def chroot_host_requirements(daemon_uid_requested: bool = False) -> "list[str]":
     Every entry names one host-level tool or privilege the backend needs
     outside the jail, so a fleet never starts into a mid-run failure:
 
-    - unshare + chroot: the namespace and jail entry binaries.
+    - unshare + pivot_root: the namespace and jail entry binaries.
+    - chroot: builds the filesystem template.
     - debootstrap: builds the one-time shared filesystem template.
     - passwordless sudo: the engine's root access for the template build,
       the per-agent chown and ACL grants, and the teardown/checkpoint fallbacks.
     - setfacl, nsenter and setpriv: required ONLY when a per-agent daemon uid is
       configured -- the ACL grants and the jail launch under that uid.
     """
-    required = ["unshare", "chroot", "debootstrap", "passwordless sudo"]
+    required = ["unshare", "pivot_root", "chroot", "debootstrap"]
     if daemon_uid_requested:
-        required = required[:3] + ["setfacl", "nsenter", "setpriv"]
-    else:
-        required = required[:3]
-    missing = [tool for tool in required if shutil.which(tool) is None]
+        required += ["setfacl", "nsenter", "setpriv"]
+    path = os.environ.get("PATH", os.defpath) + ":/usr/sbin:/sbin"
+    missing = [tool for tool in required if shutil.which(tool, path=path) is None]
     if not missing:
         # only a live probe settles usability, not presence
         if not chroot_available():
@@ -1544,11 +1544,10 @@ class _ChrootBackend(agsandbox_backend):
         # 007 keeps a socket that the agent binds connectable through its ACL mask
         return "007" if self._daemon_uid is not None else "022"
 
-    def _as_agent(self, inner_cmd: str, *, may_scope_gpus: bool = False) -> str:
+    def _as_agent(self, inner_cmd: str) -> str:
         """*inner_cmd*, run inside the jail under this jail's uid. The namespace's uid map
         (written by _chroot_uid_supervisor) maps inner uid 1 + (daemon_uid - subuid_base)
-        to the per-agent uid. With *may_scope_gpus* the processes hold the capabilities that
-        hiding GPU device nodes takes; the daemon's tracer drops them from every command."""
+        to the per-agent uid."""
         daemon_uid = self._daemon_uid
         if daemon_uid is None:
             return inner_cmd
@@ -1558,8 +1557,6 @@ class _ChrootBackend(agsandbox_backend):
         inner_uid = 1 + (daemon_uid - subuid_base)
         # the last mapped id is the group that the shared template is open to
         drop = f"setpriv --reuid {inner_uid} --regid {inner_uid} --groups {subuid_count}"
-        if may_scope_gpus:
-            drop += " --inh-caps +sys_admin,+setpcap --ambient-caps +sys_admin,+setpcap"
         drop += " --"
         return (
             f"if {drop} true 2>/dev/null; then exec {drop} bash -c {shlex.quote(inner_cmd)}; "
@@ -1567,13 +1564,27 @@ class _ChrootBackend(agsandbox_backend):
             f"running at the engine uid' >&2; bash -c {shlex.quote(inner_cmd)}; fi"
         )
 
+    def _enter_jail(self, shell: str, inner_cmd: str) -> str:
+        """A shell command that runs *inner_cmd* with the jail as its root, in a mount
+        namespace of its own, so that the calling script keeps the host's root.
+
+        pivot_root rather than chroot: a chrooted process cannot create a user namespace,
+        which hiding GPU device nodes from a command without capabilities takes."""
+        root = shlex.quote(str(self._root))
+        pivot = (
+            # pivot_root accepts only a mount point as the new root
+            f"mount --rbind {root} {root} && cd {root} && "
+            'PATH="$PATH:/usr/sbin:/sbin" pivot_root . . && umount -l . && cd / && '
+            f"exec {_JAIL_ENVIRONMENT} {shell} -c {shlex.quote(inner_cmd)}"
+        )
+        return f"unshare --mount sh -c {shlex.quote(pivot)}"
+
     def _build_jail_script(self, sh_cmd: str, *, workdir: str, shell: str) -> str:
-        root = str(self._root)
         setup = self._setup_script()
         inner_cmd = f"umask {self._jail_umask()}; cd {shlex.quote(workdir)} 2>/dev/null; {sh_cmd}"
         if self._daemon_uid is not None:
             inner_cmd = self._as_agent(f"exec {shell} -c {shlex.quote(inner_cmd)}")
-        exec_line = f"exec {_JAIL_ENVIRONMENT} chroot {shlex.quote(root)} {shell} -c {shlex.quote(inner_cmd)}"
+        exec_line = f"exec {self._enter_jail(shell, inner_cmd)}"
         return f"{setup}\n{exec_line}"
 
     def _per_agent_uid_launch(self, script: str, daemon_uid: int) -> "list[str]":
@@ -1840,22 +1851,16 @@ class _ChrootBackend(agsandbox_backend):
         self, env_export: str, cmd: str, workdir: str, timeout: int, *, every_gpu: bool = False
     ) -> "tuple[str, int]":
         self._ensure_started()
-        root = str(self._root)
         setup = self._setup_script(every_gpu=every_gpu)
         inner_cmd = self._as_agent(
-            f"umask {self._jail_umask()}; cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}",
-            # only a long-lived daemon's jail binds every GPU's nodes and scopes them itself
-            may_scope_gpus=every_gpu
-            and self._agconfig.sandbox.gpu_passthrough
-            and bool(every_gpu_device_path()),
+            f"umask {self._jail_umask()}; cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
         )
         script = (
             f"{setup}\n"
             f"__AGENCY_OUT_FILE=$(mktemp)\n"
             # Output goes to a file, not a pipe -- see this method's
             # docstring for why.
-            f"{_JAIL_ENVIRONMENT} chroot {shlex.quote(root)} bash -c {shlex.quote(inner_cmd)} "
-            f'> "$__AGENCY_OUT_FILE" 2>&1\n'
+            f'{self._enter_jail("bash", inner_cmd)} > "$__AGENCY_OUT_FILE" 2>&1\n'
             f"__AGENCY_RC=$?\n"
             f'cat "$__AGENCY_OUT_FILE"\n'
             f'rm -f "$__AGENCY_OUT_FILE"\n'

@@ -44,7 +44,7 @@ from . import _ctypes_defs as pt
 from . import _seccomp_filter
 from ..terminal import InheritedTerminal
 from ._exec_environment import apply_environment_overrides
-from ._gpu_scope import drop_sys_admin_in_task, hide_devices_in_task, holds_ambient_sys_admin
+from ._gpu_scope import hide_devices_in_task
 from .cpu_affinity import cpu_affinity_cap
 from . import memory_cap as memory_cap_module
 from .memory_cap import MemoryCapError, memory_cap
@@ -1520,33 +1520,24 @@ class TracerLoop:
                 with self._lock:
                     hidden = self._pending_hidden_devices.pop(former_pid, None)
         if not hidden:
-            # the harness itself keeps the capability, to scope the commands it starts
-            if pid != self.root_pid and holds_ambient_sys_admin(pid):
-                return self._scope_or_kill(pid, lambda: drop_sys_admin_in_task(pid))
             return True
         already_hidden = self._hidden_devices_of_task.get(pid, frozenset())
         if already_hidden >= frozenset(hidden):
             return True
-        if not self._scope_or_kill(pid, lambda: hide_devices_in_task(pid, hidden)):
-            return False
-        self._hidden_devices_of_task[pid] = already_hidden | frozenset(hidden)
-        return True
-
-    def _scope_or_kill(self, pid: int, scope: "Callable[[], None]") -> bool:
-        """Run *scope* on *pid*'s new image; False if it failed and the task was killed."""
         try:
-            scope()
+            hide_devices_in_task(pid, hidden)
         except (OSError, pt.PtraceError, struct.error) as exc:
             if getattr(exc, "errno", None) == errno.ESRCH:
                 return False  # the task is already gone
             logging.getLogger(__name__).warning(
-                "killing pid %d: could not scope the GPUs of its new image: %r", pid, exc
+                "killing pid %d: could not hide GPU device nodes from its new image: %r", pid, exc
             )
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             return False
+        self._hidden_devices_of_task[pid] = already_hidden | frozenset(hidden)
         return True
 
     def _handle_syscall_exit_stop(self, pid: int, pending: tuple) -> None:

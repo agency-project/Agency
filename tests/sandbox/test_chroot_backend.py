@@ -1324,7 +1324,11 @@ class TestExecWithPidTracking:
         assert script.startswith("exec 3>&2\n{ mkdir -p ")
         assert script.splitlines()[1].endswith("; } >/dev/null 2>&1")
         assert "mktemp" in script and "$(chroot" not in script
-        assert f"chroot {sb._root} bash -c" in script and "export A=1; sleep 1 &" in script
+        assert (
+            f"cd {sb._root} && " in script
+            and "pivot_root . ." in script
+            and "export A=1; sleep 1 &" in script
+        )
         assert script.rstrip().endswith("exit $__AGENCY_RC")
 
     def test_an_invocation_without_a_pgid_records_nothing(self):
@@ -1521,18 +1525,18 @@ class TestBuildJailScript:
         assert setup.startswith("{ ") and setup.endswith("; } >/dev/null 2>&1")
         assert rest.startswith("exec 3>&-\n")
         assert "&&" not in setup, "a failing /dev bind must not stop the later setup lines"
-        assert exec_line.startswith("exec env -i ")
-        assert f" chroot {sb._root} bash -c " in exec_line
+        assert exec_line.startswith("exec unshare --mount sh -c ")
+        pivot = shlex.split(exec_line)[-1]
+        assert f"cd {sb._root} && " in pivot and "pivot_root . ." in pivot
+        assert " exec env -i " in pivot and " bash -c " in pivot
 
     def test_the_command_runs_chrooted_from_its_workdir_with_the_requested_shell(self):
         sb = _make_backend()
         script = sb._build_jail_script("echo hi", workdir="/work dir", shell="sh")
         exec_line = script.split("\n")[-1]
-        words = shlex.split(exec_line)
-        assert words[:3] == ["exec", "env", "-i"]
-        at = words.index("chroot")
-        assert words[at : at + 3] == ["chroot", str(sb._root), "sh"]
-        assert shlex.split(exec_line)[-1] == "umask 022; cd '/work dir' 2>/dev/null; echo hi"
+        words = shlex.split(shlex.split(exec_line)[-1])
+        assert words[-3:-1] == ["sh", "-c"]
+        assert words[-1] == "umask 022; cd '/work dir' 2>/dev/null; echo hi"
 
     @chroot
     def test_a_failing_setup_line_neither_breaks_nor_pollutes_the_command(self, monkeypatch):

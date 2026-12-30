@@ -215,25 +215,6 @@ def _collect_output(process: subprocess.Popen, timeout_s: "float | int | None") 
     return bytes(collected[process.stdout] + collected[process.stderr])
 
 
-# A daemon that was given these to hide GPU device nodes must not pass them to its commands.
-_DROP_SCOPING_CAPABILITIES = [
-    "setpriv",
-    "--inh-caps=-sys_admin,-setpcap",
-    "--ambient-caps=-sys_admin,-setpcap",
-    "--bounding-set=-sys_admin",
-    "--",
-]
-
-
-def _capability_drop_prefix() -> "list[str]":
-    try:
-        with open("/proc/self/status") as status:
-            ambient = next(line for line in status if line.startswith("CapAmb:"))
-    except (OSError, StopIteration):
-        return []
-    return _DROP_SCOPING_CAPABILITIES if int(ambient.split()[1], 16) >> 21 & 1 else []
-
-
 def run_command(
     command: str,
     workdir: str,
@@ -248,7 +229,7 @@ def run_command(
     killed and reports the same timeout message and status -1 as the other transports."""
     try:
         process = subprocess.Popen(
-            [*_capability_drop_prefix(), shell, "-c", command],
+            [shell, "-c", command],
             cwd=workdir,
             env=dict(environment),
             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
