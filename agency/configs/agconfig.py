@@ -135,8 +135,9 @@ class llmconfig(confignamespace):
     # as a finished turn (see agency/llm/response_check.py).
     # An HTTP 200 with no text and no tool call, a stream that broke off, or a
     # tool call whose arguments are not JSON is asked for again this many
-    # times before the failure is reported to the harness.
-    unusable_response_retries: int = 2
+    # times before the failure is reported to the harness. The default of 7
+    # retries gives 8 total attempts (the first ask plus 7 retries).
+    unusable_response_retries: int = 7
     unusable_response_backoff_s: float = 1.0
     # False restores the old behavior of passing an empty assistant turn
     # through as a completed one.

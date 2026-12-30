@@ -208,8 +208,8 @@ def test_empty_200_that_keeps_coming_is_a_reported_failure_not_a_finished_turn()
     assert item["type"] == "error"
     assert item["status_code"] == 502 and item["transient"] is True
     assert "no text and no tool call" in item["message"]
-    assert "reason=empty_response, attempts=3" in item["message"]
-    assert len(backend.log) == 3  # the first ask plus unusable_response_retries=2
+    assert "reason=empty_response, attempts=8" in item["message"]
+    assert len(backend.log) == 8  # the first ask plus unusable_response_retries=7
     kind, chain = server._data_logger.finalized[-1]
     assert kind == "llm_stream_error" and "empty_response" in chain[0]["error"]
 
@@ -236,7 +236,7 @@ def test_submitted_outputs_allow_an_empty_final_turn_through_to_codex(streaming)
     else:
         with pytest.raises(_DispatchError, match="empty_response"):
             server.dispatch(dict(REQUEST))
-    assert len(backend.log) == 3
+    assert len(backend.log) == 8
 
     submit("count", 0)
     assert mcp.has_complete_output() is True
@@ -244,8 +244,8 @@ def test_submitted_outputs_allow_an_empty_final_turn_through_to_codex(streaming)
     assert result["stop_reason"] == "stop"
     assert result["structured_output_complete"] is True
     assert content_blocks(result) == []
-    assert len(backend.log) == 4  # the completed output needs only one ask
-    assert len(server._data_logger.retries()) == 2  # no new retries
+    assert len(backend.log) == 9  # the completed output needs only one ask
+    assert len(server._data_logger.retries()) == 7  # no new retries
     assert server._data_logger.finalized[-1][0] == "llm_block"
 
     adapter = CodexAdapter(agconfig())
@@ -272,7 +272,7 @@ def test_complete_outputs_do_not_allow_empty_internal_helper_responses(streaming
     else:
         with pytest.raises(_DispatchError, match="empty_response"):
             server.dispatch(request)
-    assert len(backend.log) == 3
+    assert len(backend.log) == 8
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -284,7 +284,7 @@ def test_complete_outputs_only_allow_a_normal_empty_stop(streaming, stop_reason)
     else:
         with pytest.raises(_DispatchError, match="empty_response"):
             server.dispatch(dict(REQUEST))
-    assert len(backend.log) == 3
+    assert len(backend.log) == 8
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -427,7 +427,7 @@ def test_stream_with_no_terminal_event_is_interrupted_not_complete():
     server, backend = server_with([cut])
     item = run_stream(server)
     assert item["type"] == "error" and item["transient"] is True and item["status_code"] == 502
-    assert "reason=stream_interrupted, attempts=3" in item["message"]
+    assert "reason=stream_interrupted, attempts=8" in item["message"]
 
 
 def test_malformed_streaming_event_is_asked_again_and_keeps_its_cause():
@@ -435,7 +435,7 @@ def test_malformed_streaming_event_is_asked_again_and_keeps_its_cause():
     server, backend = server_with([garbled])
     item = run_stream(server)
     assert item["type"] == "error" and "ValueError: Expecting value" in item["message"]
-    assert len(backend.log) == 3
+    assert len(backend.log) == 8
 
 
 def test_provider_error_inside_a_200_is_retried_only_when_asking_again_can_help():
@@ -556,7 +556,7 @@ def test_non_streaming_empty_response_is_retried_then_raised():
     with pytest.raises(_DispatchError) as raised:
         server.dispatch(dict(REQUEST))
     assert raised.value.status_code == 502 and raised.value.transient is True
-    assert "reason=empty_response, attempts=3" in str(raised.value)
+    assert "reason=empty_response, attempts=8" in str(raised.value)
     assert server._data_logger.finalized[-1][0] == "llm_stream_error"
 
 

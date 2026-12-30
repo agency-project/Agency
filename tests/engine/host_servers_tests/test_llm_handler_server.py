@@ -1160,8 +1160,8 @@ def test_start_stream_no_chunks_at_all_is_an_error_not_a_finished_turn():
     assert [i["type"] for i in items] == ["error"]
     assert items[0]["transient"] is True and items[0]["status_code"] == 502
     assert "reason=stream_interrupted" in items[0]["message"]
-    assert "attempts=3" in items[0]["message"]
-    assert len(calls) == 3  # the first ask plus unusable_response_retries
+    assert "attempts=8" in items[0]["message"]
+    assert len(calls) == 8  # the first ask plus unusable_response_retries
     handle._thread.join(timeout=2.0)
     assert client.closed is True
 
