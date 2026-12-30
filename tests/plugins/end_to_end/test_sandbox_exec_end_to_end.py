@@ -407,7 +407,7 @@ def test_commands_use_the_daemon_during_the_run_and_fall_back_once_it_has_stoppe
         assert counts[TRANSPORT_HARNESS_DAEMON] == daemon_before
 
 
-HOST_PROCESS_CHAIN_VARIABLES = ("SHLVL=", "INVOCATION_ID=", "LC_CTYPE=")
+HOST_PROCESS_CHAIN_VARIABLES = ("SHLVL=", "INVOCATION_ID=", "LC_CTYPE=", "AGENCY_EXEC_ID=")
 
 
 def without_host_process_chain(environment: str) -> "list[str]":
