@@ -1575,9 +1575,10 @@ class _ChrootBackend(agsandbox_backend):
             # pivot_root accepts only a mount point as the new root
             f"mount --rbind {root} {root} && cd {root} && "
             'PATH="$PATH:/usr/sbin:/sbin" pivot_root . . && umount -l . && cd / && '
-            f"exec {_JAIL_ENVIRONMENT} {shell} -c {shlex.quote(inner_cmd)}"
+            f'exec {_JAIL_ENVIRONMENT} {shell} -c "$1"'
         )
-        return f"unshare --mount sh -c {shlex.quote(pivot)}"
+        # an argument of its own: quoting it into the script again would more than double it
+        return f"unshare --mount sh -c {shlex.quote(pivot)} sh {shlex.quote(inner_cmd)}"
 
     def _build_jail_script(self, sh_cmd: str, *, workdir: str, shell: str) -> str:
         setup = self._setup_script()

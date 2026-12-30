@@ -1526,17 +1526,25 @@ class TestBuildJailScript:
         assert rest.startswith("exec 3>&-\n")
         assert "&&" not in setup, "a failing /dev bind must not stop the later setup lines"
         assert exec_line.startswith("exec unshare --mount sh -c ")
-        pivot = shlex.split(exec_line)[-1]
+        pivot = shlex.split(exec_line)[-3]
         assert f"cd {sb._root} && " in pivot and "pivot_root . ." in pivot
-        assert " exec env -i " in pivot and " bash -c " in pivot
+        assert " exec env -i " in pivot and pivot.endswith(' bash -c "$1"')
 
     def test_the_command_runs_chrooted_from_its_workdir_with_the_requested_shell(self):
         sb = _make_backend()
         script = sb._build_jail_script("echo hi", workdir="/work dir", shell="sh")
         exec_line = script.split("\n")[-1]
-        words = shlex.split(shlex.split(exec_line)[-1])
-        assert words[-3:-1] == ["sh", "-c"]
+        words = shlex.split(exec_line)
+        assert words[-3].endswith(' sh -c "$1"')
         assert words[-1] == "umask 022; cd '/work dir' 2>/dev/null; echo hi"
+
+    def test_entering_the_jail_does_not_quote_the_command_again(self):
+        # one argument of a process is limited to 128 KiB, and a daemon's launch is large
+        sb = _make_backend()
+        command = "echo 'a' " * 4000
+        script = sb._build_jail_script(command, workdir="/workspace", shell="bash")
+        launch_line = script.split("\n")[-1]
+        assert len(launch_line) < len(shlex.quote(command)) + 1000
 
     @chroot
     def test_a_failing_setup_line_neither_breaks_nor_pollutes_the_command(self, monkeypatch):
