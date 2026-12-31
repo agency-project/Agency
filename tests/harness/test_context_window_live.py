@@ -281,13 +281,13 @@ def test_grok_compacts_on_a_cached_anthropic_prompt(share, compacts, tmp_path):
     window = 100_000
     whole = int(window * share)
     anthropic_usage = normalized_usage(
-    {
-    "input_tokens": 500,
-    "cache_read_input_tokens": whole - 500,
-    "cache_creation_input_tokens": 0,
-    "output_tokens": 10,
-    }
-)
+        {
+            "input_tokens": 500,
+            "cache_read_input_tokens": whole - 500,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 10,
+        }
+    )
     api = _MockAPI(chat_usage=_forward_usage(anthropic_usage))
     home = tmp_path / "home"
     (home / ".grok").mkdir(parents=True)
