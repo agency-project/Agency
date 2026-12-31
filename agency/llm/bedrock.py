@@ -28,7 +28,7 @@ import openai
 
 from . import portable_content, prompt_cache
 from .agllm import _warn_once, agllm
-from ..native_harness.usage import normalize_prompt_usage
+from ..native_harness.usage import normalized_usage
 from .openai_responses import ENCRYPTED_REASONING_TAG, _OpenAIResponsesBackend
 from .openai import _OpenAICompatibleBackend
 from .anthropic import (
@@ -283,20 +283,7 @@ def _riding_fields(payload: dict, *consumed: str, slots: "tuple[str, ...]") -> d
 
 
 def _converse_usage_and_stop_reason(raw_result: dict) -> "tuple[dict, object]":
-    """Agency's usage numbers and the stop reason of a Converse response. Both
-    are consumed fields: the response itself rides whole on its metadata
-    block, which portable_content.provider_envelope reads back."""
-    usage = raw_result.get("usage") or {}
-    input_tokens = usage.get("inputTokens", 0) or 0
-    output_tokens = usage.get("outputTokens", 0) or 0
-    # Full copy of Bedrock's usage dict, not a hand-picked subset.
-    usage_dict = dict(usage)
-    usage_dict["prompt_tokens"] = input_tokens
-    usage_dict["completion_tokens"] = output_tokens
-    # Converse's inputTokens excludes cache reads/writes; the prompt is all three.
-    normalize_prompt_usage(usage_dict)
-    usage_dict["total_tokens"] = usage_dict["prompt_tokens"] + output_tokens
-    return usage_dict, raw_result.get("stopReason")
+    return normalized_usage(raw_result.get("usage")), raw_result.get("stopReason")
 
 
 def _record_converse_unknown_fragment(buffered: dict, fragment, riding: dict) -> None:
@@ -1129,13 +1116,7 @@ class _BedrockConverseBackend(agllm):
         for idx in sorted(unknown_blocks):
             yield _buffered_converse_unknown_delta(unknown_blocks[idx], idx)
 
-        input_tokens = usage_acc.get("inputTokens") or 0
-        output_tokens = usage_acc.get("outputTokens") or 0
-        usage_dict = dict(usage_acc)
-        usage_dict["prompt_tokens"] = input_tokens
-        usage_dict["completion_tokens"] = output_tokens
-        normalize_prompt_usage(usage_dict)
-        usage_dict["total_tokens"] = usage_dict["prompt_tokens"] + output_tokens
+        usage_dict = normalized_usage(usage_acc)
         yield {
             "type": "block_delta",
             "index": _CONVERSE_METADATA_BLOCK_INDEX,

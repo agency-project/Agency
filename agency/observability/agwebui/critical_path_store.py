@@ -18,7 +18,7 @@ import threading
 from .causal_graph import block_table, exchange_evidence, messages_evidence
 from .investigator import normalize_trace, object_value, reduce_samples, visible_model_response
 from .investigator import response_tool_ids
-from ...native_harness.usage import reported_prompt_tokens
+from .prompt_usage import reported_prompt_tokens
 
 MAX_OPERATIONS = 50_000
 MAX_EVENT_BYTES = 32 * 1024 * 1024

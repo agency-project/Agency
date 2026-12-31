@@ -14,7 +14,7 @@ import re
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
-from ...native_harness.usage import reported_prompt_tokens
+from .prompt_usage import reported_prompt_tokens
 
 from ...llm.portable_content import tool_result_text
 

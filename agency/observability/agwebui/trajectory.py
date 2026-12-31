@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import measurement
 from .investigator import classify, object_value
-from ...native_harness.usage import PER_CALL_PROMPT_FIELDS, per_call_prompt_fields
+from .prompt_usage import PER_CALL_PROMPT_FIELDS, per_call_prompt_fields
 
 EVENT_TYPES = (
     "resource_sample",
