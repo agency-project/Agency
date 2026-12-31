@@ -13,19 +13,11 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 
-def ntok(text: str) -> int:
-    """Token estimate (4 characters per token): the sandbox has no tokenizer files."""
-    return (len(text) + 3) // 4
-
-
 @dataclass
 class Ctx:
     tool: str = ""  # tool name as logged ("bash", "Read", "exec_command", ...)
     command: str = ""  # the command, path or pattern the agent passed
     kind: str = ""  # output type from classify.classify (test run, file read, search hits, ...)
-    query: str = (
-        ""  # what the agent was doing: its text and commands in the call that issued this output
-    )
     prior: list = field(
         default_factory=list
     )  # earlier outputs of the same run, oldest first: dicts with tool, command, kind, text (original; as shown under tool_compact "predictor")
@@ -33,7 +25,7 @@ class Ctx:
 
 @dataclass
 class Technique:
-    mid: str  # "M1" ... "OM21"
+    mid: str  # "M1" ... "M4"
     name: str
     fn: Callable[[str, Ctx], str]
     lossless: bool = False

@@ -1,13 +1,11 @@
 """The rule library of tool-output compaction: output classification, the M-techniques and the
-levels that group them. Standard library only; OM14 also uses tree-sitter grammars when installed."""
+pipeline that runs them. Standard library only."""
 
-from .base import REGISTRY, Ctx, Technique, ntok
+from .base import REGISTRY, Ctx, Technique
 from .classify import classify
-from .pipeline import APPLIES, LEVELS, ORDER, TEXT_FIELDS, Compaction, compact_text
+from .pipeline import ORDER, TEXT_FIELDS, Compaction, compact_text
 
 __all__ = [
-    "APPLIES",
-    "LEVELS",
     "ORDER",
     "REGISTRY",
     "TEXT_FIELDS",
@@ -16,5 +14,4 @@ __all__ = [
     "Technique",
     "classify",
     "compact_text",
-    "ntok",
 ]

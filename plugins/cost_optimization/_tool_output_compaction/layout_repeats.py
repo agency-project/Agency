@@ -1,11 +1,13 @@
-"""M1 layout cleanup, OM2 cross-output repeated lines, OM3 repeated multi-line blocks (lossless)."""
+"""M1 layout cleanup and M4 repeated content (blocks within one output, lines of earlier outputs)."""
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections import defaultdict
 
 from .base import Ctx, technique
+from .structured import COMPACTION_HEADERS
 
 ANSI = re.compile(r"\x1b\[[0-9;:?<=>]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 
@@ -63,14 +65,9 @@ def _short(cmd: str, n: int = 50) -> str:
     return cmd if len(cmd) <= n else cmd[: n - 3] + "..."
 
 
-@technique(
-    "OM2",
-    "cross-output repeated lines",
-    note="lossy only in that repeated runs point to an earlier output; "
-    "output numbers are 1-based positions in ctx.prior; lines with error/fail keywords are never folded "
-    "(except in file reads)",
-)
 def cross_repeats(text: str, ctx: Ctx) -> str:
+    """Runs of lines an earlier output holds become pointers to it, numbered from 1 in ctx.prior.
+    Lines with error/fail keywords stay, except in file reads."""
     prior = ctx.prior[-40:] if ctx.prior else []
     # Do not reinterpret literal markers or generate pointers to other pointers.
     # The plugin must be able to restore a range verbatim when history shrinks.
@@ -94,11 +91,8 @@ def cross_repeats(text: str, ctx: Ctx) -> str:
     n, out, i = len(cur), [], 0
     while i < n:
         line = cur[i]
-        cands = (
-            index.get(line)
-            if _nontrivial(line) and not (protect and PROTECT.search(line))
-            else None
-        )
+        kept = line in COMPACTION_HEADERS or (protect and PROTECT.search(line))
+        cands = index.get(line) if _nontrivial(line) and not kept else None
         best = None
         if cands:
             for pi, ln in reversed(cands[-100:]):
@@ -111,7 +105,7 @@ def cross_repeats(text: str, ctx: Ctx) -> str:
                     k += 1
                 while k and not _nontrivial(cur[i + k - 1]):
                     k -= 1
-                if k >= 3 and nt >= 3 and (best is None or (nt, k) > best[:2]):
+                if k and (best is None or (nt, k) > best[:2]):
                     best = (nt, k, pi, ln)
         if best:
             _, k, pi, ln = best
@@ -119,7 +113,7 @@ def cross_repeats(text: str, ctx: Ctx) -> str:
             cmd = _short(prior[pi].get("command", ""))
             where = f" ({cmd})" if cmd else ""
             marker = f"[same {k} lines as output #{base + pi + 1}{where}, lines {ln + 1}-{ln + k}]"
-            if sum(map(len, run)) > len(marker) + 20:
+            if len("\n".join(run)) > len(marker):
                 out.append(marker)
                 i += k
                 continue
@@ -136,6 +130,23 @@ BLOCK_ANY = re.compile(r"^\[(?:block R\d+ \(|R\d+ ×)")
 MAX_BLOCK = 60
 MAX_LINES = 5000
 MAX_ROUNDS = 8
+
+
+def _header(name: str, length: int) -> str:
+    return f"[block {name} ({length} lines): first copy below; later copies appear as [{name} ×n]]"
+
+
+def _saving(size: int, length: int, occurrences: list) -> int:
+    """Characters saved by writing a block once, after its header, and counting the later copies."""
+    adjacent = [1]
+    for previous, start in zip(occurrences, occurrences[1:]):
+        if start == previous + length:
+            adjacent[-1] += 1
+        else:
+            adjacent.append(1)
+    adjacent[0] -= 1
+    added = len(_header("R1", length)) + 1 + sum(len(f"[R1 ×{c}]") + 1 for c in adjacent if c)
+    return (len(occurrences) - 1) * size - added
 
 
 def _find_blocks(lines: list):
@@ -161,7 +172,7 @@ def _find_blocks(lines: list):
 
 def _best_block(ids, counts, texts):
     n = len(ids)
-    freq = [counts.get(x, 0) >= 3 and x >= 0 for x in ids]
+    freq = [counts.get(x, 0) >= 2 and x >= 0 for x in ids]
     cand = defaultdict(list)
     i = 0
     while i < n:
@@ -175,21 +186,22 @@ def _best_block(ids, counts, texts):
             for s in range(i, j - L + 1):
                 cand[tuple(ids[s : s + L])].append(s)
         i = j
+    total = list(itertools.accumulate((len(texts[x]) + 1 if x >= 0 else 0 for x in ids), initial=0))
     best = None
     for key, pos in cand.items():
-        if len(pos) < 3:
+        if len(pos) < 2:
             continue
         L, last, occ = len(key), -1, []
         for p in pos:
             if p >= last:
                 occ.append(p)
                 last = p + L
-        if len(occ) < 3:
+        if len(occ) < 2:
             continue
-        size = sum(len(texts[x]) + 1 for x in key)
-        if sum(len(texts[x].strip()) for x in key) < 12:
+        size = total[occ[0] + L] - total[occ[0]]
+        if best and (len(occ) - 1) * size <= best[0][0]:
             continue
-        score = ((len(occ) - 1) * size - 120, -occ[0], -L)
+        score = (_saving(size, L, occ), -occ[0], -L)
         if score[0] > 0 and (best is None or score > best[0]):
             best = (score, key, occ)
     return (best[1], best[2]) if best else None
@@ -199,15 +211,13 @@ def _repeat_compress(text: str, ctx: Ctx) -> str:
     if _kind(ctx) in ("file_read", "diff") or not text or len(text) > MAX_CHARS:
         return text
     lines = text.split("\n")
-    if len(lines) < 8 or len(lines) > MAX_LINES or any(BLOCK_ANY.match(x) for x in lines):
+    if len(lines) > MAX_LINES or any(BLOCK_ANY.match(x) for x in lines):
         return text
     blocks = _find_blocks(lines)
     start = {}
     for bi, (key, occ) in enumerate(blocks):
         for s in occ:
             start[s] = (bi, len(key))
-    if sum(len(k) * len(o) for k, o in blocks) < 0.3 * len(lines):
-        return text
     out, defined, i, n = [], set(), 0, len(lines)
     while i < n:
         if i not in start:
@@ -222,16 +232,13 @@ def _repeat_compress(text: str, ctx: Ctx) -> str:
         rest = c
         if bi not in defined:
             defined.add(bi)
-            out.append(
-                f"[block {name} ({L} lines): first copy below; later copies appear as [{name} ×n]]"
-            )
+            out.append(_header(name, L))
             out.extend(lines[i : i + L])
             rest -= 1
         if rest:
             out.append(f"[{name} ×{rest}]")
         i += c * L
-    res = "\n".join(out)
-    return res if len(res) < len(text) else text
+    return "\n".join(out)
 
 
 def repeat_inverse(compressed: str, ctx: Ctx) -> str:
@@ -254,12 +261,15 @@ def repeat_inverse(compressed: str, ctx: Ctx) -> str:
     return "\n".join(out)
 
 
-technique(
-    "OM3",
-    "repeated multi-line blocks",
-    lossless=True,
-    inverse=repeat_inverse,
-    note="deterministic greedy repeat discovery over lines (blocks of 2-60 lines, 3+ non-overlapping copies, "
-    "up to 8 blocks); first copy stays in place, later copies become [Rn ×k]; fires only when repeats "
-    "cover 30%+ of lines; unchanged if the text already contains marker-like lines",
-)(_repeat_compress)
+@technique(
+    "M4",
+    "repeated content",
+    note="folds blocks of 2-60 lines repeated within one output, then points runs of lines at the "
+    "earlier output that holds them",
+)
+def repeated_content(text: str, ctx: Ctx) -> str:
+    for step in (_repeat_compress, cross_repeats):
+        out = step(text, ctx)
+        if len(out) < len(text):
+            text = out
+    return text
