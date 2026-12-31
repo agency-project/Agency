@@ -40,8 +40,8 @@ def _metadata_block(
     stop_reason,
     prompt_tokens=0,
     completion_tokens=0,
-    cache_read_tokens=0,
-    cache_write_tokens=0,
+    cache_read_tokens=None,
+    cache_write_tokens=None,
 ):
     return {
         "type": "metadata",
@@ -1180,8 +1180,8 @@ class TestFormatContextBackendToAgency:
         assert usage["prompt_tokens"] == 10
         assert usage["completion_tokens"] == 5
         assert usage["total_tokens"] == 15
-        assert usage["cache_read_tokens"] == 0
-        assert usage["cache_write_tokens"] == 0
+        assert usage["cache_read_tokens"] is None
+        assert usage["cache_write_tokens"] is None
         # The SDK's own raw fields survive alongside the renamed aliases --
         # not narrowed away during usage normalization.
         assert usage["input_tokens"] == 10
@@ -1246,8 +1246,8 @@ class TestFormatStreamToAgency:
         assert usage["prompt_tokens"] == 10
         assert usage["completion_tokens"] == 5
         assert usage["total_tokens"] == 15
-        assert usage["cache_read_tokens"] == 0
-        assert usage["cache_write_tokens"] == 0
+        assert usage["cache_read_tokens"] is None
+        assert usage["cache_write_tokens"] is None
         # Both message_start's and message_delta's own raw fields survive
         # the merge, not just the renamed aliases.
         assert usage["input_tokens"] == 10
@@ -1529,8 +1529,8 @@ class TestFormatStreamToAgency:
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "total_tokens": 0,
-            "cache_read_tokens": 0,
-            "cache_write_tokens": 0,
+            "cache_read_tokens": None,
+            "cache_write_tokens": None,
         }
 
     def test_missing_usage_on_message_start_defaults_to_zero(self):
