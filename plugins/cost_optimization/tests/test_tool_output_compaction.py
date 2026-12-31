@@ -16,13 +16,16 @@ import plugins.cost_optimization.plugin_tool_output_compaction as plugin_module
 from agency.llm.message_store import split_request_envelope, with_tool_schema
 from agency.plugin_infra import PluginRegistry, PluginRuntime, load_plugin_type
 from plugins.cost_optimization._tool_output_compaction import (
-    APPLIES,
-    LEVELS,
     ORDER,
     REGISTRY,
     Ctx,
     classify,
     compact_text,
+    pipeline,
+)
+from plugins.cost_optimization._tool_output_compaction.structured import (
+    JSON_COMPACTION_HEADER,
+    YAML_COMPACTION_HEADER,
 )
 from plugins.cost_optimization.plugin_tool_output_compaction import (
     TECHNIQUE_OPTIONS,
@@ -44,7 +47,6 @@ from plugins.cost_optimization.tests import tool_output_compaction_sample_output
 EXPECTED_RESULTS = json.loads(
     (Path(__file__).parent / "tool_output_compaction_expected_results.json").read_text()
 )
-EXPECTED_QUERY = "investigate the timeout error and the failing assertion in session handling"
 TASK = "Make the checkout tests pass."
 PYTEST_COMMAND = "python -m pytest tests -x"
 POINTER = re.compile(r"\[same (\d+) lines as output #(\d+)(?: \(.*?\))?, lines (\d+)-(\d+)\]")
@@ -64,48 +66,37 @@ def library_context(case: dict, kind: str) -> Ctx:
         tool=case["tool"],
         command=case["command"],
         kind=kind,
-        query=EXPECTED_QUERY,
         prior=prior,
     )
 
 
-@pytest.mark.parametrize("level", ["light", "medium", "heavy"])
 @pytest.mark.parametrize("name", sorted(CASES))
-def test_each_level_gives_the_text_and_techniques_of_the_measured_implementation(name, level):
+def test_each_case_gives_the_text_and_techniques_of_the_measured_implementation(name):
     case = CASES[name]
     expected = EXPECTED_RESULTS[name]
     kind = classify(case["tool"], case["command"], case["text"])
     assert kind == expected["kind"]
-    result = compact_text(case["text"], library_context(case, kind), level)
-    assert result.applied == expected[level]["applied"]
-    assert result.text == expected[level]["text"]
+    result = compact_text(case["text"], library_context(case, kind))
+    assert result.applied == expected["applied"]
+    assert result.text == expected["text"]
     assert not result.failures
 
 
-def test_the_golden_cases_exercise_most_of_the_heavy_techniques():
-    fired = {
-        technique for name in CASES for technique in EXPECTED_RESULTS[name]["heavy"]["applied"]
-    }
-    assert fired >= {"OM2", "OM3", "OM6", "OM7", "M2", "OM14", "OM15", "OM18"}
-    assert fired >= {"OM20", "OM21s"}
+def test_the_golden_cases_exercise_most_of_the_techniques():
+    fired = {technique for name in CASES for technique in EXPECTED_RESULTS[name]["applied"]}
+    assert fired >= {"M2", "M3", "M4"}
 
 
 def test_compaction_never_makes_a_text_longer():
     for name, case in CASES.items():
-        for level in LEVELS:
-            kind = classify(case["tool"], case["command"], case["text"])
-            result = compact_text(case["text"], library_context(case, kind), level)
-            assert len(result.text) <= len(case["text"]), (name, level)
+        kind = classify(case["tool"], case["command"], case["text"])
+        result = compact_text(case["text"], library_context(case, kind))
+        assert len(result.text) <= len(case["text"]), name
 
 
-def test_the_levels_nest_and_the_heavy_level_is_the_measured_technique_set():
-    assert LEVELS["light"] < LEVELS["medium"] < LEVELS["heavy"]
-    measured = {"M1", "M2", "OM21s"} | {f"OM{n}" for n in (2, 3, 6, 7, *range(13, 22))}
-    assert set(LEVELS["heavy"]) == measured
-    assert set(ORDER) == measured
-    assert len(ORDER) == len(set(ORDER))
-    assert set(APPLIES) == measured
-    assert set(REGISTRY) >= measured
+def test_the_pipeline_runs_the_measured_technique_set():
+    assert ORDER == ["M1", "M2", "M3", "M4"]
+    assert set(REGISTRY) == set(ORDER)
 
 
 def test_a_technique_that_raises_is_skipped_and_reported_and_the_others_still_apply(monkeypatch):
@@ -113,12 +104,11 @@ def test_a_technique_that_raises_is_skipped_and_reported_and_the_others_still_ap
         raise RuntimeError("boom")
 
     monkeypatch.setattr(REGISTRY["M2"], "fn", broken)
-    case = CASES["pytest_failure"]
+    case = CASES["pytest_second_run"]
     kind = classify(case["tool"], case["command"], case["text"])
-    result = compact_text(case["text"], library_context(case, kind), "heavy")
+    result = compact_text(case["text"], library_context(case, kind))
     assert result.failures == [("M2", "RuntimeError: boom")]
-    assert "M2" not in result.applied
-    assert result.applied == ["OM7"]
+    assert result.applied == ["M4"]
     assert len(result.text) < len(case["text"])
 
 
@@ -126,29 +116,34 @@ def test_a_technique_step_that_does_not_shorten_the_text_is_discarded(monkeypatc
     monkeypatch.setattr(REGISTRY["M1"], "fn", lambda text, ctx: text + " padding")
     case = CASES["pytest_failure"]
     kind = classify(case["tool"], case["command"], case["text"])
-    result = compact_text(case["text"], library_context(case, kind), "light")
+    others = tuple(key for key in ORDER if key != "M1")
+    result = compact_text(case["text"], library_context(case, kind), skip=others)
     assert result.applied == []
     assert result.text == case["text"]
 
 
-def test_run_output_compaction_keeps_distinct_lines_however_large_the_output_is():
-    words = ["".join(chr(ord("a") + (n // 26**d) % 26) for d in range(3)) for n in range(400)]
-    text = "\n".join(f"host {word} reports its own separate result" for word in words)
-    assert len(text) > 6000
-    ctx = Ctx(tool="bash", command="python probe.py", kind="script run")
-    assert REGISTRY["OM7"].fn(text, ctx) == text
+def test_a_step_is_kept_only_if_it_saves_more_than_the_threshold(monkeypatch):
+    case = CASES["pytest_failure"]
+    context = library_context(case, classify(case["tool"], case["command"], case["text"]))
+    monkeypatch.setattr(pipeline, "CHARACTERS_SAVED_THRESHOLD", len(case["text"]))
+    assert compact_text(case["text"], context).applied == []
 
 
 def test_techniques_are_gated_by_the_kind_of_output():
-    text = samples.python_module()
-    result = compact_text(text, Ctx(tool="bash", command="cat x.py", kind="table"), "heavy")
-    assert "OM13" not in result.applied and "OM14" not in result.applied
+    text = samples.search_hits()
+    assert (
+        "M3"
+        in compact_text(text, Ctx(tool="bash", command="grep -rn x", kind="search hits")).applied
+    )
+    assert (
+        "M3" not in compact_text(text, Ctx(tool="bash", command="grep -rn x", kind="table")).applied
+    )
 
 
 def test_a_failing_test_run_keeps_what_the_model_needs_to_fix_it():
     case = CASES["pytest_failure"]
     kind = classify(case["tool"], case["command"], case["text"])
-    text = compact_text(case["text"], library_context(case, kind), "heavy").text
+    text = compact_text(case["text"], library_context(case, kind)).text
     for needed in (
         "E       assert 14.5 == 15.0",
         "tests/test_orders.py:41: AssertionError",
@@ -160,22 +155,20 @@ def test_a_failing_test_run_keeps_what_the_model_needs_to_fix_it():
     assert len(text) < len(case["text"]) / 10
 
 
-def test_a_long_json_array_becomes_a_schema_and_samples():
+def test_a_long_json_array_becomes_one_header_and_a_row_for_every_entry():
     case = CASES["json_records"]
     kind = classify(case["tool"], case["command"], case["text"])
-    text = compact_text(case["text"], library_context(case, kind), "heavy").text
-    assert text.startswith("@array[120] elements, schema:")
-    assert "customer0@example.com" in text and "customer119@example.com" in text
-    assert len(text) < len(case["text"]) / 20
+    text = compact_text(case["text"], library_context(case, kind)).text
+    assert text.startswith(f"{JSON_COMPACTION_HEADER}\n@rows[120]{{")
+    assert all(f"customer{i}@example.com" in text for i in range(120))
+    assert len(text) < len(case["text"]) / 2
 
 
-def test_a_code_read_keeps_the_signatures_and_elides_the_bodies():
-    case = CASES["file_read_numbered"]
+@pytest.mark.parametrize("name", ["file_read_numbered", "file_read_plain"])
+def test_a_code_read_is_left_as_it_is(name):
+    case = CASES[name]
     kind = classify(case["tool"], case["command"], case["text"])
-    text = compact_text(case["text"], library_context(case, kind), "heavy").text
-    assert "def handle_order_step_0(order, options=None):" in text
-    assert "[elided, 10 lines]" in text
-    assert "LOGGER.info('step 0 for order %s', order['id'])" not in text
+    assert compact_text(case["text"], library_context(case, kind)).text == case["text"]
 
 
 @pytest.mark.parametrize(
@@ -289,15 +282,9 @@ def applied_events(server):
     ]
 
 
-def expected_text(output, command, tool="Bash", prior=(), query="", level="heavy"):
-    ctx = Ctx(
-        tool=tool, command=command, kind=classify(tool, command, output), query=query, prior=prior
-    )
-    return compact_text(output, ctx, level).text
-
-
-def query_of(one):
-    return "\n".join([one["said"], *(json.dumps(call[2]) for call in one["calls"])])
+def expected_text(output, command, tool="Bash", prior=()):
+    ctx = Ctx(tool=tool, command=command, kind=classify(tool, command, output), prior=prior)
+    return compact_text(output, ctx).text
 
 
 # -- a run: compaction of one result ---------------------------------------------------------
@@ -308,7 +295,7 @@ def test_a_long_test_run_is_replaced_by_its_compaction_before_the_model_first_se
     one = pytest_turn()
     server.dispatch({"messages": conversation([one])})
     [shown] = sent_results(backend)
-    assert shown == expected_text(samples.pytest_run(), PYTEST_COMMAND, query=query_of(one))
+    assert shown == expected_text(samples.pytest_run(), PYTEST_COMMAND)
     assert len(shown) < len(samples.pytest_run()) / 10
     assert "1 failed, 240 passed in 14.82s" in shown
     assert runtime.state.event_count("plugin_error") == 0
@@ -419,7 +406,7 @@ def test_a_json_wrapped_result_gets_its_text_field_compacted_and_the_rest_kept(f
     server.dispatch({"messages": conversation([one])})
     [shown] = sent_results(backend)
     parsed = json.loads(shown)
-    assert parsed[field] == expected_text(samples.pytest_run(), PYTEST_COMMAND, query=query_of(one))
+    assert parsed[field] == expected_text(samples.pytest_run(), PYTEST_COMMAND)
     assert parsed["returncode"] == 1 and parsed["duration"] == 14.8
 
 
@@ -433,7 +420,7 @@ def test_a_json_result_without_a_text_field_is_compacted_as_text():
     )
     server.dispatch({"messages": conversation([one])})
     [shown] = sent_results(backend)
-    assert shown.startswith("@array[120] elements, schema:")
+    assert shown.startswith(f"{JSON_COMPACTION_HEADER}\n@rows[120]{{")
 
 
 # -- a run: what the techniques are told ------------------------------------------------------
@@ -446,24 +433,22 @@ class Spy:
         self.calls = []
         real = plugin_module.compact_text
 
-        def spy(text, ctx, level, *args, **kwargs):
+        def spy(text, ctx, *args, **kwargs):
             self.calls.append(
                 {
                     "text": text,
-                    "level": level,
                     "tool": ctx.tool,
                     "command": ctx.command,
                     "kind": ctx.kind,
-                    "query": ctx.query,
                     "prior": [dict(entry) for entry in ctx.prior],
                 }
             )
-            return real(text, ctx, level, *args, **kwargs)
+            return real(text, ctx, *args, **kwargs)
 
         monkeypatch.setattr(plugin_module, "compact_text", spy)
 
 
-def test_each_result_is_compacted_with_its_call_its_kind_its_query_and_the_earlier_results(
+def test_each_result_is_compacted_with_its_call_its_kind_and_the_earlier_results(
     monkeypatch,
 ):
     spy = Spy(monkeypatch)
@@ -478,9 +463,6 @@ def test_each_result_is_compacted_with_its_call_its_kind_its_query_and_the_earli
     assert [call["command"] for call in spy.calls] == ["ls", "/w/a.py", PYTEST_COMMAND]
     assert [call["kind"] for call in spy.calls] == ["file listing", "file read", "test run"]
     assert [call["tool"] for call in spy.calls] == ["Bash", "Read", "Bash"]
-    assert {call["level"] for call in spy.calls} == {"heavy"}
-    assert spy.calls[0]["query"] == query_of(first)
-    assert spy.calls[2]["query"] == query_of(second)
     assert spy.calls[0]["prior"] == []
     assert spy.calls[1]["prior"] == [
         {"tool": "Bash", "command": "ls", "kind": "file listing", "text": "a.py\nb.py"}
@@ -497,19 +479,6 @@ def test_the_text_given_to_a_json_wrapped_call_is_the_unwrapped_output(monkeypat
     assert spy.calls[0]["kind"] == "test run"
 
 
-def test_the_query_is_the_text_and_call_arguments_of_the_nearest_assistant_message_before(
-    monkeypatch,
-):
-    spy = Spy(monkeypatch)
-    server, _backend, _runtime = make_server()
-    one = pytest_turn(said="Checking the failing test.")
-    messages = conversation([one], closing="please hurry")
-    server.dispatch({"messages": messages})
-    assert spy.calls[0]["query"] == (
-        'Checking the failing test.\n{"command": "python -m pytest tests -x"}'
-    )
-
-
 def test_an_earlier_result_is_seen_as_the_model_sees_it_now_not_as_it_was_sent(monkeypatch):
     spy = Spy(monkeypatch)
     server, _backend, _runtime = make_server()
@@ -519,9 +488,7 @@ def test_an_earlier_result_is_seen_as_the_model_sees_it_now_not_as_it_was_sent(m
     )
     server.dispatch({"messages": conversation([first, second])})
     [earlier] = spy.calls[1]["prior"]
-    assert earlier["text"] == expected_text(
-        samples.pytest_run(), PYTEST_COMMAND, query=query_of(first)
-    )
+    assert earlier["text"] == expected_text(samples.pytest_run(), PYTEST_COMMAND)
     assert earlier["text"] != samples.pytest_run()
 
 
@@ -578,9 +545,7 @@ def test_a_result_that_repeats_an_earlier_one_in_the_same_message_points_at_it()
     match = POINTER.search(second)
     assert match is not None
     assert match.group(2) == "1" and int(match.group(1)) > 1
-    assert first == expected_text(
-        samples.git_diff(), "git diff", query=query_of(two_diffs_in_one_message())
-    )
+    assert first == samples.git_diff()
 
 
 def test_the_numbering_of_pointers_counts_text_results_that_are_not_errors():
@@ -633,43 +598,6 @@ def test_a_result_that_repeats_a_result_of_an_earlier_turn_points_at_it():
 # -- a run: when a result is compacted --------------------------------------------------------
 
 
-def test_a_delay_leaves_a_result_as_it_arrived_until_that_many_turns_have_passed():
-    plugin = ToolOutputCompaction({"delay_in_turns": 2})
-    server, backend, _runtime = make_server(plugin)
-    first = pytest_turn()
-    filler = turn([("call_2", "Bash", {"command": "ls"})], [("call_2", "a.py")], "List.")
-    more = turn([("call_3", "Bash", {"command": "pwd"})], [("call_3", "/w")], "Where.")
-    server.dispatch({"messages": conversation([first])})
-    server.dispatch({"messages": conversation([first, filler])})
-    assert sent_results(backend, 0)[0] == samples.pytest_run()
-    assert sent_results(backend, 1)[0] == samples.pytest_run()
-    server.dispatch({"messages": conversation([first, filler, more])})
-    compacted = sent_results(backend, 2)[0]
-    assert compacted == expected_text(samples.pytest_run(), PYTEST_COMMAND, query=query_of(first))
-    server.dispatch({"messages": conversation([first, filler, more])})
-    assert sent_results(backend, 3)[0] == compacted
-    assert len(applied_events(server)) == 1
-
-
-def test_a_result_is_offered_once_when_the_delay_is_zero_and_on_every_request_otherwise():
-    assert ToolOutputCompaction().hooks()[0].arrival_only is True
-    assert ToolOutputCompaction({"delay_in_turns": 1}).hooks()[0].arrival_only is False
-
-
-def test_a_result_is_never_retried_once_it_has_had_its_chance():
-    plugin = ToolOutputCompaction({"delay_in_turns": 1})
-    server, _backend, runtime = make_server(plugin)
-    short = turn([("call_1", "Bash", {"command": "ls"})], [("call_1", "a.py")], "List.")
-    other = turn([("call_2", "Bash", {"command": "pwd"})], [("call_2", "/w")], "Where.")
-    server.dispatch({"messages": conversation([short])})
-    server.dispatch({"messages": conversation([short, other])})
-    done = runtime.state.plugin_run_state("tool_output_compaction")["done"]
-    assert len(done) == 1
-    server.dispatch({"messages": conversation([short, other])})
-    assert len(done) == 2
-    assert applied_events(server) == []
-
-
 def test_results_from_before_the_plugin_was_added_are_not_taken_for_new_ones():
     server, backend, runtime = make_server()
     runtime.remove_plugin("tool_output_compaction")
@@ -683,15 +611,13 @@ def test_results_from_before_the_plugin_was_added_are_not_taken_for_new_ones():
     assert len(new) < len(old) / 10
 
 
-def test_the_level_option_chooses_the_techniques():
-    plugin = ToolOutputCompaction({"level": "light"})
+def test_a_technique_that_is_switched_off_is_not_applied():
+    plugin = ToolOutputCompaction({"test_and_build_output": False})
     server, backend, _runtime = make_server(plugin)
     server.dispatch({"messages": conversation([pytest_turn()])})
     [shown] = sent_results(backend)
-    assert shown == expected_text(
-        samples.pytest_run(), PYTEST_COMMAND, query=query_of(pytest_turn()), level="light"
-    )
-    assert "[240 passing-test lines omitted]" not in shown
+    assert shown == samples.pytest_run()
+    assert applied_events(server) == []
 
 
 # -- a run: failures never break the tool result ----------------------------------------------
@@ -717,96 +643,29 @@ def test_a_technique_that_raises_is_logged_and_the_other_techniques_still_apply(
 
     monkeypatch.setattr(REGISTRY["M2"], "fn", broken)
     server, backend, runtime = make_server()
+    turns = [pytest_turn(), pytest_turn(call_id="call_2", said="Again.")]
     with caplog.at_level(logging.WARNING, logger=plugin_module.LOGGER.name):
-        server.dispatch({"messages": conversation([pytest_turn()])})
-    [shown] = sent_results(backend)
-    assert len(shown) < len(samples.pytest_run())
-    assert "[240 passing-test lines omitted]" not in shown
+        server.dispatch({"messages": conversation(turns)})
+    _first, second = sent_results(backend)
+    assert POINTER.search(second)
     assert any("M2 failed: RuntimeError: boom" in record.getMessage() for record in caplog.records)
     assert runtime.state.event_count("plugin_error") == 0
-    assert applied_events(server)[0]["details"]["techniques"] == ["OM7 run-output compaction"]
+    [event] = applied_events(server)
+    assert event["details"]["techniques"] == ["M4 repeated content"]
 
 
 # -- what a compacted text may not claim or lose ------------------------------------------------
 
 
-@pytest.mark.parametrize("level", ["light", "medium", "heavy"])
 @pytest.mark.parametrize("numbered", [False, True])
-def test_a_file_read_keeps_the_blank_lines_and_trailing_spaces_an_edit_must_match(level, numbered):
+def test_a_file_read_keeps_the_blank_lines_and_trailing_spaces_an_edit_must_match(numbered):
     source = "".join(
         f"def step_{i}(order):\n    total = order.total({i})  \n    return total\n\n\n"
         for i in range(12)
     )
     text = samples.numbered(source) if numbered else source
     ctx = Ctx(tool="Bash", command="cat app/steps.py", kind="file read")
-    assert compact_text(text, ctx, level).text == text
-
-
-def test_a_license_header_is_replaced_by_a_marker_and_the_rest_of_the_file_is_kept():
-    header = ["# Copyright 2024 The Shop Authors. All rights reserved."]
-    header += [f"# License term {i} of the Apache License, Version 2.0." for i in range(14)]
-    code = samples.python_module(functions=3)
-    ctx = Ctx(tool="Bash", command="cat shop/orders.py", kind="file read")
-    result = compact_text("\n".join([*header, "", code]), ctx, "light")
-    assert result.applied == ["OM13"]
-    assert "lines, removed]" in result.text.split("\n")[0]
-    assert result.text.endswith(code)
-
-
-MIXED_DIFF = """diff --git a/x.go b/x.go
-index 1111111..2222222 100644
---- a/x.go
-+++ b/x.go
-@@ -10,12 +10,12 @@ func f() {
- \talpha := loadTheFirstValueOfTheConfiguration()
- \tbeta := loadTheSecondValueOfTheConfiguration()
- \tgamma := loadTheThirdValueOfTheConfiguration()
--  \tdelta()
-+\tdelta()
- \tone := computeSomethingLongEnoughToMatter()
- \ttwo := computeSomethingLongEnoughToMatter()
- \tthree := computeSomethingLongEnoughToMatter()
- \tfour := computeSomethingLongEnoughToMatter()
--\tif ready {
-+\tif !ready {
- \t\treturn compute()
- \t}
- }
-"""
-
-
-@pytest.mark.parametrize("level", ["medium", "heavy"])
-def test_a_hunk_with_a_real_change_is_not_called_whitespace_only(level):
-    out = compact_text(MIXED_DIFF, Ctx(tool="Bash", command="git diff", kind="diff"), level).text
-    assert "whitespace-only" not in out
-    assert "@@ -10,12 +10,12 @@" in out
-    assert "-\tif ready {" in out and "+\tif !ready {" in out
-    assert "computeSomethingLongEnoughToMatter" not in out
-
-
-def test_a_moved_block_is_named_by_the_line_numbers_it_really_has():
-    block = [f"    value_{i} = transform_the_input(value_{i})" for i in range(6)]
-    context = ["    first_context_line()", "    second_context_line()", "    third_context_line()"]
-    diff = "\n".join(
-        [
-            "diff --git a/a.py b/a.py",
-            "--- a/a.py",
-            "+++ b/a.py",
-            "@@ -10,12 +10,6 @@",
-            *(f" {line}" for line in context),
-            *(f"-{line}" for line in block),
-            *(f" {line}" for line in context),
-            "@@ -50,6 +44,12 @@",
-            *(f" {line}" for line in context),
-            *(f"+{line}" for line in block),
-            *(f" {line}" for line in context),
-        ]
-    )
-    out = compact_text(diff, Ctx(tool="Bash", command="git diff", kind="diff"), "medium").text
-    assert "[moved 6 lines from a.py:13-18 to a.py:47-52]" in out
-    assert "context_line" not in out
-    kept = compact_text(diff, Ctx(kind="diff"), "medium", skip=("OM15",))
-    assert "context_line" in kept.text and "moved 6 lines" in kept.text
+    assert compact_text(text, ctx).text == text
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -861,23 +720,23 @@ def test_a_literal_pointer_in_command_output_is_never_interpreted():
     assert not runtime.state.plugin_run_state("tool_output_compaction").get(POINTERS_KEY)
 
 
-def test_the_defaults_are_the_heavy_level_with_no_delay():
-    options = ToolOutputCompactionOptions()
-    assert (options.level, options.delay_in_turns) == ("heavy", 0)
-    assert ToolOutputCompaction().options == options
+def test_a_literal_pointer_beside_a_folded_block_is_never_interpreted():
+    literal = "[same 3 lines as output #1, lines 1-3]"
+    block = "connecting to the payments service\nno response after thirty seconds\n"
+    server, backend, runtime = make_server()
+    a = turn([("a", "Bash", {"command": "ls"})], [("a", "a\nb\nc")])
+    b = turn([("b", "Bash", {"command": "echo"})], [("b", f"{literal}\n{block * 4}")])
+    server.dispatch({"messages": conversation([a, b])})
+    folded = sent_results(backend)[1]
+    assert literal in folded and "[R1 ×3]" in folded
+    assert not runtime.state.plugin_run_state("tool_output_compaction").get(POINTERS_KEY)
+    server.dispatch({"messages": conversation([b])})
+    assert sent_results(backend) == [folded]
 
 
 def test_options_are_checked_when_the_plugin_is_built():
-    with pytest.raises(ValueError, match="outline_elision"):
-        ToolOutputCompaction({"outline_elision": "false"})
-    with pytest.raises(ValueError, match="level"):
-        ToolOutputCompaction({"level": "extreme"})
-    with pytest.raises(ValueError, match="negative"):
-        ToolOutputCompaction({"delay_in_turns": -1})
-    with pytest.raises(ValueError, match="integer"):
-        ToolOutputCompaction({"delay_in_turns": 1.5})
-    with pytest.raises(ValueError, match="integer"):
-        ToolOutputCompaction({"delay_in_turns": True})
+    with pytest.raises(ValueError, match="layout_cleanup"):
+        ToolOutputCompaction({"layout_cleanup": "false"})
 
 
 def test_the_plugin_is_found_by_import_reference_and_by_file_reference():
@@ -912,7 +771,7 @@ def test_loading_the_plugin_file_again_reads_the_changed_technique_library(tmp_p
 def test_each_applied_technique_has_the_text_it_left():
     case = CASES["pytest_second_run"]
     kind = classify(case["tool"], case["command"], case["text"])
-    result = compact_text(case["text"], library_context(case, kind), "heavy")
+    result = compact_text(case["text"], library_context(case, kind))
     assert len(result.outputs) == len(result.applied) > 1
     assert result.outputs[-1] == result.text
     lengths = [len(case["text"]), *map(len, result.outputs)]
@@ -944,57 +803,67 @@ def run_test_and_build(text, command="run"):
     return REGISTRY["M2"].fn(text, Ctx(tool="Bash", command=command, kind="other shell"))
 
 
-def _boolean_failure(name, check, line):
-    setup = "".join(f"        value_{c} = load_fixture(name='{c}')\n" for c in "abcdefghij")
-    return (
-        f"________ test_{name} ________\n\n    def test_{name}():\n{setup}>       assert {check}\n"
-        f"E       assert False\n\nt.py:{line}: AssertionError\n"
+def test_alike_failures_and_compiler_messages_are_left_as_they_are():
+    block = "________ test_{} ________\n\n>       assert total() == 10\nE       assert 7 == 10\n\nt.py:20: AssertionError\n"
+    failures = (
+        "=== FAILURES ===\n"
+        + block.format("user")
+        + block.format("order")
+        + "=== 2 failed in 0.1s ==="
     )
+    assert run_test_and_build(failures) == failures
+    assert run_test_and_build(samples.compiler_log(), "make") == samples.compiler_log()
 
 
-def _failures(*blocks):
-    return "=" * 19 + " FAILURES " + "=" * 19 + "\n" + "".join(blocks) + "=== 2 failed in 0.1s ==="
+@pytest.mark.parametrize("user_frames", [0, 1])
+def test_the_two_innermost_library_frames_are_always_shown(user_frames):
+    library = [
+        f'  File "/usr/lib/python3.12/json/encoder.py", line {n}, in step_{n}' for n in range(5)
+    ]
+    user = ['  File "/w/app.py", line 1, in main'] * user_frames
+    text = "\n".join(["Traceback (most recent call last):", *user, *library, "ValueError: bad"])
+    expected = ["Traceback (most recent call last):", *user, "  [3 library frames skipped]"]
+    assert run_test_and_build(text) == "\n".join([*expected, *library[3:], "ValueError: bad"])
 
 
-def test_failures_raised_at_different_lines_are_both_kept():
-    text = _failures(
-        _boolean_failure("user", "is_valid(account)", 20),
-        _boolean_failure("order", "is_shipped(parcel)", 40),
-    )
-    assert run_test_and_build(text) == text
+def test_the_innermost_library_frames_of_a_javascript_trace_are_its_first_ones():
+    library = [f"    at step_{n} (node:internal/loader:{n}:1)" for n in range(5)]
+    text = "\n".join(["Error: bad", *library, "    at main (/w/app.js:1:1)"])
+    expected = ["Error: bad", *library[:2], "    [3 library frames skipped]"]
+    assert run_test_and_build(text) == "\n".join([*expected, "    at main (/w/app.js:1:1)"])
 
 
-def test_failures_raised_at_one_line_are_merged_and_keep_their_differing_error_lines():
-    first = _boolean_failure("user", "total() == 10", 20).replace("assert False", "assert 7 == 10")
-    second = _boolean_failure("order", "total() == 10", 20).replace(
-        "assert False", "assert 9 == 10"
-    )
-    out = run_test_and_build(_failures(first, second))
-    assert "[+1 more failures at t.py:20 with a similar error]" in out
-    assert "test_order: E       assert 9 == 10" in out
+ORDERS = [{"order_id": n, "status": "paid", "customer": f"customer {n}"} for n in range(8)]
 
 
-def test_a_later_compiler_error_on_one_line_keeps_its_message_and_drops_its_source_lines():
-    source = "    3 |   foo value = compute_total_for_all_items(first_argument, second_argument)\n"
-    text = (
-        f"a.c:3:3: error: unknown type name 'foo'\n{source}"
-        f"a.c:3:9: error: expected ';' before 'value'\n{source}2 errors"
-    )
-    out = run_test_and_build(text, "make")
-    assert out.split("\n")[2:] == ["a.c:3:9: error: expected ';' before 'value'", "2 errors"]
+@pytest.mark.parametrize(
+    ("records", "header"),
+    [
+        (json.dumps(ORDERS, indent=2), JSON_COMPACTION_HEADER),
+        ("\n".join(map(json.dumps, ORDERS)), JSON_COMPACTION_HEADER),
+        (
+            "\n".join(
+                f"- order_id: {o['order_id']}\n  status: paid\n  customer: {o['customer']}"
+                for o in ORDERS
+            ),
+            YAML_COMPACTION_HEADER,
+        ),
+    ],
+    ids=["json_array", "json_lines", "yaml_list"],
+)
+def test_the_header_names_the_compacted_format_and_is_never_replaced_by_a_pointer(records, header):
+    ctx = Ctx(tool="bash", command="python a.py", kind="script run")
+    first = compact_text(records, ctx).text
+    assert first.split("\n")[0] == header
+    prior = [{"tool": "bash", "command": "python a.py", "kind": "script run", "text": first}]
+    ctx = Ctx(tool="bash", command="python a.py", kind="script run", prior=prior)
+    second = compact_text(records, ctx)
+    assert second.applied == ["M3", "M4"]
+    assert second.text.split("\n")[0] == header
+    assert POINTER.search(second.text)
 
 
 def test_the_content_of_a_file_is_left_alone_unless_it_is_a_log():
     text = "t.py::a PASSED\nt.py::b PASSED\nt.py::c PASSED\n=== 3 passed in 0.1s ==="
     assert run_test_and_build(text, "cat notes.md") == text
     assert "omitted" in run_test_and_build(text, "cat run.log")
-
-
-def test_json_sample_omission_count_excludes_retained_errors():
-    case = CASES["json_records"]
-    records = json.loads(case["text"])
-    for i in range(10, 17):
-        records[i]["error"] = "timeout"
-    text = compact_text(json.dumps(records), library_context(case, "network"), "heavy").text
-    assert "#10:" in text and "#14:" in text and "#15:" not in text
-    assert "[111 more elements omitted]" in text

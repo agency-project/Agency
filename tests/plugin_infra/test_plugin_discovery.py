@@ -241,8 +241,8 @@ def test_the_default_directory_is_the_repository_plugins_directory_unless_the_en
 def test_the_repository_plugins_are_all_found_with_their_options():
     found = by_name(discover_plugins())
     assert {"batched_tool_calls", "tool_output_compaction"} <= set(found)
-    level = {o.name: o for o in found["tool_output_compaction"].options}["level"]
-    assert level.default == "heavy"
+    options = found["tool_output_compaction"].options
+    assert all(option.annotation == "bool" and option.default is True for option in options)
     assert found["tool_output_compaction"].import_reference == (
         "plugins.cost_optimization.plugin_tool_output_compaction:ToolOutputCompaction"
     )
@@ -278,8 +278,6 @@ def test_a_plugin_is_json_data():
 
 def test_an_option_with_known_values_lists_them_as_its_choices():
     found = by_name(discover_plugins())
-    options = {o.name: o for o in found["tool_output_compaction"].options}
-    assert options["level"].choices == ("light", "medium", "heavy")
-    assert options["delay_in_turns"].choices == ()
+    assert all(o.choices == () for o in found["tool_output_compaction"].options)
     batched = {o.name: o for o in found["batched_tool_calls"].options}
     assert batched["placement"].to_dict()["choices"] == ["auto", "new_block", "join_text"]

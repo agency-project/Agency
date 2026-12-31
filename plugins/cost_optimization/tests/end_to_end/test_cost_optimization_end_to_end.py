@@ -108,9 +108,7 @@ def test_tool_output_compaction_shortens_real_outputs_and_points_repeats_back(
 
     original_read = result_output(original_result_text(session, read_call))
     shown_read = result_output(shown_result_text(final, read_call))
-    assert len(shown_read) < 0.6 * len(original_read), (len(shown_read), len(original_read))
-    assert "elided" in shown_read
-    assert "def handle_0_step_0" in shown_read
+    assert shown_read == original_read
 
     original_search = result_output(original_result_text(session, search_call))
     shown_search = result_output(shown_result_text(final, search_call))
@@ -138,7 +136,8 @@ def test_tool_output_compaction_shortens_real_outputs_and_points_repeats_back(
     compacted_calls = {
         e["details"]["tool_call_id"] for e in session.applied_by("tool_output_compaction")
     }
-    assert {log_call, read_call, search_call, rerun_call, reread_call} <= compacted_calls
+    assert {log_call, search_call, rerun_call, reread_call} <= compacted_calls
+    assert read_call not in compacted_calls
 
 
 @pytest.mark.timeout(420)
@@ -156,27 +155,3 @@ def test_a_compacted_tool_result_carries_no_copy_of_its_original_text(
     assert session.applied_by("tool_output_compaction")
     for index, request in enumerate(session.requests):
         assert results_carrying_a_second_text(request) == [], f"request {index}"
-
-
-@pytest.mark.timeout(420)
-def test_a_result_is_compacted_the_configured_number_of_turns_after_it_arrived(
-    tmp_path, monkeypatch, product_sandbox, golden_image
-):
-    steps = (
-        workspace_setup_steps(2)
-        + [bash_step(f"python3 {TEST_RUN_PATH} 0")]
-        + [bash_step(f"echo filler {number}") for number in range(3)]
-    )
-    session = run_session(
-        tmp_path,
-        monkeypatch,
-        product_sandbox,
-        golden_image,
-        steps,
-        [ToolOutputCompaction({"delay_in_turns": 1})],
-    )
-    assert session.errors == []
-    arrival = request_index_of_arrival(session, "call_3")
-    original = original_result_text(session, "call_3")
-    assert shown_result_text(session.requests[arrival], "call_3") == original
-    assert len(shown_result_text(session.requests[arrival + 1], "call_3")) < 0.2 * len(original)
