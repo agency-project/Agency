@@ -1197,6 +1197,9 @@ def test_a_tool_result_the_provider_cannot_carry_fails_the_call_without_a_retry(
             "total_tokens": 105,
             "cache_read_tokens": 800,
             "cache_write_tokens": 100,
+            "input_tokens": 100,
+            "cache_read_input_tokens": 800,
+            "cache_creation_input_tokens": 100,
         },
         # OpenAI: the cached part is inside prompt_tokens.
         {

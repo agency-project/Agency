@@ -460,7 +460,7 @@ def test_a_finished_turn_moves_the_metrics_from_the_usage_in_the_metadata_block(
                 {
                     "type": "metadata",
                     "usage": {
-                        "prompt_tokens": 10,
+                        "prompt_tokens": 900,
                         "cache_read_tokens": 800,
                         "cache_write_tokens": 90,
                         "completion_tokens": 25,
