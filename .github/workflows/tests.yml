@@ -93,7 +93,7 @@ jobs:
           # debootstrap: builds the one-time chroot filesystem template
           # (run under the runner's passwordless sudo by the template
           # builder on first use).
-          sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs debootstrap
+          sudo apt-get install -y acl podman uidmap slirp4netns fuse-overlayfs debootstrap
           # The chroot backend needs unprivileged user namespaces, which
           # Ubuntu 24.04 restricts through AppArmor by default.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -146,7 +146,9 @@ jobs:
       - name: Run pytest (shard ${{ matrix.shard }})
         # -rs lists every skipped test with its reason, so any backend that
         # silently stopped running shows up in the log.
-        run: uv run pytest -rs $(uv run python -c "from tests.ci_shards import sandbox_shard_files; print(' '.join(sandbox_shard_files('${{ matrix.shard }}')))")
+        run: |
+          set -o pipefail
+          uv run pytest -rs $(uv run python -c "from tests.ci_shards import sandbox_shard_files; print(' '.join(sandbox_shard_files('${{ matrix.shard }}')))") 2>&1 | tee pytest-output.log
 
       - name: Collect the retained files of failed tests
         # pytest keeps only failed tests' temp directories; copy their small logs out before the runner is discarded.
@@ -154,6 +156,7 @@ jobs:
         if: failure()
         run: |
           mkdir -p failed-test-files
+          cp pytest-output.log failed-test-files/
           find /tmp/pytest-of-* -type f \( -name '*.sqlite3*' -o -name '*.log' -o -name '*.json' -o -name '*.jsonl' -o -name '*.txt' \) -size -20M -print0 2>/dev/null | xargs -0 -r cp --parents -t failed-test-files
           # Tests that write their results into the checkout's artifacts directory.
           find artifacts -type f -size -20M -print0 2>/dev/null | xargs -0 -r cp --parents -t failed-test-files
@@ -255,7 +258,7 @@ jobs:
         if: matrix.needs_chroot == 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y debootstrap
+          sudo apt-get install -y acl debootstrap
           # The chroot backend needs unprivileged user namespaces, which
           # Ubuntu 24.04 and later restrict through AppArmor by default.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -277,7 +280,9 @@ jobs:
         run: uv run python -c "from agency.sandbox.chroot_template import chroot_template_dir; assert chroot_template_dir() is not None"
 
       - name: Run pytest in parallel (shard ${{ matrix.shard }})
-        run: uv run pytest -rs -n auto ${{ matrix.paths }}
+        run: |
+          set -o pipefail
+          uv run pytest -rs -n auto ${{ matrix.paths }} 2>&1 | tee pytest-output.log
 
       - name: Collect the retained files of failed tests
         # pytest keeps only failed tests' temp directories; copy their small logs out before the runner is discarded.
@@ -285,6 +290,7 @@ jobs:
         if: failure()
         run: |
           mkdir -p failed-test-files
+          cp pytest-output.log failed-test-files/
           find /tmp/pytest-of-* -type f \( -name '*.sqlite3*' -o -name '*.log' -o -name '*.json' -o -name '*.jsonl' -o -name '*.txt' \) -size -20M -print0 2>/dev/null | xargs -0 -r cp --parents -t failed-test-files
           # Tests that write their results into the checkout's artifacts directory.
           find artifacts -type f -size -20M -print0 2>/dev/null | xargs -0 -r cp --parents -t failed-test-files
@@ -321,4 +327,15 @@ jobs:
         run: uv sync --locked --extra dev --python 3.12
 
       - name: Run pytest (interactive CLI mode)
-        run: uv run pytest -rs tests/interactive
+        run: |
+          set -o pipefail
+          uv run pytest -rs tests/interactive 2>&1 | tee pytest-output.log
+
+      - name: Upload the pytest log of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-test-files-interactive
+          path: pytest-output.log
+          retention-days: 14
+          if-no-files-found: ignore

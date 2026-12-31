@@ -135,8 +135,9 @@ class llmconfig(confignamespace):
     # as a finished turn (see agency/llm/response_check.py).
     # An HTTP 200 with no text and no tool call, a stream that broke off, or a
     # tool call whose arguments are not JSON is asked for again this many
-    # times before the failure is reported to the harness.
-    unusable_response_retries: int = 2
+    # times before the failure is reported to the harness. The default of 7
+    # retries gives 8 total attempts (the first ask plus 7 retries).
+    unusable_response_retries: int = 7
     unusable_response_backoff_s: float = 1.0
     # False restores the old behavior of passing an empty assistant turn
     # through as a completed one.
@@ -211,7 +212,6 @@ RESERVED_ENV_VAR_NAMES: "frozenset[str]" = frozenset(
         "XDG_STATE_HOME",
         "CUDA_VISIBLE_DEVICES",
         "HIP_VISIBLE_DEVICES",
-        "HF_TOKEN",
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",
         "CLAUDE_CONFIG_DIR",
@@ -231,6 +231,28 @@ RESERVED_ENV_VAR_PREFIXES: "tuple[str, ...]" = ("AGENCY_", "AGPOLICY_", "CLAUDE_
 
 def is_reserved_env_var(name: str) -> bool:
     return name in RESERVED_ENV_VAR_NAMES or name.startswith(RESERVED_ENV_VAR_PREFIXES)
+
+
+# Sentinel for sandboxconfig.daemon_uid: the field's default makes the chroot
+# backend allocate one distinct subuid per jail at construction (see
+# agency/sandbox/chroot.py); an explicit None is the opt-out that keeps the
+# engine user's uid. The class is copy-stable: confignamespace.clone() deep
+# copies every field, and a plain object() would come back as a NEW object,
+# breaking the `is` identity the backend checks.
+class _DaemonUidAllocate:
+    __slots__ = ()
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __repr__(self):
+        return "<DAEMON_UID_ALLOCATE>"
+
+
+DAEMON_UID_ALLOCATE = _DaemonUidAllocate()
 
 
 @dataclass(slots=True)
@@ -280,26 +302,14 @@ class sandboxconfig(confignamespace):
     chroot_cap_memory_without_cgroup: bool = True
     # Chroot only: run this agent's harness daemon (and therefore the whole jail
     # process tree beneath it) under this host uid instead of the engine user's.
-    # The launcher assigns one distinct subuid per live agent (see
-    # agency/utils/subuid.py); unset (None) keeps the engine user's uid.
-    daemon_uid: "int | None" = None
-    # Chroot only: host files and directories EXEMPT from the jail-wide 0777
-    # application. Each entry is a host path: a directory entry exempts its
-    # whole subtree (itself included), a file entry exempts exactly that
-    # file (e.g. a Unix domain socket whose owner-only mode IS its access
-    # policy). Default mounts the policy must never touch are exempt
-    # automatically (see chroot.JAIL_777_DEFAULT_EXEMPTS: the read-only
-    # agency-package source tree, whose git-tracked modes the sweep would
-    # otherwise flip 0644->0755 on every exec). Append entries here for
-    # project-specific cases: trees that must keep their own modes (git
-    # checkouts mounted into the jail), must stay closed (write-once
-    # exports other readers depend on, e.g. model weights under /dev/shm),
-    # or individual files such as sockets that must keep their own mode.
-    # Sockets need no entry either way: the sweep never widens any socket's
-    # mode by default (connect permission on a Unix domain socket IS the
-    # socket's own mode). The jail root, the workspace, and every
-    # non-exempt mount still open 0777 as before.
-    chroot_777_exempt_paths: "list[str]" = field(default_factory=list)
+    # The backend allocates one distinct subuid per live agent at construction
+    # (see agency/utils/subuid.py) when this field holds the DAEMON_UID_ALLOCATE
+    # sentinel (the default); set it to None to opt out and keep the engine
+    # user's uid.
+    daemon_uid: "int | None | object" = DAEMON_UID_ALLOCATE
+    # Chroot only: host paths that receive no per-agent ACL grant; the agent reads them
+    # through their own modes (see chroot.GRANT_EXEMPT_DEFAULTS).
+    chroot_grant_exempt_paths: "list[str]" = field(default_factory=list)
     # Container creation constraints, retained across hibernation and rollback.
     # Changing these on an existing container requires recreating that container.
     cpuset_cpus: "str | None" = None

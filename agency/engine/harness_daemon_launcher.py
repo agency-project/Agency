@@ -31,8 +31,6 @@ import json
 import os
 import secrets
 import shlex
-import subprocess
-import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -281,33 +279,11 @@ def _host_daemon_log_path(sandbox: "agSandbox", engine_name: str) -> Path:
 
 
 def _preclaim_host_daemon_log(sandbox: "agSandbox", engine_name: str) -> None:
-    """Touch this engine's daemon log host-side, world-writable, before the
-    container's root process can create it first and leave it root-owned."""
+    """Touch this engine's daemon log host-side before the daemon opens it."""
     path = _host_daemon_log_path(sandbox, engine_name)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch(exist_ok=True)
-    path.chmod(0o666)
-
-
-def _chown_for_daemon_uid(daemon_uid: int, paths: "list[Path]") -> None:
-    """Hand files/directories the daemon must write to its uid. Requires
-    passwordless sudo (the same privilege the one-time chroot template build
-    uses); a failure here fails the launch loudly rather than letting the
-    daemon die on an EPERM halfway through boot."""
-    targets = [str(p) for p in paths if p is not None and Path(p).exists()]
-    if not targets:
-        return
-    result = subprocess.run(
-        ["sudo", "-n", "chown", f"{daemon_uid}:{daemon_uid}", *targets],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"could not chown the daemon's files to uid {daemon_uid} "
-            f"(sudo -n chown failed: {result.stderr.strip()[:200]})"
-        )
+    sandbox._backend.prepare_daemon_log_file(path)
 
 
 def _register_cpu_pinning(sandbox, handle) -> None:
@@ -342,28 +318,9 @@ def _exec_token_file(sandbox_socket: Path) -> Path:
     return sandbox_socket.with_name(f"{sandbox_socket.name}.exec-token")
 
 
-def _write_exec_token_file(path: Path, token: str, daemon_uid: "int | None" = None) -> None:
+def _write_exec_token_file(path: Path, token: str) -> None:
     """Leave *token* where the daemon reads it at start, readable by its owner only. The host
-    removes the file once the daemon is ready (or has failed to start). With a *daemon_uid* the
-    directory and the file belong to that uid, so the file is put there with sudo."""
-    if daemon_uid is not None:
-        with tempfile.TemporaryDirectory(prefix="agency-exec-token-") as directory:
-            source = Path(directory) / "token"
-            _write_exec_token_file(source, token)
-            owner = str(daemon_uid)
-            result = subprocess.run(
-                ["sudo", "-n", "install", "-T", "-m", "0600", "-o", owner, "-g", owner]
-                + [str(source), str(path)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"could not give the exec token to uid {daemon_uid} "
-                f"(sudo -n install failed: {result.stderr.strip()[:200]})"
-            )
-        return
+    removes the file once the daemon is ready (or has failed to start)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.unlink(missing_ok=True)
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -371,13 +328,8 @@ def _write_exec_token_file(path: Path, token: str, daemon_uid: "int | None" = No
         handle.write(token)
 
 
-def _remove_exec_token_file(path: Path, daemon_uid: "int | None" = None) -> None:
-    if daemon_uid is None:
-        path.unlink(missing_ok=True)
-    elif path.exists():
-        subprocess.run(
-            ["sudo", "-n", "rm", "-f", str(path)], capture_output=True, text=True, timeout=30
-        )
+def _remove_exec_token_file(path: Path) -> None:
+    path.unlink(missing_ok=True)
 
 
 def _register_exec_token(progress_source, handle: DaemonHandle) -> None:
@@ -619,60 +571,22 @@ def ensure_harness_daemon(
         f"{bootstrap} && {daemon_cmd}"
     )
 
-    # A per-agent daemon uid (agconfig.sandbox.daemon_uid) runs the daemon --
-    # and the whole process tree beneath it -- as that uid instead of the
-    # engine user's: cross-agent signaling becomes impossible because signal
-    # permission requires the same uid, while ptrace (ancestor rule), killpg
-    # (the daemon's own group, same uid) and every exec-path mechanic are
-    # unchanged. The uid is applied by the chroot backend: every engine-side
-    # jail exec of this sandbox (the detached daemon start included) runs
-    # under `sudo -n setpriv --reuid …` (see chroot.py _run_unshared), so the
-    # jail's `unshare --user --map-root-user` maps inside-root to that uid
-    # with no in-jail privilege step (sudo is not in the filesystem template,
-    # and a subuid is not reachable from inside a single-pair userns map).
-    # The uid's files must exist and be writable BEFORE the daemon starts:
-    # its log file and the LLM gateway directory (mode 0700, engine-owned) are
-    # chowned here; the workspace directory was chowned by the backend at
-    # materialization.
-    daemon_uid = getattr(config.sandbox, "daemon_uid", None)
-    if daemon_uid is not None:
-        # The log file is named by its CONTAINER path (AGENCY_LOGS_CONTAINER_MOUNT/…);
-        # the chown runs engine-side, so map it through the _agency_logs mount to the
-        # host directory the mount sources from, and pre-create it (the daemon's
-        # `exec > log` redirect opens, not creates-with-permissions: a file that
-        # exists engine-owned 0644 would be unwritable to the daemon's uid).
-        host_log = None
-        for _name, (host, container, _mode) in sandbox.agconfig.sandbox.mounts.items():
-            if container == AGENCY_LOGS_CONTAINER_MOUNT:
-                host_log = Path(host) / Path(log_path).name
-                break
-        if host_log is not None:
-            host_log.parent.mkdir(parents=True, exist_ok=True)
-            host_log.touch(exist_ok=True)
-        _chown_for_daemon_uid(daemon_uid, [host_log, sandbox._gateway_directory])
-        # The gateway directory arrives mode 0700 from mkdtemp: once it belongs
-        # to the daemon uid the ENGINE can no longer traverse it to reach the
-        # daemon's sandbox socket for its readiness poll and every later
-        # client connection. Open the traverse bits (0755); the sockets inside
-        # carry their own rw-rw-rw- permissions, so nothing else changes.
-        subprocess.run(
-            ["sudo", "-n", "chmod", "0755", str(sandbox._gateway_directory)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+    # the engine bound its socket under its own umask, which the ACL mask follows
+    if host_path.exists():
+        sandbox._backend.allow_sandbox_access(host_path, "rw")
 
     if progress_source is not None:
         progress_source.bootstrap_failure = (
             None  # a failure from an earlier launch must not abort this one
         )
     if handle.exec_token:
-        _write_exec_token_file(token_file, handle.exec_token, daemon_uid)
+        _write_exec_token_file(token_file, handle.exec_token)
+        sandbox._backend.allow_sandbox_access(token_file, "r")
         _register_exec_token(progress_source, handle)
     try:
         sandbox.exec_detached(command, workdir="/workspace")
     except BaseException:
-        _remove_exec_token_file(token_file, daemon_uid)
+        _remove_exec_token_file(token_file)
         raise
 
     deadline = time.monotonic() + timeout_s
@@ -684,7 +598,7 @@ def ensure_harness_daemon(
     try:
         while time.monotonic() < deadline:
             if _is_ready(handle, client=poll_client):
-                _remove_exec_token_file(token_file, daemon_uid)
+                _remove_exec_token_file(token_file)
                 _register_daemon(sandbox, handle)
                 handles[engine_name] = handle
                 return handle
@@ -699,7 +613,7 @@ def ensure_harness_daemon(
             time.sleep(_READY_POLL_INTERVAL_S)
     finally:
         poll_client.close()
-        _remove_exec_token_file(token_file, daemon_uid)
+        _remove_exec_token_file(token_file)
 
     try:
         # Not through the daemon, which is the thing that failed to start.

@@ -54,6 +54,9 @@ class _PodmanBackend(_ContainerBackendBase):
 
     _runtime = "podman"
 
+    def _host_env_flags(self) -> list[str]:
+        return ["--http-proxy=false"]
+
     def _resolve_image(self, name: str) -> str:
         """Prefix bare image names with ``localhost/``: Podman requires
         fully-qualified names when no unqualified-search registries are

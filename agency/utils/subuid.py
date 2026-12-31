@@ -14,8 +14,11 @@ allocation).
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 
@@ -43,15 +46,15 @@ def _subuid_range() -> "tuple[int, int] | None":
     return None
 
 
+def shared_jail_group() -> "int | None":
+    """The group every jail with its own uid belongs to: the last id of the subuid range,
+    which is never allocated to a jail. None without a range."""
+    span = _subuid_range()
+    return None if span is None else span[0] + span[1] - 1
+
+
 def _registry_path() -> Path:
     return Path(os.environ.get("AGENCY_SUBUID_REGISTRY", f"/tmp/agency-subuid-{os.getuid()}.json"))
-
-
-def _load(path: Path) -> dict:
-    try:
-        return json.loads(path.read_text())
-    except (OSError, ValueError):
-        return {}
 
 
 def _pid_alive(pid: int) -> bool:
@@ -64,12 +67,35 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def allocate(preferred: "int | None" = None) -> int:
+@contextlib.contextmanager
+def _locked_registry() -> "Iterator[dict[int, dict]]":
+    """The registry's entries by uid, under its lock; changes are written back."""
+    path = _registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.seek(0)
+        try:
+            held = {int(k): v for k, v in json.loads(handle.read() or "{}").items()}
+        except ValueError:
+            held = {}
+        before = json.dumps(held)
+        yield held
+        after = json.dumps(held)
+        if after != before:
+            handle.seek(0)
+            handle.truncate()
+            handle.write(after)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+
+def allocate(preferred: "int | None" = None, *, owner: "str | None" = None) -> int:
     """One uid from this user's subuid range, not held by a live daemon.
 
-    `preferred` hands back a specific uid when free (teardown-and-restart of the
-    same agent). Raises SubuidError when the user has no subuid range or every
-    uid in it is live-held.
+    An *owner* (a sandbox name) that already holds a uid gets the same one again.
+    `preferred` hands back a specific uid when free. Raises SubuidError when the
+    user has no subuid range or every uid in it is live-held.
     """
     span = _subuid_range()
     if span is None:
@@ -78,17 +104,13 @@ def allocate(preferred: "int | None" = None) -> int:
             "a per-agent daemon uid cannot be allocated (add one, or unset sandbox.daemon_uid)"
         )
     base, count = span
-    path = _registry_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    import fcntl
-
-    with open(path, "a+") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        handle.seek(0)
-        try:
-            held = {int(k): v for k, v in json.loads(handle.read() or "{}").items()}
-        except ValueError:
-            held = {}
+    count -= 1  # the last id is shared_jail_group()
+    with _locked_registry() as held:
+        if owner is not None:
+            for uid, entry in held.items():
+                if entry.get("owner") == owner:
+                    entry["pid"] = os.getpid()
+                    return uid
         # reclaim entries whose holder died
         for uid, entry in list(held.items()):
             if not _pid_alive(int(entry.get("pid", 0))):
@@ -102,30 +124,40 @@ def allocate(preferred: "int | None" = None) -> int:
             if uid in held:
                 continue
             held[uid] = {"pid": os.getpid()}
-            handle.seek(0)
-            handle.truncate()
-            handle.write(json.dumps(held))
-            handle.flush()
-            os.fsync(handle.fileno())
+            if owner is not None:
+                held[uid]["owner"] = owner
             return uid
         raise SubuidError(f"all {count} subuids in [{base}, {base + count}) are live-held")
 
 
-def release(uid: int) -> None:
-    """Return a uid to the pool (idempotent; unknown uids are ignored)."""
-    path = _registry_path()
-    import fcntl
+def holds(uid: int, owner: str) -> bool:
+    """Whether *owner* still holds *uid*."""
+    with _locked_registry() as held:
+        return held.get(uid, {}).get("owner") == owner
 
-    if path.exists():
-        with open(path, "r+") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            try:
-                held = {int(k): v for k, v in json.loads(handle.read() or "{}").items()}
-            except ValueError:
-                held = {}
-            if held.pop(uid, None) is not None:
-                handle.seek(0)
-                handle.truncate()
-                handle.write(json.dumps(held))
-                handle.flush()
-                os.fsync(handle.fileno())
+
+def record_granted_paths(uid: int, owner: str, paths: "list[tuple[str, str]]") -> None:
+    """Remember the (host path, mount mode) pairs that *owner*'s uid was given access to."""
+    with _locked_registry() as held:
+        entry = held.get(uid)
+        if entry is not None and entry.get("owner") == owner:
+            known = {tuple(pair) for pair in entry.get("granted", [])}
+            entry["granted"] = sorted(known | set(paths))
+
+
+def granted_paths(uid: int, owner: str) -> "list[tuple[str, str]]":
+    """The pairs recorded for *owner*'s uid by any process."""
+    with _locked_registry() as held:
+        entry = held.get(uid, {})
+        if entry.get("owner") != owner:
+            return []
+        return [(host, mode) for host, mode in entry.get("granted", [])]
+
+
+def release(uid: int, *, owner: "str | None" = None) -> None:
+    """Return a uid to the pool (idempotent; unknown uids are ignored). With an *owner*,
+    only that owner's hold is released."""
+    if _registry_path().exists():
+        with _locked_registry() as held:
+            if owner is None or held.get(uid, {}).get("owner") == owner:
+                held.pop(uid, None)

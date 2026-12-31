@@ -13,7 +13,14 @@ import os
 import pytest
 
 from agency.utils import subuid
-from agency.utils.subuid import SubuidError, allocate, release
+from agency.utils.subuid import (
+    SubuidError,
+    allocate,
+    granted_paths,
+    holds,
+    record_granted_paths,
+    release,
+)
 
 
 @pytest.fixture
@@ -42,9 +49,9 @@ def test_preferred_uid_outside_the_range_is_refused(registry):
 
 
 def test_exhaustion_is_reported(registry):
-    for _ in range(4):  # the fixture range holds exactly 4 uids
+    for _ in range(3):  # the fixture range holds 4 ids, the last of which is the jail group
         allocate()
-    with pytest.raises(SubuidError, match="all 4 subuids"):
+    with pytest.raises(SubuidError, match="all 3 subuids"):
         allocate()
 
 
@@ -101,3 +108,23 @@ def test_registry_survives_concurrent_handles(registry):
     on_disk = json.loads(registry.read_text())
     assert str(first) in on_disk
     assert on_disk[str(first)]["pid"] == os.getpid()
+
+
+def test_one_owner_gets_one_uid_until_it_is_released(registry):
+    first = allocate(owner="jail-a")
+    assert allocate(owner="jail-a") == first
+    assert allocate(owner="jail-b") != first
+    release(first, owner="jail-b")  # not the holder: ignored
+    assert holds(first, "jail-a")
+    release(first, owner="jail-a")
+    assert not holds(first, "jail-a")
+
+
+def test_granted_paths_are_shared_by_every_holder_of_the_owner(registry):
+    uid = allocate(owner="jail-a")
+    record_granted_paths(uid, "jail-a", [("/data", "ro")])
+    record_granted_paths(uid, "jail-a", [("/out", "rw")])
+    record_granted_paths(uid, "jail-b", [("/other", "rw")])
+    assert granted_paths(uid, "jail-a") == [("/data", "ro"), ("/out", "rw")]
+    release(uid, owner="jail-a")
+    assert granted_paths(uid, "jail-a") == []

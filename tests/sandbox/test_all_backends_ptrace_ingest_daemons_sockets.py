@@ -309,16 +309,20 @@ class TestUnixSockets:
 
         assert wait_until(connect, timeout=60, interval=0.5) == b"pong-from-sandbox"
 
-    def test_an_owner_only_host_socket_is_still_reachable_from_the_sandbox(
+    def test_an_owner_only_host_socket_needs_the_host_users_identity(
         self, box, uds_root, long_paths
     ):
-        # Rootless podman maps the sandbox's root onto the host user, docker's
-        # root bypasses the check, chroot maps root onto the user too: a 0600
-        # socket owned by the host user must work in every case.
+        # Containers reach a 0600 socket of the host user (rootless podman maps the sandbox's
+        # root onto that user, docker's root bypasses the check); a jail with its own uid cannot.
         sb, host_sock, sandbox_sock = self._sandbox(box, uds_root, long_paths)
-        with _host_uds_server(host_sock, mode=0o600):
+        with _host_uds_server(host_sock, mode=0o600) as received:
             assert ok(sb, f"stat -c %a {sandbox_sock}") == "600"
-            assert ok(sb, _UDS_CLIENT + sandbox_sock) == "pong-from-host"
+            if getattr(sb._backend, "daemon_uid", None) is None:
+                assert ok(sb, _UDS_CLIENT + sandbox_sock) == "pong-from-host"
+            else:
+                output, rc = sb.exec(_UDS_CLIENT + sandbox_sock)
+                assert rc != 0 and "PermissionError" in output, output
+                assert received == []
 
     def test_a_socket_survives_the_sandbox_restarting(self, box, uds_root, long_paths):
         sb, host_sock, sandbox_sock = self._sandbox(box, uds_root, long_paths)

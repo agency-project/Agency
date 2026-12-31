@@ -41,11 +41,21 @@ def _fake_cli():
     shutil.rmtree(FAKE_CLAUDE.parent, ignore_errors=True)
 
 
+class _FakeBackend(SimpleNamespace):
+    """The calls the launcher makes on every backend."""
+
+    def prepare_daemon_log_file(self, path):
+        path.chmod(0o666)
+
+    def allow_sandbox_access(self, path, perms):
+        pass
+
+
 class _FakeSandbox:
     def __init__(self, sandbox_agconfig) -> None:
         self.detached = []
         self.agconfig = sandbox_agconfig
-        self._backend = SimpleNamespace()
+        self._backend = _FakeBackend()
 
     def exec_detached(self, command, workdir):
         self.detached.append((command, workdir))
@@ -106,7 +116,7 @@ def test_daemon_launcher_requires_the_mounted_socket_directory(tmp_path):
 def _launch_command(monkeypatch, tmp_path, backend_kind, *namespaces):
     monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
     sandbox = _fake_sandbox(tmp_path, *namespaces)
-    sandbox._backend = type("Backend", (), {"IMAGE_KIND": backend_kind})()
+    sandbox._backend = type("Backend", (_FakeBackend,), {"IMAGE_KIND": backend_kind})()
     launcher.ensure_harness_daemon(
         sandbox,
         "/tmp/agency/gw/run/host-agent.sock",
@@ -586,7 +596,7 @@ def test_bootstrap_install_carries_the_pep_668_override_when_the_marker_exists()
     assert "*flags, *missing" in script
 
 
-class _PinningBackend:
+class _PinningBackend(_FakeBackend):
     IMAGE_KIND = "chroot"
 
     def __init__(self, fallback) -> None:
@@ -677,59 +687,20 @@ def test_a_backend_without_cpu_pinning_is_left_alone(tmp_path):
     launcher._register_cpu_pinning(sandbox, SimpleNamespace())
 
 
-def test_daemon_uid_chowns_the_log_and_gateway_before_the_daemon_starts(monkeypatch, tmp_path):
-    """With sandbox.daemon_uid set, the launch chowns the pre-created host-side
-    log file (derived through the _agency_logs mount) and the gateway directory
-    to the daemon's uid, before exec_detached runs."""
-    import agency.engine.harness_daemon_launcher as launcher_mod
+class _AgentUidBackend:
+    """A chroot backend whose jail runs under its own uid; records what it was asked to open."""
 
-    log_dir = tmp_path / "logs"
-    log_dir.mkdir()
-    sandbox = _fake_sandbox(tmp_path, harnessadapterconfig(binary_path=str(FAKE_CLAUDE)))
-    sandbox.agconfig.sandbox.daemon_uid = 165599
-    # the _agency_logs mount agSandbox always injects: its source dir is where
-    # the daemon's host-side log file lives
-    sandbox.agconfig.sandbox.mounts["_agency_logs"] = (
-        str(log_dir),
-        launcher_mod.AGENCY_LOGS_CONTAINER_MOUNT,
-        "rw",
-    )
-    gateway = tmp_path / "gateway"
-    gateway.mkdir()
-    sandbox._gateway_directory = gateway
-    # the _agency_logs mount: the fake sandbox's data_logger db_path parent
-    readiness = iter([False, True])
-    monkeypatch.setattr(launcher_mod, "_is_ready", lambda _h, timeout_s=0.5, **_kw: next(readiness))
-    chowns = []
-    monkeypatch.setattr(
-        launcher_mod.subprocess,
-        "run",
-        lambda cmd, **kw: chowns.append(tuple(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
-    )
+    IMAGE_KIND = "chroot"
 
-    launcher.ensure_harness_daemon(
-        sandbox,
-        str(gateway / "host-agent.sock"),
-        "agent-1",
-        "claude_code",
-        agconfig=sandbox.agconfig,
-        timeout_s=1.0,
-    )
+    def __init__(self) -> None:
+        self.grants = []
 
-    assert chowns, "the launch must chown the daemon's files to its uid"
-    chown_cmds = [c for c in chowns if c[0:3] == ("sudo", "-n", "chown")]
-    assert chown_cmds, chowns
-    # every chown targets the daemon uid
-    assert all("165599:165599" in " ".join(c) for c in chown_cmds)
-    # one chown command covers all targets: the pre-created log file (its host
-    # path derived through the _agency_logs mount) and the gateway directory
-    targets = {t for c in chown_cmds for t in c[4:]}
-    assert any(str(gateway) in t for t in targets)
-    log_files = [t for t in targets if "daemon-agent-1.log" in t]
-    assert log_files and Path(log_files.pop()).exists()
-    # the daemon command itself is unwrapped (the backend applies the uid)
-    command, _workdir = sandbox.detached[0]
-    assert "setpriv" not in command
+    def prepare_daemon_log_file(self, path):
+        path.chmod(0o600)
+        self.grants.append((str(path), "rw"))
+
+    def allow_sandbox_access(self, path, perms):
+        self.grants.append((str(path), perms))
 
 
 def test_daemon_uid_is_absent_from_the_command_when_unset(monkeypatch, tmp_path):
@@ -749,19 +720,20 @@ def test_daemon_uid_is_absent_from_the_command_when_unset(monkeypatch, tmp_path)
     assert "setpriv" not in command and "chown" not in command
 
 
-def _launch_with_a_daemon_uid(monkeypatch, tmp_path, run_command):
+def test_a_daemon_with_a_uid_of_its_own_is_granted_its_log_and_exec_token(monkeypatch, tmp_path):
+    """Both files stay engine-owned and closed to other users; the daemon's uid reaches
+    them through ACL grants made before it starts."""
+    log_dir = tmp_path / "logs"
     gateway = tmp_path / "gateway"
     gateway.mkdir(mode=0o700)
-    sandbox = _TokenWatchingSandbox(
-        _fake_sandbox(tmp_path, harnessadapterconfig(binary_path=str(FAKE_CLAUDE))).agconfig,
-        gateway / "sandbox-agent.sock.exec-token",
-    )
-    sandbox._backend = type("Backend", (), {"IMAGE_KIND": "chroot"})()
-    sandbox.agconfig.sandbox.daemon_uid = 165599
+    base = _fake_sandbox(tmp_path, harnessadapterconfig(binary_path=str(FAKE_CLAUDE)))
+    base.agconfig.data_logger.db_path = str(log_dir / "run.db")
+    sandbox = _TokenWatchingSandbox(base.agconfig, gateway / "sandbox-agent.sock.exec-token")
+    sandbox._backend = _AgentUidBackend()
     sandbox._gateway_directory = gateway
     readiness = iter([False, True])
     monkeypatch.setattr(launcher, "_is_ready", lambda _h, timeout_s=0.5, **_kw: next(readiness))
-    monkeypatch.setattr(launcher.subprocess, "run", run_command)
+
     launcher.ensure_harness_daemon(
         sandbox,
         str(gateway / "host-agent.sock"),
@@ -770,42 +742,15 @@ def _launch_with_a_daemon_uid(monkeypatch, tmp_path, run_command):
         agconfig=sandbox.agconfig,
         timeout_s=1.0,
     )
-    return sandbox
 
-
-@pytest.mark.skipif(os.geteuid() == 0, reason="root may write to any directory")
-def test_a_daemon_with_a_uid_of_its_own_is_given_the_exec_token(monkeypatch, tmp_path):
-    """Once the gateway directory belongs to the daemon's uid, the engine cannot write there or
-    remove anything from it. The stand-in for sudo takes the write permission away in the same way."""
-    gateway = tmp_path / "gateway"
-    owners = {}
-
-    def as_root(command, **_kw):
-        assert command[:2] == ["sudo", "-n"], command
-        program, *arguments = command[2:]
-        gateway.chmod(0o700)
-        if program == "chown":
-            owners.update({target: arguments[0] for target in arguments[1:]})
-        elif program == "install":
-            source, target = arguments[-2:]
-            Path(target).unlink(missing_ok=True)
-            Path(target).write_text(Path(source).read_text())
-            Path(target).chmod(0o600)
-            owners[target] = arguments[arguments.index("-o") + 1]
-        elif program == "rm":
-            Path(arguments[-1]).unlink(missing_ok=True)
-        gateway.chmod(0o500)
-        return subprocess.CompletedProcess(command, 0, "", "")
-
-    try:
-        sandbox = _launch_with_a_daemon_uid(monkeypatch, tmp_path, as_root)
-        assert sandbox.token_at_launch and len(sandbox.token_at_launch) == 64
-        assert sandbox.token_mode_at_launch == 0o600
-        assert owners[str(sandbox.token_file)].startswith("165599")
-        assert not sandbox.token_file.exists()
-        assert [p.name for p in gateway.iterdir()] == []
-    finally:
-        gateway.chmod(0o700)
+    log_file = log_dir / "daemon-agent-1.log"
+    assert log_file.stat().st_mode & 0o777 == 0o600
+    assert (str(log_file), "rw") in sandbox._backend.grants
+    assert (str(sandbox.token_file), "r") in sandbox._backend.grants
+    assert sandbox.token_mode_at_launch == 0o600
+    assert not sandbox.token_file.exists()
+    command, _workdir = sandbox.detached[0]
+    assert "setpriv" not in command and "chown" not in command
 
 
 # -- exec through the daemon -----------------------------------------------------------------------
@@ -840,7 +785,7 @@ class _ProgressSource:
 def _exec_sandbox(tmp_path, *namespaces):
     base = _fake_sandbox(tmp_path, *namespaces)
     sandbox = _TokenWatchingSandbox(base.agconfig, tmp_path / "sandbox-agent.sock.exec-token")
-    sandbox._backend = type("Backend", (), {"IMAGE_KIND": "container"})()
+    sandbox._backend = type("Backend", (_FakeBackend,), {"IMAGE_KIND": "container"})()
     return sandbox
 
 
@@ -920,7 +865,7 @@ def test_the_host_interaction_server_is_told_the_token_at_launch_and_again_on_re
 def test_a_daemon_on_the_host_gets_no_token(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
     sandbox = _exec_sandbox(tmp_path)
-    sandbox._backend = SimpleNamespace(
+    sandbox._backend = _FakeBackend(
         IMAGE_KIND="host", HOST_PATHS_ARE_SANDBOX_PATHS=True, detached_exit_code=lambda: None
     )
     handle = _launch(sandbox, tmp_path)
