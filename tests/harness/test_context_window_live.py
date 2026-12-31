@@ -27,6 +27,7 @@ from agency.harness.adapters.streaming import upstream_error_body
 from agency.harness.clients.host_services_client import HostDispatchError
 from agency.harness.executable import prepare_harness_executable_local
 from tests.harness_installs import require_harness
+from agency.native_harness.usage import normalized_usage
 
 pytestmark = pytest.mark.timeout(300)
 
@@ -279,13 +280,14 @@ def test_grok_compacts_on_a_cached_anthropic_prompt(share, compacts, tmp_path):
     grok = str(require_harness("grok"))
     window = 100_000
     whole = int(window * share)
-    anthropic_usage = {
-        "prompt_tokens": 500,
-        "completion_tokens": 10,
-        "total_tokens": 510,
-        "cache_read_tokens": whole - 500,
-        "cache_write_tokens": 0,
-    }
+    anthropic_usage = normalized_usage(
+        {
+            "input_tokens": 500,
+            "cache_read_input_tokens": whole - 500,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 10,
+        }
+    )
     api = _MockAPI(chat_usage=_forward_usage(anthropic_usage))
     home = tmp_path / "home"
     (home / ".grok").mkdir(parents=True)

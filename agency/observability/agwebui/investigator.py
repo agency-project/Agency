@@ -14,6 +14,7 @@ import re
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
+from .prompt_usage import reported_prompt_tokens
 
 from ...llm.portable_content import tool_result_text
 
@@ -853,7 +854,7 @@ def normalize_native_events(path, entry):
             usage = event.get("response", {}).get("usage") or {}
             attrs.update(
                 {
-                    "input_tokens": usage.get("prompt_tokens"),
+                    "input_tokens": reported_prompt_tokens(usage),
                     "output_tokens": usage.get("completion_tokens"),
                     "llm.response": json.dumps(event.get("response", {}).get("message", {})),
                 }

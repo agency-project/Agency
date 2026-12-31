@@ -645,8 +645,8 @@ class PluginRuntime:
                 self.state.set_metric("context_tokens_estimate", tokens.total)
                 self.state.add_to_metric("input_tokens_total", tokens.total)
                 self.state.add_to_metric("output_tokens_total", completion)
-                self.state.add_to_metric("cache_read_tokens_total", tokens.cache_read)
-                self.state.add_to_metric("cache_write_tokens_total", tokens.cache_write)
+                self.state.add_to_metric("cache_read_tokens_total", tokens.cache_read or 0)
+                self.state.add_to_metric("cache_write_tokens_total", tokens.cache_write or 0)
         self.state.add_to_metric("llm_seconds_total", time.monotonic() - began)
         self.publish(
             TURN_END.name, {"turn_index": index, "call_label": call_label, "outcome": outcome}

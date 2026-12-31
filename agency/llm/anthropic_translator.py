@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 
+from ..native_harness.usage import normalized_usage
 from .message_store import forwardable_headers, with_tool_schema
 from .portable_content import BLOCK_BOOKKEEPING_FIELDS, block_remainder, remainder
 
@@ -261,19 +262,6 @@ def request_from_agency(messages, tools, tool_choice, native, config) -> dict:
     return kwargs
 
 
-def _anthropic_usage_from_raw(raw_usage: "dict | None") -> dict:
-    usage_acc = dict(raw_usage or {})
-    input_tokens = usage_acc.get("input_tokens") or 0
-    output_tokens = usage_acc.get("output_tokens") or 0
-    usage = dict(usage_acc)
-    usage["prompt_tokens"] = input_tokens
-    usage["completion_tokens"] = output_tokens
-    usage["total_tokens"] = input_tokens + output_tokens
-    usage["cache_read_tokens"] = usage_acc.get("cache_read_input_tokens") or 0
-    usage["cache_write_tokens"] = usage_acc.get("cache_creation_input_tokens") or 0
-    return usage
-
-
 def _merge_anthropic_usage(target: dict, update: dict) -> None:
     """Merge streaming usage updates without letting a later zero clobber an earlier real count."""
     for key, value in update.items():
@@ -323,7 +311,7 @@ def native_result_to_agency(raw_result: dict) -> dict:
             )
         elif btype:
             blocks.append({"type": f"anthropic_{btype}", "index": idx, "data": dict(block)})
-    usage = _anthropic_usage_from_raw(raw_result.get("usage"))
+    usage = normalized_usage(raw_result.get("usage"))
     stop_reason = raw_result.get("stop_reason")
     blocks.append(
         {
@@ -507,7 +495,7 @@ def native_stream_to_agency(
     for index in sorted(unknown_blocks):
         yield _buffered_unknown_delta(unknown_blocks[index], index)
 
-    usage = _anthropic_usage_from_raw(usage_acc)
+    usage = normalized_usage(usage_acc)
     yield {
         "type": "block_delta",
         "index": metadata_block_index,

@@ -3,17 +3,21 @@
 Stdlib only, so the native harness can use it as well as the host-side harness
 adapters.
 
-The backends fill `prompt_tokens` two ways:
+Agency's convention, for every backend: `prompt_tokens` is the whole prompt,
+and `cache_read_tokens` / `cache_write_tokens` are parts of it -- what the
+provider bills as input. The backends get there from two provider shapes:
 
-* OpenAI and OpenAI Responses (agency/llm/openai.py, openai_responses.py) report
-  the whole prompt; `cached_tokens` and `cache_write_tokens` are parts of it.
-* Anthropic, and Claude or Converse on Bedrock (agency/llm/anthropic.py,
-  bedrock.py), report Anthropic's `input_tokens`: only the part of the prompt
-  that was neither read from nor written to the cache. Cache reads and writes
-  are beside it, as `cache_read_tokens` and `cache_write_tokens`.
+* OpenAI and OpenAI Responses report the whole prompt; `cached_tokens` and
+  `cache_write_tokens` are already parts of it.
+* Anthropic, and Claude or Converse on Bedrock, report `input_tokens` /
+  `inputTokens`: only the part of the prompt that was neither read from nor
+  written to the cache. Cache reads and writes are beside it. With prompt
+  caching most of a long prompt is cache reads, so taking `input_tokens` as the
+  prompt's size undercounts it a hundredfold.
 
-With prompt caching, most of a long Anthropic prompt is cache reads, so taking
-`prompt_tokens` as the prompt's size can undercount it a hundredfold.
+`prompt_tokens()` reads either shape, and also runs recorded before the
+backends normalized (when Anthropic's `prompt_tokens` was its `input_tokens`):
+the provider's own fields, kept whole on the usage dict, decide.
 """
 
 from __future__ import annotations
@@ -21,34 +25,91 @@ from __future__ import annotations
 from typing import NamedTuple
 
 
+def _count(usage: dict, key: "str | tuple[str, ...]") -> "int | None":
+    """The count under `key` (a name, or a path into nested dicts), or None."""
+    value = usage
+    for part in key if isinstance(key, tuple) else (key,):
+        value = value.get(part) if isinstance(value, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _first(usage: dict, keys) -> "int | None":
+    return next((n for n in (_count(usage, key) for key in keys) if n is not None), None)
+
+
+# Names where the cache counts are PARTS of the prompt count: Agency's own
+# fields first, then OpenAI-compatible ones, flat or nested in a details object.
+# Provider-native names where the cache counts sit BESIDE the input count:
+# Anthropic, then Bedrock Converse.
+# With no cache count beside it, a provider's input count is the whole prompt.
+_BESIDE_INPUT = (
+    ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"),
+    ("inputTokens", "cacheReadInputTokens", "cacheWriteInputTokens"),
+)
+_PROMPT = ("prompt_tokens", "input_tokens", "inputTokens")
+_CACHE_READ = (
+    "cache_read_tokens",
+    "cached_tokens",
+    ("prompt_tokens_details", "cached_tokens"),
+    ("input_tokens_details", "cached_tokens"),
+)
+_CACHE_WRITE = (
+    "cache_write_tokens",
+    ("prompt_tokens_details", "cache_write_tokens"),
+    ("prompt_tokens_details", "created_cache_tokens"),
+    ("input_tokens_details", "cache_write_tokens"),
+)
+_OUTPUT = ("completion_tokens", "output_tokens", "outputTokens")
+
+
 class PromptTokens(NamedTuple):
     total: int
     """The whole prompt, cached or not."""
-    cache_read: int
-    cache_write: int
+    cache_read: "int | None"
+    cache_write: "int | None"
 
     @property
-    def uncached(self) -> int:
-        return max(0, self.total - self.cache_read - self.cache_write)
+    def uncached(self) -> "int | None":
+        if self.cache_read is None and self.cache_write is None:
+            return None
+        return max(0, self.total - (self.cache_read or 0) - (self.cache_write or 0))
 
-
-def _int(value) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    @classmethod
+    def from_usage(cls, usage) -> "PromptTokens | None":
+        """The one place that reads a provider's usage. None when it has no prompt count."""
+        if not isinstance(usage, dict):
+            return None
+        for input_key, read_key, write_key in _BESIDE_INPUT:
+            if input_key in usage and (read_key in usage or write_key in usage):
+                read, write = _count(usage, read_key), _count(usage, write_key)
+                total = (_count(usage, input_key) or 0) + (read or 0) + (write or 0)
+                return cls(total, read, write)
+        total = _first(usage, _PROMPT)
+        if total is None:
+            return None
+        return cls(total, _first(usage, _CACHE_READ), _first(usage, _CACHE_WRITE))
 
 
 def prompt_tokens(usage: "dict | None") -> PromptTokens:
     """The whole prompt and its cached parts, whichever way the backend counted."""
-    usage = usage or {}
-    reported = _int(usage.get("prompt_tokens", usage.get("input_tokens")))
-    if "cache_read_tokens" in usage or "cache_read_input_tokens" in usage:
-        # Anthropic/Bedrock: the cache counts are beside prompt_tokens.
-        read = _int(usage.get("cache_read_tokens", usage.get("cache_read_input_tokens")))
-        write = _int(usage.get("cache_write_tokens", usage.get("cache_creation_input_tokens")))
-        return PromptTokens(reported + read + write, read, write)
-    # OpenAI: the cache counts are parts of prompt_tokens.
-    read = _int(usage.get("cached_tokens"))
-    write = _int(usage.get("cache_write_tokens"))
-    return PromptTokens(max(reported, read + write), read, write)
+    return PromptTokens.from_usage(usage) or PromptTokens(0, None, None)
 
 
-__all__ = ["PromptTokens", "prompt_tokens"]
+def normalized_usage(raw_usage: "dict | None") -> dict:
+    """A backend's usage in Agency's convention: the whole prompt in
+    `prompt_tokens`, its cached parts in `cache_read_tokens` and
+    `cache_write_tokens` (None when the provider reported no count, so an
+    unreported count is not mistaken for a cache miss), and `total_tokens`
+    = prompt + output. Every provider field stays as the provider sent it."""
+    usage = dict(raw_usage or {})
+    prompt = prompt_tokens(usage)
+    output = _first(usage, _OUTPUT) or 0
+    usage["prompt_tokens"] = prompt.total
+    usage["completion_tokens"] = output
+    usage["total_tokens"] = prompt.total + output
+    usage["cache_read_tokens"] = prompt.cache_read
+    usage["cache_write_tokens"] = prompt.cache_write
+    return usage
+
+
+__all__ = ["PromptTokens", "normalized_usage", "prompt_tokens"]
