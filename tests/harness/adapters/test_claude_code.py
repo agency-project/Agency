@@ -7,9 +7,11 @@ import shlex
 import sys
 from unittest.mock import MagicMock
 
+import pytest
 
 from agency.configs.agconfig import agconfig, harnessadapterconfig
 from agency.harness.adapters.claude_code import ClaudeCodeAdapter
+from agency.harness.agharness import ATTEMPT_ROOT_ENV
 from agency.harness.adapters.base import AdapterRuntime
 
 STAND_IN = "/stand-in/harness-cli"  # adapters only build argv; nothing runs it
@@ -52,6 +54,20 @@ def test_native_launch_uses_attempt_credential_and_lifecycle_hooks(tmp_path, mon
     }
     assert not (config_home / "agency_lifecycle.py").exists()
     assert (config_home / "agency-submission.json").exists()
+
+
+@pytest.mark.parametrize("root", [None, "/work/agency"])
+def test_native_launch_keeps_claude_files_under_the_attempt_root(tmp_path, monkeypatch, root):
+    if root is None:
+        monkeypatch.delenv(ATTEMPT_ROOT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(ATTEMPT_ROOT_ENV, root)
+    config = agconfig(harnessadapterconfig(binary_path=STAND_IN))
+    runtime = AdapterRuntime(
+        config, "test-model", "agent", "http://daemon", "attempt-key", MagicMock()
+    )
+    _, env = ClaudeCodeAdapter(config).prepare_pty(runtime, tmp_path)
+    assert env.get("CLAUDE_CODE_TMPDIR") == root
 
 
 def test_native_launch_disallows_subagents_by_default(tmp_path, monkeypatch):

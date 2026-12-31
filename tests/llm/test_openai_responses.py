@@ -126,7 +126,7 @@ def test_request_defaults_are_stateless_with_encrypted_reasoning():
     kwargs = _backend()._format_context_agency_to_backend({"messages": [_text_msg("user", "hi")]})
     assert kwargs == {
         "model": "gpt-6-astra",
-        "input": [{"role": "user", "content": "hi"}],
+        "input": [{"type": "message", "role": "user", "content": "hi"}],
         "max_output_tokens": 32000,
         "store": False,
         "include": ["reasoning.encrypted_content"],
@@ -161,10 +161,10 @@ def test_system_and_developer_messages_stay_in_place():
     ]
     kwargs = _backend()._format_context_agency_to_backend({"messages": messages})
     assert kwargs["input"] == [
-        {"role": "system", "content": "be terse"},
-        {"role": "developer", "content": "answer plainly"},
-        {"role": "user", "content": "hi"},
-        {"role": "system", "content": "late operator note"},
+        {"type": "message", "role": "system", "content": "be terse"},
+        {"type": "message", "role": "developer", "content": "answer plainly"},
+        {"type": "message", "role": "user", "content": "hi"},
+        {"type": "message", "role": "system", "content": "late operator note"},
     ]
     assert "instructions" not in kwargs
 
@@ -193,11 +193,11 @@ def test_tool_loop_history_translates_to_responses_items():
     ]
     kwargs = _backend()._format_context_agency_to_backend({"messages": messages})
     assert kwargs["input"] == [
-        {"role": "user", "content": "call the tool"},
+        {"type": "message", "role": "user", "content": "call the tool"},
         # No "id", even though the block carries one: a mismatched id is a
         # 400 under store=False, and omitting it is accepted.
         {"type": "reasoning", "summary": [], "encrypted_content": "enc-1"},
-        {"role": "assistant", "content": "checking"},
+        {"type": "message", "role": "assistant", "content": "checking"},
         {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{}"},
         {"type": "function_call_output", "call_id": "call_1", "output": "42"},
     ]
@@ -270,7 +270,7 @@ def test_thinking_without_encrypted_content_and_foreign_blocks_follow_policy():
     assert kwargs["input"] == [
         {"id": "x", "type": "server_tool_use"},
         {"type": "refusal", "data": "no"},
-        {"role": "assistant", "content": "done"},
+        {"type": "message", "role": "assistant", "content": "done"},
     ]
 
 
@@ -648,7 +648,7 @@ def test_streamed_turn_accumulates_on_host_and_replays_as_next_request():
         {"messages": [_text_msg("user", "weather?"), assistant, tool_result]}
     )
     assert next_request["input"] == [
-        {"role": "user", "content": "weather?"},
+        {"type": "message", "role": "user", "content": "weather?"},
         {
             "type": "reasoning",
             "summary": [{"type": "summary_text", "text": "a\n\nb"}],
@@ -710,11 +710,11 @@ def test_anthropic_signature_never_becomes_openai_encrypted_content():
     assert reasoning_items == [{"type": "reasoning", "summary": [], "encrypted_content": "enc-2"}]
     # Everything that isn't opaque reasoning state survives the switch.
     assert kwargs["input"][1:] == [
-        {"role": "assistant", "content": "claude text"},
+        {"type": "message", "role": "assistant", "content": "claude text"},
         {"type": "function_call", "call_id": "toolu_1", "name": "f", "arguments": "{}"},
         {"type": "function_call_output", "call_id": "toolu_1", "output": "A"},
         {"type": "reasoning", "summary": [], "encrypted_content": "enc-2"},
-        {"role": "assistant", "content": "gpt text"},
+        {"type": "message", "role": "assistant", "content": "gpt text"},
         {"type": "function_call", "call_id": "call_2", "name": "f", "arguments": "{}"},
         {"type": "function_call_output", "call_id": "call_2", "output": "B"},
     ]
@@ -969,7 +969,7 @@ def test_dropping_another_providers_reasoning_state_is_said_out_loud(capsys):
         }
     ]
     items = _backend()._format_context_agency_to_backend({"messages": history})["input"]
-    assert items == [{"role": "assistant", "content": "ok"}]
+    assert items == [{"type": "message", "role": "assistant", "content": "ok"}]
     assert "cannot be replayed on /v1/responses" in capsys.readouterr().out
 
 

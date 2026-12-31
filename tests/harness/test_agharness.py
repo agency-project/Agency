@@ -42,6 +42,17 @@ def test_materialize_config_home_creates_isolated_directory():
     assert not d2.exists()
 
 
+def test_attempt_directory_follows_the_root_the_host_launcher_sets(monkeypatch):
+    sandbox = MagicMock()
+    monkeypatch.delenv(agharness.ATTEMPT_ROOT_ENV, raising=False)
+    path = agharness.materialize_config_home_in_container("eng", sandbox, "tok")
+    assert path == "/tmp/agharness-eng-tok"
+    monkeypatch.setenv(agharness.ATTEMPT_ROOT_ENV, "/work/agency")
+    path = agharness.materialize_config_home_in_container("eng", sandbox, "tok")
+    assert path == "/work/agency/agharness-eng-tok"
+    sandbox.exec.assert_called_with(f"mkdir -p {path}", workdir="/")
+
+
 def test_cleanup_config_home_is_idempotent(tmp_path):
     d = tmp_path / "nonexistent"
     agharness.cleanup_config_home(d)  # must not raise

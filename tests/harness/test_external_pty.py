@@ -1343,6 +1343,13 @@ def test_codex_config_sets_native_reasoning_and_subagent_preferences(runtime, tm
     config = tomllib.loads((tmp_path / "config.toml").read_text())
     assert config["model_reasoning_effort"] == "medium"
     assert config["features"]["multi_agent"] is False
+    assert "web_search" not in config
+
+    runtime.agconfig.harness_adapter.codex_web_search = "disabled"
+    adapter = CodexAdapter(runtime.agconfig)
+    adapter._write_codex_config(tmp_path, "http://localhost:1", "gpt-6.1-sol")
+    config = tomllib.loads((tmp_path / "config.toml").read_text())
+    assert config["web_search"] == "disabled"
 
 
 def test_codex_waits_for_model_settings_before_accepting_composer():

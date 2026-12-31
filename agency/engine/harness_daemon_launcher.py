@@ -383,13 +383,15 @@ def _launch_host_daemon(
     import os
     import sys
 
-    from ..utils.agutil import agency_package_dir
+    from ..harness.agharness import ATTEMPT_ROOT_ENV
+    from ..utils.agutil import agency_package_dir, agency_tmp_dir
 
     # Let the kernel pick an ephemeral port unless the config supplies its own
     # candidate ports (forwarded via --config-json).
     port_argument = "" if harness_api_ports else " --harness-api-port 0"
     command = (
         f"exec env AGENCY_DAEMON_LOG={shlex.quote(log_path)} "
+        f"{ATTEMPT_ROOT_ENV}={shlex.quote(str(agency_tmp_dir()))} "
         f"PYTHONPATH={shlex.quote(str(agency_package_dir()))} "
         # runpy warns before the daemon can move its output to the log, and
         # that stderr is the terminal a CLI is about to use in CLI mode.

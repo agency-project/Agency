@@ -93,7 +93,8 @@ def test_native_adapter_injects_config_env_vars_into_react_loop_envp(monkeypatch
     assert envp["ANALYSIS_URL"] == "http://127.0.0.1:8200"
     # The framework's own entries are still there.
     assert envp["PATH"]
-    assert envp["PYTHONPATH"].endswith("/agency")
+    # The running package, wherever it is: the host backend has no /opt/agency_pkg.
+    assert envp["PYTHONPATH"] == str(agutil.agency_package_dir() / "agency")
 
 
 def test_native_adapter_rejects_a_config_env_var_the_system_owns(monkeypatch, tmp_path):

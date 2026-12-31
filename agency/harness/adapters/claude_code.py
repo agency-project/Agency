@@ -1066,6 +1066,9 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 "CLAUDE_CODE_USE_BEDROCK": "0",
                 "CLAUDE_CONFIG_DIR": str(config_home),
             }
+            if agharness.ATTEMPT_ROOT_ENV in os.environ:
+                # Claude ignores TMPDIR for its own files, which go to /tmp.
+                envp["CLAUDE_CODE_TMPDIR"] = os.environ[agharness.ATTEMPT_ROOT_ENV]
             if "HOME" in os.environ:
                 envp["HOME"] = os.environ["HOME"]
 
