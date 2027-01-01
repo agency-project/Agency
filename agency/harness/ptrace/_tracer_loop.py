@@ -41,6 +41,7 @@ from typing import Callable
 
 from ...observability.profiler import agprof
 from . import _ctypes_defs as pt
+from ..terminal import terminal_screen as _make_terminal_screen
 from . import _seccomp_filter
 from ..terminal import InheritedTerminal
 from ._exec_environment import apply_environment_overrides
@@ -92,37 +93,6 @@ class StopDecision:
 _EPERM = 1
 # Empty polls after an event before the loop sleeps: a trapped clock read re-traps within microseconds.
 _BUSY_POLLS_AFTER_EVENT = 1000
-_TIME_TRAP_SYSCALLS = frozenset(
-    pt.SYSCALL_NUMBERS[name]
-    for name in (
-        "clock_gettime",
-        "gettimeofday",
-        "time",
-        "clock_nanosleep",
-        "futex",
-        "timerfd_settime",
-    )
-)
-
-
-def _terminal_screen(columns: int, lines: int):
-    """A pyte screen that tolerates private-mode status queries.
-
-    pyte 0.8.2 dispatches `CSI ? <n> n` into `report_device_status(n,
-    private=True)`, which its own Screen does not accept -- feeding one raises
-    and would kill the reader thread mid-attempt. Kimi Code emits `CSI ? 996 n`
-    (color-scheme query) at startup. Answering queries is this module's job
-    anyway, not the screen's, so the private form is simply not modelled.
-    """
-    import pyte
-
-    class _Screen(pyte.Screen):
-        def report_device_status(self, mode, private=False):
-            if private:
-                return
-            super().report_device_status(mode)
-
-    return _Screen(columns, lines)
 
 
 def _ptrace_ignoring_esrch(request: int, pid: int, addr: int = 0, data: int = 0) -> bool:
@@ -197,7 +167,7 @@ def _kernel_executable_path(pid: int) -> "str | None":
 
 
 def _resolve_syscall_args(
-    pid: int, regs: "pt.UserRegsStruct", syscall_nr: int
+    pid: int, regs: "pt.Registers", syscall_nr: int
 ) -> "tuple[list[str] | None, dict[str, str] | None, str | None, str | None, int | None]":
     """Resolve the fields agsyscallevent cares about (argv/envp/path/
     address/port) for whichever syscall was intercepted. Returns all-None
@@ -207,37 +177,41 @@ def _resolve_syscall_args(
     that syscall's specific argument registers."""
     if syscall_nr == pt.SYSCALL_NUMBERS["execve"]:
         # int execve(const char *pathname, char *const argv[], char *const envp[])
-        path_ptr, argv_ptr, envp_ptr = regs.rdi, regs.rsi, regs.rdx
+        path_ptr, argv_ptr, envp_ptr = pt.arg(regs, 0), pt.arg(regs, 1), pt.arg(regs, 2)
         path = pt.read_cstring(pid, path_ptr)
         output = pt.resolve_argv(pid, argv_ptr), pt.resolve_envp(pid, envp_ptr), path, None, None
     elif syscall_nr == pt.SYSCALL_NUMBERS["execveat"]:
         # int execveat(int dirfd, const char *pathname, char *const argv[],
         #              char *const envp[], int flags) -- args shift by one
         # register relative to execve() because of the leading dirfd.
-        path_ptr, argv_ptr, envp_ptr = regs.rsi, regs.rdx, regs.r10
+        path_ptr, argv_ptr, envp_ptr = pt.arg(regs, 1), pt.arg(regs, 2), pt.arg(regs, 3)
         path = pt.read_cstring(pid, path_ptr)
         output = pt.resolve_argv(pid, argv_ptr), pt.resolve_envp(pid, envp_ptr), path, None, None
-    elif syscall_nr == pt.SYSCALL_NUMBERS["open"]:
+    elif syscall_nr == pt.SYSCALL_NUMBERS.get("open"):
         # int open(const char *pathname, int flags, mode_t mode)
-        output = None, None, pt.read_cstring(pid, regs.rdi), None, None
+        output = None, None, pt.read_cstring(pid, pt.arg(regs, 0)), None, None
     elif syscall_nr == pt.SYSCALL_NUMBERS["openat"]:
         # int openat(int dirfd, const char *pathname, int flags, mode_t mode)
         # -- resolved as the raw pathname only; a relative path's real target
         # depends on dirfd, which this module does not resolve (that would
         # require reading the tracee's /proc/<pid>/fd/<dirfd> symlink) --
         # policies matching on relative paths should be aware of this.
-        output = None, None, pt.read_cstring(pid, regs.rsi), None, None
+        output = None, None, pt.read_cstring(pid, pt.arg(regs, 1)), None, None
     elif syscall_nr in (pt.SYSCALL_NUMBERS["connect"], pt.SYSCALL_NUMBERS["bind"]):
         # int connect/bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen)
-        address, port = pt.read_sockaddr(pid, regs.rsi, regs.rdx)
-        path = pt.read_unix_socket_path(pid, regs.rsi, regs.rdx) if address is None else None
+        address, port = pt.read_sockaddr(pid, pt.arg(regs, 1), pt.arg(regs, 2))
+        path = (
+            pt.read_unix_socket_path(pid, pt.arg(regs, 1), pt.arg(regs, 2))
+            if address is None
+            else None
+        )
         output = None, None, path, address, port
     elif syscall_nr == pt.SYSCALL_NUMBERS["sendto"]:
         # ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
         #                const struct sockaddr *dest_addr, socklen_t addrlen)
         # -- buf/len (rsi/rdx) are deliberately never read: only the
         # destination address is policy-relevant here, never the payload.
-        address, port = pt.read_sockaddr(pid, regs.r8, regs.r9)
+        address, port = pt.read_sockaddr(pid, pt.arg(regs, 4), pt.arg(regs, 5))
         output = None, None, None, address, port
     else:
         output = None, None, None, None, None
@@ -261,8 +235,11 @@ class TracerLoop:
         gpu_exit_hook: "Callable[[int], None] | None" = None,
         time_control_event_hook: "Callable[[dict], None] | None" = None,
         cpu_pinning: bool = False,
+        protect_daemon: bool = False,
     ) -> None:
+        self._protect_daemon = protect_daemon
         self._syscalls = tuple(syscalls)
+        self._syscall_names = _seccomp_filter.resolve_trace_syscalls(self._syscalls)
         self._syscall_hook = syscall_hook
         self._poll_interval_s = poll_interval_s
         # Called (stop, call_id, return_value) after an admitted syscall's
@@ -277,6 +254,11 @@ class TracerLoop:
             TimeController(time_realtime, report=self._report_time_control)
             if time_control
             else None
+        )
+        self._time_traps = (
+            {pt.SYSCALL_NUMBERS[name] for name in _seccomp_filter.clock_syscalls(time_realtime)}
+            if time_control
+            else set()
         )
         # Tasks are kept on the CPUs the shared cap allows (cpu_affinity.py).
         self._cpu_pinning = cpu_pinning
@@ -295,7 +277,7 @@ class TracerLoop:
         # An exec that needs GPUs waits parked while a worker thread asks the host, with the tree frozen.
         self._gpu_wait_hook = gpu_wait_hook
         self._gpu_exit_hook = gpu_exit_hook
-        self._gpu_waiting: "dict[int, tuple[SeccompStop, pt.UserRegsStruct, StopDecision]]" = {}
+        self._gpu_waiting: "dict[int, tuple[SeccompStop, pt.Registers, StopDecision]]" = {}
         self._gpu_grants: "list[tuple[int, list[str] | None]]" = []
         # Device nodes hidden from each task's mount namespace (inherited by what it spawns).
         self._hidden_devices_of_task: "dict[int, frozenset[str]]" = {}
@@ -465,13 +447,17 @@ class TracerLoop:
         except (OSError, MemoryCapError) as exc:
             self._log_mem_cap_failure(pid, exc)
 
-    def _keep_affinity_request_inside_cap(self, pid: int, regs: "pt.UserRegsStruct") -> None:
+    def _keep_affinity_request_inside_cap(self, pid: int, regs: "pt.Registers") -> None:
         """Rewrite a task's own sched_setaffinity mask, in its memory, to the allowed CPUs.
 
         A request naming none of them gets the allowed set itself; requests for tasks
         outside this tree are left alone."""
         allowed = self._cpu_cap.allowed()
-        target, length, mask_address = ctypes.c_int(regs.rdi).value, regs.rsi, regs.rdx
+        target, length, mask_address = (
+            ctypes.c_int(pt.arg(regs, 0)).value,
+            pt.arg(regs, 1),
+            pt.arg(regs, 2),
+        )
         with self._lock:
             ours = target == 0 or target in self._known_pids
         if allowed is None or not ours or mask_address == 0 or not 0 < length <= 1024:
@@ -573,7 +559,7 @@ class TracerLoop:
             # LISTEN preserves kernel SIGCONT behavior for native job control.
             self._seize_mode = True
         if pty_size is not None:
-            self._terminal_screen = _terminal_screen(*pty_size)
+            self._terminal_screen = _make_terminal_screen(*pty_size)
             import pyte
 
             self._terminal_stream = pyte.ByteStream(self._terminal_screen)
@@ -943,6 +929,8 @@ class TracerLoop:
     def _exec_traced(self, argv, envp, cwd) -> None:
         if cwd:
             os.chdir(cwd)
+        if self._protect_daemon:
+            pt.drop_child_ptrace_capability()
         if not self._seize_mode:
             pt.ptrace(pt.PTRACE_TRACEME, 0, 0, 0)
         # Sync with parent: it must set PTRACE_O_TRACESECCOMP before we
@@ -1227,7 +1215,25 @@ class TracerLoop:
                                     self._state_changed.notify_all()
                                     parked = True
                         if not parked:
-                            self._restart(pid, data=forward)
+                            # Time control needs a signal-delivery stop where
+                            # it can inject timer syscalls. Forward an unrelated
+                            # signal and wait for Agency's already pending stop
+                            # instead of parking at a signal we must preserve.
+                            with self._lock:
+                                awaiting_stop = (
+                                    self._time is not None
+                                    and forward not in (0, signal.SIGSTOP)
+                                    and pid in self._pause_stop_pids
+                                )
+                                resume_request = (
+                                    pt.PTRACE_SYSCALL
+                                    if pid in self._pending_syscall_exit
+                                    else pt.PTRACE_CONT
+                                )
+                            if awaiting_stop:
+                                _ptrace_ignoring_esrch(resume_request, pid, 0, forward)
+                            else:
+                                self._restart(pid, data=forward)
 
     def _restart(self, pid, request=None, data=0):
         # Every stop is a safe pause boundary, including syscall and clone
@@ -1349,19 +1355,19 @@ class TracerLoop:
             if exc.errno != errno.ESRCH:
                 raise
             return  # the task died; waitpid reports its exit
-        nr = regs.orig_rax
+        nr = pt.syscall_number(regs)
         if self._cpu_pinning and nr == pt.SYSCALL_NUMBERS["sched_setaffinity"]:
             self._keep_affinity_request_inside_cap(pid, regs)
             self._restart(pid)
             return
-        if self._time is not None and nr in _TIME_TRAP_SYSCALLS:
+        if self._time is not None and nr in self._time_traps:
             try:
                 self._time.on_trap(pid, regs)
             except OSError:
                 pass  # a bad user pointer: the kernel will fail the call itself
             self._restart(pid)
             return
-        name = pt.SYSCALL_NAMES_BY_NUMBER.get(nr, f"nr:{nr}")
+        name = self._syscall_names.get(nr, f"nr:{nr}")
         try:
             argv, envp, path, address, port = _resolve_syscall_args(pid, regs, nr)
         except (OSError, ValueError, struct.error):
@@ -1385,17 +1391,17 @@ class TracerLoop:
             port=port,
         )
         if name in ("connect", "getsockopt"):
-            stop.socket_fd = ctypes.c_int(regs.rdi).value
+            stop.socket_fd = ctypes.c_int(pt.arg(regs, 0)).value
         if name == "getsockopt":
             stop.socket_option = (
-                ctypes.c_int(regs.rsi).value,
-                ctypes.c_int(regs.rdx).value,
-                regs.r10,
+                ctypes.c_int(pt.arg(regs, 1)).value,
+                ctypes.c_int(pt.arg(regs, 2)).value,
+                pt.arg(regs, 3),
             )
         if self._file_access and name in ("read", "pread64", "readv"):
             from .file_access import fd_metadata
 
-            stop.file_access = fd_metadata(pid, regs.rdi)
+            stop.file_access = fd_metadata(pid, pt.arg(regs, 0))
         decision = self._syscall_hook(stop)
         if decision.gpu_state == "granted":
             self._gpu_holders.add(pid)
@@ -1421,21 +1427,12 @@ class TracerLoop:
         self._finish_seccomp_stop(pid, stop, regs, decision)
 
     def _finish_seccomp_stop(
-        self, pid: int, stop: SeccompStop, regs: "pt.UserRegsStruct", decision: StopDecision
+        self, pid: int, stop: SeccompStop, regs: "pt.Registers", decision: StopDecision
     ) -> None:
         nr = stop.syscall_nr
         is_exec = nr in (pt.SYSCALL_NUMBERS["execve"], pt.SYSCALL_NUMBERS["execveat"])
         if decision.kind == "deny":
-            # Skip the syscall (orig_rax=-1) and make it appear to have
-            # returned -EPERM, in two separate GETREGS/SETREGS round-trips
-            # -- validated this way during development; combining both
-            # register writes into a single SETREGS call is unverified and
-            # deliberately not attempted here.
-            regs.orig_rax = ctypes.c_ulonglong(-1).value
-            pt.set_regs(pid, regs)
-            regs2 = pt.get_regs(pid)
-            regs2.rax = ctypes.c_ulonglong((-_EPERM) & 0xFFFFFFFFFFFFFFFF).value
-            pt.set_regs(pid, regs2)
+            pt.finish_syscall(pid, regs, -_EPERM)
         if is_exec:
             # The syscall entry is only a candidate: exec can still fail
             # (ENOENT, EACCES, malformed image, ...). Commit it only if the
@@ -1549,7 +1546,7 @@ class TracerLoop:
                 self._pending_hidden_devices.pop(pid, None)
         try:
             regs = pt.get_regs(pid)
-            return_value = ctypes.c_longlong(regs.rax).value
+            return_value = pt.syscall_result(regs)
             if return_value == 0 and stop.socket_option is not None:
                 # Read before the restart: the program may overwrite the value at once.
                 try:

@@ -474,9 +474,13 @@ def test_the_syscalls_plugins_name_join_the_ones_the_daemon_holds_at_harness_lau
         bind_attempt_token=lambda token: None, clear_attempt_token=lambda token: True
     )
     engine._sandbox_interaction_client = SimpleNamespace(
+        capabilities=lambda: {
+            "syscall_policy": True,
+            "traced_syscalls": ["execve", "rename", "unlinkat"],
+        },
         run_harness_attempt=lambda request: (
             seen.append(request) or HarnessAttemptResult(ok=True, final_text="done")
-        )
+        ),
     )
     engine._run_attempt(SimpleNamespace(system="system", user="user"), max_turns=1)
     assert seen[0].syscall_hooked_names == ["rename", "unlinkat"]

@@ -56,6 +56,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 _NULL = nullcontext()
 
@@ -355,6 +356,28 @@ def _ensure_environment_cgroup() -> None:
         ) from e
 
 
+_host_workload_roots: dict[str, object] = {}
+
+
+def host_workload_started(label: str, pid: int) -> None:
+    if sys.platform == "darwin":
+        from ...harness.process_info import process_info
+
+        if (info := process_info(pid)) is not None:
+            with _cg_lock:
+                _host_workload_roots[label] = info
+
+
+def host_workload_stopped(label: str) -> None:
+    with _cg_lock:
+        _host_workload_roots.pop(label, None)
+
+
+def _host_roots() -> dict:
+    with _cg_lock:
+        return dict(_host_workload_roots)
+
+
 def container_started(
     label: str, cgroup_dir: str, daemon_cgroup_dir: "str | None" = None, daemon_kind: str = "conmon"
 ) -> None:
@@ -377,10 +400,36 @@ def container_started(
             _daemon_cg[daemon_cgroup_dir] = daemon_kind
 
 
+_guest_metrics: dict[str, Callable[[], dict[str, float]]] = {}
+_guest_profile_labels: set[str] = set()
+
+
+def register_guest_metrics(label: str, sample: Callable[[], dict[str, float]]) -> None:
+    with _cg_lock:
+        _guest_metrics[label] = sample
+
+
+def _sample_guest_workloads(timestamp: int) -> None:
+    with _cg_lock:
+        collectors = tuple(_guest_metrics.items())
+    for label, sample in collectors:
+        try:
+            values = sample()
+            for name in ("cpu_us", "mem_mb", "io_r", "io_w"):
+                if (value := values.get(name)) is not None:
+                    scope = "sandbox" if name == "mem_mb" else "cg"
+                    _samples.append((timestamp, f"{scope}:{label}:{name}", float(value)))
+            if values:
+                _guest_profile_labels.add(label)
+        except Exception:
+            _health["guest_resource_sample_failures"] += 1
+
+
 def container_stopped(label: str) -> None:
     """Drop a stopped or removed container from the sampling registry."""
     with _cg_lock:
         _cg_registry.pop(label, None)
+        _guest_metrics.pop(label, None)
 
 
 def container_registered(label: str) -> bool:
@@ -395,6 +444,8 @@ def _read_schedstat() -> "int | None":
     Field 2 of /proc/self/task/<tid>/schedstat: time spent runnable but not
     executing. The fd is cached per thread (seek+read afterwards, ~µs).
     """
+    if sys.platform != "linux":
+        return None
     try:
         f = getattr(_tls, "schedstat", None)
         if f is None:
@@ -1596,10 +1647,16 @@ class _Sampler(threading.Thread):
 
     def __init__(self, hz: float, sample_gpu: bool) -> None:
         super().__init__(daemon=True, name="agprof-sampler")
-        self._process_cgroup = _process_cgroup_dir()
         self._interval = 1.0 / hz
         self._stop_ev = threading.Event()
         self._nvml = None
+        self._darwin_metrics = None
+        if sys.platform == "darwin":
+            from .darwin_metrics import DarwinMetrics
+
+            self._darwin_metrics = DarwinMetrics(_process_info, _host_roots)
+            return
+        self._process_cgroup = _process_cgroup_dir()
         self._handles: list = []
         if sample_gpu:
             try:
@@ -2021,13 +2078,22 @@ class _Sampler(threading.Thread):
         t = time.perf_counter_ns()
         sample_start = len(_samples)
         sampled_at = time.time()
-        self._tick_workload_cgroup(t)
-        self._tick_processes(t)
-        if self._nvml is not None:
-            for i, h in enumerate(self._handles):
-                self._gpu_collector.tick(t, i, h, sampled_at)
-        self._tick_cgroups(t)
-        self._tick_host(t)
+        if getattr(self, "_darwin_metrics", None) is not None:
+            try:
+                self._darwin_metrics.sample(
+                    t, lambda name, value: _samples.append((t, name, value))
+                )
+            except (OSError, RuntimeError, ValueError):
+                _health["darwin_collection_failures"] += 1
+        else:
+            self._tick_workload_cgroup(t)
+            self._tick_processes(t)
+            if self._nvml is not None:
+                for i, h in enumerate(self._handles):
+                    self._gpu_collector.tick(t, i, h, sampled_at)
+            self._tick_cgroups(t)
+            self._tick_host(t)
+        _sample_guest_workloads(t)
         # Reuse the sampled values and buffered logger; no second sampler or poller.
         logger = _profile_data_logger
         if logger is not None:
@@ -2112,7 +2178,8 @@ def start(
     with sys.monitoring and filtered before trace emission.
     ``all_threads`` and ``worker_name`` remain accepted for API compatibility.
     """
-    _require_linux()
+    if sys.platform != "darwin":
+        _require_linux()
     global _session, _profiler, _out_dir, _last_summary, _last_run_summary
     global _sampler
     global _session_started_ns, _session_sample_hz, _session_sample_gpu
@@ -2186,6 +2253,7 @@ def start(
         _last_profile_records = []
         _health.clear()
         _engine_coverage.clear()
+        _guest_profile_labels.clear()
         _interrupted_spans.clear()
         with _open_spans_lock:
             _open_spans.clear()
@@ -3136,6 +3204,10 @@ def _build_run_summary(
         for kind in ("io_read", "io_write", "net_receive", "net_transmit"):
             metric = resource_by_name.get(prefix + f"{kind}_mb_s")
             row[f"{kind}_mb"] = metric.get("total") if metric else None
+        if label in _guest_profile_labels:
+            row["source"] = "linux_guest_cgroup"
+        elif sys.platform == "darwin":
+            row["source"] = "libproc_observed_processes"
         sandbox_metrics.append(row)
 
     tick_times = sorted({timestamp for timestamp, _series, _value in samples})
@@ -3161,6 +3233,20 @@ def _build_run_summary(
             "resources": {
                 "state": "sampled" if samples else "unavailable",
                 "reason": "Gauges and PID membership are sampled; brief peaks and short-lived processes may be missed.",
+                **(
+                    {
+                        "source": "libproc",
+                        "scope": "observed process trees; RSS sums may count shared memory twice",
+                        "unavailable": {
+                            "gpu": "No NVIDIA process telemetry on macOS",
+                            "pressure": "Linux PSI counters require a Linux workload",
+                            "thread_runqueue": "No thread run-queue counters collected on macOS",
+                            "network": "No process-tree network counters collected on macOS",
+                        },
+                    }
+                    if sys.platform == "darwin"
+                    else {}
+                ),
                 "gpu_process_power": "estimated",
                 "cpu_attribution": "thread intervals, inclusive of concurrent work; remote CPU unavailable",
             },
@@ -3700,8 +3786,9 @@ def _initialize_environment_profiling() -> None:
     if not _env_enabled() or profile_scope() != "process":
         return
     try:
-        _require_linux()
-        _ensure_environment_cgroup()
+        if sys.platform != "darwin":
+            _require_linux()
+            _ensure_environment_cgroup()
     except RuntimeError as exc:
         _agprof_print(
             "[agprof] WARNING: environment profiling unavailable, continuing "

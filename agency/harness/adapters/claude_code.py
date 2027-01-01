@@ -136,8 +136,8 @@ def _session_slug(cwd: str) -> str:
     return _SESSION_SLUG_RE.sub("-", str(cwd))
 
 
-def _session_path(config_home: str, session_id: str) -> str:
-    return f"{config_home}/projects/{_session_slug(config_home)}/{session_id}.jsonl"
+def _session_path(config_home: str, session_id: str, *, cwd: str | None = None) -> str:
+    return f"{config_home}/projects/{_session_slug(cwd or config_home)}/{session_id}.jsonl"
 
 
 def _write_session_blob(path: str, data: bytes) -> None:
@@ -570,7 +570,7 @@ class ClaudeDriver(PtyDriver):
     def _configure(self, adapter, runtime, max_turns):
         # Claude's transcript path is derived from the launch cwd, so the
         # isolated config root has to be the working directory too.
-        self.cwd = str(self.root)
+        self.cwd = runtime.workspace if runtime.host_execution else str(self.root)
         self.argv, self.env = adapter.prepare_pty(
             runtime,
             self.root,
@@ -600,7 +600,7 @@ class ClaudeDriver(PtyDriver):
     def _transcript(self):
         if self.session_id is None:
             return b""
-        path = Path(_session_path(str(self.root), self.session_id))
+        path = Path(_session_path(str(self.root), self.session_id, cwd=self.cwd))
         return path.read_bytes() if path.exists() else b""
 
     @staticmethod
@@ -982,10 +982,11 @@ class ClaudeCodeAdapter(HarnessAdapter):
         from .. import agharness
 
         resolved = self.binary()
+        cwd = runtime.workspace if runtime.host_execution else str(config_home)
         try:
             if resume_session_id and prior_session_blob is not None:
                 _write_session_blob(
-                    _session_path(str(config_home), resume_session_id),
+                    _session_path(str(config_home), resume_session_id, cwd=cwd),
                     prior_session_blob,
                 )
 
@@ -1014,7 +1015,12 @@ class ClaudeCodeAdapter(HarnessAdapter):
                     # from .claude.json's bypassPermissionsModeAccepted (below, still
                     # honored by older releases); without it the first-run dialog
                     # blocks startup.
-                    "skipDangerousModePermissionPrompt": True,
+                    "skipDangerousModePermissionPrompt": not runtime.host_execution,
+                    **(
+                        {"permissions": {"allow": ["Read", "Glob", "Grep"]}}
+                        if runtime.host_execution
+                        else {}
+                    ),
                     "hooks": {
                         "PreToolUse": [hook_command],
                         "PostToolUse": [hook_command],
@@ -1043,12 +1049,16 @@ class ClaudeCodeAdapter(HarnessAdapter):
             )
 
             envp = {
-                "PATH": HARNESS_PATH,
+                "PATH": runtime.executable_path(HARNESS_PATH),
                 "TERM": "xterm-256color",
                 # The daemon runs inside Agency's sandbox, including when its
                 # container user is root. Claude requires this marker to allow
                 # bypass mode there; Agency's hooks and ptrace still apply.
-                "IS_SANDBOX": "1",
+                **(
+                    {"AGPOLICY_NATIVE_APPROVALS": "1"}
+                    if runtime.host_execution
+                    else {"IS_SANDBOX": "1"}
+                ),
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                 "DISABLE_AUTOUPDATER": "1",
                 "AGENCY_CLAUDE_STATE": str(config_home),
@@ -1077,15 +1087,15 @@ class ClaudeCodeAdapter(HarnessAdapter):
                     {
                         "hasCompletedOnboarding": True,
                         "theme": "dark",
-                        "bypassPermissionsModeAccepted": True,
-                        "projects": {str(config_home): {"hasTrustDialogAccepted": True}},
+                        "bypassPermissionsModeAccepted": not runtime.host_execution,
+                        "projects": {cwd: {"hasTrustDialogAccepted": True}},
                     }
                 )
             )
             argv = [
                 resolved,
                 "--permission-mode",
-                "bypassPermissions",
+                "dontAsk" if runtime.host_execution else "bypassPermissions",
                 "--setting-sources",
                 "",
                 "--settings",

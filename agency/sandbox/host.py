@@ -12,18 +12,13 @@ from __future__ import annotations
 
 import subprocess
 import threading
+from pathlib import Path
 
+from ..observability.profiler import agprof
 from ..configs.agconfig import agconfig as agconfig_cls
 from .base import AgSandboxBackendFields, agsandbox_backend, run_with_unkillable_child_grace
 
 _DETACHED_STOP_TIMEOUT_S = 10.0
-# The sandbox interface defaults to a container path that does not exist on the
-# host; there it means "the caller's current directory".
-_CONTAINER_DEFAULT_WORKDIR = "/workspace"
-
-
-def _host_directory(workdir: str) -> "str | None":
-    return None if workdir == _CONTAINER_DEFAULT_WORKDIR else workdir
 
 
 class _HostBackend(agsandbox_backend):
@@ -71,6 +66,29 @@ class _HostBackend(agsandbox_backend):
         self._detached_lock = threading.Lock()
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
         self._validate_config(self._agconfig)
+        if checkpoint_image is not None:
+            raise NotImplementedError("The host backend cannot restore filesystem snapshots")
+        self.workspace_path = str(Path(self._agconfig.sandbox.host_workspace or ".").resolve())
+        if not Path(self.workspace_path).is_dir():
+            raise NotADirectoryError(self.workspace_path)
+
+    def _validate_config(self, config) -> None:
+        super()._validate_config(config)
+        if (
+            config.resources.effective_idle_cpus(host=True) is not None
+            or config.resources.idle_memory
+        ):
+            raise NotImplementedError("The host backend cannot enforce CPU or memory limits")
+
+    def _host_path(self, path: str) -> Path:
+        return Path(self.workspace_path) / path
+
+    def _workdir(self, workdir: str) -> str:
+        if workdir == "/workspace":
+            return self.workspace_path
+        if workdir.startswith("/workspace/"):
+            return str(self._host_path(workdir.removeprefix("/workspace/")))
+        return str(self._host_path(workdir))
 
     def __getstate__(self) -> dict:
         state = super().__getstate__()
@@ -81,6 +99,8 @@ class _HostBackend(agsandbox_backend):
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
         self._detached_lock = threading.Lock()
+        if not hasattr(self, "workspace_path"):
+            self.workspace_path = str(Path.cwd())
 
     def change_config(self, agconfig: "agconfig_cls | None") -> None:
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
@@ -110,7 +130,7 @@ class _HostBackend(agsandbox_backend):
             completed = run_with_unkillable_child_grace(
                 lambda: subprocess.run(
                     args,
-                    cwd=_host_directory(workdir),
+                    cwd=self._workdir(workdir),
                     input=stdin,
                     stdin=None if stdin is not None else subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
@@ -135,6 +155,20 @@ class _HostBackend(agsandbox_backend):
     ) -> "tuple[str, int]":
         return self._container_exec(cmd, workdir=workdir, timeout=timeout)
 
+    def read_file(self, path: str) -> str:
+        return self._host_path(path).read_text(encoding="utf-8")
+
+    def read_file_bytes(self, path: str) -> bytes:
+        return self._host_path(path).read_bytes()
+
+    def write_file(self, path: str, content: str) -> None:
+        self.write_file_bytes(path, content.encode("utf-8"))
+
+    def write_file_bytes(self, path: str, data: bytes) -> None:
+        destination = self._host_path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+
     def _container_exec_detached(
         self, sh_cmd: str, workdir: str = "/workspace", shell: str = "bash"
     ) -> None:
@@ -143,10 +177,13 @@ class _HostBackend(agsandbox_backend):
         control rather than running as a detached service."""
         process = subprocess.Popen(
             [shell, "-c", f"{self._config_env_export()}{sh_cmd}"],
-            cwd=_host_directory(workdir),
+            cwd=self._workdir(workdir),
         )
         with self._detached_lock:
             self._detached.append(process)
+
+    def detached_pid(self) -> int | None:
+        return self._detached[-1].pid if self._detached else None
 
     def detached_exit_code(self) -> "int | None":
         """Exit status of the most recently started child, None while it runs."""
@@ -154,6 +191,7 @@ class _HostBackend(agsandbox_backend):
             return self._detached[-1].poll() if self._detached else None
 
     def _terminate_detached(self) -> None:
+        agprof.host_workload_stopped(self._agname)
         with self._detached_lock:
             processes, self._detached = self._detached, []
         for process in processes:
@@ -183,10 +221,13 @@ class _HostBackend(agsandbox_backend):
     # Lifecycle: nothing to snapshot, restore or limit.
     # ------------------------------------------------------------------
 
-    def update_limits(self, *, cpus: "float | None" = None, memory: "str | None" = None) -> None:
-        return None
+    def update_limits(self, *, cpus: float | None = None, memory: str | None = None) -> None:
+        if cpus is not None or memory is not None:
+            raise NotImplementedError("The host backend cannot enforce CPU or memory limits")
 
     def commit(self, tag: "str | None" = None) -> bool:
+        if tag is not None:
+            raise NotImplementedError("The host backend cannot snapshot the filesystem")
         return True
 
     def stop(self) -> None:
@@ -197,8 +238,11 @@ class _HostBackend(agsandbox_backend):
         self._terminate_detached()
         self._watched_pids = {}
 
+    def checkpoint(self):
+        raise NotImplementedError("The host backend cannot snapshot the filesystem")
+
     def restore(self, tag: str) -> None:
-        return None
+        raise NotImplementedError("The host backend cannot restore filesystem snapshots")
 
     def destroy(self) -> None:
         if not self._destroyed:

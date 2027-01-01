@@ -13,18 +13,20 @@ harness's own hook system (Claude Code's `PreToolUse`, opencode's
 `tool.execute.before`, ...), which only fires for calls the harness's own
 tool-dispatch code chooses to report.
 
-x86_64 Linux only (see ptrace/_ctypes_defs.py's
-`_arch_guard()`) -- `seccomp`+`PTRACE_EVENT_SECCOMP` has no macOS/BSD
-equivalent.
+Linux x86-64 and arm64 (see ptrace/_ctypes_defs.py). The Linux seccomp
+stop is required for syscall mediation.
 """
 
 from __future__ import annotations
 
-import os
+import ctypes
 import errno
+import importlib.util
 import logging
+import os
 import platform
 import re
+import signal
 import threading
 import time
 from contextlib import suppress
@@ -67,6 +69,16 @@ class _TraceDecision:
     hidden_devices: "list[str] | None" = None
 
 
+def _host_supports_ptrace_prereqs() -> bool:
+    import sys
+
+    return (
+        sys.platform.startswith("linux")
+        and platform.machine().lower() in ("x86_64", "amd64", "arm64", "aarch64")
+        and importlib.util.find_spec("pyseccomp") is not None
+    )
+
+
 def ptrace_available() -> bool:
     """Return True if this host can actually fork a child, PTRACE_TRACEME
     it, and receive its stops -- cached for the process lifetime, mirroring
@@ -74,6 +86,8 @@ def ptrace_available() -> bool:
     sysctl/arch check alone can false-positive (e.g. a stricter LSM policy
     than Yama's ptrace_scope denying it in practice), so the authoritative
     answer is a live smoke test, not just reading a config file."""
+    if not _host_supports_ptrace_prereqs():
+        return False
     global _ptrace_available_cache
     if _ptrace_available_cache is not None:
         return _ptrace_available_cache
@@ -84,42 +98,48 @@ def ptrace_available() -> bool:
 
 
 def _probe_ptrace_available() -> bool:
-    if platform.machine() not in ("x86_64", "AMD64"):
+    if not _host_supports_ptrace_prereqs():
         return False
     try:
         from . import _ctypes_defs as pt
-    except Exception:
-        return False
-    try:
+        from ._seccomp_filter import install_trace_filter
+
         pid = os.fork()
-    except OSError:
+    except (OSError, ImportError, RuntimeError, AttributeError):
         return False
     if pid == 0:
         try:
-            import signal
-
             pt.ptrace(pt.PTRACE_TRACEME, 0, 0, 0)
-            # PTRACE_TRACEME alone does not generate a stop the parent can
-            # observe -- a stop only occurs on the next signal delivery or
-            # exec (see TracerLoop._child_exec's identical use of this to
-            # synchronize with the parent before installing a seccomp
-            # filter). Raise SIGSTOP on ourselves to produce one.
             os.kill(os.getpid(), signal.SIGSTOP)
-        except Exception:
+            install_trace_filter(("getpid",))
+            pt.libc.syscall(ctypes.c_long(pt.SYSCALL_NUMBERS["getpid"]))
+        except BaseException:
             os._exit(1)
         os._exit(0)
+    reaped = False
     try:
         _, status = os.waitpid(pid, 0)
+        if not os.WIFSTOPPED(status):
+            reaped = True
+            return False
+        pt.ptrace(pt.PTRACE_SETOPTIONS, pid, 0, pt.PTRACE_O_TRACESECCOMP)
+        pt.ptrace(pt.PTRACE_CONT, pid, 0, 0)
+        _, status = os.waitpid(pid, 0)
+        if not os.WIFSTOPPED(status) or status >> 16 != pt.PTRACE_EVENT_SECCOMP:
+            reaped = not os.WIFSTOPPED(status)
+            return False
+        pt.get_regs(pid)
+        pt.ptrace(pt.PTRACE_CONT, pid, 0, 0)
+        _, status = os.waitpid(pid, 0)
+        reaped = os.WIFEXITED(status) or os.WIFSIGNALED(status)
+        return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
     except OSError:
         return False
-    if not os.WIFSTOPPED(status):
-        return False
-    try:
-        pt.ptrace(pt.PTRACE_CONT, pid, 0, 0)
-        os.waitpid(pid, 0)
-    except Exception:  # noqa: S110 - availability-probe cleanup is best-effort
-        pass
-    return True
+    finally:
+        if not reaped:
+            with suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
 
 
 @dataclass
@@ -593,9 +613,11 @@ class agProxyPtrace:
         agconfig: "agconfig_cls | None" = None,
         *,
         allow_initial_exec: bool = False,
+        protect_daemon: bool = False,
     ) -> None:
         self._agconfig = agconfig
         self._allow_initial_exec = allow_initial_exec
+        self._protect_daemon = protect_daemon
 
     def change_config(self, agconfig: "agconfig_cls | None") -> None:
         """Replace this instance's agconfig. No child object holds its own
@@ -636,9 +658,14 @@ class agProxyPtrace:
         original_syscalls = tuple(syscalls)
         track_access = self._agconfig is not None and self._agconfig.ptrace.file_access
         if track_access:
+            from ._ctypes_defs import SYSCALL_NUMBERS
             from .file_access import ACCESS_SYSCALLS, access_result
 
-            syscalls = tuple(dict.fromkeys((*syscalls, *ACCESS_SYSCALLS)))
+            syscalls = tuple(
+                dict.fromkeys(
+                    (*syscalls, *(name for name in ACCESS_SYSCALLS if name in SYSCALL_NUMBERS))
+                )
+            )
         connection_outcome_reporter = getattr(policy, "record_connection_outcome", None)
         if connection_outcome_reporter is not None:
             # Observed only: the program's own check of a connection's result.
@@ -750,7 +777,9 @@ class agProxyPtrace:
         loop_args = dict(
             syscalls=syscalls, syscall_hook=syscall_hook, syscall_exit_hook=syscall_exit_hook
         )
-        if self._agconfig is not None and self._agconfig.ptrace.time_control:
+        from ..supervision import time_control_enabled
+
+        if self._agconfig is not None and time_control_enabled(self._agconfig):
             loop_args["time_control"] = True
             loop_args["time_realtime"] = self._agconfig.ptrace.time_realtime
             time_control_reporter = getattr(policy, "record_time_control_event", None)
@@ -765,6 +794,8 @@ class agProxyPtrace:
             loop_args["gpu_exit_hook"] = policy.gpu_holder_exited
         if track_access:
             loop_args["file_access"] = True
+        if self._protect_daemon:
+            loop_args["protect_daemon"] = True
         loop = TracerLoop(**loop_args)
         handle = agProxyPtraceHandle(loop, process_profiler)
         if process_profiler is not None:

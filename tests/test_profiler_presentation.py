@@ -368,6 +368,8 @@ def test_sampler_discovers_registered_sandbox_sibling_and_reads_namespace_identi
 
 def test_native_spans_report_the_process_identity_needed_by_the_host():
     import os
+    import sys
+    import threading
     from types import SimpleNamespace
     from agency.native_harness.profiling import NativeProfiler
 
@@ -382,9 +384,14 @@ def test_native_spans_report_the_process_identity_needed_by_the_host():
     assert len(payloads) == 2
     for payload in payloads:
         identity = payload["attributes"]
-        assert identity["agency.namespace_pid"] == os.getpid()
-        assert identity["agency.process_start_ticks"] > 0
-        assert identity["agency.pid_namespace"] == os.readlink("/proc/self/ns/pid")
+        assert identity["agency.namespace_tid"] == threading.get_native_id()
+        if sys.platform == "linux":
+            assert identity["agency.namespace_pid"] == os.getpid()
+            assert identity["agency.process_start_ticks"] > 0
+            assert identity["agency.pid_namespace"] == os.readlink("/proc/self/ns/pid")
+        else:
+            assert "agency.pid_namespace" not in identity
+            assert "agency.process_start_ticks" not in identity
 
 
 def test_parallel_reporters_in_shared_sandbox_keep_separate_lanes_and_no_inferred_edge():

@@ -26,6 +26,7 @@ from __future__ import annotations
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -146,6 +147,14 @@ _BGPIDS_MARKER = "__BGPIDS__:"
 # ---------------------------------------------------------------------------
 
 
+def uses_host_workspace(config) -> bool:
+    if config is None:
+        return False
+    return config.sandbox.backend == "host" or (
+        config.sandbox.backend == "auto" and config.agent.cli_mode
+    )
+
+
 class agsandbox_backend(AgSandboxBackendFields):
     """One backend instance per agSandbox — owns the actual isolation
     mechanism (a running container, a chroot jail, ...) for that sandbox's
@@ -201,6 +210,8 @@ class agsandbox_backend(AgSandboxBackendFields):
         state.pop("_real_gpu_lock", None)
         state.pop("_limits_lock", None)
         state.pop("_exec_transport", None)
+        if getattr(self, "desktop_transport", False) is True:
+            state.pop("_agency_harness_daemon_handles", None)
         state.pop("exec_recorder", None)
         state["_real_gpu_idle_thread"] = None
         return state
@@ -265,10 +276,24 @@ class agsandbox_backend(AgSandboxBackendFields):
                 agconfig=agconfig,
             )
 
+        if sys.platform == "darwin":
+            if requested == "auto":
+                requested = "docker"
+            elif requested in ("chroot", "podman"):
+                raise RuntimeError(
+                    f"sandbox.backend={requested!r} is unavailable on macOS. "
+                    "Choose Docker Desktop for an isolated run or explicitly select the host backend."
+                )
+
         if requested == "auto":
             runtime = _auto_detect_runtime()
         elif requested in ("docker", "podman"):
             if not (shutil.which(requested) and _runtime_works(requested)):
+                if sys.platform == "darwin":
+                    raise RuntimeError(
+                        "Start local Docker Desktop for an isolated run on macOS, "
+                        "or choose sandbox.backend='host' to use the live filesystem."
+                    )
                 raise RuntimeError(
                     f"agsandbox_backend.backend={requested!r} was requested but {requested} "
                     f"is not installed or its daemon is not reachable."

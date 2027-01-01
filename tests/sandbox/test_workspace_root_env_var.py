@@ -83,6 +83,42 @@ def test_facade_injects_mount_for_container_backends(tmp_path, monkeypatch):
         sandbox.destroy()
 
 
+@pytest.mark.parametrize("configured_mount", [False, True])
+def test_configured_mounts_keep_the_harness_and_workspace_mounts(
+    tmp_path, monkeypatch, configured_mount
+):
+    """A configured mount (``output_dir`` adds one) must not displace the mounts
+    the facade itself adds for a container backend."""
+    from agency import agSandbox
+    from agency.harness import executable
+    from agency.sandbox.base import agsandbox_backend
+
+    harness_mount = (str(tmp_path), "/opt/harness", "ro")
+    handed_over = {}
+
+    def capture(_config, *, mounts, **_kwargs):
+        handed_over.update(mounts)
+        raise RuntimeError("mounts captured")
+
+    monkeypatch.setenv("AGENCY_SANDBOX_WORKSPACE_ROOT", str(tmp_path / "workspaces"))
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        executable, "harness_installation_mounts", lambda _config: {"_harness": harness_mount}
+    )
+    monkeypatch.setattr(agsandbox_backend, "for_config", staticmethod(capture))
+    output = tmp_path / "output"
+    mounts = {"agent_output": (str(output), "/agent_output", "rw")} if configured_mount else {}
+    with pytest.raises(RuntimeError, match="mounts captured"):
+        agSandbox(
+            "mount-table-test",
+            agconfig=agconfig(sandboxconfig(backend="podman", mounts=mounts)),
+        )
+
+    assert handed_over["_harness"] == harness_mount
+    assert handed_over["_agency_workspace"][1] == "/workspace"
+    assert ("agent_output" in handed_over) is configured_mount
+
+
 def test_chroot_workspace_writes_land_in_the_root(tmp_path, monkeypatch):
     """End to end on the real chroot backend: a write under /workspace inside
     the jail appears in the cephfs-rooted directory."""

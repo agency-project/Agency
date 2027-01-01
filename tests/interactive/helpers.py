@@ -7,6 +7,7 @@ import pty
 import select
 import signal
 import socket
+import subprocess
 import sys
 import termios
 import time
@@ -185,7 +186,6 @@ def run_until_agency_exits(argv, *, cwd, env, timeout=90.0):
     if pid == 0:
         os.chdir(cwd)
         os.execvpe(argv[0], argv, env)
-    exit_notice = os.pidfd_open(pid)
     shown = b""
     status = None
     terminal_open = True
@@ -195,8 +195,8 @@ def run_until_agency_exits(argv, *, cwd, env, timeout=90.0):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"still running after {timeout}s, showing {shown!r}")
-            watched = [exit_notice, *([fd] if terminal_open else [])]
-            ready, _, _ = select.select(watched, [], [], remaining)
+            watched = [fd] if terminal_open else []
+            ready, _, _ = select.select(watched, [], [], min(remaining, 0.05))
             if fd in ready:
                 try:
                     data = os.read(fd, 65536)
@@ -205,15 +205,21 @@ def run_until_agency_exits(argv, *, cwd, env, timeout=90.0):
                 # Empty once every process holding the terminal has closed it.
                 terminal_open = bool(data)
                 shown += data
-            if exit_notice in ready:
-                _, raw_status = os.waitpid(pid, 0)
+            done, raw_status = os.waitpid(pid, os.WNOHANG)
+            if done:
                 status = os.waitstatus_to_exitcode(raw_status)
+        while terminal_open and select.select([fd], [], [], 0)[0]:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                break
+            terminal_open = bool(data)
+            shown += data
         return shown, status, termios.tcgetattr(fd)
     finally:
         if status is None:
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
-        os.close(exit_notice)
         os.close(fd)
 
 
@@ -222,6 +228,16 @@ def live_processes_with_environment_marker(marker: str) -> "list[str]":
     variable holding *marker*: the session's own processes and everything the
     stand-in CLI started."""
     found = []
+    if sys.platform == "darwin":
+        output = subprocess.check_output(
+            ["ps", "eww", "-U", str(os.getuid()), "-o", "pid=,state=,command="], text=True
+        )
+        marker_variable = f"AGENCY_CLEANUP_TEST_SESSION_MARKER={marker}"
+        for line in output.splitlines():
+            fields = line.split(maxsplit=2)
+            if len(fields) == 3 and not fields[1].startswith("Z") and marker_variable in fields[2]:
+                found.append(f"{fields[0]}: process from test session")
+        return found
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue

@@ -27,7 +27,7 @@ from agency.harness.executable import (
     resolve_harness_binary,
 )
 from agency.sandbox.agsandbox import agSandbox
-from agency.harness.daemon import _REQUIRED_HARNESS_PACKAGES
+from agency.engine.harness_daemon_launcher import _REQUIRED_HARNESS_PACKAGES
 from tests.harness_installs import container_image_problem, require_harness, fail_missing
 from tests.product_space import CONTAINER_SANDBOXES, EXTERNAL_HARNESSES
 

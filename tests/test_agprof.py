@@ -1039,13 +1039,15 @@ def test_profile_scope(monkeypatch, value, expected):
     assert agprof.profile_scope() == expected
 
 
-def test_non_linux_environment_profiling_degrades_before_cgroup_or_profiler(monkeypatch, capsys):
+def test_unsupported_platform_environment_profiling_degrades_before_cgroup_or_profiler(
+    monkeypatch, capsys
+):
     """AGENCY_PROFILE defaults to on, so this must not crash import on a
-    non-Linux host -- it degrades to running unprofiled instead, same as
-    the sudo/cgroup-unavailable case."""
+    host without a sampler (neither Linux nor macOS) -- it degrades to running
+    unprofiled instead, same as the sudo/cgroup-unavailable case."""
     monkeypatch.setenv("AGENCY_PROFILE", "1")
     monkeypatch.setenv("AGENCY_PROFILE_SCOPE", "process")
-    monkeypatch.setattr(agprof.sys, "platform", "darwin")
+    monkeypatch.setattr(agprof.sys, "platform", "freebsd14")
     monkeypatch.setattr(
         agprof,
         "_ensure_environment_cgroup",

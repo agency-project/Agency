@@ -9,6 +9,7 @@ from __future__ import annotations
 import anyio
 import json
 import os
+from pathlib import Path
 import sys
 import time
 import uuid
@@ -140,7 +141,6 @@ class NativeAdapter(HarnessAdapter):
         max_turns: "int | None",
     ) -> AttemptResult:
         from .. import agharness
-        from ..ptrace.supervisor import agProxyPtrace
 
         from ...utils.agutil import AGENCY_PACKAGE_CONTAINER_MOUNT, ensure_python_packages_locally
 
@@ -176,7 +176,11 @@ class NativeAdapter(HarnessAdapter):
                 runtime.token,
                 has_sandbox_mcp_tools=runtime.has_sandbox_mcp_tools,
             )
-            pkg_pythonpath = f"{AGENCY_PACKAGE_CONTAINER_MOUNT}/agency"
+            pkg_pythonpath = (
+                str(Path(__file__).resolve().parents[2])
+                if runtime.host_execution
+                else f"{AGENCY_PACKAGE_CONTAINER_MOUNT}/agency"
+            )
 
             argv = [
                 sys.executable,
@@ -225,7 +229,7 @@ class NativeAdapter(HarnessAdapter):
                 ]
 
             envp = {
-                "PATH": HARNESS_PATH,
+                "PATH": runtime.executable_path(HARNESS_PATH),
                 "PYTHONPATH": pkg_pythonpath,
             }
             if "HOME" in os.environ:
@@ -236,18 +240,7 @@ class NativeAdapter(HarnessAdapter):
             for key, value in runtime.agconfig.sandbox.env_vars.items():
                 envp[key] = value
 
-            # Same ptrace-supervised launch every other adapter uses (see
-            # agProxyPtrace.launch()'s docstring) -- gives native the exact
-            # same OS-level pause/resume/kill control as claude_code/codex/
-            # opencode/grok, with no harness-specific control mechanism.
-            px = agProxyPtrace(runtime.agconfig, allow_initial_exec=True)
-            handle = px.launch(
-                argv,
-                envp,
-                cwd="/workspace",
-                policy=runtime.syscall_policy,
-                ag=None,
-            )
+            handle = runtime.launch_process(argv, envp, cwd=runtime.workspace)
             runtime.register_control_handle(handle)
             deadline = time.monotonic() + _DEFAULT_TIMEOUT_S
             last_progress_mtime = None

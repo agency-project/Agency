@@ -1260,7 +1260,7 @@ class TestOwnHostPids:
 
 
 class TestCfsSupported:
-    """``_cfs_supported`` is a staticmethod on the shared base, so docker and
+    """``_cfs_supported`` lives on the shared base, so docker and
     podman are the same code; it runs through each backend class anyway."""
 
     @pytest.mark.parametrize(
@@ -1301,7 +1301,7 @@ class TestCfsSupported:
             v2_controllers_file.write_text(v2_controllers + "\n")
         monkeypatch.setattr(_container, "_CGROUP_V1_CFS_QUOTA", str(v1_quota_file))
         monkeypatch.setattr(_container, "_CGROUP_V2_CONTROLLERS", str(v2_controllers_file))
-        assert type(make_backend(container_runtime))._cfs_supported() is expected
+        assert make_backend(container_runtime)._cfs_supported() is expected
         assert _container._ContainerBackendBase._cfs_supported() is expected
 
 

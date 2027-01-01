@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import sys
 import posixpath
 import shutil
 import tempfile
@@ -95,6 +96,13 @@ class agSandbox:
         # raw (host, container, mode) -- formatting them into a CLI flag (`-v
         # host:container:mode` for docker/podman, a bind mount for chroot) is
         # each backend's own business, not the facade's.
+        from .base import uses_host_workspace
+
+        on_host = uses_host_workspace(self.agconfig)
+        if on_host and self.agconfig.sandbox.mounts:
+            raise ValueError("The host backend uses real paths and cannot provide sandbox mounts")
+        if not on_host and self.agconfig.sandbox.host_workspace is not None:
+            raise ValueError("sandbox.host_workspace requires the host backend")
         base_image = self.agconfig.sandbox.base_image
         mounts: dict[str, tuple[str, str, str]] = {}
         for mount_name, (host, container, mode) in self.agconfig.sandbox.mounts.items():
@@ -138,11 +146,12 @@ class agSandbox:
         )
         from ..harness.executable import harness_installation_mounts
 
-        for name, mount in harness_installation_mounts(self.agconfig).items():
-            for existing in mounts.values():
-                if existing[1] == mount[1] and existing != mount:
-                    raise ValueError(f"Conflicting harness installation mount at {mount[1]}")
-            mounts[name] = mount
+        if not on_host and sys.platform != "darwin":
+            for name, mount in harness_installation_mounts(self.agconfig).items():
+                for existing in mounts.values():
+                    if existing[1] == mount[1] and existing != mount:
+                        raise ValueError(f"Conflicting harness installation mount at {mount[1]}")
+                mounts[name] = mount
         # Same rationale again, for the `agency` package itself (see
         # agutil.agency_package_dir's docstring) -- needed by a persistent
         # in-container entrypoint (adapters/native.py's
@@ -171,7 +180,7 @@ class agSandbox:
 
         self._workspace_directory: "Path | None" = None
         workspace_root = sandbox_workspace_root()
-        if workspace_root is not None:
+        if workspace_root is not None and not on_host:
             self._workspace_directory = workspace_root / f"{self._agname}-workspace"
             mounts["_agency_workspace"] = (
                 str(self._workspace_directory),
@@ -347,6 +356,8 @@ class agSandbox:
         # nothing meaningful to carry if a caller explicitly serializes a sandbox.
         state = self.__dict__.copy()
         del state["_lock"]
+        if getattr(self._backend, "desktop_transport", False) is True:
+            state.pop("_agency_harness_daemon_handles", None)
         # A serialized view reuses the gateway, but does not own its directory.
         state["_gateway_owner_pid"] = None
         return state
@@ -454,6 +465,20 @@ class agSandbox:
 
     def release_virtual_and_real_resources(self, pool: "agResourcePool | None" = None) -> None:
         self._backend.release_virtual_and_real_resources(pool)
+
+    @property
+    def uses_host_paths(self) -> bool:
+        return getattr(self._backend, "HOST_PATHS_ARE_SANDBOX_PATHS", False) is True
+
+    @property
+    def agent_file_root(self) -> str:
+        return str(self._gateway_directory / "files") if self.uses_host_paths else "/workspace"
+
+    def cleanup_agent_files(self, paths: list[str]) -> None:
+        if self.uses_host_paths:
+            root = Path(self.agent_file_root)
+            paths = [path for path in paths if Path(path).resolve().is_relative_to(root)]
+        self.remove_files(paths)
 
     def remove_files(self, paths: list[str]) -> None:
         self._backend.remove_files(paths)

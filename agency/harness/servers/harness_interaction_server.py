@@ -19,6 +19,8 @@ from fastapi.responses import JSONResponse
 from ...utils.serialized_server_construction import build_uvicorn_config
 from ..daemon_exec import EXEC_TOKEN_HEADER, ExecService
 from ..protocol import HarnessAttemptRequest, HarnessAttemptResult, PromptPayload
+from ..rpc_transport import authenticate_transport
+
 
 # Longer than the host's idle connection expiry, so the host always drops an idle connection first.
 _KEEP_ALIVE_TIMEOUT_S = 60
@@ -61,6 +63,9 @@ class HarnessInteractionServer:
         observation_handler: "Callable[[str], dict] | None" = None,
         redirect_handler: "Callable[[str, str], bool] | None" = None,
         exec_service: "ExecService | None" = None,
+        capabilities: Callable[[], dict] | None = None,
+        tcp_port: int | None = None,
+        transport_token: str = "",
         startup_timeout_s: float = 10.0,
         shutdown_timeout_s: float = 10.0,
     ) -> None:
@@ -70,13 +75,66 @@ class HarnessInteractionServer:
         self._observation_handler = observation_handler
         self._redirect_handler = redirect_handler
         self._exec_service = exec_service
+        self._capabilities = capabilities
+        if tcp_port is not None and not transport_token:
+            raise ValueError("A TCP daemon listener requires a transport token")
+        self._tcp_port = tcp_port
+        self._transport_token = transport_token
         self._startup_timeout_s = startup_timeout_s
         self._shutdown_timeout_s = shutdown_timeout_s
         self._server: "uvicorn.Server | None" = None
         self._server_thread: "threading.Thread | None" = None
 
+    def _dispatch_control_action(self, action: str, payload: dict) -> dict:
+        if action == "cancel":
+            request_id = payload.get("request_id")
+            if not isinstance(request_id, str) or not request_id:
+                raise ValueError("missing request_id")
+            force = payload.get("force", True)
+            if not isinstance(force, bool):
+                raise ValueError("force must be a boolean")
+            observation = self._control_handler(action, request_id=request_id, force=force)
+        else:
+            wait_timeout_s = payload.get("wait_timeout_s") if action == "pause" else None
+            if wait_timeout_s is not None:
+                # Synchronous pause: reply only once the harness is stopped.
+                result = self._control_handler(action, wait_timeout_s=float(wait_timeout_s))
+                if isinstance(result, dict) and "parked" in result:
+                    observation = result.get("observation")
+                    return {
+                        "ok": True,
+                        "parked": result["parked"],
+                        **({"observation": observation} if isinstance(observation, dict) else {}),
+                    }
+                observation = result
+            else:
+                observation = self._control_handler(action)
+        return {
+            "ok": True,
+            **({"observation": observation} if isinstance(observation, dict) else {}),
+        }
+
     def build_app(self) -> FastAPI:
         app = FastAPI()
+        if self._tcp_port is not None:
+
+            @app.middleware("http")
+            async def authenticate(request: Request, call_next):
+                if not authenticate_transport(request.scope, self._transport_token):
+                    return JSONResponse({"error": "invalid transport credential"}, status_code=401)
+                return await call_next(request)
+
+            @app.get("/resource_sample")
+            def _resource_sample() -> JSONResponse:
+                from ...observability.profiler.agprof import _current_cgroup_dir
+                from ...observability.profiler.guest_metrics import sample_linux_cgroup
+
+                try:
+                    return JSONResponse(sample_linux_cgroup(_current_cgroup_dir()))
+                except (OSError, RuntimeError, ValueError):
+                    return JSONResponse(
+                        {"error": "guest resource counters unavailable"}, status_code=503
+                    )
 
         @app.get("/health")
         def _health() -> JSONResponse:
@@ -89,6 +147,10 @@ class HarnessInteractionServer:
             except (OSError, IndexError):
                 pass  # Non-Linux health checks remain supported; identity is unavailable.
             return JSONResponse({"ready": True}, headers=headers)
+
+        @app.get("/capabilities")
+        def _capabilities() -> JSONResponse:
+            return JSONResponse(self._capabilities() if self._capabilities else {})
 
         @app.post("/harness_attempt")
         def _harness_attempt(payload: dict) -> JSONResponse:
@@ -105,6 +167,7 @@ class HarnessInteractionServer:
                 tool_timeout_s=payload.get("tool_timeout_s"),
                 syscall_default_to_deny=payload.get("syscall_default_to_deny", False),
                 syscall_hooked_names=payload.get("syscall_hooked_names"),
+                require_exec_environment=payload.get("require_exec_environment", False),
             )
             return JSONResponse(asdict(self._attempt_handler(request)))
 
@@ -149,7 +212,12 @@ class HarnessInteractionServer:
                     {"error": "cpus must be null or a non-empty list of CPU numbers"},
                     status_code=400,
                 )
-            self._control_handler("cpu_affinity", cpus=cpus)
+            try:
+                self._control_handler("cpu_affinity", cpus=cpus)
+            except NotImplementedError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=501)
+            except PermissionError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=403)
             return JSONResponse({"ok": True})
 
         @app.post("/control/memory_cap")
@@ -166,7 +234,12 @@ class HarnessInteractionServer:
                     {"error": "limit_bytes must be null or a positive integer"},
                     status_code=400,
                 )
-            self._control_handler("memory_cap", limit_bytes=limit_bytes)
+            try:
+                self._control_handler("memory_cap", limit_bytes=limit_bytes)
+            except NotImplementedError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=501)
+            except PermissionError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=403)
             return JSONResponse({"ok": True})
 
         @app.post("/control/{action}")
@@ -179,43 +252,15 @@ class HarnessInteractionServer:
                 return JSONResponse({"error": "no control handler configured"}, status_code=501)
             if action not in ("pause", "resume", "cancel"):
                 return JSONResponse({"error": f"unknown action {action!r}"}, status_code=404)
-            if action == "cancel":
-                request_id = (payload or {}).get("request_id")
-                if not isinstance(request_id, str) or not request_id:
-                    return JSONResponse({"error": "missing request_id"}, status_code=400)
-                force = (payload or {}).get("force", True)
-                if not isinstance(force, bool):
-                    return JSONResponse({"error": "force must be a boolean"}, status_code=400)
-                observation = self._control_handler(action, request_id=request_id, force=force)
-            else:
-                wait_timeout_s = (
-                    (payload or {}).get("wait_timeout_s") if action == "pause" else None
-                )
-                if wait_timeout_s is not None:
-                    # Synchronous pause: reply only once the harness is stopped.
-                    result = self._control_handler(action, wait_timeout_s=float(wait_timeout_s))
-                    if isinstance(result, dict) and "parked" in result:
-                        observation = result.get("observation")
-                        return JSONResponse(
-                            {
-                                "ok": True,
-                                "parked": result["parked"],
-                                **(
-                                    {"observation": observation}
-                                    if isinstance(observation, dict)
-                                    else {}
-                                ),
-                            }
-                        )
-                    observation = result
-                else:
-                    observation = self._control_handler(action)
-            return JSONResponse(
-                {
-                    "ok": True,
-                    **({"observation": observation} if isinstance(observation, dict) else {}),
-                }
-            )
+            try:
+                body = self._dispatch_control_action(action, payload or {})
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            except NotImplementedError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=501)
+            except PermissionError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=403)
+            return JSONResponse(body)
 
         @app.post("/shutdown")
         def _shutdown() -> JSONResponse:
@@ -241,12 +286,16 @@ class HarnessInteractionServer:
             return self.uds_path
 
         socket_path = Path(self.uds_path)
-        socket_path.parent.mkdir(parents=True, exist_ok=True)
-        _unlink_socket(socket_path)
+        if self._tcp_port is None:
+            socket_path.parent.mkdir(parents=True, exist_ok=True)
+            _unlink_socket(socket_path)
+            bind = {"uds": self.uds_path}
+        else:
+            bind = {"host": "0.0.0.0", "port": self._tcp_port}
         server = uvicorn.Server(
             build_uvicorn_config(
                 self.build_app(),
-                uds=self.uds_path,
+                **bind,
                 log_level="warning",
                 timeout_keep_alive=_KEEP_ALIVE_TIMEOUT_S,
             )
@@ -266,10 +315,11 @@ class HarnessInteractionServer:
         # this socket as that uid; the ENGINE (a different uid) must be able to
         # connect to it, so open it up to everyone. Unix connect permission is
         # write permission on the socket inode.
-        try:
-            socket_path.chmod(0o666)
-        except OSError:
-            pass
+        if self._tcp_port is None:
+            try:
+                socket_path.chmod(0o666)
+            except OSError:
+                pass
         if not server.started:
             self.stop()
             raise RuntimeError("HarnessInteractionServer did not start within timeout")
@@ -282,7 +332,8 @@ class HarnessInteractionServer:
             self._server_thread.join(timeout=self._shutdown_timeout_s)
         self._server = None
         self._server_thread = None
-        _unlink_socket(Path(self.uds_path))
+        if self._tcp_port is None:
+            _unlink_socket(Path(self.uds_path))
 
 
 __all__ = ["HarnessInteractionServer"]

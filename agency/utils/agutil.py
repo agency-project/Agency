@@ -214,11 +214,11 @@ def _b36_suffix(n: int, width: int = 4) -> str:
     return "".join(reversed(digits))
 
 
-# sizeof(struct sockaddr_un.sun_path) on Linux -- a kernel ABI constant,
-# NOT a filesystem limit (PATH_MAX is 4096), so a socket path can be a
-# perfectly legal *file* path and still be unbindable as a *socket*. The
-# usable length is one less: the path is NUL-terminated inside the array.
-UDS_SUN_PATH_MAX = 108
+# sizeof(struct sockaddr_un.sun_path) -- 108 on Linux, 104 on macOS/BSD.
+# It is a kernel ABI constant, NOT a filesystem limit (PATH_MAX is 4096), so a
+# socket path can be a perfectly legal *file* path and still be unbindable as a
+# *socket*. The usable length is one less: the path is NUL-terminated inside the array.
+UDS_SUN_PATH_MAX = 104 if sys.platform == "darwin" else 108
 
 # Records which process owns a per-run directory, so a later run can prove
 # the owner is dead before removing it -- the directory-level counterpart to
@@ -777,6 +777,8 @@ def _cvd_filter(gpu_ids: list[int]) -> list[int]:
 
 def detect_gpus() -> list[int]:
     """Return GPU IDs visible to nvidia-smi or rocm-smi, filtered by CUDA_VISIBLE_DEVICES."""
+    if sys.platform == "darwin":
+        return []
     _timeout = GPU_DETECT_TIMEOUT_S
     try:
         result = subprocess.run(
@@ -913,16 +915,14 @@ def detect_cpus() -> int:
 
 def detect_memory_mb() -> int:
     """Return total host RAM in MB, read from /proc/meminfo (Linux) or via sysctl (macOS)."""
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) // 1024  # kB → MB
-    except Exception as _e:
-        # Expected on non-Linux hosts (e.g. macOS has no /proc) -- falls
-        # through to the sysctl probe below.
-        # DATACOLLECTOR: append -- process-level, routine expected fallback (non-Linux host), low priority.
-        print(f"[agutil] /proc/meminfo read failed, trying sysctl: {_e}")
+    if sys.platform == "linux":
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        return int(line.split()[1]) // 1024
+        except OSError:
+            pass  # Try the platform sysctl before using the configured fallback.
     try:
         result = subprocess.run(
             ["sysctl", "-n", "hw.memsize"],

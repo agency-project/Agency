@@ -9,7 +9,7 @@ line. Agency prints nothing to your terminal; its output goes to a log file.
 
 ## Before you start
 
-- Linux x86-64 and this checkout installed with `uv sync --locked --python 3.12`.
+- macOS or Linux with this checkout installed using `uv sync --locked --python 3.12`.
 - The pinned CLI installed: `uv run agency install-harnesses claude_code codex grok kimi opencode`
   (or just the ones you use).
   Agency runs the pinned version, not the one on your `PATH`; point at another

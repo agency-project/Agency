@@ -126,6 +126,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/harness/test_harness_contract.py",
         "tests/harness/test_kimi_pty.py",
         "tests/harness/test_pause_ack.py",
+        "tests/harness/test_posix_process.py",
         "tests/harness/test_control_observation.py",
         "tests/harness/test_traced_pty.py",
         "tests/harness/test_claude_prompt_ack.py",
@@ -167,3 +168,44 @@ def sandbox_shard_files(shard_name: str) -> "list[str]":
 
 def sandbox_shard_count() -> int:
     return _SANDBOX_SHARD_COUNT
+
+
+# Native platform jobs exercise the same public entry points with offline
+# fixtures. Docker Desktop integration is opt-in on a real Mac.
+MACOS_TEST_FILES = [
+    "tests/interactive/test_cli_mode_adapters.py",
+    "tests/interactive/test_cli_mode_cleanup_after_cli_death.py",
+    "tests/interactive/test_cli_mode_session.py",
+    "tests/interactive/test_entry.py",
+    "tests/interactive/test_host_backend.py",
+    "tests/interactive/test_managed_host.py",
+    "tests/interactive/test_unsupervised_cli_mode.py",
+    "tests/harness/test_posix_process.py",
+    "tests/harness/test_control_observation.py",
+    "tests/harness/test_daemon.py",
+    "tests/harness/test_dual_uds_rpc.py",
+    "tests/harness/test_executable.py",
+    "tests/harness/test_harness_pins.py",
+    "tests/harness/test_native_hooks.py",
+    "tests/harness/test_pause_ack.py",
+    "tests/harness/adapters/test_daemon_seam.py",
+    "tests/test_agconfig.py",
+    "tests/test_agpolicy.py",
+    "tests/test_agprof_harness.py",
+    "tests/test_agutil.py",
+    "tests/test_darwin_metrics.py",
+    "tests/test_profiler_presentation.py",
+]
+
+LINUX_ARM64_TEST_FILES = [
+    "tests/harness/test_agproxy_ptrace.py",
+    "tests/harness/test_exec_environment_linux.py",
+    "tests/harness/test_connection_outcome_linux.py",
+    "tests/harness/test_memory_cap.py",
+    "tests/harness/test_ptrace_cpu_pinning_linux.py",
+    "tests/harness/test_time_ctrl_linux.py",
+    "tests/harness/test_time_ctrl_scratch_memory_linux.py",
+    "tests/harness/test_time_ctrl_degraded_reporting_linux.py",
+    "tests/harness/test_native_hooks.py",
+    "tests/harness/test_dual_uds_rpc.py",
+]

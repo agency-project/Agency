@@ -10,19 +10,59 @@ binary is used must report the pinned version (``executable.py``).
 from __future__ import annotations
 
 import os
+import platform
 import re
 import tomllib
 from functools import cache
 from pathlib import Path
 
-# Where each harness's executable lies inside its install directory.
-BINARY_RELPATH = {
+_OS_BY_SYSTEM = {"linux": "linux", "darwin": "darwin"}
+_ARCH_BY_MACHINE = {
+    "x86_64": "x64",
+    "amd64": "x64",
+    "x64": "x64",
+    "aarch64": "arm64",
+    "arm64": "arm64",
+}
+_CODEX_TARGET_TRIPLES = {
+    ("linux", "x64"): "x86_64-unknown-linux-musl",
+    ("linux", "arm64"): "aarch64-unknown-linux-musl",
+    ("darwin", "arm64"): "aarch64-apple-darwin",
+    ("darwin", "x64"): "x86_64-apple-darwin",
+}
+_STATIC_BINARY_RELPATH = {
     "antigravity": "antigravity",
     "claude_code": "package/claude",
-    "codex": "package/vendor/x86_64-unknown-linux-musl/bin/codex",
     "grok": "grok",
     "kimi": "kimi",
     "opencode": "package/bin/opencode",
+}
+
+
+def host_target() -> "tuple[str, str] | None":
+    """Return ``(os_name, arch)`` for supported Unix hosts, or None."""
+    return platform_target(platform.system(), platform.machine())
+
+
+def platform_target(system: str, machine: str) -> tuple[str, str] | None:
+    os_name = _OS_BY_SYSTEM.get(system.lower())
+    arch = _ARCH_BY_MACHINE.get(machine.lower())
+    return (os_name, arch) if os_name and arch else None
+
+
+def binary_relpath(harness: str, target: "tuple[str, str] | None" = None) -> str:
+    """Relative path of *harness*'s executable inside its install directory."""
+    if harness == "codex":
+        resolved = target or host_target() or ("linux", "x64")
+        triple = _CODEX_TARGET_TRIPLES.get(resolved, _CODEX_TARGET_TRIPLES[("linux", "x64")])
+        return f"package/vendor/{triple}/bin/codex"
+    return _STATIC_BINARY_RELPATH[harness]
+
+
+# Where each harness's executable lies inside its install directory on this host.
+BINARY_RELPATH = {
+    harness: binary_relpath(harness)
+    for harness in ("antigravity", "claude_code", "codex", "grok", "kimi", "opencode")
 }
 
 HOME_ENV = "AGENCY_HARNESS_HOME"
@@ -54,16 +94,32 @@ def harness_home() -> Path:
     return Path(os.environ.get(HOME_ENV) or Path.home() / ".agency" / "harnesses")
 
 
-def install_dir(harness: str, home: "Path | None" = None) -> Path:
-    return (home or harness_home()) / f"{harness}-{harness_pins()[harness]}"
+def install_dir(
+    harness: str, home: Path | None = None, *, target: tuple[str, str] | None = None
+) -> Path:
+    resolved = target or host_target()
+    if resolved not in _CODEX_TARGET_TRIPLES:
+        raise ValueError(f"Unsupported harness installation target {resolved!r}")
+    return (home or harness_home()) / "-".join(resolved) / f"{harness}-{harness_pins()[harness]}"
 
 
-def managed_binary(harness: str, home: "Path | None" = None) -> "Path | None":
-    """The pinned harness's executable, or None if it is not installed."""
-    if harness not in BINARY_RELPATH or harness not in harness_pins():
+def managed_binary(
+    harness: str, home: Path | None = None, *, target: tuple[str, str] | None = None
+) -> Path | None:
+    """Find the pinned executable for the environment that will run it."""
+    resolved = target or host_target()
+    if resolved is None or harness not in BINARY_RELPATH or harness not in harness_pins():
         return None
-    binary = install_dir(harness, home) / BINARY_RELPATH[harness]
-    return binary if binary.is_file() and os.access(binary, os.X_OK) else None
+    relpath = binary_relpath(harness, resolved)
+    binary = install_dir(harness, home, target=resolved) / relpath
+    if binary.is_file() and os.access(binary, os.X_OK):
+        return binary
+    # The released layout predates other targets and contained Linux x86-64 binaries.
+    if resolved == ("linux", "x64"):
+        legacy = (home or harness_home()) / f"{harness}-{harness_pins()[harness]}" / relpath
+        if legacy.is_file() and os.access(legacy, os.X_OK):
+            return legacy
+    return None
 
 
 def reports_version(output: str, version: str) -> bool:

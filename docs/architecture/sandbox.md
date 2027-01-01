@@ -10,9 +10,17 @@ This facade keeps skills and engines from embedding container command details. B
 
 A sandbox establishes mounts and runtime identity during construction and starts processes as needed. Shared mounts expose the host-service socket, logs and Agency source to the container. Resource-pool hooks connect runtime limits and GPU ownership to [orchestrator](orchestrator.md).
 
+## Platform selection
+
+Managed `auto` chooses a supported isolated runtime. On macOS that means
+Docker Desktop. Its daemon and CLI installation use the Linux VM's native
+architecture. An explicit `host` uses one real working directory, with private
+Agency scratch files alongside the managed run state. Host workspaces
+have live files and reject filesystem checkpoint operations.
+
 ## Host commands through the harness daemon
 
-Every command the host runs in a sandbox (`exec`, file reads and writes, cleanup, a plugin's `run_command`) passes through one method of the backend. [daemon_exec.py](../../agency/sandbox/daemon_exec.py) sends it to the [harness daemon](harness.md) over the sandbox socket once the daemon is up, so it does not wait on the container runtime's own daemon (for Docker and Podman, that includes the per-command container inspection) or start a new jail (chroot). The container runtime, or a new jail, runs the command only when the daemon was never reached: no daemon has started yet, its socket is missing or refuses the connection, or it answers that it does not serve exec or does not accept the token. After a failed try the host leaves that daemon alone for a few seconds before trying it again.
+Every command the host runs in a sandbox (`exec`, file reads and writes, cleanup, a plugin's `run_command`) passes through one method of the backend. [daemon_exec.py](../../agency/sandbox/daemon_exec.py) sends it to the [harness daemon](harness.md) over its private RPC endpoint once the daemon is up, so it does not wait on the container runtime's own daemon (for Docker and Podman, that includes the per-command container inspection) or start a new jail (chroot). The container runtime, or a new jail, runs the command only when the daemon was never reached: no daemon has started yet, its socket is missing or refuses the connection, or it answers that it does not serve exec or does not accept the token. After a failed try the host leaves that daemon alone for a few seconds before trying it again.
 
 A command the daemon accepted is never run a second time. A response lost afterwards, or a timeout, comes back to the caller as an error (a timeout with the message every transport gives and status -1).
 

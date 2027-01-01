@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import PurePosixPath
-from types import SimpleNamespace
 
 from agency.configs.agconfig import agconfig
 from agency.harness.adapters.antigravity import (
@@ -17,6 +16,7 @@ from agency.harness.adapters.antigravity import (
     is_monitor_request,
     is_title_request,
 )
+from agency.harness.adapters.base import AdapterRuntime
 from agency.harness.adapters.pty.execution import (
     restore_session,
     session_file_allowed,
@@ -29,12 +29,13 @@ def _runtime(**overrides):
         harness_base_url="http://127.0.0.1:9",
         token="tok",
         model="google/gemini-4-carbon",
+        engine_name="worker",
+        syscall_policy=None,
         has_sandbox_mcp_tools=True,
-        mcp_tool_listing_answered=lambda server_path: True,
         agconfig=agconfig(),
     )
     values.update(overrides)
-    return SimpleNamespace(**values)
+    return AdapterRuntime(**values)
 
 
 def test_antigravity_model_names():
@@ -133,7 +134,7 @@ def test_a_conversation_that_mentions_the_rubric_still_reaches_the_model():
 def _driver(tmp_path, session_id=None):
     adapter = AntigravityAdapter(agconfig())
     adapter.binary = lambda: "agy"
-    runtime = _runtime(engine_name="worker", agconfig=agconfig())
+    runtime = _runtime()
     return AntigravityDriver(adapter, runtime, tmp_path, session_id, None, None)
 
 

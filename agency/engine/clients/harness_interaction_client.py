@@ -7,6 +7,7 @@ from dataclasses import asdict
 import httpx
 
 from ...harness.protocol import HarnessAttemptRequest, HarnessAttemptResult
+from ...harness.rpc_transport import NetworkPeer, rpc_client
 from ...observability.profiler import agprof
 
 
@@ -14,15 +15,18 @@ _PAUSE_RPC_MARGIN_S = 5.0
 
 
 class HarnessInteractionClient:
-    def __init__(self, uds_path: str, timeout_s: "float | None" = 300.0) -> None:
+    def __init__(
+        self, uds_path: str, timeout_s: float | None = 300.0, *, peer: NetworkPeer | None = None
+    ) -> None:
         self._uds_path = uds_path
-        self._client = httpx.Client(
-            # A Unix socket never carries TLS; verify=False skips building a
-            # TLS context (~30 ms) for every client.
-            transport=httpx.HTTPTransport(uds=uds_path, verify=False),
-            base_url="http://agency-sandbox",
-            timeout=timeout_s,
+        self._client = rpc_client(
+            peer or uds_path, local_url="http://agency-sandbox", timeout=timeout_s
         )
+
+    def resource_sample(self) -> dict:
+        response = self._client.get("/resource_sample")
+        response.raise_for_status()
+        return response.json()
 
     def run_harness_attempt(self, request: HarnessAttemptRequest) -> HarnessAttemptResult:
         # Envelope: includes daemon/CLI/model/tool work. Never attribute its
@@ -32,6 +36,13 @@ class HarnessInteractionClient:
             response.raise_for_status()
         with agprof.span("agency:decode_harness_result"):
             return HarnessAttemptResult(**response.json())
+
+    def capabilities(self) -> dict:
+        response = self._client.get("/capabilities", timeout=10)
+        if response.status_code == 404:
+            return {}
+        response.raise_for_status()
+        return response.json()
 
     def pause_harness(self, wait_timeout_s: "float | None" = None) -> dict:
         """Pause the harness. With ``wait_timeout_s`` this returns only once
@@ -53,9 +64,23 @@ class HarnessInteractionClient:
         except (ValueError, TypeError):
             return {}
 
+    def _raise_for_control_status(self, response) -> None:
+        if response.status_code in (403, 501):
+            message = None
+            try:
+                payload = response.json()
+                if isinstance(payload, dict):
+                    message = payload.get("error")
+            except (ValueError, TypeError):
+                pass
+            if response.status_code == 403:
+                raise PermissionError(message or "control action was denied")
+            raise NotImplementedError(message or "control action is unsupported")
+        response.raise_for_status()
+
     def _remember_control(self, response) -> None:
         self._last_control_observation = None
-        response.raise_for_status()
+        self._raise_for_control_status(response)
         try:
             payload = response.json()
         except (ValueError, TypeError):
@@ -89,14 +114,14 @@ class HarnessInteractionClient:
     def set_cpu_affinity(self, cpus: "list[int] | None") -> None:
         """Cap the harness's processes to *cpus*; None lifts the cap."""
         response = self._client.post("/control/cpu_affinity", json={"cpus": cpus}, timeout=10)
-        response.raise_for_status()
+        self._raise_for_control_status(response)
 
     def set_memory_cap(self, limit_bytes: "int | None") -> None:
         """Cap each traced task's address space to *limit_bytes*; None lifts the cap."""
         response = self._client.post(
             "/control/memory_cap", json={"limit_bytes": limit_bytes}, timeout=10
         )
-        response.raise_for_status()
+        self._raise_for_control_status(response)
 
     def is_ready(self) -> bool:
         response = self._client.get("/health")

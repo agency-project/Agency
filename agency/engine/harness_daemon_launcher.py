@@ -32,6 +32,7 @@ import os
 import secrets
 import shlex
 import time
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -42,9 +43,9 @@ from ..utils.agutil import (
     AGENCY_PACKAGE_CONTAINER_MOUNT,
     validate_uds_path,
 )
-from ..harness.daemon import _REQUIRED_HARNESS_PACKAGES
 from ..harness.daemon_exec import ORIGINAL_PATH_VARIABLE, ORIGINAL_PYTHONPATH_VARIABLE
 from ..harness.executable import HARNESS_PATH, resolve_harness_binary
+from ..harness.rpc_transport import DESKTOP_CONTROL_PORT, NetworkPeer, TRANSPORT_TOKEN_HEADER
 from ..sandbox.daemon_exec import container_exec_only
 from .clients import HarnessInteractionClient
 
@@ -57,6 +58,23 @@ _CONTAINER_GATEWAY_DIR = AGENCY_LLM_GATEWAY_CONTAINER_MOUNT
 _INSTALL_RETRIES = 5
 _INSTALL_RETRY_DELAY_S = 5
 _READY_POLL_INTERVAL_S = 0.5
+
+# Checked (and installed, if the harness Python isn't pinned) by a
+# dependency-free pre-exec step *before* this module is ever imported -- see
+# `_package_bootstrap_command()` in `engine/harness_daemon_launcher.py`.
+# Importing this module already needs all of these transitively (fastapi/
+# uvicorn directly, the rest via `agency`'s own package `__init__`), so by
+# the time any code here runs, they're already guaranteed present.
+_REQUIRED_HARNESS_PACKAGES = (
+    "fastapi",
+    "uvicorn",
+    "openai",
+    "httpx",
+    "mcp",
+    "pyseccomp",
+    "cloudpickle",
+    "pyte",
+)
 
 
 def _daemon_log_path(engine_name: str) -> str:
@@ -76,9 +94,27 @@ class DaemonHandle:
     engine_name: str
     # Authorizes exec commands sent to the daemon; empty when the daemon serves none.
     exec_token: str = field(default="", repr=False)
+    host_network_peer: NetworkPeer | None = None
+    sandbox_network_peer: NetworkPeer | None = None
 
     def client(self, timeout_s: "float | None" = 300.0) -> HarnessInteractionClient:
+        if self.sandbox_network_peer is not None:
+            return HarnessInteractionClient(
+                self.sandbox_uds_path, timeout_s=timeout_s, peer=self.sandbox_network_peer
+            )
         return HarnessInteractionClient(self.sandbox_uds_path, timeout_s=timeout_s)
+
+
+# The UI relay lives in the host process. Preserve its observation path without
+# returning a network credential in receipts, events, or dashboard results.
+_network_daemons: weakref.WeakValueDictionary[str, DaemonHandle] = weakref.WeakValueDictionary()
+
+
+def observation_client(path: str, timeout_s: float) -> HarnessInteractionClient:
+    handle = _network_daemons.get(path)
+    if handle is not None:
+        return handle.client(timeout_s=timeout_s)
+    return HarnessInteractionClient(path, timeout_s=timeout_s)
 
 
 def _sandbox_socket_path(host_uds_path: str) -> Path:
@@ -114,6 +150,7 @@ def _daemon_config(agconfig: "agconfig_cls | None") -> dict:
         "llm_provider": agconfig.llm.provider,
         "harness_adapter": agconfig.harness_adapter.safe_snapshot(),
         "ptrace": {
+            "enabled": agconfig.ptrace.enabled,
             "syscalls": list(agconfig.ptrace.syscalls),
             "file_access": agconfig.ptrace.file_access,
             "profiler": agconfig.ptrace.profiler,
@@ -155,6 +192,8 @@ def _package_bootstrap_command(
     *,
     engine_name: str,
     container_host_uds_path: str,
+    host_network_peer: NetworkPeer | None = None,
+    transport_file: str | None = None,
 ) -> str:
     """A dependency-free (no `agency` import) check-and-pip-install, run
     ahead of `exec`'ing into `agency.harness.daemon` itself -- see this
@@ -175,8 +214,12 @@ def _package_bootstrap_command(
     """
     script = (
         "import http.client, importlib, json, os, socket, subprocess, sys, sysconfig, time\n"
+        "from urllib.parse import urlsplit\n"
         f"ENGINE = {engine_name!r}\n"
         f"HOST_UDS = {container_host_uds_path!r}\n"
+        f"HOST_URL = {host_network_peer.url if host_network_peer else None!r}\n"
+        f"TRANSPORT_FILE = {transport_file!r}\n"
+        f"TRANSPORT_HEADER = {TRANSPORT_TOKEN_HEADER!r}\n"
         "\n"
         "class _UDSConnection(http.client.HTTPConnection):\n"
         "    def connect(self):\n"
@@ -193,9 +236,14 @@ def _package_bootstrap_command(
         "        'print_to_terminal': True,\n"
         "    }).encode()\n"
         "    try:\n"
-        "        conn = _UDSConnection('localhost', timeout=3)\n"
-        "        conn.request('POST', '/interaction/daemon_ping', body=body, "
-        "headers={'Content-Type': 'application/json'})\n"
+        "        headers = {'Content-Type': 'application/json'}\n"
+        "        if HOST_URL:\n"
+        "            with open(TRANSPORT_FILE) as handle:\n"
+        "                headers[TRANSPORT_HEADER] = json.load(handle)['host']\n"
+        "            conn = http.client.HTTPConnection(urlsplit(HOST_URL).netloc, timeout=3)\n"
+        "        else:\n"
+        "            conn = _UDSConnection('localhost', timeout=3)\n"
+        "        conn.request('POST', '/interaction/daemon_ping', body=body, headers=headers)\n"
         "        response = conn.getresponse()\n"
         "        response.read()\n"
         "        conn.close()\n"
@@ -351,7 +399,7 @@ def _register_daemon(sandbox, handle):
             identity = client.daemon_identity()
         if identity is not None:
             sandbox._register_harness_pid(*identity)
-        else:
+        elif getattr(getattr(sandbox, "_backend", None), "IMAGE_KIND", None) != "host":
             print(
                 "[engine] WARNING: harness daemon did not report its PID; hibernation may be deferred"
             )
@@ -380,7 +428,6 @@ def _launch_host_daemon(
     can use that terminal; its own prints go to *log_path*. It runs this
     process's interpreter and package, so nothing is installed.
     """
-    import os
     import sys
 
     from ..utils.agutil import agency_package_dir
@@ -403,8 +450,7 @@ def _launch_host_daemon(
     )
     if progress_source is not None:
         progress_source.bootstrap_failure = None
-    workdir = os.getcwd()
-    sandbox.exec_detached(command, workdir=workdir)
+    sandbox.exec_detached(command, workdir=sandbox._backend.workspace_path)
     deadline = time.monotonic() + timeout_s
     exit_code = None
     poll_client = handle.client(timeout_s=0.5)
@@ -412,6 +458,11 @@ def _launch_host_daemon(
         while time.monotonic() < deadline:
             if _is_ready(handle, client=poll_client):
                 _register_daemon(sandbox, handle)
+                from ..observability.profiler import agprof
+
+                pid = sandbox._backend.detached_pid()
+                if pid is not None:
+                    agprof.host_workload_started(str(sandbox._agname), pid)
                 handles[engine_name] = handle
                 return handle
             exit_code = sandbox._backend.detached_exit_code()
@@ -441,6 +492,7 @@ def ensure_harness_daemon(
     agconfig: "agconfig_cls | None" = None,
     timeout_s: float = 600.0,
     progress_source: "HostInteractionServer | None" = None,
+    host_network_peer: NetworkPeer | None = None,
 ) -> DaemonHandle:
     """Ensure one ready Harness Manager exists for this engine and sandbox.
 
@@ -472,9 +524,28 @@ def ensure_harness_daemon(
             raise ValueError(
                 "Cannot change the host socket path while the harness daemon is running"
             )
-        _register_exec_token(progress_source, existing)
-        _register_daemon(sandbox, existing)
-        return existing
+        if getattr(existing, "host_network_peer", None) == host_network_peer:
+            _register_exec_token(progress_source, existing)
+            _register_daemon(sandbox, existing)
+            return existing
+
+    sandbox_peer = None
+    if host_network_peer is not None:
+        # One published listener per sandbox. The engine's sandbox lock
+        # serializes attempts, so release any previous idle daemon first.
+        for prior in list(handles.values()):
+            if prior.sandbox_network_peer is not None and _is_ready(prior):
+                with prior.client(timeout_s=5) as client:
+                    if not client.shutdown_daemon():
+                        raise RuntimeError("Could not retire the previous Docker Desktop daemon")
+                deadline = time.monotonic() + 10
+                while _is_ready(prior) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if _is_ready(prior):
+                    raise RuntimeError("The previous Docker Desktop daemon did not stop")
+            _network_daemons.pop(prior.sandbox_uds_path, None)
+        handles.clear()
+        sandbox_peer = NetworkPeer(sandbox._backend.desktop_control_url(), secrets.token_hex(32))
 
     serves_exec = bool(config.sandbox.daemon_exec_enabled) and not on_host
     handle = DaemonHandle(
@@ -490,14 +561,25 @@ def ensure_harness_daemon(
         ),
         engine_name=engine_name,
         exec_token=secrets.token_hex(32) if serves_exec else "",
+        host_network_peer=host_network_peer,
+        sandbox_network_peer=sandbox_peer,
     )
     daemon_config = _daemon_config(config)
     pins_cpus = getattr(sandbox._backend, "cpu_pinning_is_fallback", None)
     if pins_cpus is not None and pins_cpus() is True:
         daemon_config.setdefault("ptrace", {})["cpu_pinning"] = True
-    binary_path = resolve_harness_binary(harness, config)
+    target = getattr(sandbox._backend, "execution_target", None) if sandbox_peer else None
+    binary_path = (
+        resolve_harness_binary(harness, config, target=target)
+        if target is not None
+        else resolve_harness_binary(harness, config)
+    )
     if binary_path is not None:
         daemon_config.setdefault("harness_adapter", {})["binary_path"] = binary_path
+    if on_host:
+        daemon_config.setdefault("sandbox", {}).update(
+            backend="host", host_workspace=sandbox._backend.workspace_path
+        )
     config_json = json.dumps(daemon_config, separators=(",", ":"))
     harness_python = config.sandbox.harness_python_path or "python3"
 
@@ -520,12 +602,28 @@ def ensure_harness_daemon(
             harness_api_ports=config.sandbox.harness_api_ports,
         )
 
+    transport_file = sandbox_path.with_suffix(".transport")
+    guest_transport_file = _container_socket_path(transport_file)
+    transport_args = ""
+    daemon_host = handle.container_host_uds_path
+    if host_network_peer is not None:
+        daemon_host = host_network_peer.url
+        transport_args = (
+            f"--transport-file {shlex.quote(guest_transport_file)} "
+            f"--control-port {DESKTOP_CONTROL_PORT} "
+            f"--execution-target {shlex.quote('-'.join(target))} "
+        )
     bootstrap = _package_bootstrap_command(
         harness_python,
         _REQUIRED_HARNESS_PACKAGES,
         config.sandbox.harness_python_path is None,
         engine_name=engine_name,
         container_host_uds_path=handle.container_host_uds_path,
+        **(
+            {"host_network_peer": host_network_peer, "transport_file": guest_transport_file}
+            if host_network_peer is not None
+            else {}
+        ),
     )
     # A chroot sandbox shares the host's network stack, so daemons of
     # different agents must not all bind the fixed default port; let the
@@ -545,9 +643,10 @@ def ensure_harness_daemon(
     daemon_cmd = (
         f"exec {shlex.quote(harness_python)} -m agency.harness.daemon "
         f"{port_argument}"
+        f"{transport_args}"
         f"{token_argument}"
         f"--sandbox-uds {shlex.quote(handle.container_sandbox_uds_path)} "
-        f"--host-uds {shlex.quote(handle.container_host_uds_path)} "
+        f"--host-uds {shlex.quote(daemon_host)} "
         f"--engine-name {shlex.quote(engine_name)} "
         f"--harness {shlex.quote(harness)} "
         f"--config-json {shlex.quote(config_json)}"
@@ -579,14 +678,27 @@ def ensure_harness_daemon(
         progress_source.bootstrap_failure = (
             None  # a failure from an earlier launch must not abort this one
         )
-    if handle.exec_token:
-        _write_exec_token_file(token_file, handle.exec_token)
-        sandbox._backend.allow_sandbox_access(token_file, "r")
-        _register_exec_token(progress_source, handle)
+
+    def remove_credentials():
+        _remove_exec_token_file(token_file)
+        if host_network_peer is not None:
+            _remove_exec_token_file(transport_file)
+
     try:
+        if handle.exec_token:
+            _write_exec_token_file(token_file, handle.exec_token)
+            sandbox._backend.allow_sandbox_access(token_file, "r")
+            _register_exec_token(progress_source, handle)
+        if host_network_peer is not None:
+            _write_exec_token_file(
+                transport_file,
+                json.dumps({"host": host_network_peer.token, "daemon": sandbox_peer.token}),
+            )
+            sandbox._backend.allow_sandbox_access(transport_file, "r")
+
         sandbox.exec_detached(command, workdir="/workspace")
     except BaseException:
-        _remove_exec_token_file(token_file)
+        remove_credentials()
         raise
 
     deadline = time.monotonic() + timeout_s
@@ -598,9 +710,18 @@ def ensure_harness_daemon(
     try:
         while time.monotonic() < deadline:
             if _is_ready(handle, client=poll_client):
-                _remove_exec_token_file(token_file)
+                remove_credentials()
                 _register_daemon(sandbox, handle)
                 handles[engine_name] = handle
+                if sandbox_peer is not None:
+                    _network_daemons[handle.sandbox_uds_path] = handle
+                    from ..observability.profiler import agprof
+
+                    def sample_guest():
+                        with handle.client(timeout_s=0.5) as client:
+                            return client.resource_sample()
+
+                    agprof.register_guest_metrics(str(sandbox._agname), sample_guest)
                 return handle
             bootstrap_failure = getattr(progress_source, "bootstrap_failure", None)
             if bootstrap_failure is not None:
@@ -613,7 +734,7 @@ def ensure_harness_daemon(
             time.sleep(_READY_POLL_INTERVAL_S)
     finally:
         poll_client.close()
-        _remove_exec_token_file(token_file)
+        remove_credentials()
 
     try:
         # Not through the daemon, which is the thing that failed to start.

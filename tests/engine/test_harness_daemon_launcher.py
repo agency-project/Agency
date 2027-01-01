@@ -100,7 +100,7 @@ def test_ensure_harness_daemon_launches_module_with_gateway_socket_paths(monkeyp
     assert "--host-uds /var/run/agency_host_gateway/host-agent.sock" in command
     assert "--sandbox-uds /var/run/agency_host_gateway/sandbox-agent.sock" in command
     assert "--harness claude_code" in command
-    assert f'"binary_path":"{FAKE_CLAUDE}"' in command
+    assert f'"binary_path":"{FAKE_CLAUDE.resolve()}"' in command
     assert f"> {launcher.AGENCY_LOGS_CONTAINER_MOUNT}/daemon-agent-1.log" in command
     assert workdir == "/workspace"
 
@@ -469,7 +469,7 @@ def test_explicit_binary_path_is_resolved_the_same_way(monkeypatch, tmp_path):
     )
     command = shlex.split(sandbox.detached[0][0])
     config = json.loads(command[command.index("--config-json") + 1])
-    assert config["harness_adapter"]["binary_path"] == configured
+    assert config["harness_adapter"]["binary_path"] == str(Path(configured).resolve())
 
 
 def test_bootstrap_retries_a_failing_install_then_reports_one_failure(monkeypatch, tmp_path):
@@ -866,10 +866,15 @@ def test_a_daemon_on_the_host_gets_no_token(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, "_is_ready", lambda *a, **kw: True)
     sandbox = _exec_sandbox(tmp_path)
     sandbox._backend = _FakeBackend(
-        IMAGE_KIND="host", HOST_PATHS_ARE_SANDBOX_PATHS=True, detached_exit_code=lambda: None
+        IMAGE_KIND="host",
+        HOST_PATHS_ARE_SANDBOX_PATHS=True,
+        workspace_path=str(tmp_path),
+        detached_exit_code=lambda: None,
+        detached_pid=lambda: None,
     )
-    handle = _launch(sandbox, tmp_path)
-    assert handle.exec_token == "" and "--exec-token-file" not in sandbox.detached[0][0]
+    with tempfile.TemporaryDirectory(prefix="agency-test-host-", dir="/tmp") as socket_dir:
+        handle = _launch(sandbox, Path(socket_dir))
+        assert handle.exec_token == "" and "--exec-token-file" not in sandbox.detached[0][0]
 
 
 def test_the_daemon_is_told_how_much_of_each_command_to_report():

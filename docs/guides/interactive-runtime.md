@@ -1,7 +1,7 @@
 # Interactive CLI runtime
 
-`agency [options] claude|codex|grok|kimi|opencode [CLI arguments]` boots one agent through the
-same path as a managed run, in CLI mode on the host sandbox:
+`agency [options] claude|codex|grok|kimi|opencode [CLI arguments]` boots one agent
+through the same path as a managed run, in CLI mode on the host sandbox.
 
 ```text
 agency (launching process)
@@ -12,7 +12,7 @@ agency (launching process)
                         harness daemon  (child of the launching process,
                                  |       same terminal and job)
                                  v
-                    real CLI under the ptrace supervisor
+                    real CLI under the local supervisor
                     stdin/stdout/stderr = your terminal
 ```
 
@@ -20,12 +20,12 @@ agency (launching process)
 
 | Area | Managed run | CLI mode |
 | --- | --- | --- |
-| Sandbox | Docker, Podman or chroot | `host` backend: your filesystem and processes, nothing mounted or rolled back |
+| Sandbox | Docker, Podman, chroot, or explicit host execution | Host backend with your live filesystem and processes |
 | Daemon start | Detached inside the sandbox; installs missing packages | Child of the launching process, using its interpreter; no installs |
 | Terminal | Daemon-owned PTY; Agency submits prompts | Your terminal, handed to the CLI; no prompt, no completion detection |
 | Attempt | One prompt to one result | Lasts until the CLI exits; its exit status is the result |
 | Config home | Isolated, generated per attempt | Yours: settings, instruction files, MCP servers and history apply |
-| Approvals | Native approvals bypassed | Native approvals kept; an Agency allow is silent |
+| Approvals | Depend on the harness and sandbox | Native approvals apply. Agency allows are silent. |
 | Agency's MCP tools | Installed | Not installed |
 | Output | Terminal | Log file |
 
@@ -39,8 +39,9 @@ CLI mode is one setting, `agconfig.agent.cli_mode`; `agent.cli_arguments` holds 
 arguments for the CLI. With it on, the sandbox is the host: leaving the sandbox unset
 selects it, and choosing Docker, Podman or chroot is rejected. The engine runs
 one attempt that lasts until the CLI exits. The daemon asks the adapter for
-the launch (`prepare_cli_mode`), starts the CLI under the tracer with the
-terminal it inherited, and registers the tracer handle for pause and cancel.
+the launch (`prepare_cli_mode`), starts the CLI with the terminal it inherited,
+and registers its process handle for pause and cancel. Linux uses ptrace and
+macOS uses native process-group supervision.
 Every harness shares that method; each adapter only supplies a
 `cli_mode_overlay`, the arguments and environment that point its model traffic
 and tool hook at Agency. A harness without one cannot run in CLI mode.
@@ -73,15 +74,20 @@ and tool hook at Agency. A harness without one cannot run in CLI mode.
 
 ## Job control
 
-Ctrl-Z stops the CLI's process group. The tracer reports it to the daemon,
+Ctrl-Z stops the CLI's process group. The supervisor reports it to the daemon,
 whose main thread hands the terminal back and stops the whole job, so the
 shell sees its child stop. `fg` continues the job and the CLI is foreground
 again.
 
+Agency pause on macOS confirms the stop for the processes it can observe.
+It cannot guarantee discovery of every detached descendant. Native CLI tool
+hooks work on macOS. A policy requiring syscall interception or virtual
+clocks is refused before terminal handoff.
+
 ## When the CLI ends
 
 The session ends when the CLI process itself ends, whether it exits, is killed
-by a signal or crashes. Agency then kills any process the CLI left running,
+by a signal or crashes. Agency then stops remaining processes it tracks,
 restores the terminal, stops the harness daemon and the dashboard, removes the
 session's private files and exits with the CLI's exit status, or 128 plus the
 signal number when a signal ended it. A process the CLI left running does not

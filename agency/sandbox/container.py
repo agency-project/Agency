@@ -1114,7 +1114,9 @@ class _ContainerBackendBase(agsandbox_backend):
             if self._agconfig.resources.idle_memory is not None:
                 limit_flags.append(f"--memory={self._agconfig.resources.idle_memory}")
             if self._cfs_supported():
-                limit_flags.extend(self._cpu_limit_flags(self._agconfig.resources.idle_cpus))
+                limit_flags.extend(
+                    self._cpu_limit_flags(self._agconfig.resources.effective_idle_cpus())
+                )
             if self._agconfig.sandbox.cpuset_cpus is not None:
                 limit_flags.append(f"--cpuset-cpus={self._agconfig.sandbox.cpuset_cpus}")
             if self._agconfig.sandbox.cpuset_mems is not None:
@@ -1132,6 +1134,7 @@ class _ContainerBackendBase(agsandbox_backend):
                     + gpu_flags
                     + env_flags
                     + self._vol_flags
+                    + self._platform_run_flags()
                     + list(self._agconfig.sandbox.flags)
                     + [image, "tail", "-f", "/dev/null"]
                 )
@@ -1153,6 +1156,7 @@ class _ContainerBackendBase(agsandbox_backend):
                     + gpu_flags
                     + env_flags
                     + self._vol_flags
+                    + self._platform_run_flags()
                     + list(self._agconfig.sandbox.flags)
                     + [image, "tail", "-f", "/dev/null"]
                 )
@@ -1170,6 +1174,9 @@ class _ContainerBackendBase(agsandbox_backend):
             raise
         if self._baseline_pids is None:
             self._baseline_pids = self._snapshot_pids_started()
+
+    def _platform_run_flags(self) -> list[str]:
+        return []
 
     def _prof_container_label(self) -> str:
         """Keep the sandbox object's unique identity in every resource series."""
@@ -1657,8 +1664,12 @@ class _ContainerBackendBase(agsandbox_backend):
         if not self._container_running():
             return
         cmd = [self._runtime, "update"]
-        if cpus is not None and self._cfs_supported():
-            cmd.extend(self._cpu_limit_flags(cpus))
+        desktop = getattr(self, "desktop_transport", False) is True
+        if cpus is not None:
+            if self._cfs_supported():
+                cmd.extend(self._cpu_limit_flags(cpus))
+            elif desktop:
+                raise RuntimeError("Docker Desktop cannot enforce the requested CPU limit")
         if memory is not None:
             cmd.append(f"--memory={memory}")
             if self._runtime == "docker":
@@ -1666,7 +1677,7 @@ class _ContainerBackendBase(agsandbox_backend):
         if len(cmd) == 2:
             return  # nothing to update
         cmd.append(self._container_name())
-        self._run(cmd, timeout=self._agconfig.sandbox.inspect_timeout_s)
+        self._run(cmd, check=desktop, timeout=self._agconfig.sandbox.inspect_timeout_s)
 
     def _image_diff_ids(self, image_ref: str) -> "list[str]":
         """The image's uncompressed layer content digests, in order --
@@ -2139,7 +2150,7 @@ class _ContainerBackendBase(agsandbox_backend):
             "launch_flags": tuple(self._agconfig.sandbox.flags),
             "mounts": self._checkpoint_mounts,
             "resources": {
-                "cpus": self._agconfig.resources.idle_cpus,
+                "cpus": self._agconfig.resources.effective_idle_cpus(),
                 "memory": self._agconfig.resources.idle_memory,
                 "cpuset_cpus": self._agconfig.sandbox.cpuset_cpus,
                 "cpuset_mems": self._agconfig.sandbox.cpuset_mems,
@@ -2343,35 +2354,30 @@ class _ContainerBackendBase(agsandbox_backend):
                     flush=True,
                 )
             try:
-                # Lazy: materialize the overlay-diff tar(s) for layers
-                # since the reference chain, fast-squash from that, and
-                # always delete the temp dir afterward -- even when the
-                # fast path fails and we fall back to export/import.
-                try:
-                    self._build_accumulator_for_squash(tag)
-                    self._accumulator_squash_commit(tag)
-                except Exception as _fast_e:
-                    # DATACOLLECTOR: append, agname=self._agname -- degrade warning, falling back to slower squash path.
-                    print(
-                        f"[agsandbox_backend] WARNING: fast squash path failed for "
-                        f"tag {tag}, falling back to export/import: {_fast_e}",
-                        file=__import__("sys").stderr,
-                        flush=True,
-                    )
+                if getattr(self, "desktop_transport", False) is True:
+                    # The layer store is inside the Linux VM. Use Docker's
+                    # export/import path without probing Mac filesystem paths.
+                    self._squash_commit(tag)
+                else:
                     try:
-                        self._squash_commit(tag)
-                    except Exception as _e:
-                        # Best-effort: the checkpoint itself (step 1) already
-                        # succeeded -- a squash failure just means the layer
-                        # chain keeps growing until the next attempt, not that
-                        # this cycle's checkpoint is lost.
-                        # DATACOLLECTOR: append, agname=self._agname -- ongoing degradation signal (layer chain growing).
+                        self._build_accumulator_for_squash(tag)
+                        self._accumulator_squash_commit(tag)
+                    except Exception as fast_error:
                         print(
-                            f"[agsandbox_backend] WARNING: squash failed for tag {tag}, "
-                            f"layer chain will keep growing until the next attempt: {_e}",
+                            f"[agsandbox_backend] WARNING: fast squash path failed for "
+                            f"tag {tag}, falling back to export/import: {fast_error}",
                             file=__import__("sys").stderr,
                             flush=True,
                         )
+                        self._squash_commit(tag)
+            except Exception as error:
+                # The checkpoint succeeded. The chain can be squashed on a later cycle.
+                print(
+                    f"[agsandbox_backend] WARNING: squash failed for tag {tag}, "
+                    f"layer chain will keep growing until the next attempt: {error}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
             finally:
                 self._reset_accumulator()
             # Delete the previous image now that the tag points to the new

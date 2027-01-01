@@ -7,6 +7,7 @@ import select
 import struct
 import sys
 import threading
+import time
 
 import pytest
 
@@ -92,11 +93,10 @@ def test_an_absolute_deadline_wait_without_a_scratch_mapping_is_reported_and_lef
     monkeypatch.setattr(pt, "read_bytes", lambda pid, address, size: deadline)
     written: "list[tuple]" = []
     monkeypatch.setattr(pt, "write_bytes", lambda *arguments: written.append(arguments))
-    registers = pt.UserRegsStruct()
-    registers.orig_rax = pt.SYSCALL_NUMBERS["clock_nanosleep"]
-    registers.rdi = 1  # CLOCK_MONOTONIC
-    registers.rdx = 0x7000
-    controller.on_trap(os.getpid(), registers)
+    monkeypatch.setattr(pt, "syscall_number", lambda _regs: pt.SYSCALL_NUMBERS["clock_nanosleep"])
+    arguments = {0: time.CLOCK_MONOTONIC, 2: 0x7000}
+    monkeypatch.setattr(pt, "arg", lambda _regs, index: arguments[index])
+    controller.on_trap(os.getpid(), object())
     assert written == []
     assert [report["operation"] for report in reports] == ["absolute_deadline_rewrite"]
 

@@ -23,7 +23,7 @@ def external_config():
     return agconfig(harnessadapterconfig(binary_path=STAND_IN))
 
 
-def _runtime(*, sandbox=None) -> AdapterRuntime:
+def _runtime(*, sandbox=None, process_launcher=None) -> AdapterRuntime:
     return AdapterRuntime(
         agconfig=agconfig(),
         model="test-model",
@@ -32,6 +32,7 @@ def _runtime(*, sandbox=None) -> AdapterRuntime:
         token="test-token",
         syscall_policy=object(),
         sandbox=sandbox,
+        process_launcher=process_launcher,
     )
 
 
@@ -107,9 +108,7 @@ def test_claude_uses_staged_path_and_local_session_files(monkeypatch, tmp_path, 
 
 class _NativeSandbox:
     """Only backs materialize/cleanup_config_home_in_container and session
-    blob I/O now -- native's harness launch itself goes through the same
-    agProxyPtrace.launch() mock every other adapter's test uses (see
-    test_native_adapter_launches_through_typed_runtime), not sandbox.exec()."""
+    blob I/O. Adapter launches use a stand-in supplied by the runtime."""
 
     class _Backend:
         IMAGE_KIND = "container"
@@ -134,7 +133,7 @@ class _NativeSandbox:
 
 
 def _native_launch(captured: dict, stdout: str):
-    def launch(_self, argv, envp, *, cwd, policy, ag, stdin_data=None):
+    def launch(argv, envp, *, cwd, policy, ag, stdin_data=None):
         import sys
 
         assert argv[0] == sys.executable
@@ -164,15 +163,15 @@ def test_native_reaps_process_before_removing_scratch_files(monkeypatch, outcome
     monkeypatch.setattr(
         "agency.utils.agutil.ensure_python_packages_locally", lambda *args, **kwargs: None
     )
-    monkeypatch.setattr(
-        "agency.harness.ptrace.supervisor.agProxyPtrace.launch", lambda *args, **kwargs: handle
-    )
 
     def cleanup(*args):
         handle.close.assert_called_once_with()
 
     monkeypatch.setattr("agency.harness.agharness.cleanup_config_home_in_container", cleanup)
-    runtime = replace(_runtime(sandbox=sandbox), register_control_handle=register)
+    runtime = replace(
+        _runtime(sandbox=sandbox, process_launcher=lambda *args, **kwargs: handle),
+        register_control_handle=register,
+    )
     kwargs = dict(prompt="work", resume_session_id=None, prior_session_blob=None, max_turns=1)
     if outcome == "nonzero_exit":
         assert not NativeAdapter(agconfig()).run_daemon_attempt(runtime, **kwargs).ok
@@ -198,14 +197,10 @@ def test_native_kills_before_reaping_an_already_exited_process():
             "agency.utils.agutil.ensure_python_packages_locally", lambda *args, **kwargs: None
         )
         monkeypatch.setattr(
-            "agency.harness.ptrace.supervisor.agProxyPtrace.launch",
-            lambda *args, **kwargs: handle,
-        )
-        monkeypatch.setattr(
             "agency.harness.agharness.cleanup_config_home_in_container", lambda *args: None
         )
         result = NativeAdapter(agconfig()).run_daemon_attempt(
-            _runtime(sandbox=sandbox),
+            _runtime(sandbox=sandbox, process_launcher=lambda *args, **kwargs: handle),
             prompt="work",
             resume_session_id=None,
             prior_session_blob=None,
@@ -229,13 +224,10 @@ def test_native_idle_deadline_returns_empty_success_with_no_progress_checkpoint(
         "agency.utils.agutil.ensure_python_packages_locally", lambda *args, **kwargs: None
     )
     monkeypatch.setattr(
-        "agency.harness.ptrace.supervisor.agProxyPtrace.launch", lambda *args, **kwargs: handle
-    )
-    monkeypatch.setattr(
         "agency.harness.agharness.cleanup_config_home_in_container", lambda *args: None
     )
     result = NativeAdapter(agconfig()).run_daemon_attempt(
-        _runtime(sandbox=sandbox),
+        _runtime(sandbox=sandbox, process_launcher=lambda *args, **kwargs: handle),
         prompt="work",
         resume_session_id=None,
         prior_session_blob=None,
@@ -252,7 +244,7 @@ def test_native_idle_deadline_recovers_partial_output_from_progress_checkpoint(m
     sandbox = _NativeSandbox()
     captured = {}
 
-    def launch(_self, argv, envp, *, cwd, policy, ag, stdin_data=None):
+    def launch(argv, envp, *, cwd, policy, ag, stdin_data=None):
         captured["progress_path"] = argv[argv.index("--progress-file") + 1]
         sandbox.files[captured["progress_path"]] = json.dumps(
             {
@@ -266,12 +258,11 @@ def test_native_idle_deadline_recovers_partial_output_from_progress_checkpoint(m
     monkeypatch.setattr(
         "agency.utils.agutil.ensure_python_packages_locally", lambda *args, **kwargs: None
     )
-    monkeypatch.setattr("agency.harness.ptrace.supervisor.agProxyPtrace.launch", launch)
     monkeypatch.setattr(
         "agency.harness.agharness.cleanup_config_home_in_container", lambda *args: None
     )
     result = NativeAdapter(agconfig()).run_daemon_attempt(
-        _runtime(sandbox=sandbox),
+        _runtime(sandbox=sandbox, process_launcher=launch),
         prompt="work",
         resume_session_id=None,
         prior_session_blob=None,
@@ -293,13 +284,12 @@ def test_native_always_passes_a_session_id_even_when_not_resuming(monkeypatch):
     monkeypatch.setattr(
         "agency.utils.agutil.ensure_python_packages_locally", lambda *args, **kwargs: None
     )
-    monkeypatch.setattr(
-        "agency.harness.ptrace.supervisor.agProxyPtrace.launch",
-        _native_launch(captured, json.dumps({"result": "ok", "usage": {}})),
-    )
 
     result = NativeAdapter(agconfig()).run_daemon_attempt(
-        _runtime(sandbox=sandbox),
+        _runtime(
+            sandbox=sandbox,
+            process_launcher=_native_launch(captured, json.dumps({"result": "ok", "usage": {}})),
+        ),
         prompt="work",
         resume_session_id=None,
         prior_session_blob=None,
@@ -322,7 +312,7 @@ def test_native_idle_deadline_also_recovers_the_session_for_resume(monkeypatch):
     monkeypatch.setattr(native_module, "_PROGRESS_POLL_INTERVAL_S", 0.01)
     sandbox = _NativeSandbox()
 
-    def launch(_self, argv, envp, *, cwd, policy, ag, stdin_data=None):
+    def launch(argv, envp, *, cwd, policy, ag, stdin_data=None):
         scratch_dir = argv[argv.index("--session-dir") + 1]
         session_id = argv[argv.index("--session-id") + 1]
         sandbox.files[argv[argv.index("--progress-file") + 1]] = json.dumps({})
@@ -334,13 +324,12 @@ def test_native_idle_deadline_also_recovers_the_session_for_resume(monkeypatch):
     monkeypatch.setattr(
         "agency.utils.agutil.ensure_python_packages_locally", lambda *args, **kwargs: None
     )
-    monkeypatch.setattr("agency.harness.ptrace.supervisor.agProxyPtrace.launch", launch)
     monkeypatch.setattr(
         "agency.harness.agharness.cleanup_config_home_in_container", lambda *args: None
     )
 
     result = NativeAdapter(agconfig()).run_daemon_attempt(
-        _runtime(sandbox=sandbox),
+        _runtime(sandbox=sandbox, process_launcher=launch),
         prompt="work",
         resume_session_id=None,
         prior_session_blob=None,
@@ -355,7 +344,7 @@ def test_native_idle_deadline_also_recovers_the_session_for_resume(monkeypatch):
 def test_native_idle_deadline_resets_on_progress_and_still_reaches_real_completion(
     monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(native_module, "_DEFAULT_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(native_module, "_DEFAULT_TIMEOUT_S", 1.0)
     monkeypatch.setattr(native_module, "_PROGRESS_POLL_INTERVAL_S", 0.02)
     monkeypatch.setattr(
         "agency.harness.agharness.materialize_config_home_in_container",
@@ -374,23 +363,20 @@ def test_native_idle_deadline_resets_on_progress_and_still_reaches_real_completi
         "",
         0,
     )
-    monkeypatch.setattr(
-        "agency.harness.ptrace.supervisor.agProxyPtrace.launch", lambda *args, **kwargs: handle
-    )
     progress_path = str(tmp_path / "progress.json")
 
     def advance_progress_then_finish():
         for _ in range(3):
-            time.sleep(0.08)  # well under the 0.2s deadline window
+            time.sleep(0.3)  # well under the 1s deadline, which the whole run outlasts
             Path(progress_path).write_text("{}")
-        time.sleep(0.08)
+        time.sleep(0.3)
         handle.returncode = 0
 
     thread = threading.Thread(target=advance_progress_then_finish)
     thread.start()
     try:
         result = NativeAdapter(agconfig()).run_daemon_attempt(
-            _runtime(sandbox=sandbox),
+            _runtime(sandbox=sandbox, process_launcher=lambda *args, **kwargs: handle),
             prompt="work",
             resume_session_id=None,
             prior_session_blob=None,
@@ -408,13 +394,14 @@ def test_native_adapter_launches_through_typed_runtime(monkeypatch):
     monkeypatch.setattr(
         "agency.utils.agutil.ensure_python_packages_locally", lambda *args, **kwargs: None
     )
-    monkeypatch.setattr(
-        "agency.harness.ptrace.supervisor.agProxyPtrace.launch",
-        _native_launch(captured, json.dumps({"result": "native-ok", "usage": {}})),
-    )
 
     result = NativeAdapter(agconfig()).run_daemon_attempt(
-        _runtime(sandbox=sandbox),
+        _runtime(
+            sandbox=sandbox,
+            process_launcher=_native_launch(
+                captured, json.dumps({"result": "native-ok", "usage": {}})
+            ),
+        ),
         prompt="do the thing",
         resume_session_id=None,
         prior_session_blob=None,
@@ -433,11 +420,10 @@ def test_native_adapter_falls_back_to_configured_react_max_turns_when_none(monke
     monkeypatch.setattr(
         "agency.utils.agutil.ensure_python_packages_locally", lambda *args, **kwargs: None
     )
-    monkeypatch.setattr(
-        "agency.harness.ptrace.supervisor.agProxyPtrace.launch",
-        _native_launch(captured, json.dumps({"result": "native-ok", "usage": {}})),
+    runtime = _runtime(
+        sandbox=sandbox,
+        process_launcher=_native_launch(captured, json.dumps({"result": "native-ok", "usage": {}})),
     )
-    runtime = _runtime(sandbox=sandbox)
 
     result = NativeAdapter(agconfig()).run_daemon_attempt(
         runtime,
@@ -458,17 +444,18 @@ def test_mcp_adapters_include_separate_sandbox_config(monkeypatch, backend_cls, 
     captured = {}
     sandbox = _NativeSandbox() if backend_cls is NativeAdapter else None
 
-    def launch(_self, argv, envp, **kwargs):
+    def launch(argv, envp, **kwargs):
         captured["argv"] = argv
         handle = MagicMock()
         handle.wait.return_value = ('{"result": "done"}', "", 0)
         return handle
 
-    monkeypatch.setattr("agency.harness.ptrace.supervisor.agProxyPtrace.launch", launch)
     monkeypatch.setattr(
         "agency.utils.agutil.ensure_python_packages_locally", lambda *args, **kwargs: None
     )
-    runtime = replace(_runtime(sandbox=sandbox), has_sandbox_mcp_tools=has_sandbox_tools)
+    runtime = replace(
+        _runtime(sandbox=sandbox, process_launcher=launch), has_sandbox_mcp_tools=has_sandbox_tools
+    )
     if backend_cls is ClaudeCodeAdapter:
         from agency.harness.agharness import cleanup_config_home, materialize_config_home
 
@@ -528,6 +515,7 @@ def test_pty_harness_configs_wire_the_agency_mcp_servers(
     monkeypatch.setattr(
         "agency.harness.adapters.kimi.fetch_context_limit", lambda *args, **kwargs: 64_000
     )
+    monkeypatch.setattr(HarnessAdapter, "binary", lambda _self: "/unused/stand-in-cli")
     runtime = replace(_runtime(), has_sandbox_mcp_tools=has_sandbox_tools)
     adapter_cls = HarnessAdapter.for_config(harness, runtime.agconfig).__class__
     driver = _pty_driver(adapter_cls, runtime, tmp_path)

@@ -124,14 +124,14 @@ def test_async_pause_never_raises_even_if_the_harness_would_not_stop(tmp_path, m
     assert ag.is_paused()
 
 
-def test_an_unreachable_daemon_is_a_warning_not_a_failure(tmp_path, monkeypatch, capsys):
+def test_pause_raises_if_the_daemon_cannot_confirm_it_but_stays_requested(tmp_path, monkeypatch):
     ag = _agent(tmp_path)
     daemon, client = _daemon(None)
     client.pause_harness.side_effect = ConnectionError("gone")
     monkeypatch.setattr(ag, "_daemon_handle", lambda: daemon)
-    ag.pause()
-    assert ag.is_paused()
-    assert "pause_harness() failed" in capsys.readouterr().out
+    with pytest.raises(ConnectionError, match="gone"):
+        ag.pause()
+    assert ag.is_paused()  # the next daemon starts its harness stopped
 
 
 # -- a patch made while a skill run is active -------------------------------------------

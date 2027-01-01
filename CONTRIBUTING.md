@@ -6,8 +6,9 @@ examples, and focused bug reproductions are useful starting points.
 
 ## Set up
 
-Use Python 3.12+ and uv. Live agent runs need Linux x86-64 and a local Docker
-or Podman engine; ordinary unit tests use doubles and can run without API keys.
+Use Python 3.12+ and uv. Native agent runs work on macOS and Linux. Isolated
+runs use Docker Desktop on macOS, or Docker, Podman or chroot on Linux.
+Ordinary unit tests use stand-ins and can run without API keys.
 From your checkout:
 
 ```bash
@@ -36,7 +37,22 @@ uv run pre-commit run --all-files
 Pre-commit can modify files; review the resulting diff. Some tests require
 Linux, container images, or installed harness binaries. Live tests have
 explicit environment opt-ins in their test files; report skips and setup
-limitations. Model smoke tests make paid API calls.
+limitations. Model smoke tests make paid API calls. CI runs Linux arm64
+checks alongside the Linux x86-64 suite, and native Apple Silicon and Intel
+Mac checks in [their own workflow](.github/workflows/macos.yml). GitHub
+cancels a Mac job when it has no machine free; rerun that job. For the
+Docker Desktop workflow, provision a local Mac and follow
+[the macOS quickstart](docs/getting-started.md#running-on-macos).
+
+Run the offline Docker Desktop integration suite with its Linux Codex pin
+installed. On Apple Silicon, use the following commands.
+
+```bash
+uv run agency install-harnesses --target linux-arm64 codex
+AGENCY_TEST_DOCKER_DESKTOP=1 uv run pytest -rs tests/integration/test_docker_desktop.py
+```
+
+Use `--target linux-x64` on an Intel Mac.
 
 ## Submit a contribution
 

@@ -21,6 +21,8 @@ from typing import Callable
 
 import httpx
 
+from ..harness.rpc_transport import rpc_client
+
 from ..harness.daemon_exec import (
     EXEC_TOKEN_HEADER,
     TRANSPORT_HARNESS_DAEMON,
@@ -85,9 +87,9 @@ class DaemonExecTransport:
         with self._lock:
             client = self._clients.get(handle.exec_token)
             if client is None:
-                client = httpx.Client(
-                    transport=httpx.HTTPTransport(uds=handle.sandbox_uds_path, verify=False),
-                    base_url="http://agency-sandbox",
+                client = rpc_client(
+                    getattr(handle, "sandbox_network_peer", None) or handle.sandbox_uds_path,
+                    local_url="http://agency-sandbox",
                     limits=httpx.Limits(keepalive_expiry=_KEEPALIVE_EXPIRY_S),
                 )
                 self._clients[handle.exec_token] = client

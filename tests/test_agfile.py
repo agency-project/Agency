@@ -44,7 +44,7 @@ def test_agfile_extra_output_prompt_mentions_chunked_writes():
 
 
 def test_agfile_prepare_writes_to_sandbox_and_returns_path():
-    sandbox = MagicMock()
+    sandbox = MagicMock(agent_file_root="/workspace")
     val, paths = agfile.prepare("file content", sandbox, "miskill", "myfield")
     sandbox.write_file.assert_called_once_with("/workspace/inputs/myfield.txt", "file content")
     assert val == "/workspace/inputs/myfield.txt"
@@ -177,7 +177,7 @@ def test_prompt_agfile_type_shown_as_file():
 
 
 def test_prepare_agtype_inputs_calls_prepare_on_agfile_fields():
-    sandbox = MagicMock()
+    sandbox = MagicMock(agent_file_root="/workspace")
     inp = agdata(theme="space opera", background="long background text")
     schema = agdata(theme=str, background=agfile)
     paths, _ = agschema(schema).prepare_inputs_in_sandbox(inp, sandbox, "design")

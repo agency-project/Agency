@@ -63,7 +63,7 @@ def test_to_bytes_invalid_type_raises():
 
 
 def test_prepare_writes_bytes_to_sandbox():
-    sandbox = MagicMock()
+    sandbox = MagicMock(agent_file_root="/workspace")
     val, paths = agbinary.prepare(PNG_MAGIC, sandbox, "process", "audio")
     sandbox.write_file_bytes.assert_called_once_with("/workspace/inputs/audio.bin", PNG_MAGIC)
     assert val == "/workspace/inputs/audio.bin"
@@ -71,7 +71,7 @@ def test_prepare_writes_bytes_to_sandbox():
 
 
 def test_prepare_accepts_data_url():
-    sandbox = MagicMock()
+    sandbox = MagicMock(agent_file_root="/workspace")
     b64 = base64.b64encode(PNG_MAGIC).decode()
     data_url = f"data:image/png;base64,{b64}"
     val, paths = agbinary.prepare(data_url, sandbox, "skill", "img")
@@ -82,7 +82,7 @@ def test_prepare_accepts_data_url():
 def test_prepare_local_path(tmp_path):
     f = tmp_path / "clip.wav"
     f.write_bytes(PNG_MAGIC)
-    sandbox = MagicMock()
+    sandbox = MagicMock(agent_file_root="/workspace")
     val, paths = agbinary.prepare(str(f), sandbox, "skill", "audio")
     sandbox.write_file_bytes.assert_called_once_with("/workspace/inputs/audio.bin", PNG_MAGIC)
 

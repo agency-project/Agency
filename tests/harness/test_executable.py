@@ -6,7 +6,7 @@ import pytest
 
 from agency.configs.agconfig import agconfig, agentconfig, harnessadapterconfig
 from agency.harness import executable, pins
-from agency.harness.adapters.base import HarnessAdapter
+from agency.harness.adapters.base import AdapterRuntime, HarnessAdapter
 from agency.harness.adapters.pty.driver import driver_for
 from tests.product_space import EXTERNAL_HARNESSES, PTY_HARNESSES
 
@@ -44,13 +44,13 @@ def test_adapters_and_pty_drivers_run_the_managed_install_never_path(
     first, second = tmp_path / "first", tmp_path / "second"
     first.mkdir()
     second.mkdir()
-    runtime = SimpleNamespace(
+    runtime = AdapterRuntime(
         harness_base_url="http://127.0.0.1:1",
         token="t",
         agconfig=adapter.agconfig,
         model="m",
-        has_sandbox_mcp_tools=False,
-        mcp_tool_listing_answered=lambda server_path: True,
+        engine_name="test-agent",
+        syscall_policy=object(),
     )
     with pytest.raises(pins.HarnessNotInstalled):
         adapter.binary()
@@ -212,16 +212,24 @@ def test_external_symlink_cannot_expand_mount_to_host_home(monkeypatch, tmp_path
         executable.harness_installation_mounts(config_for(binary=str(binary)))
 
 
-def test_facade_registers_installation_before_backend_creation(monkeypatch, tmp_path):
+@pytest.mark.parametrize("host_system", ["linux", "darwin"])
+def test_facade_registers_installation_before_backend_creation(monkeypatch, tmp_path, host_system):
     from agency.sandbox.agsandbox import agSandbox
+    import sys
 
+    monkeypatch.setattr(sys, "platform", host_system)
     binary = install(tmp_path / "app" / "cli")
     factory = Mock()
     monkeypatch.setattr("agency.sandbox.agsandbox.agsandbox_backend.for_config", factory)
     sandbox = agSandbox("mount-order", agconfig=config_for("codex", str(binary)))
     try:
         mounts = factory.call_args.kwargs["mounts"]
-        assert (str(binary.parent), str(binary.parent), "ro") in mounts.values()
+        installation = (str(binary.parent), str(binary.parent), "ro")
+        if host_system == "linux":
+            assert installation in mounts.values()
+        else:
+            # Docker Desktop chooses the installation after identifying the guest target.
+            assert installation not in mounts.values()
         factory.return_value.exec.assert_not_called()
     finally:
         sandbox.destroy()

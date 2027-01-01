@@ -192,6 +192,7 @@ class agschema:
             if context_limit
             else _input_offload_chars
         )
+        root = getattr(sandbox, "agent_file_root", "/workspace")
         all_paths: list[str] = []
         auto_offloaded_fields: list[str] = []
 
@@ -216,7 +217,7 @@ class agschema:
                 val = data._data.get(key)
                 if isinstance(val, str):
                     if len(val) > _threshold:
-                        path = f"/workspace/inputs/{skill_name}_{key}{suffix}.txt"
+                        path = f"{root}/inputs/{skill_name}_{key}{suffix}.txt"
                         try:
                             sandbox.write_file(path, val)
                             data._data[key] = (
@@ -234,7 +235,7 @@ class agschema:
                     for i, item in enumerate(val):
                         if not isinstance(item, str) or len(item) <= _threshold:
                             continue
-                        path = f"/workspace/inputs/{skill_name}_{key}_{i}{suffix}.txt"
+                        path = f"{root}/inputs/{skill_name}_{key}_{i}{suffix}.txt"
                         try:
                             sandbox.write_file(path, item)
                             new_vals[i] = path

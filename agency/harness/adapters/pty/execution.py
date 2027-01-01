@@ -371,23 +371,17 @@ class PtyExecution:
                     cleanup_config_home(self.driver.root)
 
     def run(self, prompt):
-        from ...ptrace.supervisor import agProxyPtrace
-
         phase = getattr(self.driver, "profile_span", lambda name: nullcontext())
         try:
             self.validate_prompt(prompt)
             if not self._launched:
                 self.driver.prepare_launch()
                 with phase("harness:launch"):
-                    self.handle = agProxyPtrace(
-                        self.runtime.agconfig, allow_initial_exec=True
-                    ).launch(
+                    self.handle = self.runtime.launch_process(
                         self.driver.argv,
                         self.driver.env,
                         cwd=self.driver.cwd,
                         pty_size=(120, 36),
-                        policy=self.runtime.syscall_policy,
-                        ag=None,
                     )
                 self._launched = True
             self.runtime.register_control_handle(self.handle)

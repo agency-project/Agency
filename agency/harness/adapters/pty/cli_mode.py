@@ -207,18 +207,14 @@ def policy_environment(runtime, state_dir: Path) -> "dict[str, str]":
 
 
 def run_cli_mode_attempt(adapter, runtime) -> AttemptResult:
-    from ...ptrace.supervisor import agProxyPtrace
-
     launch = adapter.prepare_cli_mode(runtime)
     handle = None
     try:
-        handle = agProxyPtrace(runtime.agconfig, allow_initial_exec=True).launch(
+        handle = runtime.launch_process(
             launch.argv,
             launch.env,
             cwd=launch.cwd,
             inherit_stdio=True,
-            policy=runtime.syscall_policy,
-            ag=None,
             on_job_stop=runtime.on_job_stop,
         )
         runtime.register_control_handle(handle)

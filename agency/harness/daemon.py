@@ -48,34 +48,27 @@ from .clients.host_services_client import HostServicesClient
 from .common import extract_bearer_token
 from .control_observation import ControlObservations
 from .daemon_exec import EXEC_TOKEN_HEADER, ExecService, ProtectedUnixSockets
-from .ptrace.cpu_affinity import cpu_affinity_cap
-from .ptrace.memory_cap import memory_cap
 from .executable import prepare_harness_executable_local
 from .protocol import HarnessAttemptRequest, HarnessAttemptResult
+from .rpc_transport import NetworkPeer, rpc_client
 from .servers import HarnessInteractionServer
+from .supervision import (
+    process_launcher,
+    require_syscall_policy,
+    resolve_supervision_mode,
+    supervision_capabilities,
+    validate_supervision,
+)
 
 _HARNESS_API_PORT = DEFAULT_HARNESS_API_PORT
+# Lazily populated on first ptrace CPU-affinity / memory-cap use so importing this
+# module never pulls in ptrace/pyseccomp; tests may still monkeypatch these attributes.
+cpu_affinity_cap = None
+memory_cap = None
 
 # How long a redirect for the running attempt waits for that attempt to accept
 # redirects (its CLI acknowledged the prompt) before falling back to the queue.
 _REDIRECT_REGISTRATION_TIMEOUT_S = 60.0
-
-# Checked (and installed, if the harness Python isn't pinned) by a
-# dependency-free pre-exec step *before* this module is ever imported -- see
-# `_package_bootstrap_command()` in `engine/harness_daemon_launcher.py`.
-# Importing this module already needs all of these transitively (fastapi/
-# uvicorn directly, the rest via `agency`'s own package `__init__`), so by
-# the time any code here runs, they're already guaranteed present.
-_REQUIRED_HARNESS_PACKAGES = (
-    "fastapi",
-    "uvicorn",
-    "openai",
-    "httpx",
-    "mcp",
-    "pyseccomp",
-    "cloudpickle",
-    "pyte",
-)
 
 # Backs _HostSyscallPolicy's fire-and-forget admission logging (see its
 # docstring). Module-level and shared for the daemon process's whole life --
@@ -356,15 +349,16 @@ class _LocalSandboxBackend:
 class _LocalSandbox:
     """The adapter sandbox surface when it already runs inside the sandbox."""
 
-    def __init__(self) -> None:
+    def __init__(self, workspace: str = "/workspace") -> None:
         self._backend = _LocalSandboxBackend()
+        self._workspace = workspace
 
     def exec(self, cmd: str, workdir: str = "/workspace", timeout: int = 600):
         completed = subprocess.run(
             cmd,
             shell=True,
             executable="/bin/bash",
-            cwd=workdir,
+            cwd=self._workspace if workdir == "/workspace" else workdir,
             capture_output=True,
             timeout=timeout,
             check=False,
@@ -387,7 +381,7 @@ class _LocalSandbox:
 class _HarnessApiServer:
     def __init__(
         self,
-        host_uds_path: str,
+        host_uds_path: str | NetworkPeer,
         port: int,
         harness_backend: HarnessAdapter,
         *,
@@ -570,6 +564,7 @@ def _run_adapter_attempt(
     on_job_stop: "Callable[[int], None] | None" = None,
     *,
     record_harness_cli_log: "Callable[[str, dict], None] | None" = None,
+    launch_process: Callable | None = None,
 ) -> HarnessAttemptResult:
     attempt_token = request.attempt_token
     if not isinstance(attempt_token, str) or not attempt_token:
@@ -595,7 +590,12 @@ def _run_adapter_attempt(
             harness_base_url=harness_base_url,
             token=attempt_token,
             syscall_policy=syscall_policy,
-            sandbox=_LocalSandbox() if request.harness == "native" else None,
+            process_launcher=launch_process or process_launcher(agconfig),
+            sandbox=(
+                _LocalSandbox(agconfig.sandbox.host_workspace or "/workspace")
+                if request.harness == "native"
+                else None
+            ),
             has_sandbox_mcp_tools=request.sandbox_mcp_tools_b64 is not None,
             mcp_tool_listing_answered=lambda server_path: tool_listings.answered(
                 attempt_token, server_path
@@ -644,7 +644,7 @@ class HarnessManager:
     def __init__(
         self,
         sandbox_uds_path: str,
-        host_uds_path: str,
+        host_uds_path: str | NetworkPeer,
         engine_name: str,
         harness: str,
         *,
@@ -653,8 +653,12 @@ class HarnessManager:
         harness_api_port: "int | None" = None,
         harness_api_ports: "list[int] | None" = None,
         exec_token: "str | None" = None,
+        control_port: int | None = None,
+        transport_token: str = "",
     ) -> None:
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
+        self._unsupervised = resolve_supervision_mode(self._agconfig) == "posix"
+        self._protect_daemon = control_port is not None
         self._host_uds_path = host_uds_path
         self._engine_name = engine_name
         self._harness = harness
@@ -701,6 +705,7 @@ class HarnessManager:
         self._accepts_redirects = getattr(harness_backend, "_PTY_DRIVER", None) is not None
         self._redirect_registration_pending = False
         self._current_control_handle: object = None
+        self._launching = False
         self._current_request_cancelled = False
         self._current_cancel_force = True
         self._current_request_id: "str | None" = None
@@ -721,25 +726,55 @@ class HarnessManager:
             observation_handler=self._control_observation,
             redirect_handler=self.redirect,
             exec_service=self._exec_service,
+            capabilities=lambda: supervision_capabilities(self._agconfig),
+            tcp_port=control_port,
+            transport_token=transport_token,
         )
 
     def change_config(self, agconfig: "agconfig_cls") -> None:
+        capabilities = supervision_capabilities(agconfig)
+        validate_supervision(agconfig, capabilities)
         self._agconfig = agconfig
+        self._unsupervised = capabilities["backend"] == "posix"
         self._harness_api.change_config(self._agconfig)
 
+    def _launch_process(self, argv, env, **options):
+        with self._redirect_changed:
+            self._redirect_changed.wait_for(
+                lambda: not self._agent_paused or self._current_request_cancelled
+            )
+            if self._current_request_cancelled:
+                raise RuntimeError("The harness launch was cancelled")
+            self._launching = True
+        try:
+            new_launcher = (
+                process_launcher(self._agconfig, protect_daemon=True)
+                if self._protect_daemon
+                else process_launcher(self._agconfig)
+            )
+            handle = new_launcher(argv, env, **options)
+            try:
+                self._register_control_handle(handle)
+            except BaseException:
+                handle.close()
+                raise
+            return handle
+        finally:
+            with self._redirect_changed:
+                self._launching = False
+                self._redirect_changed.notify_all()
+
     def _register_control_handle(self, handle: object) -> None:
-        """Passed to each adapter as AdapterRuntime.register_control_handle
-        -- called with this attempt's launch handle immediately after it
-        starts. Applies a pause requested before this handle existed."""
+        """Publish the handle and apply control requests that raced startup."""
         with self._control_lock:
+            if self._current_control_handle is handle:
+                return
             self._current_control_handle = handle
             if self._current_request_cancelled:
                 (handle.kill if self._current_cancel_force else handle.terminate)()
             elif self._agent_paused:
-                try:
-                    handle.pause()
-                except Exception as exc:
-                    print(f"[harness_daemon] WARNING: pause() on new attempt failed: {exc}")
+                handle.pause()
+            self._notify_redirect_changed()
 
     def _request_job_stop(self, _signal: int) -> None:
         """Called from the tracer when the CLI's process group is stopped in CLI mode."""
@@ -826,11 +861,28 @@ class HarnessManager:
 
         ``pause`` with a ``wait_timeout_s`` is synchronous: it returns only
         once the harness is actually stopped, as ``{"parked": bool}``."""
+        unsupervised = getattr(self, "_unsupervised", False)
         if action == "cpu_affinity":
-            cpu_affinity_cap.set_allowed(cpus)
+            if unsupervised:
+                raise NotImplementedError(
+                    "CPU pinning is unavailable when ptrace supervision is disabled"
+                )
+            cap = cpu_affinity_cap
+            if cap is None:
+                from .ptrace.cpu_affinity import cpu_affinity_cap as cap
+
+            cap.set_allowed(cpus)
             return None
         if action == "memory_cap":
-            memory_cap.set_limit(limit_bytes)
+            if unsupervised:
+                raise NotImplementedError(
+                    "memory capping is unavailable when ptrace supervision is disabled"
+                )
+            cap = memory_cap
+            if cap is None:
+                from .ptrace.memory_cap import memory_cap as cap
+
+            cap.set_limit(limit_bytes)
             return None
         with self._control_lock:
             if action == "cancel" and (
@@ -843,21 +895,20 @@ class HarnessManager:
                 )
                 self._current_request_cancelled = True
                 self._agent_paused = False
+            handle = self._current_control_handle
             if action == "pause":
+                if handle is not None:
+                    handle.pause()
                 self._agent_paused = True
             elif action == "resume":
+                if handle is not None:
+                    handle.resume()
                 self._agent_paused = False
-            handle = self._current_control_handle
-            # A pause cannot begin midway through redirect's native input wait:
-            # resume would otherwise block on this lock while input stayed frozen.
-            if handle is None:
-                pass
-            elif action == "pause":
-                handle.pause()
-            elif action == "resume":
-                handle.resume()
+                self._notify_redirect_changed()
             elif action == "cancel":
-                (handle.kill if self._current_cancel_force else handle.terminate)()
+                self._notify_redirect_changed()
+                if handle is not None:
+                    (handle.kill if self._current_cancel_force else handle.terminate)()
             else:
                 raise ValueError(f"unknown harness control action {action!r}")
             if not hasattr(self, "_control_observations"):
@@ -875,11 +926,28 @@ class HarnessManager:
         return observation
 
     def _await_pause(self, handle: object, timeout_s: float) -> dict:
-        parked = True
-        waiter = getattr(handle, "wait_paused", None) if handle is not None else None
-        if callable(waiter):
-            parked = bool(waiter(timeout_s))
-        return {"parked": parked}
+        deadline = time.monotonic() + timeout_s
+        if handle is None:
+            with self._redirect_changed:
+                self._redirect_changed.wait_for(
+                    lambda: (
+                        not self._launching
+                        or self._current_control_handle is not None
+                        or not self._agent_paused
+                    ),
+                    max(0, deadline - time.monotonic()),
+                )
+                if not self._agent_paused:
+                    return {"parked": False}
+                handle = self._current_control_handle
+                if handle is None:
+                    return {"parked": not self._launching}
+        waiter = getattr(handle, "wait_paused", None)
+        return {
+            "parked": bool(waiter(max(0, deadline - time.monotonic())))
+            if callable(waiter)
+            else False
+        }
 
     def _dispatch_attempt(self, request: HarnessAttemptRequest) -> HarnessAttemptResult:
         token = request.attempt_token
@@ -887,6 +955,7 @@ class HarnessManager:
             return HarnessAttemptResult(ok=False, error_message="missing harness attempt token")
         with self._attempt_lock:
             try:
+                self._validate_attempt(request)
                 self._harness_api.register_attempt_token(token)
             except Exception as exc:
                 return HarnessAttemptResult(
@@ -933,11 +1002,22 @@ class HarnessManager:
             )
             return result
 
+    def _validate_attempt(self, request: HarnessAttemptRequest) -> None:
+        capabilities = supervision_capabilities(self._agconfig)
+        validate_supervision(self._agconfig, capabilities)
+        require_syscall_policy(
+            capabilities,
+            names=request.syscall_hooked_names or (),
+            default_to_deny=request.syscall_default_to_deny,
+            exec_environment=request.require_exec_environment,
+        )
+
     def _run_adapter_request(self, request: HarnessAttemptRequest) -> HarnessAttemptResult:
         token = self._current_attempt_token
         if token is None or request.attempt_token != token:
             return HarnessAttemptResult(ok=False, error_message="no active harness attempt token")
         try:
+            self._validate_attempt(request)
             if not self._bootstrapped:
                 # Runs once, on the first real attempt, so a failure here is
                 # reported the exact same way any other attempt failure is:
@@ -960,14 +1040,22 @@ class HarnessManager:
                 self._register_redirect,
             )
             if self._agconfig.agent.cli_mode:
-                return _run_adapter_attempt(*arguments, on_job_stop=self._request_job_stop)
+                return _run_adapter_attempt(
+                    *arguments,
+                    on_job_stop=self._request_job_stop,
+                    launch_process=self._launch_process,
+                )
             return _run_adapter_attempt(
-                *arguments, record_harness_cli_log=self._harness_api.record_harness_cli_log
+                *arguments,
+                record_harness_cli_log=self._harness_api.record_harness_cli_log,
+                launch_process=self._launch_process,
             )
         except Exception as exc:
             return HarnessAttemptResult(ok=False, error_message=f"{type(exc).__name__}: {exc}")
 
     def start(self) -> str:
+        resolve_supervision_mode(self._agconfig, check_available=True)
+        validate_supervision(self._agconfig, supervision_capabilities(self._agconfig))
         _ping_daemon_lifecycle(
             getattr(self, "_host_uds_path", ""),
             "harness_daemon_starting",
@@ -981,6 +1069,16 @@ class HarnessManager:
             raise
 
     def stop(self) -> None:
+        with self._redirect_changed:
+            self._current_request_cancelled = True
+            self._current_cancel_force = True
+            self._agent_paused = False
+            self._redirect_changed.notify_all()
+            if self._current_control_handle is not None:
+                try:
+                    self._current_control_handle.kill()
+                except OSError as exc:
+                    print(f"[harness_daemon] Could not stop active process: {exc}")
         self._interaction_server.stop()
         self._harness_api.stop()
         if self._exec_service is not None:
@@ -996,11 +1094,14 @@ def _parse_args(argv: "list[str] | None" = None) -> argparse.Namespace:
     parser.add_argument("--config-json", default="{}")
     parser.add_argument("--harness-api-port", type=int, default=None)
     parser.add_argument("--exec-token-file", default=None)
+    parser.add_argument("--transport-file", default=None)
+    parser.add_argument("--control-port", type=int, default=None)
+    parser.add_argument("--execution-target", default=None)
     return parser.parse_args(argv)
 
 
 def _ping_daemon_lifecycle(
-    host_uds_path: str,
+    host_uds_path: str | NetworkPeer,
     event_type: str,
     engine_name: str,
     *,
@@ -1031,11 +1132,7 @@ def _ping_daemon_lifecycle(
     if reason is not None:
         payload["reason"] = reason
     try:
-        with httpx.Client(
-            transport=httpx.HTTPTransport(uds=host_uds_path),
-            base_url="http://agency-host",
-            timeout=3,
-        ) as client:
+        with rpc_client(host_uds_path, local_url="http://agency-host", timeout=3) as client:
             response = client.post(
                 "/interaction/daemon_ping",
                 json={
@@ -1051,14 +1148,10 @@ def _ping_daemon_lifecycle(
         print(f"daemon ping failed: {exc}", file=sys.stderr)
 
 
-def _report_sandbox_exec(host_uds_path: str, token: str, record: dict) -> None:
+def _report_sandbox_exec(host_uds_path: str | NetworkPeer, token: str, record: dict) -> None:
     """Send the record of one command to the host, which writes it to the data log. The route
     takes no attempt token (commands run between attempts); the exec token authenticates it."""
-    with httpx.Client(
-        transport=httpx.HTTPTransport(uds=host_uds_path, verify=False),
-        base_url="http://agency-host",
-        timeout=10,
-    ) as client:
+    with rpc_client(host_uds_path, local_url="http://agency-host", timeout=10) as client:
         response = client.post(
             "/interaction/record_sandbox_exec", json=record, headers={EXEC_TOKEN_HEADER: token}
         )
@@ -1090,11 +1183,26 @@ def _redirect_python_output_to_log() -> None:
 def main(argv: "list[str] | None" = None) -> None:
     _redirect_python_output_to_log()
     args = _parse_args(argv)
-    _ping_daemon_lifecycle(args.host_uds, "harness_daemon_setting_up_env", args.engine_name)
+    host_peer = args.host_uds
+    transport_token = ""
+    if args.transport_file:
+        from .ptrace._ctypes_defs import protect_daemon_memory
+
+        protect_daemon_memory()
+        credentials = json.loads(Path(args.transport_file).read_text(encoding="utf-8"))
+        host_peer = NetworkPeer(args.host_uds, credentials["host"])
+        transport_token = credentials["daemon"]
+    if args.execution_target:
+        from .pins import host_target
+
+        actual = "-".join(host_target() or ("unknown",))
+        if actual != args.execution_target:
+            raise RuntimeError(f"Harness target {actual} differs from {args.execution_target}")
+    _ping_daemon_lifecycle(host_peer, "harness_daemon_setting_up_env", args.engine_name)
     payload = json.loads(args.config_json)
     manager = HarnessManager(
         args.sandbox_uds,
-        args.host_uds,
+        host_peer,
         args.engine_name,
         args.harness,
         agconfig=agconfig_cls(
@@ -1106,6 +1214,8 @@ def main(argv: "list[str] | None" = None) -> None:
         ),
         harness_api_port=args.harness_api_port,
         exec_token=_read_exec_token(args.exec_token_file),
+        control_port=args.control_port,
+        transport_token=transport_token,
     )
     stopped = threading.Event()
     received_signal: "list[int]" = []
@@ -1113,7 +1223,7 @@ def main(argv: "list[str] | None" = None) -> None:
     def _stop(signum, _frame) -> None:
         received_signal.append(signum)
         _ping_daemon_lifecycle(
-            args.host_uds,
+            host_peer,
             "harness_daemon_signal_received",
             args.engine_name,
             reason=f"signal {signum}",
@@ -1124,7 +1234,7 @@ def main(argv: "list[str] | None" = None) -> None:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     manager.start()
-    _ping_daemon_lifecycle(args.host_uds, "harness_daemon_started", args.engine_name)
+    _ping_daemon_lifecycle(host_peer, "harness_daemon_started", args.engine_name)
     try:
         while not stopped.is_set():
             manager.main_thread_wake.wait()
@@ -1137,9 +1247,7 @@ def main(argv: "list[str] | None" = None) -> None:
             if exc is not None
             else (f"signal {received_signal[0]}" if received_signal else "stopped")
         )
-        _ping_daemon_lifecycle(
-            args.host_uds, "harness_daemon_exiting", args.engine_name, reason=reason
-        )
+        _ping_daemon_lifecycle(host_peer, "harness_daemon_exiting", args.engine_name, reason=reason)
         manager.stop()
 
 

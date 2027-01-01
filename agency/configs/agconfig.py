@@ -290,6 +290,8 @@ class sandboxconfig(confignamespace):
     exec_report_output_max_bytes: int = 8192
 
     backend: str = "auto"  # podman | docker | chroot | host | auto
+    # Explicit host runs use this directory, or capture the caller's directory.
+    host_workspace: str | None = None
     # Chroot only: give each jail a full copy of the filesystem template instead
     # of an overlay over the shared one (copies are always used where overlays fail).
     chroot_copy_filesystem_template: bool = False
@@ -396,8 +398,13 @@ class orchestratorconfig(confignamespace):
 class resourcesconfig(confignamespace):
     """Resource pool (agency/orchestrator/agresources.py)"""
 
-    idle_cpus: "float | None" = 8.0
-    idle_memory: "str | None" = None
+    idle_cpus: float | str | None = "auto"
+    idle_memory: str | None = None
+
+    def effective_idle_cpus(self, *, host: bool = False) -> float | None:
+        if self.idle_cpus == "auto":
+            return None if host else 8.0
+        return float(self.idle_cpus) if self.idle_cpus is not None else None
 
 
 @dataclass(slots=True)
@@ -465,6 +472,9 @@ class harnessadapterconfig(confignamespace):
 class ptraceconfig(confignamespace):
     """ptrace harness supervisor (agency/harness/ptrace/supervisor.py)."""
 
+    # Automatically choose the supervisor in the daemon. True requires ptrace.
+    # False explicitly chooses local process supervision.
+    enabled: bool | str = "auto"
     syscalls: "tuple[str, ...]" = ("execve", "execveat", "connect", "bind", "sendto")
     # Independent opt-in: metadata-only successful opens/reads in traced trees.
     file_access: bool = False
@@ -472,7 +482,7 @@ class ptraceconfig(confignamespace):
     disable_harness_native_sandbox: bool = True
     # Freeze the harness clock and timers whenever the tree is paused (user pause or GPU wait).
     # Clock reads trap, costing roughly 16-25 us each in the traced tree.
-    time_control: bool = True
+    time_control: bool | None = None
     # Also freeze real-time clocks (Date.now(), time()); the sandbox's wall clock then lags the host's.
     time_realtime: bool = False
     # Keep traced tasks on the CPUs the daemon is told to allow (the chroot backend's CPU

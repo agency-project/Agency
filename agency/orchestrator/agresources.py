@@ -315,7 +315,16 @@ class agResourcePool:
                 held_cpus = sandbox._cpu_acquired if cpu else 0.0
                 held_mb = sandbox._memory_acquired_mb if memory else 0
                 sandbox.update_limits(
-                    cpus=_floor(self.agconfig.resources.idle_cpus, MIN_CPUS) if cpu else None,
+                    cpus=(
+                        _floor(
+                            self.agconfig.resources.effective_idle_cpus(
+                                host=getattr(sandbox, "uses_host_paths", False) is True
+                            ),
+                            MIN_CPUS,
+                        )
+                        if cpu
+                        else None
+                    ),
                     memory=self.agconfig.resources.idle_memory if memory else None,
                 )
                 if cpu:

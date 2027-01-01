@@ -103,6 +103,7 @@ def build_config(arguments: Arguments):
     """The agconfig for this session: the caller's overrides with CLI mode on,
     which brings the host sandbox with it."""
     from ..configs.agconfig import agconfig
+    from ..harness.supervision import supervision_request
     from ..harness.native_auth import (
         NATIVE_AUTH_HARNESSES,
         NATIVE_PROVIDER,
@@ -113,8 +114,13 @@ def build_config(arguments: Arguments):
     config = agconfig()
     # Set before the overrides, so an explicit --plugin.server_enabled=false wins.
     config.plugin.server_enabled = True
+    config.ptrace.time_control = False
     for override in arguments.overrides:
         apply_override(config, override)
+    try:
+        supervision_request(config.ptrace.enabled)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from None
     # Consumed here, so no child process (daemon, dashboard, the CLI and its
     # tools) inherits the key. An explicit --llmconfig.api_key takes precedence.
     key_from_environment = os.environ.pop(API_KEY_ENVIRONMENT_VARIABLE, None)
@@ -124,9 +130,7 @@ def build_config(arguments: Arguments):
     config.agent.harness = harness
     config.agent.cli_mode = True
     config.agent.cli_arguments = list(arguments.cli_args)
-    # Pausing freezes clocks only when asked to; CLI mode never pays for
-    # trapping every clock read in the CLI.
-    config.ptrace.time_control = False
+
     # A person is there to interrupt a tool that takes too long.
     config.tool.timeout_s = None
 
@@ -245,8 +249,8 @@ def main(argv: "list[str] | None" = None) -> int:
         print(USAGE)
         return 0
     try:
-        if not sys.platform.startswith("linux"):
-            raise UsageError("Linux only")
+        if not (sys.platform.startswith("linux") or sys.platform == "darwin"):
+            raise UsageError("Linux or macOS only")
         arguments = parse_arguments(argv)
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise UsageError("this needs your terminal on stdin and stdout")
@@ -265,6 +269,24 @@ def main(argv: "list[str] | None" = None) -> int:
         from ..harness.executable import external_binary
         from ..harness.pins import HarnessNotInstalled
 
+        from ..harness.supervision import (
+            require_syscall_policy,
+            resolve_supervision_mode,
+            supervision_capabilities,
+            validate_supervision,
+        )
+
+        try:
+            resolve_supervision_mode(config, check_available=True)
+            capabilities = supervision_capabilities(config)
+            validate_supervision(config, capabilities)
+            require_syscall_policy(
+                capabilities,
+                names=policy.syscall_hooks or (),
+                default_to_deny=policy.default_to_deny,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise UsageError(str(exc)) from None
         try:
             external_binary(config.agent.harness, config)
         except HarnessNotInstalled as exc:

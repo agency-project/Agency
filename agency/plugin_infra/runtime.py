@@ -15,6 +15,7 @@ import time
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any, Sequence
 
+from ..harness.supervision import UnsupportedFeatureError, require_syscall_policy
 from ..native_harness.usage import prompt_tokens
 from .contexts import (
     EventObserverContext,
@@ -128,6 +129,7 @@ class PluginRuntime:
         self._turns_in_flight: "dict[str, tuple[float, RunEvent]]" = {}
         self._turns_lock = threading.Lock()
         self._attached = False
+        self._active_syscall_hooks: tuple[dict, frozenset[str]] | None = None
         # Set once the host MCP server has taken the plugins' host tools: later plugins cannot add any.
         self._host_tools_frozen = False
         # Origins of patches left in the message store by plugins removed during the run.
@@ -319,6 +321,7 @@ class PluginRuntime:
                 with new._working_for(self.handle):
                     new.attach(self.handle)
             hooks = self._build_hooks(candidate)
+            self._check_live_syscall_hooks(hooks)
         except BaseException:
             if attaching:
                 self._detach_one(new)
@@ -880,6 +883,46 @@ class PluginRuntime:
         )
 
     # -- syscall admission and syscall events -----------------------------------------
+
+    def pin_syscall_hooks(
+        self, capabilities: dict, policy_names, default_to_deny: bool
+    ) -> tuple[list[str], bool]:
+        """Freeze the set of held calls for the duration of a launched attempt."""
+        with self._egress_lock:
+            names = sorted(set(policy_names) | set(self.admission_syscall_names()))
+            needs_exec = self.has_hooks(HookPoint.SANDBOX_EXEC)
+            require_syscall_policy(
+                capabilities,
+                names=names,
+                default_to_deny=default_to_deny,
+                exec_environment=needs_exec,
+            )
+            held = frozenset(names) | (
+                _EXEC_SYSCALLS & set(capabilities.get("traced_syscalls", ()))
+            )
+            self._active_syscall_hooks = capabilities, held
+            return names, needs_exec
+
+    def unpin_syscall_hooks(self) -> None:
+        with self._egress_lock:
+            self._active_syscall_hooks = None
+
+    def _check_live_syscall_hooks(self, hooks) -> None:
+        if self._active_syscall_hooks is None:
+            return
+        capabilities, held = self._active_syscall_hooks
+        names = {name for hook in hooks[HookPoint.SYSCALL_ADMISSION] for name in hook.syscalls}
+        try:
+            require_syscall_policy(
+                capabilities, names=names, exec_environment=bool(hooks[HookPoint.SANDBOX_EXEC])
+            )
+            if missing := names - held:
+                raise UnsupportedFeatureError(
+                    f"The active attempt does not hold {', '.join(sorted(missing))}. "
+                    "Change these syscall hooks before the next launch."
+                )
+        except UnsupportedFeatureError as exc:
+            raise PluginReferenceError(str(exc)) from exc
 
     def admission_syscall_names(self) -> "list[str]":
         """The syscalls the syscall admission hooks of the attached plugins name, sorted. The

@@ -12,6 +12,7 @@ import ctypes
 import errno
 import mmap
 import os
+import platform
 import resource
 import struct
 import sys
@@ -84,8 +85,9 @@ class TestMemoryCapHolder:
 # The syscall table
 
 
-def test_setrlimit_syscall_number_is_x86_64_160():
-    assert SYSCALL_NUMBERS["setrlimit"] == 160
+def test_setrlimit_syscall_number_matches_the_linux_abi():
+    expected = 164 if platform.machine() in ("aarch64", "arm64") else 160
+    assert SYSCALL_NUMBERS["setrlimit"] == expected
 
 
 def test_rlimit_as_is_9():

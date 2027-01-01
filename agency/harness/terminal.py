@@ -60,7 +60,7 @@ class InheritedTerminal:
                 self._job_attributes = termios.tcgetattr(self._fd)
                 self._update(self._foreground, self._attributes)
 
-    def suspend(self, pid: int) -> None:
+    def suspend(self, pid: int, *, continue_child=None) -> None:
         """Forward a real CLI job stop to the shell, then honor fg or bg.
 
         The main thread calls this after a reaper observes a kernel group
@@ -77,6 +77,8 @@ class InheritedTerminal:
         # shares this job (a launcher and its daemon), not just this one.
         os.killpg(os.getpgrp(), signal.SIGSTOP)
         self.claim(pid)
+        if continue_child is not None and not continue_child():
+            return
         try:
             os.killpg(pid, signal.SIGCONT)
         except ProcessLookupError:
@@ -98,3 +100,23 @@ class InheritedTerminal:
             finally:
                 self._fd = None
                 os.close(fd)
+
+
+def terminal_screen(columns: int, lines: int):
+    """A pyte screen that tolerates private-mode status queries.
+
+    pyte 0.8.2 dispatches `CSI ? <n> n` into `report_device_status(n,
+    private=True)`, which its own Screen does not accept -- feeding one raises
+    and would kill the reader thread mid-attempt. Kimi Code emits `CSI ? 996 n`
+    (color-scheme query) at startup. Answering queries is this module's job
+    anyway, not the screen's, so the private form is simply not modelled.
+    """
+    import pyte
+
+    class _Screen(pyte.Screen):
+        def report_device_status(self, mode, private=False):
+            if private:
+                return
+            super().report_device_status(mode)
+
+    return _Screen(columns, lines)

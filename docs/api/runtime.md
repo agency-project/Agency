@@ -89,7 +89,7 @@ Reader helpers from `agency.observability.agdatalogger`: `read_llm_exchanges(db_
 
 | Callable | Contract |
 | --- | --- |
-| `start(out_dir=None, ...)` | Starts the one process session, returns a session object; Linux /proc/cgroup v2 required. Existing active session or missing support raises RuntimeError. Optional output directory writes trace and summary artifacts; None retains data in memory. Caller must stop. |
+| `start(out_dir=None, ...)` | Starts the one process session, returns a session object; Linux and macOS supported. Resource counters depend on the platform and execution environment. An existing active session raises RuntimeError. Optional output directory writes trace and summary artifacts; None retains data in memory. Caller must stop. |
 | `session(out_dir=None, ...)` | Context manager yields session; calls stop in finally. Same options/requirements as start. |
 | `stop()` | Stops sampler/recording, writes trace/summary when configured; returns the stopped session object when active, None when inactive. Can block on persistence. |
 | `workload()` | Context manager owning a session only when environment profiling enabled, scope workload, and no active session. Failed RuntimeError startup warns and work continues unprofiled; stops only its own session. |
@@ -105,7 +105,7 @@ Reader helpers from `agency.observability.agdatalogger`: `read_llm_exchanges(db_
 
 Start/session default options: all_threads=True and worker_name=None retained for compatibility, sample_hz=10.0 (0 disables sampler), sample_gpu=True (optional GPU metrics), auto_functions=True, auto_include_dependencies=False, auto_include=None, auto_exclude=None, auto_min_duration_ms=1.0, auto_max_depth=32, auto_max_events=250000. Automatic Python intervals use sys.monitoring; filters/limits bound capture.
 
-Environment profiling is enabled when AGENCY_PROFILE is unset, or explicitly `1`/`true`; other values disable it. AGENCY_PROFILE_SCOPE defaults workload, process opts into process-lifetime profiling. AGENCY_PROFILE_DIR chooses artifacts; default under the run root's profiler directory. AGENCY_PROFILE_SAMPLE_HZ sets the resource sampler's samples per second for the sessions environment profiling starts (default 10, 0 disables the sampler, an unusable value falls back to the default with a warning); explicit `start`/`session` arguments take precedence. Process-mode initialization can perform host cgroup setup/re-execution: docs tooling therefore never imports Agency.
+Environment profiling is enabled when AGENCY_PROFILE is unset, or explicitly `1`/`true`; other values disable it. AGENCY_PROFILE_SCOPE defaults workload, process opts into process-lifetime profiling. AGENCY_PROFILE_DIR chooses artifacts; default under the run root's profiler directory. AGENCY_PROFILE_SAMPLE_HZ sets the resource sampler's samples per second for the sessions environment profiling starts (default 10, 0 disables the sampler, an unusable value falls back to the default with a warning); explicit `start`/`session` arguments take precedence. On Linux, process-mode initialization can set up a host cgroup and re-execute the process.
 
 ## Web UI entry point
 

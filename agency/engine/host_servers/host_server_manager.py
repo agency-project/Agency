@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
+import socket
 import hmac
 import threading
 import time
@@ -14,6 +16,7 @@ from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers
 
 from ...harness.protocol import ATTEMPT_TOKEN_HEADER
+from ...harness.rpc_transport import NetworkPeer, authenticate_transport
 from ...utils.agutil import new_uds_path, validate_uds_path
 from ...utils.serialized_server_construction import build_uvicorn_config
 from ...observability.profiler import agprof
@@ -55,6 +58,12 @@ class _AttemptFenceMiddleware:
             await self._app(scope, receive, send)
             return
 
+        peer = getattr(self._manager, "network_peer", None)
+        if peer is not None and not authenticate_transport(scope, peer.token):
+            await JSONResponse({"error": "invalid transport credential"}, status_code=401)(
+                scope, receive, send
+            )
+            return
         if scope["path"] in (_DAEMON_PING_PATH, _SANDBOX_EXEC_REPORT_PATH):
             await self._app(scope, receive, send)
             return
@@ -104,12 +113,16 @@ class HostServerManager:
                 host_path = new_uds_path("host")
             else:
                 # The daemon can outlive the manager, and a shared sandbox can host multiple agents.
-                engine_digest = hashlib.sha256(str(agent.agname).encode()).hexdigest()[:16]
+                # Eight digits keep the socket path within macOS's limit for 10-digit user ids.
+                engine_digest = hashlib.sha256(str(agent.agname).encode()).hexdigest()[:8]
                 host_path = gateway_directory / f"host-{engine_digest}.sock"
         on_host = getattr(getattr(sandbox, "_backend", None), "HOST_PATHS_ARE_SANDBOX_PATHS", False)
         self._host_uds_path = validate_uds_path(
             host_path, directory=None if on_host else gateway_directory
         )
+        self._sandbox = sandbox
+        self._engine_name = str(agent.agname)
+        self.network_peer: NetworkPeer | None = None
         self._data_logger = agent.data_logger
         self._llm_handler_server = LlmHandlerServer(
             agent.agconfig,
@@ -265,6 +278,34 @@ class HostServerManager:
                 self._attempt_inflight[token] = count - 1
             self._attempt_token_condition.notify_all()
 
+    def _desktop_listener(self) -> socket.socket | None:
+        if (
+            getattr(
+                getattr(getattr(self, "_sandbox", None), "_backend", None),
+                "desktop_transport",
+                False,
+            )
+            is not True
+        ):
+            return None
+        handles = getattr(self._sandbox, "_agency_harness_daemon_handles", {})
+        previous = getattr(handles.get(self._engine_name), "host_network_peer", None)
+        if previous is not None:
+            port = int(previous.url.rsplit(":", 1)[1])
+            try:
+                listener = socket.create_server(("127.0.0.1", port))
+            except OSError:
+                pass  # A replacement daemon will get the new address and token.
+            else:
+                self.network_peer = previous
+                return listener
+        listener = socket.create_server(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        self.network_peer = NetworkPeer(
+            f"http://host.docker.internal:{port}", secrets.token_hex(32)
+        )
+        return listener
+
     def start(self) -> str:
         with self._lifecycle_lock:
             if self._server is not None:
@@ -309,14 +350,21 @@ class HostServerManager:
 
             for prefix, sub_app in sub_apps:
                 app.mount(prefix, sub_app)
-            config = build_uvicorn_config(app, uds=self._host_uds_path, log_level="warning")
+            listener = self._desktop_listener()
+            config = build_uvicorn_config(
+                app, uds=self._host_uds_path if listener is None else None, log_level="warning"
+            )
             server = uvicorn.Server(config)
 
             data_logger = self._data_logger
 
             def _run_server() -> None:
                 bind_data_logger_for_current_thread(data_logger)
-                server.run()
+                if listener is None:
+                    server.run()
+                else:
+                    with listener:
+                        server.run(sockets=[listener])
 
             with agprof.execution_context(
                 {**self._interaction_server._profile_attributes, "agency.execution_side": "host"},
@@ -329,6 +377,8 @@ class HostServerManager:
             try:
                 thread.start()
             except BaseException:
+                if listener is not None:
+                    listener.close()
                 self._server = None
                 self._server_thread = None
                 raise

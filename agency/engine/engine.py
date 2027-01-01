@@ -13,6 +13,7 @@ from ..harness.protocol import (
     HarnessAttemptResult,
     PromptPayload,
 )
+from ..harness.supervision import UnsupportedFeatureError, require_syscall_policy
 from ..observability.profiler import agprof
 from ..sandbox.agsandbox import agSandbox
 from ..interactive.shutdown_notices import announce_shutdown, describe_process_exit
@@ -420,6 +421,11 @@ class AgentEngine:
                     self._agent.harness,
                     agconfig=self.agconfig,
                     progress_source=manager.interaction_server,
+                    **(
+                        {"host_network_peer": manager.network_peer}
+                        if getattr(manager, "network_peer", None) is not None
+                        else {}
+                    ),
                 )
             self._daemon_handle = handle
 
@@ -431,15 +437,20 @@ class AgentEngine:
             # SAME daemon directly whenever one already exists). No
             # blocking wait, no Event -- the daemon is what stays paused.
             with self._agent._control_lock:
+                paused = self._agent.is_paused()
                 try:
                     with handle.client(timeout_s=10) as client:
-                        if self._agent.is_paused():
-                            # No harness process exists yet, so this returns at
-                            # once.
-                            client.pause_harness(wait_timeout_s=10)
+                        if paused:
+                            ack = client.pause_harness(wait_timeout_s=10)
+                            if not ack.get("parked"):
+                                raise RuntimeError("the daemon did not accept the pending pause")
                         else:
                             client.resume_harness()
                 except Exception as exc:
+                    if paused:
+                        raise RuntimeError(
+                            f"Cannot launch while a pause is pending: {exc}"
+                        ) from exc
                     print(
                         f"[engine] WARNING: pause state sync failed for {self._agent.agname}: {exc}"
                     )
@@ -463,14 +474,15 @@ class AgentEngine:
             retained_messages = (
                 pending_retained(self._agent.harness) if callable(pending_retained) else []
             )
-            prompt = (
-                self._build_prompt_payload(
-                    skill,
-                    skill_input,
-                    retained_messages=retained_messages,
-                )
-                if retained_messages
-                else self._build_prompt_payload(skill, skill_input)
+            prompt = self._build_prompt_payload(
+                skill,
+                skill_input,
+                **({"retained_messages": retained_messages} if retained_messages else {}),
+                **(
+                    {"file_root": sandbox.agent_file_root}
+                    if getattr(sandbox, "uses_host_paths", False) is True
+                    else {}
+                ),
             )
             # Captured before the loop may reassign `prompt` to a retry prompt --
             # the needle must stay the original user message, not a retry prompt.
@@ -548,7 +560,10 @@ class AgentEngine:
                     announce_shutdown("Host services", "stopped")
             finally:
                 if self._agtype_cleanup_paths:
-                    sandbox.remove_files(sorted(self._agtype_cleanup_paths))
+                    if getattr(sandbox, "uses_host_paths", False) is True:
+                        sandbox.cleanup_agent_files(sorted(self._agtype_cleanup_paths))
+                    else:
+                        sandbox.remove_files(sorted(self._agtype_cleanup_paths))
 
     # ------------------------------------------------------------------
     # internal
@@ -590,6 +605,7 @@ class AgentEngine:
         skill_input: "agdata",
         *,
         retained_messages: "list[dict] | None" = None,
+        file_root: str = "/workspace",
     ) -> PromptPayload:
         user_content = skill.build_user_content(skill_input)
         if retained_messages:
@@ -599,7 +615,11 @@ class AgentEngine:
             else:
                 user_content = [{"type": "text", "text": retained}, *user_content]
         return PromptPayload(
-            system_instruction=skill._build_prompt(),
+            system_instruction=(
+                skill._build_prompt()
+                if file_root == "/workspace"
+                else skill._build_prompt(file_root=file_root)
+            ),
             user_content=user_content,
         )
 
@@ -661,6 +681,7 @@ class AgentEngine:
 
         runtime = self._plugin_runtime
         attempt_ok = False
+        hooks_pinned = False
         attempt_token = uuid.uuid4().hex
         manager.bind_attempt_token(attempt_token)
         step_index = (
@@ -683,10 +704,35 @@ class AgentEngine:
                             f"sandbox MCP setup failed during serialization ({type(exc).__name__})"
                         ),
                     )
-            hooked_syscalls = set(policy.syscall_hooks or ()) if policy is not None else set()
-            if runtime is not None:
-                hooked_syscalls.update(runtime.admission_syscall_names())
-            hooked_syscall_names = sorted(hooked_syscalls) or None
+            hooked_syscalls = sorted(policy.syscall_hooks or ()) if policy is not None else []
+            default_to_deny = bool(policy and policy.default_to_deny)
+            exec_environment = False
+            wants_access = self.agconfig.ptrace.file_access
+            if runtime is not None or hooked_syscalls or default_to_deny or wants_access:
+                capabilities = client.capabilities()
+                try:
+                    if runtime is not None:
+                        hooked_syscalls, exec_environment = runtime.pin_syscall_hooks(
+                            capabilities, hooked_syscalls, default_to_deny
+                        )
+                        hooks_pinned = True
+                    else:
+                        require_syscall_policy(
+                            capabilities, names=hooked_syscalls, default_to_deny=default_to_deny
+                        )
+                except UnsupportedFeatureError as exc:
+                    return HarnessAttemptResult(ok=False, error_message=str(exc))
+                if (
+                    wants_access
+                    and not capabilities.get("file_access")
+                    and not getattr(self, "_file_access_warning", False)
+                ):
+                    self._file_access_warning = True
+                    self._agent.data_logger.record_event(
+                        type="telemetry_unavailable",
+                        payload={"feature": "file_access", "reason": "requires Linux supervision"},
+                        term_message="Agency: file access observation is unavailable for this run",
+                    )
             request = HarnessAttemptRequest(
                 prompt=prompt,
                 harness=self._agent.harness,
@@ -697,15 +743,16 @@ class AgentEngine:
                 attempt_token=attempt_token,
                 sandbox_mcp_tools_b64=sandbox_mcp_tools_b64,
                 tool_timeout_s=self.agconfig.tool.timeout_s,
-                syscall_default_to_deny=bool(policy.default_to_deny)
-                if policy is not None
-                else False,
-                syscall_hooked_names=hooked_syscall_names,
+                syscall_default_to_deny=default_to_deny,
+                syscall_hooked_names=hooked_syscalls or None,
+                require_exec_environment=exec_environment,
             )
             result = self._run_attempt_with_watchdog(client, request)
             attempt_ok = result.ok
             return result
         finally:
+            if hooks_pinned:
+                runtime.unpin_syscall_hooks()
             manager.clear_attempt_token(attempt_token)
             if runtime is not None:
                 runtime.step_end(step_index, attempt_ok)

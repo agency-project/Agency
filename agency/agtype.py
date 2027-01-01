@@ -261,7 +261,8 @@ class agfile(agtype):
     ) -> tuple[str, list[str]]:
         if not isinstance(value, str):
             return value, []
-        path = f"/workspace/inputs/{field_name}{suffix}.txt"
+        root = getattr(sandbox, "agent_file_root", "/workspace")
+        path = f"{root}/inputs/{field_name}{suffix}.txt"
         try:
             sandbox.write_file(path, value)
             return path, [path]
@@ -577,7 +578,8 @@ class agbinary(agtype):
         field_name: str,
         suffix: str = "",
     ) -> tuple[str, list[str]]:
-        path = f"/workspace/inputs/{field_name}{suffix}.bin"
+        root = getattr(sandbox, "agent_file_root", "/workspace")
+        path = f"{root}/inputs/{field_name}{suffix}.bin"
         try:
             raw = cls._to_bytes(value)
         except (TypeError, ValueError):
