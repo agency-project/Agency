@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import os
 import socket
 import subprocess
 import sys
@@ -207,15 +206,6 @@ def _absent_pid_namespace(box):
         host_proc.kill()
 
 
-def _absent_env_isolation(box):
-    os.environ["AGENCY_TEST_HOST_SECRET"] = "s3cret-value"
-    try:
-        out, _ = box.sandbox().exec("echo [$AGENCY_TEST_HOST_SECRET]")
-    finally:
-        del os.environ["AGENCY_TEST_HOST_SECRET"]
-    assert out.strip() == "[s3cret-value]", "the host environment is not inherited"
-
-
 def _absent_cgroup_limits(box):
     from agency.sandbox._chroot_cgroup import select_cgroup_factory
 
@@ -265,7 +255,6 @@ def _absent_session_escape_tracking(box):
 ABSENCE_PROBES = {
     "network_namespace": _absent_network_namespace,
     "pid_namespace": _absent_pid_namespace,
-    "env_isolation": _absent_env_isolation,
     "cgroup_limits": _absent_cgroup_limits,
     "checkpoint_handle": _absent_checkpoint_handle,
     "ptrace_ingest": _absent_ptrace_ingest,

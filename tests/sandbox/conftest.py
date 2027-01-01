@@ -91,15 +91,13 @@ CAPABILITY_DESCRIPTIONS = {
         "processes that setsid()/double-fork away from the sandbox's process group "
         "still show up in get_live_pids() and are killed by stop()"
     ),
-    "env_isolation": "host environment variables are not inherited by sandboxed commands",
 }
 BACKEND_CAPABILITIES: "dict[str, frozenset[str]]" = {
     # chroot: shares the host network and PID namespaces, tracks background
     # work by process group only unless a cgroup mechanism is usable (then
     # cgroup_limits and session_escape_tracking are granted dynamically by
     # has_capability()), so, unlike the containers, it does see exec_detached
-    # daemons; it inherits the host environment and only has the
-    # commit()/restore() snapshot API.
+    # daemons; it only has the commit()/restore() snapshot API.
     "chroot": frozenset({"detached_pid_tracking"}),
     "docker": frozenset(CAPABILITY_DESCRIPTIONS) - {"detached_pid_tracking"},
     "podman": frozenset(CAPABILITY_DESCRIPTIONS) - {"detached_pid_tracking"},

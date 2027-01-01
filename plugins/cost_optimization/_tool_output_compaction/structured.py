@@ -1,30 +1,24 @@
-"""OM20 table compaction and OM21 JSON/YAML shape compression."""
+"""M3 structured data: JSON/YAML and tables as rows, search hits grouped by file."""
 
 from __future__ import annotations
 
 import json
 import re
 
-from .base import Ctx, ntok, technique
-from .canonicalize import BOX_BOTTOM_RE as _BOX_BOTTOM_RE
-from .canonicalize import BOX_RULE_RE as _BOX_RULE_RE
-from .canonicalize import BOX_TOP_RE as _BOX_TOP_RE
-from .canonicalize import table_rows as _table_rows
+from .base import Ctx, technique
+from .search_list import group_hits
 
-M21_SCHEMA_SAMPLES = True
 MAX_CHARS = 2_000_000
-MIN_JSON_TOK = 800
-SCHEMA_MIN_ELEMS = 21
+JSON_COMPACTION_HEADER = "[JSON Compacted. Use cat on the file to view the full file]"
+YAML_COMPACTION_HEADER = "[YAML Compacted. Use cat on the file to view the full file]"
+COMPACTION_HEADERS = (JSON_COMPACTION_HEADER, YAML_COMPACTION_HEADER)
 
 
 def _kind(ctx: Ctx) -> str:
     return (ctx.kind or "").replace("_", " ").lower()
 
 
-_ntok = ntok
-
-
-# ---------------------------------------------------------------- OM20 tables
+# ---------------------------------------------------------------- tables
 
 _SKIP_TABLE_KINDS = {"diff", "search hits", "stack trace", "file edit", "test run", "build/compile"}
 _DOC_CMD = re.compile(r"\.(md|markdown|txt|rst|csv|tsv)\b")
@@ -35,6 +29,41 @@ _MD_SEP = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
 _DASH_GROUPS = re.compile(r"-+")
 _FENCE = re.compile(r"^\s*(```|~~~)")
 _DIFFISH = re.compile(r"^(diff --git |@@ -\d|--- a/|\+\+\+ b/)", re.M)
+
+
+_BOX_TOP_RE = re.compile(r"^\s*┌[─┬]+┐$")
+_BOX_RULE_RE = re.compile(r"^\s*├[─┼┬┴]+┤$")
+_BOX_BOTTOM_RE = re.compile(r"^\s*└[─┴]+┘$")
+
+
+def _box_cells(line: str) -> list[str]:
+    return [cell.strip() for cell in line.strip()[1:-1].split("│")]
+
+
+def _table_rows(body: list[str]) -> "list[str] | None":
+    """A box table's inner lines as `a | b` rows, or None if it isn't one we understand."""
+    rules = [k for k, line in enumerate(body) if _BOX_RULE_RE.match(line)]
+    if not rules or any(
+        not line.strip().startswith("│") for k, line in enumerate(body) if k not in rules
+    ):
+        return None
+    head = [_box_cells(line) for line in body[: rules[0]]]
+    if len(head) == 2 and len(head[0]) == len(head[1]):
+        rows = [
+            " | ".join(name if name == kind else f"{name} ({kind})" for name, kind in zip(*head))
+        ]
+    else:
+        rows = [" | ".join(cells) for cells in head]
+    footer = False
+    for k in range(rules[0] + 1, len(body)):
+        if k in rules:
+            # A rule closing the columns (├──┴──┤) starts a free-text footer.
+            footer = footer or "┴" in body[k]
+            continue
+        row = " ".join(body[k].strip()[1:-1].split()) if footer else " | ".join(_box_cells(body[k]))
+        if not (rows and row == rows[-1] and set(row) <= {"·", "|", " "}):
+            rows.append(row)
+    return rows
 
 
 def _split_md(line: str) -> list[str]:
@@ -219,8 +248,9 @@ def _fixed_table(lines: list[str], i: int):
 
 
 def _compact_tables(text: str, ctx: Ctx) -> str:
+    """Box, grid, psql, markdown, dashed and header-aligned tables as a header plus ' | ' rows."""
     kind = _kind(ctx)
-    if kind in _SKIP_TABLE_KINDS or _DIFFISH.search(text):
+    if len(text) > MAX_CHARS or kind in _SKIP_TABLE_KINDS or _DIFFISH.search(text):
         return text
     if kind == "file read" and not _DOC_CMD.search(ctx.command or ""):
         return text
@@ -263,22 +293,7 @@ def _compact_tables(text: str, ctx: Ctx) -> str:
     return "\n".join(out) if changed else text
 
 
-@technique(
-    "OM20",
-    "table compaction",
-    lossless=False,
-    note="Box (DuckDB/sqlite), +---+ ASCII grid (psql/mysql/sqlite), psql plain, markdown pipe, dashed fixed-width and "
-    "header-aligned fixed-width tables become a header line plus ' | '-joined rows. Every cell value is kept; "
-    "borders, padding, markdown separator rows (alignment colons) and DuckDB column types layout are not, so no inverse.",
-)
-def m20(text: str, ctx: Ctx) -> str:
-    if len(text) > MAX_CHARS or len(text) < 60:
-        return text
-    out = _compact_tables(text, ctx)
-    return out if len(out) < len(text) else text
-
-
-# ---------------------------------------------------------------- OM21 JSON
+# ---------------------------------------------------------------- JSON and YAML
 
 _UNSAFE = re.compile(r'[,"\[\]{}\\\x00-\x1f\x7f  ]|^\s|\s$')
 _NUMLIKE = "-0123456789tfnNI"
@@ -286,9 +301,7 @@ _ROWS_HDR = re.compile(
     r'^(\s*)((?:"(?:[^"\\]|\\.)*": )?)@(rows|jsonl|yaml|part)\[(\d+)\]\{(.*)\}:(,?)$'
 )
 _JSON_HDR = re.compile(r'^(\s*)((?:"(?:[^"\\]|\\.)*": )?)@json\[(\d+)\]:$')
-_ERR_KEYS = {"error", "errors", "message", "exception", "err", "traceback", "stderr"}
-_OK_STATUS = {"ok", "200", "success", "succeeded", "passed", "pass", "true"}
-_ENV_GUARD = ("@rows[", "@jsonl[", "@yaml[", "@json[", "@@B", "@array[", "@part[")
+_ENV_GUARD = ("@rows[", "@jsonl[", "@yaml[", "@json[", "@@B", "@part[")
 
 
 def _jsonable(s: str) -> bool:
@@ -360,145 +373,31 @@ def _row_block(arr, keys, tag="rows") -> list[str]:
     return [f"@{tag}[{len(arr)}]{{{','.join(_cell(k) for k in keys)}}}:"] + _rows(arr, keys)
 
 
-def _is_error_elem(x) -> bool:
-    if not isinstance(x, dict):
-        return False
-    for k, v in x.items():
-        lk = str(k).lower()
-        if lk in _ERR_KEYS and v not in (None, "", [], {}, 0, False):
-            return True
-        if lk in ("status", "status_code", "state") and str(v).lower() not in _OK_STATUS:
-            return (
-                isinstance(v, (int, float))
-                and not isinstance(v, bool)
-                and v >= 400
-                or isinstance(v, str)
-                and v.lower()
-                in ("error", "failed", "failure", "fail", "fatal", "timeout", "exception")
-            )
-    return False
-
-
-def _union(vals: list, depth: int) -> str:
-    kinds: dict[str, list] = {}
-    for v in vals:
-        if v is None:
-            k = "null"
-        elif isinstance(v, bool):
-            k = "bool"
-        elif isinstance(v, int):
-            k = "int"
-        elif isinstance(v, float):
-            k = "float"
-        elif isinstance(v, str):
-            k = "string"
-        elif isinstance(v, list):
-            k = "array"
-        else:
-            k = "object"
-        kinds.setdefault(k, []).append(v)
-    parts = []
-    nums = kinds.get("int", []) + kinds.get("float", [])
-    if nums:
-        name = "int" if "float" not in kinds else "number" if "int" in kinds else "float"
-        lo, hi = min(nums), max(nums)
-        parts.append(f"{name} {lo}..{hi}" if lo != hi else f"{name} ={lo}")
-    if "bool" in kinds:
-        parts.append("bool")
-    if "string" in kinds:
-        distinct = sorted(set(kinds["string"]))
-        if (
-            len(distinct) <= 4
-            and len(kinds["string"]) > len(distinct)
-            and all(len(s) <= 24 for s in distinct)
-        ):
-            parts.append(
-                "enum(" + "|".join(json.dumps(s, ensure_ascii=False) for s in distinct) + ")"
-            )
-        else:
-            parts.append("string")
-    if "array" in kinds:
-        arrs = kinds["array"]
-        lens = [len(a) for a in arrs]
-        items = [x for a in arrs[:50] for x in a[:50]]
-        inner = _union(items, depth + 1) if items and depth < 3 else "any" if items else "empty"
-        parts.append(f"array[{min(lens)}..{max(lens)}] of {inner}")
-    if "object" in kinds:
-        parts.append(_fields(kinds["object"], depth + 1) if depth < 3 else "object")
-    if "null" in kinds:
-        parts.append("null")
-    return "|".join(parts) if parts else "any"
-
-
-def _fields(objs: list[dict], depth: int) -> str:
-    order: dict[str, list] = {}
-    for o in objs:
-        for k, v in o.items():
-            order.setdefault(k, []).append(v)
-    items = []
-    for k, vs in order.items():
-        opt = "?" if len(vs) < len(objs) else ""
-        items.append(f"{k}{opt}: {_union(vs, depth)}")
-    return "{" + ", ".join(items) + "}"
-
-
-def _schema_block(arr, key) -> list[str] | None:
-    if key and str(key).lower() in _ERR_KEYS:
-        return None
-    n = len(arr)
-    schema = _union(arr[:2000], 0)
-    if len(schema) > 900:
-        schema = schema[:900] + "...}"
-    keys = _uniform(arr)
-    flagged = [i for i, x in enumerate(arr) if 3 <= i < n - 1 and _is_error_elem(x)][:5]
-    head = [f"@array[{n}] elements, schema: {schema}"]
-
-    def show(xs):
-        return _rows(xs, keys) if keys else [_compact(x) for x in xs]
-
-    if keys:
-        head.append("fields: " + ",".join(_cell(k) for k in keys))
-    head.append("first 3:")
-    head += [" " + r for r in show(arr[:3])]
-    if flagged:
-        head.append("error elements kept:")
-        head += [f"#{i}: {_compact(arr[i])}" for i in flagged]
-    head.append("last 1:")
-    head += [" " + r for r in show(arr[-1:])]
-    head.append(f"[{n - 4 - len(flagged)} more elements omitted]")
-    return head
-
-
 class _Doc:
-    def __init__(self, lossy: bool):
-        self.lossy = lossy
+    def __init__(self):
         self.blocks: list[list[str]] = []
 
-    def walk(self, v, key=None, depth=0):  # noqa: PLR0911
+    def walk(self, v, depth=0):  # noqa: PLR0911
         if depth > 40:
             return v
         if isinstance(v, list):
-            if self.lossy and len(v) >= SCHEMA_MIN_ELEMS:
-                blk = _schema_block(v, key)
-                if blk:
-                    return self.add(blk)
             keys = _uniform(v)
             if keys:
                 blk = _row_block(v, keys)
-                if sum(map(len, blk)) + len(blk) < 0.95 * len(_compact(v)):
+                if sum(map(len, blk)) + len(blk) < len(_compact(v)):
                     return self.add(blk)
-            return [self.walk(x, key, depth + 1) for x in v]
+            return [self.walk(x, depth + 1) for x in v]
         if isinstance(v, dict):
-            return {k: self.walk(x, k, depth + 1) for k, x in v.items()}
-        if isinstance(v, str) and len(v) > 2500 and v.lstrip()[:1] in "{[":
+            return {k: self.walk(x, depth + 1) for k, x in v.items()}
+        if isinstance(v, str) and v.lstrip()[:1] in "{[":
             try:
                 inner = json.loads(v)
             except ValueError:
                 return v
             if isinstance(inner, (dict, list)):
-                sub = _Doc(self.lossy)
+                sub = _Doc()
                 lines = sub.render(inner)
-                if lines and len(lines) < len(_pretty(inner).split("\n")):
+                if lines and len("\n".join(lines)) < len(json.dumps(v, ensure_ascii=False)):
                     self.blocks.append([f"@json[{len(lines)}]:"] + lines)
                     return f"@@B{len(self.blocks) - 1}@@"
         return v
@@ -530,7 +429,7 @@ def _pretty(v) -> str:
 
 def _jsonl_values(text: str):
     lines = [ln for ln in text.strip().split("\n") if ln.strip()]
-    if len(lines) < 3 or not all(ln.lstrip().startswith("{") for ln in lines):
+    if len(lines) < 2 or not all(ln.lstrip().startswith("{") for ln in lines):
         return None
     vals = []
     for ln in lines:
@@ -575,7 +474,7 @@ _ARR_OPEN = re.compile(r'^[ \t]*(?:"(?:[^"\\]|\\.)*":[ \t]*)?\[[ \t]*$', re.M)
 
 
 def _partial_runs(text: str, spans):
-    """Runs of >=3 uniform complete objects at the head of an array in truncated JSON: (start, end, rows, keys)."""
+    """Runs of >=2 uniform complete objects at the head of an array in truncated JSON: (start, end, rows, keys)."""
     dec = json.JSONDecoder()
     runs, n, floor = [], len(text), 0
     for m in list(_ARR_OPEN.finditer(text))[:60]:
@@ -602,14 +501,14 @@ def _partial_runs(text: str, spans):
                 pos = p2 + 1
             else:
                 break
-        if len(elems) < 3 or text[text.rfind("\n", 0, first) + 1 : first].strip():
+        if len(elems) < 2 or text[text.rfind("\n", 0, first) + 1 : first].strip():
             continue
         keys = list(elems[0])
         ks = set(keys)
         k = 0
         while k < len(elems) and len(elems[k]) == len(ks) and ks.issuperset(elems[k]):
             k += 1
-        if k < 3 or not keys:
+        if k < 2 or not keys:
             continue
         end = ends[k - 1]
         rest = text[end:]
@@ -625,7 +524,7 @@ def _partial_runs(text: str, spans):
 
 
 def _yaml_block(text: str):
-    """Runs of >=3 `- k: v` items with identical flat keys become one rows block (exactly invertible)."""
+    """Runs of >=2 `- k: v` items with identical flat keys become one rows block (exactly invertible)."""
     lines = text.split("\n")
     start = re.compile(r"^(\s*)- ([A-Za-z_][\w.-]*): (\S.*)$")
     out, i, changed = [], 0, False
@@ -652,53 +551,41 @@ def _yaml_block(text: str):
                 j += 1
             items.append(item)
         keys = list(items[0])
-        if len(items) >= 3 and all(list(it) == keys for it in items):
-            out.append(f"{ind}@yaml[{len(items)}]{{{','.join(_cell(k, False) for k in keys)}}}:")
-            out.extend(ind + " " + ",".join(_cell(it[k], False) for k in keys) for it in items)
+        block = None
+        if len(items) >= 2 and all(list(it) == keys for it in items):
+            block = [f"{ind}@yaml[{len(items)}]{{{','.join(_cell(k, False) for k in keys)}}}:"]
+            block += [ind + " " + ",".join(_cell(it[k], False) for k in keys) for it in items]
+        if block and sum(map(len, block)) + len(block) < sum(map(len, lines[i:j])) + j - i:
+            out.extend(block)
             changed = True
-            i = j
         else:
             out.extend(lines[i:j])
-            i = j
+        i = j
     return "\n".join(out) if changed else None
 
 
-def _compress(text: str, ctx: Ctx, lossy: bool) -> str:  # noqa: PLR0911
+def _compress(text: str, ctx: Ctx) -> str:  # noqa: PLR0911
     kind = _kind(ctx)
-    if (
-        kind in ("diff", "file read", "file edit", "stack trace")
-        or len(text) < 2400
-        or len(text) > MAX_CHARS
-    ):
+    if kind in ("diff", "file read", "file edit", "stack trace") or len(text) > MAX_CHARS:
         return text
     if any(g in text for g in _ENV_GUARD):
         return text
     vals = _jsonl_values(text)
     if vals is not None:
         keys = _uniform(vals)
-        if _ntok(text) < MIN_JSON_TOK:
-            return text
-        if lossy and len(vals) >= SCHEMA_MIN_ELEMS:
-            blk = _schema_block(vals, None)
-            return "\n".join(blk) if blk else text
-        if keys:
-            res = "\n".join(_row_block(vals, keys, "jsonl"))
-            return res if len(res) < 0.9 * len(text) else text
-        return text
+        return "\n".join(_row_block(vals, keys, "jsonl")) if keys else text
     spans = _find_spans(text)
     edits = []
     for a, b, v in spans:
-        if b - a < 2400 or _ntok(text[a:b]) < MIN_JSON_TOK:
-            continue
-        lines = _Doc(lossy).render(v)
-        if lines and len("\n".join(lines)) < 0.9 * (b - a):
+        lines = _Doc().render(v)
+        if lines and len("\n".join(lines)) < b - a:
             edits.append((a, b, "\n".join(lines)))
-    if len(text) < 400_000 and _ntok(text) >= MIN_JSON_TOK:
+    if len(text) < 400_000:
         for a, b, elems, keys, flag in _partial_runs(text, spans):
             ind = text[text.rfind("\n", 0, a) + 1 : a]
             blk = _row_block(elems, keys, "part")
             new = blk[0] + ("," if flag else "") + "".join("\n" + ind + " " + r for r in blk[1:])
-            if len(new) < 0.9 * (b - a):
+            if len(new) < b - a:
                 edits.append((a, b, new))
     if edits:
         edits.sort()
@@ -708,15 +595,17 @@ def _compress(text: str, ctx: Ctx, lossy: bool) -> str:  # noqa: PLR0911
             last = b
         out.append(text[last:])
         return "".join(out)
-    if not spans and _ntok(text) >= MIN_JSON_TOK:
+    if not spans:
         y = _yaml_block(text)
-        if y is not None and len(y) < 0.9 * len(text):
+        if y is not None:
             return y
     return text
 
 
-def m21_inverse(text: str, ctx: Ctx) -> str:
+def json_and_yaml_inverse(text: str, ctx: Ctx) -> str:
     lines = text.split("\n")
+    if lines[0] in COMPACTION_HEADERS:
+        lines = lines[1:]
     out, i = [], 0
     while i < len(lines):
         ln = lines[i]
@@ -758,7 +647,9 @@ def m21_inverse(text: str, ctx: Ctx) -> str:
             rep = _compact(recs)
         else:
             ind, pre, n = mj.group(1), mj.group(2), int(mj.group(3))
-            inner = m21_inverse("\n".join(r[len(ind) + 1 :] for r in lines[i + 1 : i + 1 + n]), ctx)
+            inner = json_and_yaml_inverse(
+                "\n".join(r[len(ind) + 1 :] for r in lines[i + 1 : i + 1 + n]), ctx
+            )
             rep = json.dumps(_compact(json.loads(inner)), ensure_ascii=False)
             i += 1 + n
         nxt = lines[i] if i < len(lines) else None
@@ -768,21 +659,45 @@ def m21_inverse(text: str, ctx: Ctx) -> str:
     return "\n".join(out)
 
 
-@technique(
-    "OM21",
-    "JSON/YAML shape compression",
-    lossless=True,
-    inverse=m21_inverse,
-    note="JSON over ~800 tokens (whole output, embedded line-start spans, JSON lines, JSON inside string fields): uniform "
-    "arrays of objects become '@rows[N]{keys}:' plus one row per object with exact values; the inverse returns canonical "
-    "JSON (parsed values equal, formatting and inner-string layout not). Also flat '- k: v' YAML lists. Small JSON "
-    "unchanged. Lossy variant (arrays over 20 elements: inferred schema, first 3, last 1, error elements) is "
-    "m21_schema_samples(); module flag M21_SCHEMA_SAMPLES=True means the runner should evaluate it as a separate "
-    "arm, OM21 itself stays lossless.",
+def _compact_json_and_yaml(text: str, ctx: Ctx) -> str:
+    """Uniform JSON arrays, JSON lines and flat YAML lists as rows, under a header naming the format."""
+    out = _compress(text, ctx)
+    if out == text:
+        return out
+    # _compress leaves inputs that already hold a "@yaml[" marker alone, so the marker is its own.
+    header = YAML_COMPACTION_HEADER if "@yaml[" in out else JSON_COMPACTION_HEADER
+    return f"{header}\n{out}"
+
+
+# ---------------------------------------------------------------- M3
+
+_SHELL_KINDS = {
+    "script run",
+    "other shell",
+    "process/system",
+    "poll/wait on background job",
+    "network",
+    "other tool",
+}
+
+# The steps in run order, each with the output kinds it runs on.
+_STEPS = (
+    (_compact_json_and_yaml, {"json/yaml", "file read", "web"} | _SHELL_KINDS),
+    (_compact_tables, {"table", "json/yaml"} | _SHELL_KINDS),
+    (group_hits, {"search hits"}),
 )
-def m21(text: str, ctx: Ctx) -> str:
-    return _compress(text, ctx, False)
 
 
-def m21_schema_samples(text: str, ctx: Ctx) -> str:
-    return _compress(text, ctx, True)
+@technique(
+    "M3",
+    "structured data",
+    note="keeps every value: JSON/YAML lists and tables become rows and search hits are grouped by "
+    "file; the original formatting is lost",
+)
+def structured_data(text: str, ctx: Ctx) -> str:
+    for step, kinds in _STEPS:
+        if ctx.kind in kinds:
+            out = step(text, ctx)
+            if len(out) < len(text):
+                text = out
+    return text

@@ -1,6 +1,6 @@
 """Chroot backend -- no daemon, no image format: isolation is a per-agent
 directory chrooted into via an unprivileged user+mount namespace
-(`unshare --user --map-root-user --mount`, transparently wrapped in
+(`unshare --user --map-root-user --mount`, entered with `pivot_root`, transparently wrapped in
 `rootlesskit --net=none` on hosts that deny it to bare `unshare` -- see
 `_unshare_prefix_candidates()`), needing no root/sudo/setcap.
 
@@ -212,13 +212,14 @@ import uuid as _uuid
 from pathlib import Path
 from typing import Callable
 
-from ..configs.agconfig import agconfig as agconfig_cls
+from ..configs.agconfig import DAEMON_UID_ALLOCATE, agconfig as agconfig_cls
 from ..utils.agutil import (
     _ensure_owned_by_us,
     agency_package_dir as _agency_package_dir,
     agency_run_dir_name,
     agency_tmp_dir,
 )
+from . import _chroot_acl
 from ._chroot_cgroup import CgroupDriver, parse_memory_bytes, select_cgroup_factory
 from ._chroot_cpu_pinning import cpu_pin_planner, parse_cpu_list
 from .base import (
@@ -266,27 +267,25 @@ def _engine_user_name() -> str:
         return ""
 
 
-def chroot_host_requirements(daemon_uid_requested: bool = False) -> "tuple[list[str], list[str]]":
-    """The chroot backend's host-side requirements as (missing, optional_missing).
+def chroot_host_requirements(daemon_uid_requested: bool = False) -> "list[str]":
+    """The chroot backend's missing host-side requirements.
 
     Every entry names one host-level tool or privilege the backend needs
     outside the jail, so a fleet never starts into a mid-run failure:
 
-    - unshare + chroot: the namespace and jail entry binaries.
+    - unshare + pivot_root: the namespace and jail entry binaries.
+    - chroot: builds the filesystem template.
     - debootstrap: builds the one-time shared filesystem template.
     - passwordless sudo: the engine's root access for the template build,
-      the per-agent chown, and the teardown/checkpoint fallbacks.
-    - newuidmap (the uidmap package): required ONLY when a per-agent
-      daemon uid is configured -- the setuid helper that maps the engine
-      user's subuid range into the jail's user namespace, without which
-      the jailed command cannot drop to the per-agent uid (the container
-      root holds no CAP_SYS_ADMIN and cannot write the uid map itself).
-
-    Returns the missing required tools and the missing optional ones (an
-    absent optional tool degrades a specific feature instead of failing
-    the backend)."""
-    required = ["unshare", "chroot", "debootstrap", "passwordless sudo"]
-    missing = [tool for tool in required[:3] if shutil.which(tool) is None]
+      the per-agent chown and ACL grants, and the teardown/checkpoint fallbacks.
+    - setfacl, nsenter and setpriv: required ONLY when a per-agent daemon uid is
+      configured -- the ACL grants and the jail launch under that uid.
+    """
+    required = ["unshare", "pivot_root", "chroot", "debootstrap"]
+    if daemon_uid_requested:
+        required += ["setfacl", "nsenter", "setpriv"]
+    path = os.environ.get("PATH", os.defpath) + ":/usr/sbin:/sbin"
+    missing = [tool for tool in required if shutil.which(tool, path=path) is None]
     if not missing:
         # only a live probe settles usability, not presence
         if not chroot_available():
@@ -294,13 +293,7 @@ def chroot_host_requirements(daemon_uid_requested: bool = False) -> "tuple[list[
     # passwordless sudo: sudo -n true is the direct test
     if subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=30).returncode != 0:
         missing.append("passwordless sudo")
-    optional_missing = []
-    if daemon_uid_requested and shutil.which("newuidmap") is None:
-        optional_missing.append(
-            "newuidmap (apt-get install uidmap): required for the per-agent "
-            "daemon uid; without it the daemons fall back to the engine uid"
-        )
-    return missing, optional_missing
+    return missing
 
 
 def chroot_available() -> bool:
@@ -401,80 +394,30 @@ _CHROOT_STATE_ROOT = _chroot_state_root()
 _CHROOT_JAILS_DIR = _CHROOT_STATE_ROOT / "jails"
 _CHROOT_SNAPSHOTS_DIR = _CHROOT_STATE_ROOT / "snapshots"
 
-# Host trees the jail-wide 0777 application never touches, matched exactly or
-# as a path prefix (a directory entry exempts its whole subtree, itself
-# included). The framework's own read-only source mount must keep its git
-# modes: the sweep would otherwise flip every tracked file 0644->0755 on
-# every exec, dirtying the checkout and churning the filesystem it lives on.
-JAIL_777_DEFAULT_EXEMPTS: "list[str]" = [
+# Host trees that receive no per-agent ACL grant: a mount of exactly such a path is
+# not granted, and a grant on an enclosing tree skips it. A separate mount of a path
+# below it is still granted. The agent reads an exempt tree through its own modes.
+GRANT_EXEMPT_DEFAULTS: "list[str]" = [
     str(_agency_package_dir()),
 ]
 
 
-# The exemption list is plain host paths: a directory entry exempts its
-# whole subtree (itself included), a file entry exempts exactly that file.
-# The motivating file case is a Unix domain socket: connect permission on a
-# socket IS the socket's own mode (owner-only 0600 keeps other host users
-# out), so widening it to 0777 would weaken the access policy its creator
-# chose -- a specific socket goes on the list by its own path.
-
-
-def _jail_777_exempt_prefixes(agconfig: "agconfig_cls | None") -> "list[str]":
-    """The absolute host paths exempt from the 0777 application: the defaults
-    plus the sandbox config's chroot_777_exempt_paths, resolved and
-    de-duplicated (a path nested inside another exemption is dropped)."""
-    raw = list(JAIL_777_DEFAULT_EXEMPTS)
+def _grant_exempt_prefixes(agconfig: "agconfig_cls | None") -> "list[str]":
+    """The absolute host paths exempt from ACL grants: the defaults plus the sandbox
+    config's chroot_grant_exempt_paths, resolved and de-duplicated."""
+    raw = list(GRANT_EXEMPT_DEFAULTS)
     if agconfig is not None:
-        raw.extend(agconfig.sandbox.chroot_777_exempt_paths)
+        raw.extend(agconfig.sandbox.chroot_grant_exempt_paths)
     resolved: "list[str]" = []
     for entry in raw:
         path = str(Path(entry).expanduser().resolve())
         if path not in resolved:
             resolved.append(path)
-    # a prefix of another exempt path makes the other redundant
-    return [p for p in resolved if not any(q != p and p.startswith(q + "/") for q in resolved)]
+    return resolved
 
 
-def _is_jail_777_exempt(path: "str | Path", prefixes: "list[str]") -> bool:
-    """True when *path* is an exempt tree itself or lives under one."""
-    probe = str(Path(path).expanduser().resolve())
-    return any(probe == p or probe.startswith(p + "/") for p in prefixes)
-
-
-def _jail_tree_chmod_line(host_tree: str, prefixes: "list[str]") -> str:
-    """The per-exec shell line that opens *host_tree* to 0777 through its
-    jail bind, honoring the exemptions: a find(1) walk that chmods everything
-    under the tree except the exempt subtrees (pruned, never descended into)
-    and the exempt files themselves. Sockets are exempt unconditionally (see
-    the comment at JAIL_777_DEFAULT_EXEMPTS), so they are never widened by
-    any sweep."""
-    tree_path = str(Path(host_tree).resolve())
-    pruned: "list[str]" = []
-    spared_files: "list[str]" = []
-    for entry in prefixes:
-        if entry == tree_path:
-            continue  # the caller already skipped this tree wholesale
-        if entry.startswith(tree_path + "/"):
-            if os.path.isdir(entry):
-                pruned.append(entry)
-            else:
-                spared_files.append(entry)
-    quoted_tree = shlex.quote(host_tree)
-    parts = [quoted_tree]
-    for entry in pruned:
-        parts.append(f"-path {shlex.quote(entry)} -prune -o")
-    for entry in spared_files:
-        parts.append(f"! -path {shlex.quote(entry)}")
-    # sockets: never widened, on any tree
-    parts.append("! -type s")
-    return f"find {' '.join(parts)} -exec chmod 0777 {{}} + 2>/dev/null || true"
-
-
-def _host_tree_chmod_argv(tree: "str | Path", prefixes: "list[str]") -> "list[str]":
-    """The argv form of `_jail_tree_chmod_line` (the same shell through a
-    subprocess argv): the host-side sweep that opens *tree* to 0777 while
-    sparing the exempt subtrees, the exempt files, and sockets."""
-    return ["sudo", "-n", "bash", "-c", _jail_tree_chmod_line(str(tree), prefixes)]
+def _is_grant_exempt(path: "str | Path", exempt: "list[str]") -> bool:
+    return str(Path(path).expanduser().resolve()) in exempt
 
 
 # /dev cannot be bind-mounted as a whole directory (devtmpfs bind-mounting
@@ -608,6 +551,7 @@ def _copy_tree_preserving_owner(source: Path, destination: Path) -> None:
     )
     if result.returncode == 0:
         return
+    _engine_sudo("rm", "-rf", "--", str(destination), timeout=600)
     sudo_result = _engine_sudo(
         "cp", "-a", "--reflink=auto", str(source), str(destination), timeout=600
     )
@@ -687,6 +631,74 @@ def _sanitize_tag(tag: str) -> str:
     """Turn a checkpoint tag (e.g. "agency/lifecycle-name") into a single
     filesystem-safe path segment for use under _CHROOT_SNAPSHOTS_DIR."""
     return tag.replace("/", "__").replace(":", "__")
+
+
+# A jailed command starts from this environment alone: no host variable reaches it.
+# Config env_vars are exported on top of it.
+_JAIL_ENVIRONMENT = (
+    "env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=xterm"
+)
+
+
+# A command reaches the jail's shell on an inherited descriptor, so it is never quoted or
+# passed as an argument, and reading it takes no permission on any file.
+_LOAD_COMMAND = '__agency_command=$(cat <&9); exec 9<&-; eval "$__agency_command"'
+
+
+def _command_on_descriptor(command: str) -> str:
+    end = f"AGENCY_COMMAND_{_uuid.uuid4().hex}"
+    return f"exec 9<<'{end}'\n{command}\n{end}"
+
+
+def _write_launch_script(script: str) -> str:
+    """Put *script* in a file of the engine's own, outside every jail: it runs with the
+    engine's identity, so no jail may be able to change it."""
+    directory = _CHROOT_STATE_ROOT / "launch_scripts"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, path = tempfile.mkstemp(dir=directory)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(script)
+    return path
+
+
+def _launched_processes(launcher: int) -> "list[int]":
+    """The live processes of one launch: the members of the launcher's session and its
+    descendants. Empty unless *launcher* is a child of this process."""
+    table: "dict[int, tuple[int, int, str]]" = {}
+    for entry in Path("/proc").glob("[0-9]*"):
+        try:
+            fields = (entry / "stat").read_text().rpartition(")")[2].split()
+        except OSError:
+            continue
+        table[int(entry.name)] = (int(fields[1]), int(fields[3]), fields[0])
+    if table.get(launcher, (None,))[0] != os.getpid():
+        return []
+    found = {pid for pid, (_, session, _state) in table.items() if session == launcher}
+    while True:
+        more = {pid for pid, (parent, _, _state) in table.items() if parent in found} - found
+        if not more:
+            break
+        found |= more
+    return [pid for pid in found if table[pid][2] != "Z"]
+
+
+def _kill_launched_processes(launcher: int, *, as_root: bool) -> None:
+    """SIGKILL every process of one launch, as root when they run under other uids."""
+    pids = _launched_processes(launcher)
+    attempts = 0
+    while pids and attempts < 5:  # a process may fork while the others are being killed
+        attempts += 1
+        if as_root:
+            subprocess.run(
+                ["sudo", "-n", "kill", "-KILL", *map(str, pids)], capture_output=True, timeout=30
+            )
+        else:
+            for pid in pids:
+                try:
+                    os.kill(pid, 9)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        pids = _launched_processes(launcher)
 
 
 class _ChrootBackend(agsandbox_backend):
@@ -769,6 +781,31 @@ class _ChrootBackend(agsandbox_backend):
         self._checkpoint_image: str | None = checkpoint_image
         self._agconfig = agconfig if agconfig is not None else agconfig_cls()
         self._validate_config(self._agconfig)
+        # Per-agent sandbox uid, on by default: when the config leaves daemon_uid at
+        # DAEMON_UID_ALLOCATE, this jail gets its own subuid, released in destroy().
+        # The config is left unchanged so that a clone of it allocates its own uid.
+        self._daemon_uid_allocated: "int | None" = None
+        self._daemon_uid: "int | None" = None
+        self._grants_applied = False
+        self._uid_is_automatic = False
+        configured = self._agconfig.sandbox.daemon_uid
+        if configured is DAEMON_UID_ALLOCATE:
+            try:
+                from ..utils.subuid import allocate as _subuid_allocate
+
+                # keyed by the jail's name: every object for one jail gets the same uid
+                self._daemon_uid_allocated = _subuid_allocate(owner=name)
+                self._daemon_uid = self._daemon_uid_allocated
+                self._uid_is_automatic = True
+            except Exception as _e:
+                print(
+                    f"[agsandbox_backend] WARNING: per-agent sandbox uid allocation "
+                    f"failed for {name}; running at the engine uid: {_e}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        else:
+            self._daemon_uid = configured
         self._name = name
         self._mounts = mounts
         self._jail_dir = _CHROOT_JAILS_DIR / name
@@ -810,6 +847,124 @@ class _ChrootBackend(agsandbox_backend):
         self._cpu_pin_lock = threading.Lock()
         self._memory_cap_sink = None
         self._memory_cap_delivered = _NOTHING_DELIVERED
+
+    @property
+    def daemon_uid(self) -> "int | None":
+        """The host uid this jail's processes run under; None for the engine uid."""
+        return self._daemon_uid
+
+    def prepare_daemon_log_file(self, path: "Path") -> None:
+        """As the base class; under its own uid the jail alone is granted the log."""
+        if self._daemon_uid is None:
+            super().prepare_daemon_log_file(path)
+            return
+        path.chmod(0o600)
+        _chroot_acl.grant_path(path, self._daemon_uid, "rw")
+
+    def allow_sandbox_access(self, path: "str | Path", perms: str) -> None:
+        """Give this jail's uid *perms* on one host file; no-op at the engine uid."""
+        if self._daemon_uid is not None:
+            _chroot_acl.grant_path(path, self._daemon_uid, perms)
+
+    def _uid_was_released(self) -> bool:
+        """Whether another object for this jail already released the allocated uid, which
+        may belong to a different sandbox by now."""
+        if self._daemon_uid_allocated is None:
+            return False
+        from ..utils.subuid import holds
+
+        return not holds(self._daemon_uid_allocated, self._name)
+
+    def _claim_uid_again(self) -> None:
+        """Take a uid for this jail again if the one it had was released by a destroy()."""
+        if not self._uid_is_automatic:
+            return
+        from ..utils.subuid import allocate, holds
+
+        if self._daemon_uid is not None and holds(self._daemon_uid, self._name):
+            return
+        self._daemon_uid = self._daemon_uid_allocated = allocate(owner=self._name)
+        self._grants_applied = False
+
+    def _grant_mounts(self) -> None:
+        """Give this jail's uid access to each configured mount: read-write mounts rwX,
+        read-only mounts rX, and the shared log directory traversal only."""
+        uid = self._daemon_uid
+        if uid is None or self._grants_applied:
+            return
+        exempt = _grant_exempt_prefixes(self._agconfig)
+        if self._daemon_uid_allocated is not None:
+            from ..utils.subuid import record_granted_paths
+
+            # recorded first, so that a partly applied grant is also removed
+            record_granted_paths(
+                uid, self._name, [(str(h), m) for h, _c, m in self._mounts.values()]
+            )
+        for name, (host, _container, mode) in self._mounts.items():
+            Path(host).mkdir(parents=True, exist_ok=True)
+            if _is_grant_exempt(host, exempt):
+                continue
+            if name == "_agency_logs":
+                _chroot_acl.grant_path(host, uid, "--x")
+                continue
+            if mode == "ro":
+                _chroot_acl.grant_tree(host, {uid: "rX"}, {uid: "rX"}, exempt)
+            else:
+                # the engine entry covers files that the agent creates
+                _chroot_acl.grant_tree(
+                    host, {uid: "rwX"}, {uid: "rwX", os.geteuid(): "rwX"}, exempt
+                )
+        self._grants_applied = True
+
+    def _revoke_mounts(self) -> None:
+        """Remove this jail's uid from its mounts, and hand the files that the uid created
+        there back to the engine user."""
+        uid = self._daemon_uid
+        if uid is None:
+            return
+        granted: "set[tuple[str, str]]" = set()
+        if self._grants_applied:
+            granted = {(str(host), mode) for host, _container, mode in self._mounts.values()}
+        if self._daemon_uid_allocated is not None:
+            from ..utils.subuid import granted_paths
+
+            granted |= set(granted_paths(uid, self._name))
+        exempt = _grant_exempt_prefixes(self._agconfig)
+        for host, mode in sorted(granted):
+            if not Path(host).exists() or _is_grant_exempt(host, exempt):
+                continue
+            _chroot_acl.revoke_tree(host, uid, exempt)
+            if mode != "ro":
+                _chroot_acl.return_ownership(host, uid, os.geteuid(), os.getegid())
+        self._grants_applied = False
+
+    def _hand_private_trees_to_agent(self) -> None:
+        """Make this jail's uid the owner of the jail directory and the workspace, with an
+        ACL entry for the engine user; other users get no access to either tree."""
+        uid = self._daemon_uid
+        if uid is None:
+            return
+        # the workspace may live outside the jail dir (AGENCY_SANDBOX_WORKSPACE_ROOT)
+        trees = [str(self._jail_dir), str(self._workspace)]
+        # listed before the chown: the engine cannot look inside the trees again until
+        # it has its ACL entry
+        roots = [str(p) for p in (self._root, self._overlay_upper) if p.is_dir()]
+        result = _engine_sudo("chown", "-R", f"{uid}:{uid}", *trees, timeout=600)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"could not chown the jail directory and workspace to uid {uid}: "
+                f"{result.stderr.strip()[:200]}"
+            )
+        # modes before the grant: a later chmod would narrow the ACL mask
+        for mode, paths in (("0750", trees), ("0755", roots)):
+            result = _engine_sudo("chmod", mode, *paths)
+            if result.returncode != 0:
+                raise RuntimeError(f"could not chmod {paths}: {result.stderr.strip()[:200]}")
+        entries = {uid: "rwX", os.geteuid(): "rwX"}
+        exempt = _grant_exempt_prefixes(self._agconfig)
+        for tree in trees:
+            if not _is_grant_exempt(tree, exempt):
+                _chroot_acl.grant_tree(tree, entries, entries, exempt)
 
     def _cgroup_driver(self) -> "CgroupDriver | None":
         """This jail's cgroup, created (with the idle limits the container
@@ -1055,8 +1210,8 @@ class _ChrootBackend(agsandbox_backend):
         whenever the daemon runs at the engine uid."""
         import signal
 
-        daemon_uid = getattr(self._agconfig.sandbox, "daemon_uid", None)
-        if daemon_uid is not None:
+        daemon_uid = self._daemon_uid
+        if daemon_uid is not None and not self._uid_was_released():
             # 1. graceful: the daemon's own socket, then its SIGTERM path.
             handles = getattr(self, "_agency_harness_daemon_handles", {}) or {}
             for handle in handles.values():
@@ -1099,24 +1254,17 @@ class _ChrootBackend(agsandbox_backend):
         come from the shared filesystem template -- an overlay over it, or a
         full copy -- not host bind mounts, so the sandbox owns its tools and
         can write anywhere inside its root."""
-        daemon_uid = getattr(self._agconfig.sandbox, "daemon_uid", None)
+        self._claim_uid_again()
+        daemon_uid = self._daemon_uid
         if daemon_uid is not None and not getattr(self, "_host_requirements_checked", False):
-            # the per-agent uid path needs every base requirement PLUS the
-            # newuidmap helper; fail the start loudly with the full list
-            # instead of dying mid-run at the first setpriv drop
-            missing, optional_missing = chroot_host_requirements(daemon_uid_requested=True)
+            # fail the start with the full list instead of dying mid-run at the uid drop
+            missing = chroot_host_requirements(daemon_uid_requested=True)
             self._host_requirements_checked = True
             if missing:
                 raise RuntimeError(
                     f"the chroot sandbox backend is missing host requirements: "
                     f"{', '.join(missing)}. Install them before launching a fleet "
                     f"with per-agent sandbox uids."
-                )
-            for notice in optional_missing:
-                print(
-                    f"[agsandbox_backend] WARNING: {notice}",
-                    file=__import__("sys").stderr,
-                    flush=True,
                 )
         # Materialize on a missing JAIL ROOT (the real ground truth for "the
         # jail has no filesystem"): the workspace alone is not it - a caller
@@ -1144,6 +1292,7 @@ class _ChrootBackend(agsandbox_backend):
             or not any(self._root.iterdir() if self._root.is_dir() else [])
         ):
             self._materialize_workspace(self._checkpoint_image)
+        self._grant_mounts()
 
     def _overlay_options_for(self, template: Path) -> "str | None":
         """The mount options for a jail overlay over *template*, or None when this
@@ -1264,6 +1413,11 @@ class _ChrootBackend(agsandbox_backend):
         self._root.mkdir(parents=True, exist_ok=True)
         overlay_options = self._overlay_options_for(template)
         if overlay_options is not None:
+            if self._daemon_uid is not None:
+                from ..utils.subuid import shared_jail_group
+
+                # the template shows through the overlay with its own permissions
+                _chroot_acl.share_tree_with_group(template, shared_jail_group())
             self._overlay_upper.mkdir()
             self._overlay_work.mkdir()
             self._overlay_options_file.write_text(overlay_options + "\n")
@@ -1275,23 +1429,10 @@ class _ChrootBackend(agsandbox_backend):
             )
             _copy_filesystem_template(template, self._root)
         self._workspace.mkdir(parents=True, exist_ok=True)
-        # A per-agent daemon uid owns the jail: the daemon and its whole tree
-        # run under agconfig.sandbox.daemon_uid, and the jail setup script
-        # (which runs as that uid through the setpriv wrapper) must create
-        # mount points and overlay layers inside the jail directory, so the
-        # ENTIRE jail tree -- the root copy or the overlay upper/work pair,
-        # the options file, and the workspace -- is handed to the uid. The
-        # engine accesses the tree as root (sudo) for teardown, checkpoints
-        # and copies; a failed chown fails the start loudly (the daemon
-        # would die on EPERM at its first write).
-        daemon_uid = getattr(self._agconfig.sandbox, "daemon_uid", None)
+        daemon_uid = self._daemon_uid
         if daemon_uid is not None:
-            # every configured mount's jail-side mountpoint must exist before
-            # the chown hands the trees to the agent: the jail setup script
-            # runs as inner root = the ENGINE uid and cannot mkdir inside
-            # agent-owned directories, so its mkdir -p must be a no-op on
-            # pre-created directories. Workspace-subpaths pre-create in the
-            # workspace source; everything else pre-creates in the jail root.
+            # every configured mount's jail-side mountpoint must exist before the chown
+            # hands the trees to the agent uid
             for name, (host, container, _mode) in list(self._mounts.items()):
                 if name == "_agency_workspace":
                     continue
@@ -1311,61 +1452,6 @@ class _ChrootBackend(agsandbox_backend):
                         result = _engine_sudo("mkdir", "-p", "--", str(mountpoint), timeout=60)
                         if result.returncode != 0:
                             raise
-            # the workspace may live outside the jail dir (the
-            # AGENCY_SANDBOX_WORKSPACE_ROOT relocation to a persistent volume):
-            # chown it separately, then the whole jail tree
-            chown_targets = [str(self._workspace), str(self._jail_dir)]
-            result = subprocess.run(
-                ["sudo", "-n", "chown", "-R", f"{daemon_uid}:{daemon_uid}", *chown_targets],
-                capture_output=True,
-                text=True,
-                timeout=600,
-            )
-            if result.returncode != 0:
-                raise RuntimeError(
-                    f"could not chown the jail directory and workspace to uid {daemon_uid}: "
-                    f"{result.stderr.strip()[:200]}"
-                )
-            # the jail's setup script runs as inner root = the ENGINE uid (the
-            # namespace creator) and must mkdir mount points inside the
-            # agent-owned jail directory: only the two setup-touched
-            # directories (the jail dir and the jail root) open to 0777; the
-            # copy's contents below stay agent-owned and untouched
-            for world_writable in (self._jail_dir, self._root):
-                result = subprocess.run(
-                    ["sudo", "-n", "chmod", "0777", str(world_writable)],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if result.returncode != 0:
-                    raise RuntimeError(
-                        f"could not open {world_writable} for the engine-side setup: "
-                        f"{result.stderr.strip()[:200]}"
-                    )
-        # Jail-wide open permissions (operator policy), applied host-side
-        # through sudo so it lands on the agent-owned tree too: the whole jail
-        # root and the whole workspace, dirs and files 0777, in BOTH init paths
-        # (daemon_uid set or not). A failed chmod fails the start loudly - a
-        # closed path inside the jail is exactly the failure class this
-        # replaces. Exempt trees (chroot_777_exempt_paths and the framework
-        # defaults) are skipped entirely: an exempted workspace keeps its own
-        # modes across materialization. Sockets are never widened (see
-        # _host_tree_chmod_argv): the walk spares them on every tree.
-        exempt = _jail_777_exempt_prefixes(self._agconfig)
-        for opened_tree in (self._root, self._workspace):
-            if _is_jail_777_exempt(opened_tree, exempt):
-                continue
-            result = subprocess.run(
-                _host_tree_chmod_argv(opened_tree, exempt),
-                capture_output=True,
-                text=True,
-                timeout=600,
-            )
-            if result.returncode != 0:
-                raise RuntimeError(
-                    f"could not open {opened_tree} (jail-wide 0777): {result.stderr.strip()[:200]}"
-                )
         snapshot_dir = _CHROOT_SNAPSHOTS_DIR / _sanitize_tag(tag) if tag else None
         if snapshot_dir is not None and snapshot_dir.is_dir():
             for entry in snapshot_dir.iterdir():
@@ -1386,6 +1472,7 @@ class _ChrootBackend(agsandbox_backend):
                         f"could not restore the workspace snapshot {entry}: "
                         f"{result.stderr.strip()[:200]}"
                     )
+        self._hand_private_trees_to_agent()
 
     def _setup_lines(self, *, every_gpu: bool = False) -> "list[str]":
         """Shell lines that bind the outside world into the jail, run
@@ -1408,7 +1495,6 @@ class _ChrootBackend(agsandbox_backend):
         host's /proc from outside the jail (`_read_proc_table()`/
         `_exec_with_pid_tracking()`).
         """
-        exempt = _jail_777_exempt_prefixes(self._agconfig)
         root = str(self._root)
         lines: "list[str]" = []
         overlay_options = self._jail_overlay_options()
@@ -1487,37 +1573,16 @@ class _ChrootBackend(agsandbox_backend):
             )
             if mode == "ro":
                 lines.append(
-                    f"mount -o remount,bind,ro {shlex.quote(jail_path)} 2>/dev/null || true"
+                    self._checked_mount_line(
+                        f"mount -o remount,bind,ro {shlex.quote(jail_path)}", host, jail_path
+                    )
                 )
-            # Jail-wide open permissions (operator policy): the engine uid and
-            # the agents' subuids share no group, and a closed mode anywhere on
-            # a mounted tree once made the path unusable from the jail. Every
-            # mounted host tree is opened recursively - dirs 0777, files 0666 -
-            # at every jail build and every exec (the chmods run as the
-            # namespace's mapped root through the bind, so they land on the
-            # host files; a file the mapper does not own is skipped by || true).
-            # Exempt trees (chroot_777_exempt_paths and the framework
-            # defaults) never open: the read-only agency-package source keeps
-            # its git modes, and a configured exemption keeps whatever modes
-            # its operator chose. Exempt FILES (a socket's own path on the
-            # list) are spared individually, and sockets are never widened on
-            # any tree: connect permission on a Unix domain socket IS the
-            # socket's own mode, an owner-only socket's access policy must
-            # survive the sweep (see _jail_tree_chmod_line).
-            if not _is_jail_777_exempt(host, exempt):
-                lines.append(_jail_tree_chmod_line(host, exempt))
         # The host's /proc, since there is no PID namespace to own a fresh one.
         # Runtimes read /proc/self/exe (Bun aborts without it, Node and Codex
         # warn), and the harness daemon reads its own /proc/self/stat.
         lines.append(f"mkdir -p {shlex.quote(root + '/proc')}")
         lines.append(f"mount --rbind /proc {shlex.quote(root + '/proc')}")
         lines.append(f"mkdir -p {shlex.quote(root + '/tmp')}")
-        # The jail ROOT dir's mode is set at materialization (host-side) and
-        # is NOT re-chmod'ed here: a chmod on the merged root directory of an
-        # overlay mount triggers a root-directory copy-up which, with
-        # index=off, breaks cross-exec upper-layer consistency (files written
-        # by a previous exec vanished from the next exec's view - the CI
-        # workdir/detached-marker failures).
         return lines
 
     @staticmethod
@@ -1536,16 +1601,56 @@ class _ChrootBackend(agsandbox_backend):
         lines = self._setup_lines(every_gpu=every_gpu)
         return "exec 3>&2\n{ " + "; ".join(lines) + "; } >/dev/null 2>&1\nexec 3>&-"
 
-    def _build_jail_script(self, sh_cmd: str, *, workdir: str, shell: str) -> str:
-        root = str(self._root)
-        setup = self._setup_script()
-        # umask 000: the jail-wide open-permission policy covers files the
-        # jailed process creates (see _exec_in_jail)
-        inner_cmd = f"umask 000; cd {shlex.quote(workdir)} 2>/dev/null; {sh_cmd}"
-        exec_line = f"exec chroot {shlex.quote(root)} {shell} -c {shlex.quote(inner_cmd)}"
-        return f"{setup}\n{exec_line}"
+    def _jail_umask(self) -> str:
+        # 007 keeps a socket that the agent binds connectable through its ACL mask
+        return "007" if self._daemon_uid is not None else "022"
 
-    def _per_agent_uid_launch(self, script: str, daemon_uid: int) -> "list[str]":
+    def _as_agent(self, inner_cmd: str) -> str:
+        """*inner_cmd*, run inside the jail under this jail's uid. The namespace's uid map
+        (written by _chroot_uid_supervisor) maps inner uid 1 + (daemon_uid - subuid_base)
+        to the per-agent uid."""
+        daemon_uid = self._daemon_uid
+        if daemon_uid is None:
+            return inner_cmd
+        subuid_base, subuid_count = _engine_subuid_range()
+        if not subuid_base <= daemon_uid < subuid_base + subuid_count:
+            return inner_cmd
+        inner_uid = 1 + (daemon_uid - subuid_base)
+        # the last mapped id is the group that the shared template is open to
+        drop = f"setpriv --reuid {inner_uid} --regid {inner_uid} --groups {subuid_count}"
+        drop += " --"
+        return (
+            f"if {drop} true 2>/dev/null; then exec {drop} bash -c {shlex.quote(inner_cmd)}; "
+            f"else echo '[agsandbox_backend] WARNING: per-agent uid drop unavailable; "
+            f"running at the engine uid' >&2; bash -c {shlex.quote(inner_cmd)}; fi"
+        )
+
+    def _enter_jail(self, shell: str, inner_cmd: str) -> str:
+        """A shell command that runs *inner_cmd* with the jail as its root, in a mount
+        namespace of its own, so that the calling script keeps the host's root.
+
+        pivot_root rather than chroot: a chrooted process cannot create a user namespace,
+        which hiding GPU device nodes from a command without capabilities takes."""
+        root = shlex.quote(str(self._root))
+        pivot = (
+            # pivot_root accepts only a mount point as the new root
+            f"mount --rbind {root} {root} && cd {root} && "
+            'PATH="$PATH:/usr/sbin:/sbin" pivot_root . . && umount -l . && cd / && '
+            f'exec {_JAIL_ENVIRONMENT} {shell} -c "$1"'
+        )
+        # an argument of its own: quoting it into the script again would more than double it
+        return f"unshare --mount sh -c {shlex.quote(pivot)} sh {shlex.quote(inner_cmd)}"
+
+    def _build_jail_script(self, sh_cmd: str, *, workdir: str, shell: str) -> str:
+        setup = self._setup_script()
+        command = f"umask {self._jail_umask()}; cd {shlex.quote(workdir)} 2>/dev/null; {sh_cmd}"
+        inner_cmd = _LOAD_COMMAND
+        if self._daemon_uid is not None:
+            inner_cmd = self._as_agent(f"exec {shell} -c {shlex.quote(inner_cmd)}")
+        exec_line = f"exec {self._enter_jail(shell, inner_cmd)}"
+        return f"{setup}\n{_command_on_descriptor(command)}\n{exec_line}"
+
+    def _per_agent_uid_launch(self, script_path: str, daemon_uid: int) -> "list[str]":
         """The per-agent-uid form of the jail launch: the root supervisor
         module (agency.sandbox._chroot_uid_supervisor, run through
         passwordless sudo) creates the namespace child, writes the full
@@ -1557,18 +1662,12 @@ class _ChrootBackend(agsandbox_backend):
         range (the jailed command drops to the per-agent uid with setpriv
         inside the namespace). The engine cannot write the multi-line maps
         itself: the kernel seals a map after its first write, and the subuid
-        range needs root or the newuidmap helper. The script travels as a
-        base64 payload so the nested quoting cannot corrupt it.
+        range needs root or the newuidmap helper.
         """
-        import base64
         from pathlib import Path
 
         engine_uid = os.geteuid()
         subuid_base, subuid_count = _engine_subuid_range()
-        payload = base64.b64encode(script.encode()).decode()
-        # the payload is decoded inside the namespace before running: a
-        # printf|base64 pipeline avoids any quoting hazard
-        inner_command = f"bash -c {shlex.quote('printf %s ' + payload + ' | base64 -d | bash')}"
         # the supervisor runs by file path: -m would import the whole agency
         # package, whose uid-ownership guard rejects the root supervisor
         supervisor_path = str(Path(__file__).with_name("_chroot_uid_supervisor.py"))
@@ -1582,14 +1681,13 @@ class _ChrootBackend(agsandbox_backend):
             str(subuid_count),
             "--",
             "bash",
-            "-c",
-            inner_command,
+            script_path,
         ]
 
     def _run_unshared(
         self, script: str, *, stdin: "bytes | None" = None, timeout: int
     ) -> "tuple[str, int, int | None]":
-        """Run *script* as ``bash -c script`` inside a fresh ``unshare
+        """Run *script* from a file with ``bash`` inside a fresh ``unshare
         --user --map-root-user --mount`` namespace (see
         `_chroot_unshare_prefix()`), returning ``(output, rc, pgid)``.
 
@@ -1612,35 +1710,26 @@ class _ChrootBackend(agsandbox_backend):
         `_live_pgid_matched_pids()`'s docstring for why that
         (deliberately) escapes the tracking built on top of this.
         """
+        # Under a per-agent uid a root supervisor writes the uid maps, and the script drops
+        # to that uid with setpriv inside the namespace (see _exec_in_jail).
+        daemon_uid = self._daemon_uid
+        other_uids = daemon_uid is not None and shutil.which("nsenter") is not None
+        script_path = _write_launch_script(script)
+        if other_uids:
+            launch = self._per_agent_uid_launch(script_path, daemon_uid)
+        else:
+            launch = [
+                *_chroot_unshare_prefix(),
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--",
+                "bash",
+                script_path,
+            ]
+        # added last, so that every way of launching a jail joins its cgroup
         cgroup = self._cgroup_driver()
-        args = [
-            *(cgroup.command_prefix() if cgroup else []),
-            *_chroot_unshare_prefix(),
-            "--user",
-            "--map-root-user",
-            "--mount",
-            "--",
-            "bash",
-            "-c",
-            script,
-        ]
-        # Per-agent sandbox uid: run this jail's processes under their own host
-        # uid (agconfig.sandbox.daemon_uid) instead of the engine user's. The
-        # namespace must be assembled by the ENGINE uid (a root-created
-        # namespace cannot bind sources on filesystems like this host's
-        # cephfs home, and a per-agent-uid creator cannot traverse bind
-        # sources under a 0700/0750 home directory), so no sudo wrap here.
-        # The jailed command drops to the daemon uid with setpriv INSIDE the
-        # namespace (injected into the script by _exec_in_jail); that drop
-        # needs the subuid range mapped into the namespace, which the
-        # newuidmap setuid helper provides -- without it the drop degrades to
-        # running at the engine uid (a startup warning names the missing
-        # package). Cross-agent signaling dies with the drop (signal
-        # permission requires the same uid); ptrace (ancestor rule), killpg
-        # (one uid per jail) and every other exec-path mechanic are unchanged.
-        daemon_uid = getattr(self._agconfig.sandbox, "daemon_uid", None)
-        if daemon_uid is not None and shutil.which("nsenter") is not None:
-            args = self._per_agent_uid_launch(script, daemon_uid)
+        args = [*(cgroup.command_prefix() if cgroup else []), *launch]
         pgid_holder: "list[int]" = []
 
         def _call() -> "subprocess.CompletedProcess[bytes]":
@@ -1655,6 +1744,7 @@ class _ChrootBackend(agsandbox_backend):
             try:
                 out, err = proc.communicate(input=stdin, timeout=timeout)
             except subprocess.TimeoutExpired:
+                _kill_launched_processes(proc.pid, as_root=other_uids)
                 proc.kill()
                 out, err = proc.communicate()
                 raise
@@ -1681,6 +1771,8 @@ class _ChrootBackend(agsandbox_backend):
             )
         except Exception as e:
             return str(e), -1, (pgid_holder[0] if pgid_holder else None)
+        finally:
+            Path(script_path).unlink(missing_ok=True)
 
     def _container_exec(
         self,
@@ -1818,46 +1910,18 @@ class _ChrootBackend(agsandbox_backend):
         self, env_export: str, cmd: str, workdir: str, timeout: int, *, every_gpu: bool = False
     ) -> "tuple[str, int]":
         self._ensure_started()
-        root = str(self._root)
         setup = self._setup_script(every_gpu=every_gpu)
-        # umask 000: the jail-wide open-permission policy covers files the
-        # agent creates too (a fresh dir is 0777, a fresh file 0666, whatever
-        # the creating process's own umask would have narrowed it to)
-        inner_cmd = f"umask 000; cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
-        # With a per-agent daemon uid the jailed command drops to that uid
-        # INSIDE the namespace, after the mounts are in place. The namespace's
-        # uid map (written by the _chroot_uid_supervisor) maps inner uid
-        # 1 + (daemon_uid - subuid_base) to the per-agent uid, so the drop
-        # targets the INNER uid; when the map does not carry the range (no
-        # supervisor, no newuidmap) the drop fails and the command falls back
-        # to the engine uid, with a stderr note naming the package.
-        daemon_uid = getattr(self._agconfig.sandbox, "daemon_uid", None)
-        if daemon_uid is not None:
-            subuid_base, subuid_count = _engine_subuid_range()
-            inner_uid = (
-                1 + (daemon_uid - subuid_base)
-                if subuid_base <= daemon_uid < subuid_base + subuid_count
-                else None
-            )
-            if inner_uid is not None:
-                dropped = (
-                    f"setpriv --reuid {inner_uid} --regid {inner_uid} --clear-groups "
-                    f"-- bash -c {shlex.quote(inner_cmd)}"
-                )
-                inner_cmd = (
-                    f"if setpriv --reuid {inner_uid} --regid {inner_uid} --clear-groups "
-                    f"-- true 2>/dev/null; then {dropped}; "
-                    f"else echo '[agsandbox_backend] WARNING: per-agent uid drop unavailable "
-                    f"(install uidmap for newuidmap); running at the engine uid' >&2; "
-                    f"bash -c {shlex.quote(inner_cmd)}; fi"
-                )
+        command = (
+            f"umask {self._jail_umask()}; cd {shlex.quote(workdir)} 2>/dev/null; {env_export}{cmd}"
+        )
+        inner_cmd = self._as_agent(_LOAD_COMMAND)
         script = (
             f"{setup}\n"
+            f"{_command_on_descriptor(command)}\n"
             f"__AGENCY_OUT_FILE=$(mktemp)\n"
             # Output goes to a file, not a pipe -- see this method's
             # docstring for why.
-            f"chroot {shlex.quote(root)} bash -c {shlex.quote(inner_cmd)} "
-            f'> "$__AGENCY_OUT_FILE" 2>&1\n'
+            f'{self._enter_jail("bash", inner_cmd)} > "$__AGENCY_OUT_FILE" 2>&1\n'
             f"__AGENCY_RC=$?\n"
             f'cat "$__AGENCY_OUT_FILE"\n'
             f'rm -f "$__AGENCY_OUT_FILE"\n'
@@ -2000,6 +2064,9 @@ class _ChrootBackend(agsandbox_backend):
         # the workspace may be owned by the per-agent daemon uid: the copy
         # preserves its ownership and falls back to sudo when needed
         _copy_tree_preserving_owner(self._workspace, tmp_dir)
+        if self._daemon_uid is not None:
+            _chroot_acl.return_ownership(tmp_dir, self._daemon_uid, os.geteuid(), os.getegid())
+            _chroot_acl.revoke_tree(tmp_dir, self._daemon_uid, [])
         if snapshot_dir.exists():
             _remove_directory_agent_owned(snapshot_dir)
         tmp_dir.rename(snapshot_dir)
@@ -2064,6 +2131,9 @@ class _ChrootBackend(agsandbox_backend):
 
     def destroy(self) -> None:
         if not self._destroyed:
+            if self._uid_was_released():
+                # the other object removed the grants; this one still frees what it holds
+                self._daemon_uid = self._daemon_uid_allocated = None
             # rm_container() kills tracked processes, releases the GPU, and
             # deletes the workspace (all idempotent -- a no-op if a prior
             # stop()/rm_container() already did them) before the root rmtree
@@ -2083,9 +2153,33 @@ class _ChrootBackend(agsandbox_backend):
                     )
             if self._jail_dir.exists():
                 _remove_jail_directory(self._jail_dir)
+            try:
+                self._revoke_mounts()
+            except Exception as _e:
+                # the uid stays reserved while this process lives: its entries remain
+                print(
+                    f"[agsandbox_backend] WARNING: per-agent permission removal failed "
+                    f"for {self._name}; uid {self._daemon_uid} is not released: {_e}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._daemon_uid_allocated = None
             if self._checkpoint_image:
                 self.delete_image(self._checkpoint_image, force=True)
                 self._checkpoint_image = None
+            if self._daemon_uid_allocated is not None:
+                try:
+                    from ..utils.subuid import release as _subuid_release
+
+                    _subuid_release(self._daemon_uid_allocated, owner=self._name)
+                except Exception as _e:
+                    print(
+                        f"[agsandbox_backend] WARNING: per-agent sandbox uid release "
+                        f"failed for {self._name}: {_e}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                self._daemon_uid_allocated = None
             self._destroyed = True
 
     # ------------------------------------------------------------------

@@ -2156,8 +2156,11 @@ class TestContainerExec:
         with patcher, patch.object(backend, "_ensure_started"):
             out, rc = backend._container_exec("echo hi", workdir="/w", timeout=9)
         assert (out, rc) == ("outerr", 0)
+        marker = calls[0]["args"][3]
+        assert marker.startswith("AGENCY_EXEC_ID=")
         assert calls[0]["args"] == [
-            container_runtime, "exec", "-w", "/w", backend._name, "bash", "-c", "echo hi"
+            container_runtime, "exec", "--env", marker, "-w", "/w", backend._name,
+            "bash", "-c", "echo hi",
         ]  # fmt: skip
         assert calls[0]["timeout"] == 9
 
@@ -2191,6 +2194,24 @@ class TestContainerExec:
                 "Command timed out after 3s",
                 -1,
             )
+
+    def test_a_timeout_kills_the_processes_that_carry_the_exec_marker(
+        self, backend, container_runtime
+    ):
+        calls = []
+
+        def handler(args, check, input, timeout):
+            calls.append(args)
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired("x", timeout)
+            return _Done()
+
+        with patch.object(type(backend), "_run", _fn_run(handler)):
+            backend._container_exec_started("sleep 9", timeout=3)
+        command, kill = calls
+        marker = command[command.index("--env") + 1]
+        assert kill[:5] == [container_runtime, "exec", backend._name, "sh", "-c"]
+        assert kill[-1] == marker and "kill -KILL" in kill[5]
 
     def test_launch_failure_is_reported_as_minus_one(self, backend):
         with patch.object(type(backend), "_run", side_effect=RuntimeError("no such container")):

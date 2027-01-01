@@ -61,6 +61,7 @@ _SANDBOX_SHARD_FILES: "dict[str, list[str]]" = {
         "tests/sandbox/test_sandbox_tools.py",
     ],
     "sandbox_runtimes": [
+        "tests/sandbox/test_chroot_agent_permissions.py",
         "tests/sandbox/test_chroot_backend.py",
         "tests/sandbox/test_chroot_cgroup.py",
         "tests/sandbox/test_chroot_mode_matrix.py",

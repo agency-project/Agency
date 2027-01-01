@@ -231,6 +231,14 @@ class agsandbox_backend(AgSandboxBackendFields):
                 f"field(s): {', '.join(missing)}"
             )
 
+    def prepare_daemon_log_file(self, path: "Path") -> None:
+        """Make the host-side daemon log writable by the sandbox's processes. World-writable,
+        so that a container's root process cannot create it first and leave it root-owned."""
+        path.chmod(0o666)
+
+    def allow_sandbox_access(self, path: "str | Path", perms: str) -> None:
+        """Give the sandbox's processes *perms* on one host file; containers already have them."""
+
     def _own_host_pids(self) -> "set[int]":
         """Host PIDs of every process this sandbox currently has running.
         Overridden per-backend; default is empty."""
@@ -544,11 +552,7 @@ class agsandbox_backend(AgSandboxBackendFields):
         )
 
     def _exec_with_real_gpus(self, cmd: str, workdir: str, timeout: int) -> tuple[str, int]:
-        import os
-
-        hf_token = os.environ.get("HF_TOKEN", "")
-        hf_export = f"export HF_TOKEN={hf_token}\n" if hf_token else ""
-        env_export = f"{hf_export}{self._config_env_export()}"
+        env_export = self._config_env_export()
 
         output, rc = self._exec_with_pid_tracking(env_export, cmd, workdir, timeout)
         identities = {}

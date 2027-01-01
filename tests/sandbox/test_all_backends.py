@@ -126,11 +126,20 @@ class TestExec:
         assert ok(sb, "pwd", workdir="/tmp/mydir") == "/tmp/mydir"
 
     def test_timeout_returns_minus_one_and_the_sandbox_stays_usable(self, sb):
+        ok(sb, "true")  # the sandbox's first command also starts the sandbox
+        duration = f"60.{uuid.uuid4().int % 10**8}"
         started = time.monotonic()
-        out, rc = sb.exec("sleep 60", timeout=2)
+        out, rc = sb.exec(f"sleep {duration} & sleep {duration}", timeout=2)
+        elapsed = time.monotonic() - started
         assert rc == -1
         assert "timed out" in out.lower()
-        assert time.monotonic() - started < 30
+        assert elapsed < 2.5, f"the call returned after {elapsed:.1f} s"
+        left = ok(
+            sb,
+            "for f in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < $f; echo; done 2>/dev/null"
+            f" | grep '^sleep {duration}' || true",
+        )
+        assert left == "", f"processes of the timed-out command are still running: {left}"
         assert ok(sb, "echo still-alive") == "still-alive"
 
     def test_each_exec_is_a_fresh_shell(self, sb):

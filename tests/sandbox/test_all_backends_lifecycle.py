@@ -232,12 +232,34 @@ class TestIsolation:
         assert not Path("/bin", marker).exists()
         assert not Path("/etc", marker).exists()
 
-    def test_host_environment_variables_are_not_inherited(self, box, monkeypatch):
-        box.requires("env_isolation")
-        monkeypatch.setenv("AGENCY_TEST_HOST_SECRET", "s3cret-value")
-        sb = box.sandbox()
-        out = ok(sb, "echo [$AGENCY_TEST_HOST_SECRET]")
-        assert out == "[]", "host environment variable leaked into the sandbox"
+    # engine_uid turns the chroot jail's per-agent uid off; containers ignore the setting
+    @pytest.mark.parametrize("engine_uid", [False, True], ids=["default_uid", "engine_uid"])
+    def test_host_environment_variables_are_not_inherited(
+        self, box, monkeypatch, tmp_path, engine_uid
+    ):
+        host_variables = {
+            "AGENCY_TEST_HOST_SECRET": "s3cret-value",
+            "HF_TOKEN": "hf-s3cret-value",
+            "HTTP_PROXY": "http://s3cret-value.invalid:1",
+            "http_proxy": "http://s3cret-value.invalid:1",
+        }
+        for name, value in host_variables.items():
+            monkeypatch.setenv(name, value)
+        cfg = box.config(("out", tmp_path / "out", "/mnt/out", "rw"))
+        if engine_uid:
+            cfg.sandbox.daemon_uid = None
+        cfg.sandbox.env_vars = {"SANDBOX_TEST_CONFIGURED": "configured"}
+        sb = box.sandbox(agconfig=cfg)
+
+        foreground = ok(sb, "env")
+        assert "s3cret-value" not in foreground, foreground
+        assert "SANDBOX_TEST_CONFIGURED=configured" in foreground
+        # the file API and detached processes take other launch paths
+        sb.write_file("/mnt/out/script.sh", "env > /mnt/out/detached.tmp\n")
+        sb.exec_detached("sh /mnt/out/script.sh; mv /mnt/out/detached.tmp /mnt/out/detached.txt")
+        assert wait_until(lambda: (tmp_path / "out" / "detached.txt").exists())
+        detached = (tmp_path / "out" / "detached.txt").read_text()
+        assert "s3cret-value" not in detached, detached
 
     def test_host_processes_are_invisible(self, box):
         box.requires("pid_namespace")
