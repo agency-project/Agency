@@ -49,7 +49,6 @@ from .common import extract_bearer_token
 from .control_observation import ControlObservations
 from .daemon_exec import EXEC_TOKEN_HEADER, ExecService, ProtectedUnixSockets
 from .ptrace.cpu_affinity import cpu_affinity_cap
-from .ptrace.memory_cap import memory_cap
 from .executable import prepare_harness_executable_local
 from .protocol import HarnessAttemptRequest, HarnessAttemptResult
 from .servers import HarnessInteractionServer
@@ -830,6 +829,8 @@ class HarnessManager:
             cpu_affinity_cap.set_allowed(cpus)
             return None
         if action == "memory_cap":
+            from .ptrace.memory_cap import memory_cap
+
             memory_cap.set_limit(limit_bytes)
             return None
         with self._control_lock:
